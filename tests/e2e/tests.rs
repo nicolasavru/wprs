@@ -13476,14 +13476,24 @@ fn make_opaque_video_frame(width: usize, height: usize, frame_idx: usize) -> Vec
         let p = v % 510;
         if p <= 255 { p as u8 } else { (510 - p) as u8 }
     };
+    let cx = (width / 2) as isize + ((frame_idx as isize * 19) % 73) - 36;
+    let cy = (height / 2) as isize + ((frame_idx as isize * 11) % 53) - 26;
     let mut pixels = vec![0u8; width * height * 4];
     for y in 0..height {
+        let dy = y as isize - cy;
         for x in 0..width {
+            let dx = x as isize - cx;
             let off = (y * width + x) * 4;
+            // Smooth non-rigid motion: expanding radial field plus opposing
+            // horizontal/vertical waves so genuine video is not mistaken for a
+            // rigid 2D desktop scroll while remaining compressible for AV1.
+            let radial =
+                ((dx * dx + dy * dy) as usize / 256).wrapping_add(frame_idx.wrapping_mul(19));
             let wave = ((x * 3 + y * 5 + frame_idx * 17) / 4) & 0x3F;
-            let b = tri(x * 220 / width.max(1) + frame_idx * 15 + wave);
-            let g = tri(y * 220 / height.max(1) + frame_idx * 11 + wave / 2);
-            let r = tri((x + y) * 180 / (width + height).max(1) + frame_idx * 19 + wave / 3);
+            let counter_wave = (((width - x) * 3 + y * 4 + frame_idx * 13) / 4) & 0x3F;
+            let b = tri(x * 220 / width.max(1) + radial + wave);
+            let g = tri(y * 220 / height.max(1) + frame_idx * 11 + counter_wave / 2);
+            let r = tri((x + y) * 180 / (width + height).max(1) + radial / 2 + wave / 3);
             pixels[off] = b;
             pixels[off + 1] = g;
             pixels[off + 2] = r;
@@ -14040,8 +14050,8 @@ fn e2e_flattened_surface_subrect_av1_region_tracking_and_idle_refresh() {
 
     assert_eq!(
         h.server.state().video_frames_encoded(),
-        av1_frames_before_ui,
-        "Commit with UI changes outside video sub-rect must fall back to speshka.",
+        av1_frames_before_ui + 1,
+        "Commit with disjoint UI changes outside video sub-rect must keep encoding sub-rect AV1 alongside lossless speshka tiles.",
     );
     assert_eq!(
         h.server.state().surface_active_video_region(server_sid),
@@ -14082,8 +14092,8 @@ fn e2e_flattened_surface_subrect_av1_region_tracking_and_idle_refresh() {
     );
     assert_eq!(
         h.server.state().video_frames_encoded(),
-        av1_frames_before_ui + 1,
-        "Video-only commit after single-frame UI update must resume AV1.",
+        av1_frames_before_ui + 2,
+        "Video-only commit after disjoint UI update must keep streaming sub-rect AV1.",
     );
     let snap_resumed = h
         .host

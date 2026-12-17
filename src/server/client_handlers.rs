@@ -28,6 +28,7 @@ use smithay::backend::input::KeyState as SmithayKeyState;
 use smithay::input::keyboard::FilterResult;
 use smithay::input::keyboard::KeysymHandle;
 use smithay::input::keyboard::ModifiersState;
+use smithay::input::keyboard::keysyms;
 use smithay::input::pointer::ButtonEvent;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
 use smithay::input::pointer::CursorImageSurfaceData;
@@ -911,16 +912,44 @@ impl WprsServerState {
             debug!("sending key input: code {keycode:?}, state {state:?}");
         }
 
-        fn filter(
-            _: &mut WprsServerState,
-            modifiers_state: &ModifiersState,
-            keysym: KeysymHandle,
-        ) -> FilterResult<()> {
+        fn is_nav_keysym(raw: u32) -> bool {
+            matches!(
+                raw,
+                keysyms::KEY_Up
+                    | keysyms::KEY_Down
+                    | keysyms::KEY_Left
+                    | keysyms::KEY_Right
+                    | keysyms::KEY_Page_Up
+                    | keysyms::KEY_Page_Down
+                    | keysyms::KEY_Home
+                    | keysyms::KEY_End
+                    | keysyms::KEY_space
+            )
+        }
+
+        let focused_surface_id = keyboard
+            .current_focus()
+            .as_ref()
+            .map(WlSurfaceId::from_surface);
+        let record_nav_scroll = matches!(state, KeyState::Pressed | KeyState::Repeated);
+        let filter = |server: &mut Self,
+                      modifiers_state: &ModifiersState,
+                      keysym: KeysymHandle<'_>|
+         -> FilterResult<()> {
             if args::get_log_priv_data() {
                 debug!("modifiers_state {modifiers_state:?}, keysym {keysym:?}");
             }
+            if record_nav_scroll
+                && let Some(surface_id) = focused_surface_id
+                && (is_nav_keysym(keysym.modified_sym().raw())
+                    || keysym.raw_syms().iter().any(|s| is_nav_keysym(s.raw())))
+            {
+                server
+                    .session_mut()
+                    .record_scroll_input(surface_id, Instant::now());
+            }
             FilterResult::Forward
-        }
+        };
 
         // our keycode is getting offset by 8 for reasons
         // see https://github.com/Smithay/smithay/pull/1536
@@ -2058,6 +2087,7 @@ impl WprsServerState {
             0,
             optimize_coding && !dither_synced_from_buf,
             surface_state_to_send.content_type,
+            None,
         );
 
         surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
@@ -2252,6 +2282,7 @@ impl WprsServerState {
             0,
             false,
             surface_state_to_send.content_type,
+            None,
         );
 
         surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));

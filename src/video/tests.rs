@@ -15,6 +15,7 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::args::ContentTypeRule;
 use crate::args::VideoModeConfig;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering;
@@ -30,6 +31,7 @@ use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
+use crate::video::OutsideSubrectScan;
 use crate::video::SubrectSnapshotOutcome;
 use crate::video::VideoSnapshotStats;
 use crate::video::bilinear_upscale_bgra;
@@ -37,10 +39,12 @@ use crate::video::blend_3_1_u32;
 use crate::video::box_downscale_2x_bgra;
 use crate::video::copy_diff_and_check_opaque_bgra;
 use crate::video::copy_full_and_check_opaque_bgra;
+use crate::video::motion::MotionSummary;
 #[cfg(feature = "av1")]
 use crate::video::rav1d_dec::Av1Decoder;
 #[cfg(feature = "av1")]
 use crate::video::rav1d_dec::choose_rav1d_threads;
+use crate::video::scan_outside_subrect_tiles;
 use crate::video::snapshot_video_buffer;
 use crate::video::snapshot_video_subrect;
 use crate::video::supported_video_codecs;
@@ -56,16 +60,20 @@ use crate::video::svt_av1::map_svt_lp_for_dimensions;
 use crate::video::svt_av1::map_threads_to_svt_lp;
 #[cfg(feature = "av1")]
 use crate::video::svt_av1::needs_recreate_for_bitrate_drop;
+use crate::video::tile_rects_intersect;
 use crate::video::tracker::ActiveVideoDecision;
 use crate::video::tracker::ActiveVideoRegion;
+use crate::video::tracker::GameBehaviorTracker;
 use crate::video::tracker::LinkSnapshot;
 use crate::video::tracker::PendingVideoRefresh;
 use crate::video::tracker::SpeshkaFrameObservation;
 use crate::video::tracker::SubrectMotionTracker;
 use crate::video::tracker::VideoModeTracker;
 use crate::video::tracker::VideoRect;
+use crate::video::tracker::classify_app_id;
 use crate::video::tracker::compute_target_bitrate_kbps;
 use crate::video::tracker::has_link_pressure;
+use crate::video::tracker::resolve_effective_content_type;
 
 /// Expected decoded BGRA pixel for [`TEST_AV1_64X64_SOLID_GREEN_OBU`].
 #[cfg(feature = "av1")]
@@ -320,8 +328,11 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 height: 720,
                 dirty_pixels: 1280 * 720,
                 photo_pixels: 1280 * 720,
+                wire_bytes: 256 * 1024,
                 had_copy_rects: false,
                 has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::None,
                 dirty_photo_tiles: &[],
                 now: t0 + frame_dt * i,
@@ -341,8 +352,11 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 height: 720,
                 dirty_pixels: 1280 * 720,
                 photo_pixels: 0,
+                wire_bytes: 256 * 1024,
                 had_copy_rects: false,
                 has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::None,
                 dirty_photo_tiles: &[],
                 now: t0 + frame_dt * i,
@@ -353,6 +367,9 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
     assert!(!tracker.is_active());
 
     // 3. CopyRect/scroll resets entry streak (scroll always takes priority).
+    let (c_av1_720, buy_720, _) =
+        VideoModeTracker::ski_rental_params(&cfg, 1280, 720, ContentType::None, wan_link);
+    let partial_720 = c_av1_720 + (buy_720 / 5).max(1);
     for i in 0..3 {
         assert!(!tracker.observe_speshka_frame(
             &cfg,
@@ -361,8 +378,11 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 height: 720,
                 dirty_pixels: 1280 * 720,
                 photo_pixels: 1280 * 720,
+                wire_bytes: partial_720,
                 had_copy_rects: false,
                 has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::None,
                 dirty_photo_tiles: &[],
                 now: t0 + frame_dt * i,
@@ -377,8 +397,11 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
             height: 720,
             dirty_pixels: 1280 * 720,
             photo_pixels: 1280 * 720,
+            wire_bytes: c_av1_720 + buy_720 * 2,
             had_copy_rects: true,
             has_translucent_alpha: false,
+            scroll_inertia_active: false,
+            motion: None,
             content_type: ContentType::None,
             dirty_photo_tiles: &[],
             now: t0 + frame_dt * 3,
@@ -396,8 +419,11 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 height: 720,
                 dirty_pixels: 1280 * 720,
                 photo_pixels: 1280 * 720,
+                wire_bytes: 512 * 1024,
                 had_copy_rects: false,
                 has_translucent_alpha: true,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::Video,
                 dirty_photo_tiles: &[],
                 now: t0 + frame_dt * (10 + i),
@@ -408,7 +434,10 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
     assert!(!tracker.is_active());
 
     // 5. wp_content_type_v1 Video triggers even with photo_pixels = 0 once
-    //    enter_frames sustained opaque non-scroll frames arrive under link pressure.
+    //    cumulative Ski-Rental overhead reaches `buy_threshold` (`B / 2`).
+    let (c_av1_360, buy_360, _) =
+        VideoModeTracker::ski_rental_params(&cfg, 640, 360, ContentType::Video, wan_link);
+    let step_360 = c_av1_360 + buy_360.div_ceil(4);
     let mut entered = false;
     for i in 0..4 {
         entered = tracker.observe_speshka_frame(
@@ -418,8 +447,11 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 height: 360,
                 dirty_pixels: 640 * 360,
                 photo_pixels: 0,
+                wire_bytes: step_360,
                 had_copy_rects: false,
                 has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::Video,
                 dirty_photo_tiles: &[],
                 now: t0 + frame_dt * (20 + i),
@@ -481,8 +513,11 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
                 height: 2160,
                 dirty_pixels: 3840 * 2160,
                 photo_pixels: 3840 * 2160,
+                wire_bytes: 2 * 1024 * 1024,
                 had_copy_rects: false,
                 has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::Video,
                 dirty_photo_tiles: &[],
                 now: t0 + Duration::from_millis(33 * i),
@@ -602,8 +637,11 @@ fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downs
                 height: 256,
                 dirty_pixels: 384 * 256,
                 photo_pixels: 384 * 256,
+                wire_bytes: 256 * 1024,
                 had_copy_rects: false,
                 has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::Video,
                 dirty_photo_tiles: &[],
                 now: t0 + Duration::from_millis(33 * i),
@@ -682,8 +720,11 @@ fn test_video_tracker_note_frame_acked_advances_idle_deadline() {
             height: 256,
             dirty_pixels: 384 * 256,
             photo_pixels: 384 * 256,
+            wire_bytes: 256 * 1024,
             had_copy_rects: false,
             has_translucent_alpha: false,
+            scroll_inertia_active: false,
+            motion: None,
             content_type: ContentType::Video,
             dirty_photo_tiles: &[],
             now: t0,
@@ -1009,8 +1050,11 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
                 height: 2160,
                 dirty_pixels: 1280 * 768,
                 photo_pixels: 1280 * 768,
+                wire_bytes: 128 * 1024,
                 had_copy_rects: false,
                 has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::None,
                 dirty_photo_tiles: &video_tiles,
                 now: t0 + dt * i,
@@ -1083,8 +1127,11 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
                 height: 768,
                 dirty_pixels: 384 * 256,
                 photo_pixels: 384 * 256,
+                wire_bytes: 64 * 1024,
                 had_copy_rects: false,
                 has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::None,
                 dirty_photo_tiles: &tl_tiles,
                 now: t0 + dt * i,
@@ -1156,8 +1203,11 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
                 height: 2160,
                 dirty_pixels: 256 * 256,
                 photo_pixels: 256 * 256,
+                wire_bytes: 64 * 1024,
                 had_copy_rects: false,
                 has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::None,
                 dirty_photo_tiles: &moving,
                 now: t0 + dt * i,
@@ -1191,8 +1241,11 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
                 height: 1080,
                 dirty_pixels: 384 * 256,
                 photo_pixels: 384 * 256,
+                wire_bytes: 64 * 1024,
                 had_copy_rects: false,
                 has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::None,
                 dirty_photo_tiles: &fixed,
                 now: t0 + dt * i,
@@ -1207,8 +1260,11 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
             height: 1080,
             dirty_pixels: 384 * 256,
             photo_pixels: 384 * 256,
+            wire_bytes: 64 * 1024,
             had_copy_rects: true,
             has_translucent_alpha: false,
+            scroll_inertia_active: false,
+            motion: None,
             content_type: ContentType::None,
             dirty_photo_tiles: &fixed,
             now: t0 + dt * 3,
@@ -1229,8 +1285,11 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
                 height: 768,
                 dirty_pixels: 384 * 256,
                 photo_pixels: 384 * 256,
+                wire_bytes: 64 * 1024,
                 had_copy_rects: false,
                 has_translucent_alpha: true,
+                scroll_inertia_active: false,
+                motion: None,
                 content_type: ContentType::None,
                 dirty_photo_tiles: &tl_tiles,
                 now: t0 + dt * i,
@@ -1680,8 +1739,11 @@ fn test_video_abr_fps_scaling_max_in_flight_pli_and_resize_settle() {
         height: h,
         dirty_pixels: u64::from(w) * u64::from(h),
         photo_pixels: u64::from(w) * u64::from(h),
+        wire_bytes: 512 * 1024,
         had_copy_rects: false,
         has_translucent_alpha: false,
+        scroll_inertia_active: false,
+        motion: None,
         content_type: ContentType::Video,
         dirty_photo_tiles: &[],
         now,
@@ -1950,4 +2012,291 @@ fn test_svt_av1_rtc_m7_m8_dynamic_fps_preset_and_bitrate_drop_recreate() {
     // Reject preset 6.
     cfg.preset = 6;
     assert!(Av1Encoder::new(cfg).is_err());
+}
+
+#[test]
+fn test_scan_outside_subrect_tiles_disjoint_and_threshold() {
+    // Odd dimensions (260x140) with a sub-rect not aligned to 128x128 right/bottom edge.
+    let w = 260usize;
+    let h = 140usize;
+    let stride = w * 4;
+    let shadow = vec![0x20u8; h * stride];
+    let mut frame = shadow.clone();
+    let rect = VideoRect {
+        x: 128,
+        y: 0,
+        width: 128,
+        height: 128,
+    };
+    let hole = rect.to_tile_rect();
+
+    // Mutate only inside `rect` -> `InsideOnly`.
+    frame[10 * stride + 150 * 4] = 0xFF;
+    let scan_in = scan_outside_subrect_tiles(
+        BufferPointer::from_slice(&frame),
+        stride,
+        &shadow,
+        w,
+        h,
+        rect,
+        false,
+        1024,
+    );
+    assert_eq!(scan_in, OutsideSubrectScan::InsideOnly);
+
+    // Mutate 1 pixel in left cell `(10, 10)` and 1 pixel in right 4px strip `(258, 20)`.
+    frame[10 * stride + 10 * 4] = 0xAA;
+    frame[20 * stride + 258 * 4] = 0xBB;
+    let scan_out = scan_outside_subrect_tiles(
+        BufferPointer::from_slice(&frame),
+        stride,
+        &shadow,
+        w,
+        h,
+        rect,
+        false,
+        1024,
+    );
+    match scan_out {
+        OutsideSubrectScan::DisjointOutside { tiles, dirty_px } => {
+            assert_eq!(dirty_px, 2);
+            assert_eq!(tiles.len(), 2);
+            for (i, &t) in tiles.iter().enumerate() {
+                assert!(!tile_rects_intersect(t, hole));
+                assert!(t.x + t.w <= w as u32 && t.y + t.h <= h as u32);
+                for &other in &tiles[i + 1..] {
+                    assert!(!tile_rects_intersect(t, other));
+                }
+            }
+            assert!(tiles.contains(&TileRect {
+                x: 256,
+                y: 0,
+                w: 4,
+                h: 128,
+            }));
+        },
+        other => panic!("expected DisjointOutside, got {other:?}"),
+    }
+
+    // Threshold `2` trips `LargeChange`.
+    let scan_large = scan_outside_subrect_tiles(
+        BufferPointer::from_slice(&frame),
+        stride,
+        &shadow,
+        w,
+        h,
+        rect,
+        false,
+        2,
+    );
+    assert_eq!(scan_large, OutsideSubrectScan::LargeChange);
+}
+
+#[test]
+fn test_classify_app_id_and_game_behavior_tracker() {
+    assert_eq!(classify_app_id("", &[]), None);
+    assert_eq!(
+        classify_app_id("steam_app_730", &[]),
+        Some(ContentType::Game)
+    );
+    assert_eq!(
+        classify_app_id("EldenRing.EXE", &[]),
+        Some(ContentType::Game)
+    );
+    assert_eq!(classify_app_id("io.mpv.mpv", &[]), Some(ContentType::Video));
+    assert_eq!(
+        classify_app_id("org.gnome.Loupe", &[]),
+        Some(ContentType::Photo)
+    );
+    assert_eq!(classify_app_id("firefox", &[]), None);
+
+    // User rules override built-ins (including disabling back to `None`).
+    let rules = vec![ContentTypeRule {
+        pattern: "mpv".to_owned(),
+        content_type: ContentType::None,
+    }];
+    assert_eq!(classify_app_id("mpv", &rules), Some(ContentType::None));
+    assert_eq!(
+        resolve_effective_content_type(ContentType::None, Some("mpv"), &rules, true),
+        ContentType::None
+    );
+    // Explicit non-`None` `wp_content_type_v1` always wins.
+    assert_eq!(
+        resolve_effective_content_type(ContentType::Video, Some("mpv"), &rules, false),
+        ContentType::Video
+    );
+    assert_eq!(
+        resolve_effective_content_type(ContentType::None, Some("unknown"), &[], true),
+        ContentType::Game
+    );
+
+    let t0 = Instant::now();
+    let mut gb = GameBehaviorTracker::default();
+    for i in 0..5 {
+        assert!(!gb.observe_commit(true, true, t0 + Duration::from_millis(i * 30)));
+    }
+    // 6th commit within 250 ms activates.
+    let t5 = t0 + Duration::from_millis(150);
+    assert!(gb.observe_commit(true, true, t5));
+    assert!(gb.is_active_at(true, true, t5 + Duration::from_millis(900)));
+    assert!(!gb.is_active_at(true, true, t5 + Duration::from_millis(1_100)));
+    assert!(!gb.is_active_at(false, true, t5));
+    assert!(!gb.observe_commit(true, false, t5 + Duration::from_millis(10)));
+}
+
+#[test]
+fn test_ski_rental_entry_scroll_veto_and_game_idle_refresh() {
+    let cfg = VideoModeConfig {
+        max_bandwidth_bps: 0,
+        ..VideoModeConfig::default()
+    };
+    let link = LinkSnapshot {
+        estimated_bps: Some(12_000_000),
+        queue_delay: Duration::from_millis(10),
+        in_flight_frames: 1,
+        max_in_flight_frames: 4,
+        tier_idx: 1,
+        target_framerate_hz: 60,
+    };
+    let (c_av1, b_none, min_none) =
+        VideoModeTracker::ski_rental_params(&cfg, 1280, 720, ContentType::None, link);
+    let (_, b_video, min_video) =
+        VideoModeTracker::ski_rental_params(&cfg, 1280, 720, ContentType::Video, link);
+    let (_, b_game, min_game) =
+        VideoModeTracker::ski_rental_params(&cfg, 1280, 720, ContentType::Game, link);
+    let (_, b_photo, min_photo) =
+        VideoModeTracker::ski_rental_params(&cfg, 1280, 720, ContentType::Photo, link);
+    assert_eq!(b_video, b_none / 2);
+    assert_eq!(b_game, b_video);
+    assert_eq!(b_photo, b_none * 2);
+    assert_eq!((min_video, min_game, min_none, min_photo), (1, 1, 2, 2));
+
+    let t0 = Instant::now();
+    // 1. Cheap `speshka` (`wire_bytes <= c_av1`) never enters AV1.
+    let mut cheap = VideoModeTracker::default();
+    for i in 0..8 {
+        assert!(!cheap.observe_speshka_frame(
+            &cfg,
+            SpeshkaFrameObservation {
+                width: 1280,
+                height: 720,
+                dirty_pixels: 1280 * 720,
+                photo_pixels: 1280 * 720,
+                wire_bytes: c_av1,
+                had_copy_rects: false,
+                has_translucent_alpha: false,
+                scroll_inertia_active: false,
+                motion: None,
+                content_type: ContentType::Video,
+                dirty_photo_tiles: &[],
+                now: t0 + Duration::from_millis(i * 16),
+            },
+            link,
+        ));
+    }
+
+    // 2. Untagged coherent scroll vetoed when inertia is active, but pure-photo
+    //    pan without inertia and `near_exact_ratio <= 0.75` is NOT vetoed.
+    let mut veto = VideoModeTracker::default();
+    let pan = MotionSummary {
+        coherent_translation: true,
+        dx: 0,
+        dy: -16,
+        inlier_ratio: 0.9,
+        near_exact_ratio: 0.3,
+        mean_abs_err: 5.0,
+    };
+    for i in 0..4 {
+        assert!(!veto.observe_speshka_frame(
+            &cfg,
+            SpeshkaFrameObservation {
+                width: 1280,
+                height: 720,
+                dirty_pixels: 1280 * 720,
+                photo_pixels: 1280 * 720,
+                wire_bytes: c_av1 + b_none,
+                had_copy_rects: false,
+                has_translucent_alpha: false,
+                scroll_inertia_active: true,
+                motion: Some(pan),
+                content_type: ContentType::None,
+                dirty_photo_tiles: &[],
+                now: t0 + Duration::from_millis(i * 16),
+            },
+            link,
+        ));
+    }
+    let mut panning_movie = VideoModeTracker::default();
+    assert!(!panning_movie.observe_speshka_frame(
+        &cfg,
+        SpeshkaFrameObservation {
+            width: 1280,
+            height: 720,
+            dirty_pixels: 1280 * 720,
+            photo_pixels: 1280 * 720,
+            wire_bytes: c_av1 + b_none,
+            had_copy_rects: false,
+            has_translucent_alpha: false,
+            scroll_inertia_active: false,
+            motion: Some(pan),
+            content_type: ContentType::None,
+            dirty_photo_tiles: &[],
+            now: t0,
+        },
+        link,
+    ));
+    assert!(panning_movie.observe_speshka_frame(
+        &cfg,
+        SpeshkaFrameObservation {
+            width: 1280,
+            height: 720,
+            dirty_pixels: 1280 * 720,
+            photo_pixels: 1280 * 720,
+            wire_bytes: c_av1 + b_none,
+            had_copy_rects: false,
+            has_translucent_alpha: false,
+            scroll_inertia_active: false,
+            motion: Some(pan),
+            content_type: ContentType::None,
+            dirty_photo_tiles: &[],
+            now: t0 + Duration::from_millis(16),
+        },
+        link,
+    ));
+
+    // 3. `ContentType::Game` enters in 1 frame when `wire_bytes - c_av1 >= B/2`,
+    //    even with `photo_pixels == 0`, and suppresses idle lossless refresh.
+    let mut game = VideoModeTracker::default();
+    assert!(game.observe_speshka_frame(
+        &cfg,
+        SpeshkaFrameObservation {
+            width: 1280,
+            height: 720,
+            dirty_pixels: 1280 * 720,
+            photo_pixels: 0,
+            wire_bytes: c_av1 + b_game,
+            had_copy_rects: false,
+            has_translucent_alpha: false,
+            scroll_inertia_active: true,
+            motion: Some(pan),
+            content_type: ContentType::Game,
+            dirty_photo_tiles: &[],
+            now: t0,
+        },
+        link,
+    ));
+    let _ = game.evaluate_active_snapshot(
+        &cfg,
+        1280,
+        720,
+        VideoSnapshotStats {
+            dirty_pixels: 1280 * 720,
+            has_translucent_alpha: false,
+        },
+        link,
+        t0,
+    );
+    assert_eq!(game.idle_lossless_refresh_due_at(&cfg), None);
+    game.set_content_type(ContentType::Video);
+    assert!(game.idle_lossless_refresh_due_at(&cfg).is_some());
 }

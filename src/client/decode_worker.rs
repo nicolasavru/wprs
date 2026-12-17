@@ -33,6 +33,7 @@ use smithay::reexports::calloop::channel::Channel;
 
 use crate::client::RemoteBuffer;
 use crate::client::RemoteBufferState;
+use crate::client::playout_pacer::VideoFrameTiming;
 use crate::client::proto_conv::IntoSctk;
 use crate::client::shm_pool::ShmBuffer;
 use crate::client::shm_pool::ShmSlotPool;
@@ -46,6 +47,9 @@ use crate::serialization::Request;
 use crate::serialization::VideoCodec;
 use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
+use crate::serialization::framing::RawBufferHeader;
+#[cfg(feature = "av1")]
+use crate::serialization::framing::TileRect;
 use crate::serialization::load_recv_timestamp_us;
 use crate::serialization::monotonic_clock_us;
 use crate::serialization::wayland::BufferFormat;
@@ -59,10 +63,13 @@ use crate::sharding_compression::default_worker_count;
 use crate::video::rav1d_dec::Av1Decoder;
 #[cfg(feature = "av1")]
 use crate::video::rav1d_dec::choose_rav1d_threads;
+#[cfg(feature = "av1")]
+use crate::video::tile_rects_intersect;
 
 pub(crate) struct DecodedFrame {
     pub(crate) buffer: RemoteBuffer,
     pub(crate) damage: DecodedDamage,
+    pub(crate) video_timing: Option<VideoFrameTiming>,
 }
 
 #[inline]
@@ -220,12 +227,24 @@ fn decode_frame(
     )
     .location(loc!())?;
 
-    Ok(DecodedFrame { buffer, damage })
+    Ok(DecodedFrame {
+        buffer,
+        damage,
+        video_timing: None,
+    })
+}
+
+#[cfg(feature = "av1")]
+struct VideoDecoderEntry {
+    encoded_width: u32,
+    encoded_height: u32,
+    last_dst_rect: TileRect,
+    decoder: Av1Decoder,
 }
 
 #[cfg(feature = "av1")]
 struct VideoDecoderMap {
-    decoders: HashMap<ClientSurface, (u32, u32, Av1Decoder)>,
+    decoders: HashMap<ClientSurface, VideoDecoderEntry>,
 }
 
 #[cfg(feature = "av1")]
@@ -238,6 +257,41 @@ impl VideoDecoderMap {
 
     fn remove(&mut self, client: ClientId, surface: WlSurfaceId) {
         self.decoders.remove(&ClientSurface { client, surface });
+    }
+
+    /// Evicts the cached AV1 decoder only when `header` overwrites the whole
+    /// surface or overlaps `last_dst_rect`, preserving sub-rect decoder state
+    /// across simultaneous disjoint outside `speshka` tile updates.
+    fn evict_for_speshka_header(
+        &mut self,
+        client: ClientId,
+        surface: WlSurfaceId,
+        header: &RawBufferHeader,
+    ) {
+        let key = ClientSurface { client, surface };
+        let Some(entry) = self.decoders.get(&key) else {
+            return;
+        };
+        let dst = entry.last_dst_rect;
+        let overlaps = !header.incremental
+            || header
+                .tile_rects
+                .iter()
+                .any(|&t| tile_rects_intersect(t, dst))
+            || header.copy_rects.iter().any(|c| {
+                tile_rects_intersect(
+                    TileRect {
+                        x: c.dst_x,
+                        y: c.dst_y,
+                        w: c.w,
+                        h: c.h,
+                    },
+                    dst,
+                )
+            });
+        if overlaps {
+            self.decoders.remove(&key);
+        }
     }
 
     fn drop_client(&mut self, client: ClientId) {
@@ -259,6 +313,14 @@ impl VideoDecoderMap {
     }
 
     fn remove(&mut self, _client: ClientId, _surface: WlSurfaceId) {}
+
+    fn evict_for_speshka_header(
+        &mut self,
+        _client: ClientId,
+        _surface: WlSurfaceId,
+        _header: &RawBufferHeader,
+    ) {
+    }
 
     fn drop_client(&mut self, _client: ClientId) {}
 
@@ -300,6 +362,11 @@ fn decode_video_frame(
     let metadata = video_frame.metadata;
     let dst_rect = video_frame.dst_rect();
     let is_full = video_frame.is_full_surface();
+    let timing = VideoFrameTiming {
+        capture_ts_us: video_frame.capture_ts_us,
+        is_keyframe: video_frame.is_keyframe,
+        is_full_surface: is_full,
+    };
 
     let has_matching_prev = prev_buffer
         .as_ref()
@@ -316,12 +383,10 @@ fn decode_video_frame(
     // pixels cleanly for PLI recovery.
     let decoded_pic = match video_frame.codec {
         VideoCodec::Av1 => {
-            let needs_new = video_decoders
-                .decoders
-                .get(&key)
-                .is_none_or(|&(ew, eh, _)| {
-                    ew != video_frame.encoded_width || eh != video_frame.encoded_height
-                });
+            let needs_new = video_decoders.decoders.get(&key).is_none_or(|entry| {
+                entry.encoded_width != video_frame.encoded_width
+                    || entry.encoded_height != video_frame.encoded_height
+            });
             if needs_new {
                 let n_threads = choose_rav1d_threads(
                     video_frame.encoded_width,
@@ -341,18 +406,20 @@ fn decode_video_frame(
                 };
                 video_decoders.decoders.insert(
                     key,
-                    (
-                        video_frame.encoded_width,
-                        video_frame.encoded_height,
+                    VideoDecoderEntry {
+                        encoded_width: video_frame.encoded_width,
+                        encoded_height: video_frame.encoded_height,
+                        last_dst_rect: dst_rect,
                         decoder,
-                    ),
+                    },
                 );
             }
-            let (_, _, decoder) = video_decoders
+            let entry = video_decoders
                 .decoders
                 .get_mut(&key)
                 .expect("video decoder inserted above");
-            match decoder.decode_picture_checked(
+            entry.last_dst_rect = dst_rect;
+            match entry.decoder.decode_picture_checked(
                 video_frame.payload,
                 video_frame.encoded_width,
                 video_frame.encoded_height,
@@ -383,10 +450,11 @@ fn decode_video_frame(
             .map_err(DecodeError::Resync)?
     };
 
-    let (_, _, decoder) = video_decoders
+    let decoder = &mut video_decoders
         .decoders
         .get_mut(&key)
-        .expect("video decoder present after decode_picture_checked");
+        .expect("video decoder present after decode_picture_checked")
+        .decoder;
     if is_full {
         let (canvas, canvas_stride) = buffer
             .canvas(None, &[], pool, decompressor)
@@ -404,6 +472,7 @@ fn decode_video_frame(
         Ok(DecodedFrame {
             buffer,
             damage: DecodedDamage::full(),
+            video_timing: Some(timing),
         })
     } else {
         let rects = [dst_rect];
@@ -428,6 +497,7 @@ fn decode_video_frame(
         Ok(DecodedFrame {
             buffer,
             damage: DecodedDamage::from_incremental(&[], &rects),
+            video_timing: Some(timing),
         })
     }
 }
@@ -509,8 +579,11 @@ fn decode_worker_loop(
                 prev_buffer,
                 recv_done_us,
             } => {
-                // Switching back to `speshka` reclaims the per-surface AV1 decoder immediately.
-                video_decoders.remove(client_id, surface_id);
+                video_decoders.evict_for_speshka_header(
+                    client_id,
+                    surface_id,
+                    &buffer_stream.header,
+                );
                 let decode_start_us = monotonic_clock_us();
                 let outcome = decode_frame(
                     buffer_stream,

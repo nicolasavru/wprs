@@ -16,6 +16,7 @@
 //! (`rav1d` pure-Rust / SIMD), BT.709 color conversion (`yuv`), scaling, and
 //! subsurface-scoped video-mode classification / ABR control.
 
+pub mod motion;
 #[cfg(feature = "av1")]
 pub mod rav1d_dec;
 #[cfg(feature = "av1")]
@@ -27,6 +28,9 @@ pub(crate) mod tests;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::serialization::VideoCodec;
+use crate::serialization::framing::SUBTILE_H;
+use crate::serialization::framing::SUBTILE_W;
+use crate::serialization::framing::TileRect;
 use crate::video::tracker::VideoRect;
 
 /// Returns the video codecs supported by this build.
@@ -323,6 +327,213 @@ fn span_differs_from_shadow(
         &shadow[off..off + len_bytes],
         check_alpha,
     )
+}
+
+/// Outcome of scanning pixels strictly outside an active video sub-rectangle
+/// across the `128x128` tile grid without mutating `shadow`.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum OutsideSubrectScan {
+    /// Zero pixels outside the sub-rectangle differed from `shadow`.
+    InsideOnly,
+    /// Small strictly disjoint outside changes; every returned [`TileRect`]
+    /// satisfies `!tile_rects_intersect(tile, rect.to_tile_rect())`.
+    DisjointOutside { tiles: Vec<TileRect>, dirty_px: u64 },
+    /// Outside dirty pixels reached `large_threshold_px`; caller should fall
+    /// back to incremental `speshka` (leaving `shadow` untouched).
+    LargeChange,
+}
+
+/// Returns `true` when two axis-aligned pixel rectangles have non-empty overlap.
+#[inline]
+pub const fn tile_rects_intersect(a: TileRect, b: TileRect) -> bool {
+    let ax0 = a.x as u64;
+    let ay0 = a.y as u64;
+    let ax1 = ax0 + a.w as u64;
+    let ay1 = ay0 + a.h as u64;
+    let bx0 = b.x as u64;
+    let by0 = b.y as u64;
+    let bx1 = bx0 + b.w as u64;
+    let by1 = by0 + b.h as u64;
+    ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+}
+
+/// Subtracts `hole` from `cell`, pushing up to four pairwise-disjoint
+/// non-empty rectangles covering `cell \ hole`.
+fn push_rect_difference(cell: TileRect, hole: TileRect, out: &mut Vec<TileRect>) {
+    if !tile_rects_intersect(cell, hole) {
+        out.push(cell);
+        return;
+    }
+    let cx0 = cell.x;
+    let cy0 = cell.y;
+    let cx1 = cell.x + cell.w;
+    let cy1 = cell.y + cell.h;
+    let ix0 = cx0.max(hole.x);
+    let iy0 = cy0.max(hole.y);
+    let ix1 = cx1.min(hole.x + hole.w);
+    let iy1 = cy1.min(hole.y + hole.h);
+    if iy0 > cy0 {
+        out.push(TileRect {
+            x: cx0,
+            y: cy0,
+            w: cx1 - cx0,
+            h: iy0 - cy0,
+        });
+    }
+    if iy1 < cy1 {
+        out.push(TileRect {
+            x: cx0,
+            y: iy1,
+            w: cx1 - cx0,
+            h: cy1 - iy1,
+        });
+    }
+    if ix0 > cx0 {
+        out.push(TileRect {
+            x: cx0,
+            y: iy0,
+            w: ix0 - cx0,
+            h: iy1 - iy0,
+        });
+    }
+    if ix1 < cx1 {
+        out.push(TileRect {
+            x: ix1,
+            y: iy0,
+            w: cx1 - ix1,
+            h: iy1 - iy0,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_rect_diff_pixels(
+    data: BufferPointer<u8>,
+    stride: usize,
+    shadow: &[u8],
+    row_tmp: &mut [u8],
+    tile: TileRect,
+    check_alpha: bool,
+    remaining_budget: u64,
+) -> u64 {
+    let span_px = tile.w as usize;
+    let len_bytes = span_px * 4;
+    let mut dirty = 0u64;
+    for dy in 0..tile.h as usize {
+        let off = (tile.y as usize + dy) * stride + (tile.x as usize) * 4;
+        let (_, after) = data.split_at(off);
+        let (span_bp, _) = after.split_at(len_bytes);
+        span_bp.copy_to_nonoverlapping(&mut row_tmp[..len_bytes]);
+        let sh = &shadow[off..off + len_bytes];
+        if slices_equal_pixels(&row_tmp[..len_bytes], sh, check_alpha) {
+            continue;
+        }
+        if check_alpha {
+            for (sp, dp) in row_tmp[..len_bytes]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(sh.as_chunks::<4>().0)
+            {
+                dirty += u64::from(sp != dp);
+            }
+        } else {
+            for (sp, dp) in row_tmp[..len_bytes]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(sh.as_chunks::<4>().0)
+            {
+                dirty += u64::from(sp[..3] != dp[..3]);
+            }
+        }
+        if dirty >= remaining_budget {
+            return dirty;
+        }
+    }
+    dirty
+}
+
+/// Scans `128x128` grid cells strictly outside `rect` (clipping any partial
+/// overlap along odd right/bottom edges) without mutating `shadow`, stopping
+/// early with [`OutsideSubrectScan::LargeChange`] once changed pixels reach
+/// `large_threshold_px`.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_outside_subrect_tiles(
+    data: BufferPointer<u8>,
+    stride: usize,
+    shadow: &[u8],
+    width: usize,
+    height: usize,
+    rect: VideoRect,
+    check_alpha: bool,
+    large_threshold_px: u64,
+) -> OutsideSubrectScan {
+    let row_bytes = width * 4;
+    let total_bytes = height * stride;
+    assert!(
+        stride >= row_bytes,
+        "stride {stride} < row_bytes {row_bytes}"
+    );
+    assert!(data.len() >= total_bytes, "BufferPointer too short");
+    assert!(shadow.len() >= total_bytes, "shadow slice too short");
+    assert!(
+        rect.fits_within(width as u32, height as u32),
+        "subrect {rect:?} out of bounds for {width}x{height}"
+    );
+    let hole = rect.to_tile_rect();
+    let w_u32 = width as u32;
+    let h_u32 = height as u32;
+    let mut row_tmp = vec![0u8; SUBTILE_W * 4];
+    let mut strips = Vec::with_capacity(4);
+    let mut tiles = Vec::new();
+    let mut dirty_px = 0u64;
+
+    let mut cy = 0u32;
+    while cy < h_u32 {
+        let ch = (h_u32 - cy).min(SUBTILE_H as u32);
+        let mut cx = 0u32;
+        while cx < w_u32 {
+            let cw = (w_u32 - cx).min(SUBTILE_W as u32);
+            strips.clear();
+            push_rect_difference(
+                TileRect {
+                    x: cx,
+                    y: cy,
+                    w: cw,
+                    h: ch,
+                },
+                hole,
+                &mut strips,
+            );
+            for &strip in &strips {
+                let d = count_rect_diff_pixels(
+                    data,
+                    stride,
+                    shadow,
+                    &mut row_tmp,
+                    strip,
+                    check_alpha,
+                    large_threshold_px.saturating_sub(dirty_px),
+                );
+                if d > 0 {
+                    dirty_px = dirty_px.saturating_add(d);
+                    if dirty_px >= large_threshold_px {
+                        return OutsideSubrectScan::LargeChange;
+                    }
+                    tiles.push(strip);
+                }
+            }
+            cx += SUBTILE_W as u32;
+        }
+        cy += SUBTILE_H as u32;
+    }
+
+    if tiles.is_empty() {
+        OutsideSubrectScan::InsideOnly
+    } else {
+        OutsideSubrectScan::DisjointOutside { tiles, dirty_px }
+    }
 }
 
 /// Checks without mutating `shadow` whether any pixel strictly outside `rect`

@@ -3676,7 +3676,7 @@ impl CompressedTileStream {
 }
 
 /// Fixed big-endian byte length of a [`VideoFrame`] wire header.
-pub const VIDEO_FRAME_HEADER_LEN: usize = 68;
+pub const VIDEO_FRAME_HEADER_LEN: usize = 76;
 
 /// Maximum accepted [`VideoFrame`] encoded bitstream payload size (`16 MiB`).
 pub const MAX_VIDEO_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -3714,6 +3714,8 @@ pub struct VideoFrame {
     pub encoded_width: u32,
     pub encoded_height: u32,
     pub is_keyframe: bool,
+    /// Server monotonic capture timestamp in microseconds (`0` when unset).
+    pub capture_ts_us: u64,
     /// Opaque codec bitstream payload (e.g., AV1 OBU temporal unit).
     pub payload: Vec<u8>,
 }
@@ -3734,6 +3736,7 @@ impl fmt::Debug for VideoFrame {
             .field("encoded_width", &self.encoded_width)
             .field("encoded_height", &self.encoded_height)
             .field("is_keyframe", &self.is_keyframe)
+            .field("capture_ts_us", &self.capture_ts_us)
             .field("payload_len", &self.payload.len())
             .finish()
     }
@@ -3862,6 +3865,7 @@ impl VideoFrame {
             cur.put_u32(self.dst_height);
             cur.put_u32(self.encoded_width);
             cur.put_u32(self.encoded_height);
+            cur.put_u64(self.capture_ts_us);
             cur.put_u32(payload_len);
         })
         .location(loc!())
@@ -3890,6 +3894,7 @@ impl Framed for VideoFrame {
             let dst_height = cur.get_u32();
             let encoded_width = cur.get_u32();
             let encoded_height = cur.get_u32();
+            let capture_ts_us = cur.get_u64();
             let payload_len = cur.get_u32() as usize;
             Self::validate_dst_encoded_and_payload(
                 prefix.metadata.width as u32,
@@ -3918,6 +3923,7 @@ impl Framed for VideoFrame {
                     encoded_width,
                     encoded_height,
                     is_keyframe: (flags & VIDEO_FRAME_FLAG_KEYFRAME) != 0,
+                    capture_ts_us,
                     payload: Vec::new(),
                 },
                 payload_len,

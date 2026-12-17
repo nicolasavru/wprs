@@ -29,6 +29,7 @@ use smithay::wayland::socket::ListeningSocketSource;
 use wprs::args;
 use wprs::args::AdaptiveHybridConfig;
 use wprs::args::Config;
+use wprs::args::ContentTypeRule;
 use wprs::args::FramerateSetting;
 use wprs::args::VideoModeConfig;
 use wprs::args::XwaylandBackend;
@@ -85,6 +86,7 @@ wprs::define_bin_config! {
         framerate: FramerateSetting = FramerateSetting::default() => args::framerate(),
         adaptive_hybrid: AdaptiveHybridConfig = AdaptiveHybridConfig::default() => bpaf::pure(None),
         video_mode: VideoModeConfig = VideoModeConfig::default() => args::video_mode(),
+        content_type_rules: Vec<ContentTypeRule> = Vec::new() => args::content_type_rules(),
         xwayland: XwaylandBackend = XwaylandBackend::default() => args::xwayland(),
         xwayland_display: u32 = 100 => xwayland_display(),
         xwayland_path: Option<String> = None => xwayland_path(),
@@ -173,7 +175,12 @@ fn start_xwayland(config: &WprsdConfig) {
 
 #[allow(clippy::missing_panics_doc)]
 pub fn main() -> Result<()> {
-    let config = args::init_config::<WprsdConfig, OptionalWprsdConfig>().location(loc!())?;
+    let mut config = args::init_config::<WprsdConfig, OptionalWprsdConfig>().location(loc!())?;
+    if !config.content_type_rules.is_empty() {
+        let mut merged = config.content_type_rules.clone();
+        merged.append(&mut config.video_mode.content_type_rules);
+        config.video_mode.content_type_rules = merged;
+    }
     config.adaptive_hybrid.validate().location(loc!())?;
     config.video_mode.validate().location(loc!())?;
     config.init_logging().location(loc!())?;

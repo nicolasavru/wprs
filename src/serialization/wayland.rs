@@ -1493,6 +1493,14 @@ pub enum ContentType {
     Game,
 }
 
+/// Double-buffered `wp_tearing_control_v1` presentation hint.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum PresentationHint {
+    #[default]
+    Vsync,
+    Async,
+}
+
 /// Normalizes a `wp_alpha_modifier_v1` multiplier to canonical wire form.
 ///
 /// Per `alpha-modifier-v1.xml`, `u32::MAX` is the default (`1.0`, opaque) and
@@ -1534,6 +1542,7 @@ pub struct SurfaceState {
     pub output_ids: Vec<u32>,
     pub viewport_state: Option<ViewportState>,
     pub content_type: ContentType,
+    pub presentation_hint: PresentationHint,
     /// Double-buffered `wp_alpha_modifier_v1` surface alpha factor (`factor /
     /// u32::MAX`), or `None` for the protocol default (`u32::MAX` / `1.0`).
     pub alpha_multiplier: Option<u32>,
@@ -1562,6 +1571,7 @@ impl SurfaceState {
             output_ids: Vec::new(),
             viewport_state: None,
             content_type: ContentType::None,
+            presentation_hint: PresentationHint::Vsync,
             alpha_multiplier: None,
             blur_region: None,
             xdg_surface_state: None,

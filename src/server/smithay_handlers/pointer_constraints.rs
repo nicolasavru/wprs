@@ -116,7 +116,6 @@ impl<R> PointerConstraintRegistry<R> {
         self.by_surface.contains_key(&surface_id)
     }
 
-    #[cfg(feature = "av1")]
     pub(crate) fn has_active_constraint(&self, surface_id: WlSurfaceId) -> bool {
         self.by_surface
             .get(&surface_id)
@@ -507,7 +506,6 @@ impl PointerConstraintsManagerState {
         self.registry.len()
     }
 
-    #[cfg(feature = "av1")]
     pub(crate) fn has_active_constraint(&self, surface_id: WlSurfaceId) -> bool {
         self.registry.has_active_constraint(surface_id)
     }

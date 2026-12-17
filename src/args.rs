@@ -44,6 +44,7 @@ use crate::serialization::framing::MAX_JPEG_QUALITY;
 use crate::serialization::framing::MAX_TILE_CACHE_L1_MIB;
 use crate::serialization::framing::MAX_TILE_CACHE_L2_MIB;
 use crate::serialization::framing::MIN_JPEG_QUALITY;
+use crate::serialization::wayland::ContentType;
 use crate::utils;
 
 pub static LOG_PRIV_DATA: AtomicBool = AtomicBool::new(false);
@@ -1044,6 +1045,90 @@ pub const MIN_VIDEO_BITRATE_KBPS: u32 = 100;
 /// Maximum AV1 ABR bitrate in kbps (`100_000` kbps = 100 Mbps, SVT-AV1 CBR cap).
 pub const MAX_VIDEO_BITRATE_KBPS: u32 = 100_000;
 
+/// Maximum number of user-supplied `app_id` content-type classification rules.
+pub const MAX_CONTENT_TYPE_RULES: usize = 128;
+
+mod content_type_serde {
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+    use serde::de;
+
+    use crate::serialization::wayland::ContentType;
+
+    pub(super) fn serialize<S: Serializer>(ct: &ContentType, s: S) -> Result<S::Ok, S::Error> {
+        let label = match ct {
+            ContentType::None => "none",
+            ContentType::Photo => "photo",
+            ContentType::Video => "video",
+            ContentType::Game => "game",
+        };
+        s.serialize_str(label)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ContentType, D::Error> {
+        let raw = String::deserialize(d)?;
+        match raw.to_ascii_lowercase().as_str() {
+            "none" => Ok(ContentType::None),
+            "photo" => Ok(ContentType::Photo),
+            "video" => Ok(ContentType::Video),
+            "game" => Ok(ContentType::Game),
+            _ => Err(de::Error::custom(format!(
+                "invalid content_type {raw:?}: expected none, photo, video, or game"
+            ))),
+        }
+    }
+}
+
+/// User-configured `xdg_toplevel` `app_id` glob rule (`*` wildcard, ASCII
+/// case-insensitive) overriding built-in content-type classification defaults.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContentTypeRule {
+    pub pattern: String,
+    #[serde(with = "content_type_serde")]
+    pub content_type: ContentType,
+}
+
+impl ContentTypeRule {
+    /// Validates that `pattern` is non-empty and free of NUL bytes.
+    pub fn validate(&self) -> Result<()> {
+        if self.pattern.is_empty() || self.pattern.contains('\0') {
+            bail!(
+                "Invalid content_type_rule pattern {:?}: must be non-empty without NUL bytes.",
+                self.pattern
+            );
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for ContentTypeRule {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let Some((pattern, kind)) = s.rsplit_once('=') else {
+            bail!("Invalid content-type rule {s:?}: expected PATTERN=none|photo|video|game.");
+        };
+        let content_type = match kind.trim().to_ascii_lowercase().as_str() {
+            "none" => ContentType::None,
+            "photo" => ContentType::Photo,
+            "video" => ContentType::Video,
+            "game" => ContentType::Game,
+            other => {
+                bail!(
+                    "Invalid content-type {other:?} in rule {s:?}: expected none, photo, video, or game."
+                );
+            },
+        };
+        let rule = Self {
+            pattern: pattern.trim().to_owned(),
+            content_type,
+        };
+        rule.validate()?;
+        Ok(rule)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(default)]
 struct VideoModeConfigRaw {
@@ -1062,6 +1147,7 @@ struct VideoModeConfigRaw {
     preset: i8,
     min_bitrate_kbps: u32,
     max_bitrate_kbps: u32,
+    content_type_rules: Vec<ContentTypeRule>,
 }
 
 impl Default for VideoModeConfigRaw {
@@ -1083,6 +1169,7 @@ impl Default for VideoModeConfigRaw {
             preset: cfg.preset,
             min_bitrate_kbps: cfg.min_bitrate_kbps,
             max_bitrate_kbps: cfg.max_bitrate_kbps,
+            content_type_rules: cfg.content_type_rules,
         }
     }
 }
@@ -1132,6 +1219,9 @@ pub struct VideoModeConfig {
     pub min_bitrate_kbps: u32,
     /// Maximum ABR target bitrate (kbps).
     pub max_bitrate_kbps: u32,
+    /// Ordered `app_id` glob overrides evaluated before built-in defaults
+    /// (explicit `wp_content_type_v1` non-`None` always takes precedence).
+    pub content_type_rules: Vec<ContentTypeRule>,
 }
 
 impl Default for VideoModeConfig {
@@ -1152,6 +1242,7 @@ impl Default for VideoModeConfig {
             preset: DEFAULT_SVT_AV1_RTC_PRESET,
             min_bitrate_kbps: 500,
             max_bitrate_kbps: 60_000,
+            content_type_rules: Vec::new(),
         }
     }
 }
@@ -1235,6 +1326,15 @@ impl VideoModeConfig {
                 self.min_bitrate_kbps
             );
         }
+        if self.content_type_rules.len() > MAX_CONTENT_TYPE_RULES {
+            bail!(
+                "Invalid video_mode.content_type_rules length {}: expected at most {MAX_CONTENT_TYPE_RULES}.",
+                self.content_type_rules.len()
+            );
+        }
+        for rule in &self.content_type_rules {
+            rule.validate()?;
+        }
         Ok(())
     }
 
@@ -1264,6 +1364,7 @@ impl TryFrom<VideoModeConfigRaw> for VideoModeConfig {
             preset: raw.preset,
             min_bitrate_kbps: raw.min_bitrate_kbps,
             max_bitrate_kbps: raw.max_bitrate_kbps,
+            content_type_rules: raw.content_type_rules,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1279,6 +1380,14 @@ pub fn video_mode() -> impl Parser<Option<VideoModeConfig>> {
             ..VideoModeConfig::default()
         })
         .optional()
+}
+
+pub fn content_type_rules() -> impl Parser<Option<Vec<ContentTypeRule>>> {
+    bpaf::long("content-type-rule")
+        .argument::<ContentTypeRule>("PATTERN=TYPE")
+        .help("Override app_id content-type classification (TYPE: none|photo|video|game; supports '*' wildcard; repeatable).")
+        .many()
+        .map(|rules| (!rules.is_empty()).then_some(rules))
 }
 
 /// Validated tile cache size in MiB (`0..=MAX_MIB`, where `0` disables the

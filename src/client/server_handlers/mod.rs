@@ -36,6 +36,7 @@ use crate::client::DecodeResult;
 use crate::client::RemoteSurface;
 use crate::client::Role;
 use crate::client::WprsClientState;
+use crate::client::playout_pacer::MAX_STAGED_PLAYOUT_FRAMES;
 use crate::client::subsurface;
 use crate::constants::WAN_CONSTRAINED_MIN_RTT;
 use crate::fallible_entry::FallibleEntryExt;
@@ -123,6 +124,8 @@ impl WprsClientState {
             for surface_id in surface_ids {
                 if let Some(surface) = remote_client.surfaces.get_mut(&surface_id) {
                     surface.clear_host_alpha_modifier();
+                    surface.clear_host_tearing_control();
+                    surface.clear_staged_playout();
                     surface.clear_host_background_effect();
                     if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
                         toplevel.apply_parent_update(None, None);
@@ -179,6 +182,13 @@ impl WprsClientState {
         let prev_buffer = if let Some(client) = self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
         {
+            if !remote_surface.staged_playout.is_empty() {
+                if let Err(err) = remote_surface.flush_staged_playout_frames(&self.qh, None) {
+                    Err::<(), _>(err).log_and_ignore(loc!());
+                }
+                remote_surface.pending_video_timing = None;
+                remote_surface.playout_pacer.clear_pending();
+            }
             remote_surface.decoding = true;
             remote_surface.buffer.take()
         } else {
@@ -230,15 +240,51 @@ impl WprsClientState {
         let client_id = video_frame.client;
         let surface_id = video_frame.surface;
         let frame_seq = video_frame.frame_seq;
+        let is_full_video = video_frame.is_full_surface();
 
-        let prev_buffer = if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+        let (prev_buffer, rearm_playout) = if let Some(client) =
+            self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
         {
+            let mut rearm = None;
+            let prev = if !remote_surface.staged_playout.is_empty() {
+                if is_full_video {
+                    if remote_surface.staged_playout.len() >= MAX_STAGED_PLAYOUT_FRAMES {
+                        match remote_surface.flush_oldest_staged_playout(&self.qh) {
+                            Ok(Some(next_deadline)) => {
+                                let timer_gen =
+                                    remote_surface.playout_pacer.arm_next(next_deadline);
+                                rearm = Some((timer_gen, next_deadline));
+                            },
+                            Ok(None) => remote_surface.playout_pacer.clear_pending(),
+                            Err(err) => {
+                                Err::<(), _>(err).log_and_ignore(loc!());
+                                remote_surface.clear_staged_playout();
+                            },
+                        }
+                    }
+                    // Keep staged and currently-attached full-surface buffers
+                    // untouched so a burst frame decodes into a fresh slot.
+                    None
+                } else {
+                    if let Err(err) = remote_surface.flush_staged_playout_frames(&self.qh, None) {
+                        Err::<(), _>(err).log_and_ignore(loc!());
+                    }
+                    remote_surface.pending_video_timing = None;
+                    remote_surface.playout_pacer.clear_pending();
+                    remote_surface.buffer.take()
+                }
+            } else {
+                remote_surface.buffer.take()
+            };
             remote_surface.decoding = true;
-            remote_surface.buffer.take()
+            (prev, rearm)
         } else {
-            None
+            (None, None)
         };
+        if let Some((timer_gen, deadline)) = rearm_playout {
+            self.arm_playout_timer(client_id, surface_id, timer_gen, deadline, Instant::now());
+        }
 
         let recv_done_us = self.serializer.take_frame_recv_timestamp(frame_seq);
         if let Err(err) = self.decode_pipeline.decode_video_frame(
@@ -579,14 +625,36 @@ impl WprsClientState {
                         .merge_decoded_commit(uncommitted, None);
                 }
                 remote_surface.buffer = Some(decoded.buffer);
+                remote_surface.pending_video_timing = decoded.video_timing;
                 Ok(())
             })()
             .map_err(DecodeError::Resync),
             Err(err) => {
+                let mut rearm = None;
                 if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                     && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
                 {
                     remote_surface.decoding = false;
+                    if !remote_surface.staged_playout.is_empty()
+                        && !remote_surface.has_in_flight_buffer()
+                    {
+                        let now = Instant::now();
+                        match remote_surface.flush_staged_playout_frames(&self.qh, Some(now)) {
+                            Ok(Some(next_deadline)) => {
+                                let timer_gen =
+                                    remote_surface.playout_pacer.arm_next(next_deadline);
+                                rearm = Some((timer_gen, next_deadline, now));
+                            },
+                            Ok(None) => remote_surface.playout_pacer.clear_pending(),
+                            Err(flush_err) => {
+                                Err::<(), _>(flush_err).log_and_ignore(loc!());
+                                remote_surface.clear_staged_playout();
+                            },
+                        }
+                    }
+                }
+                if let Some((timer_gen, deadline, now)) = rearm {
+                    self.arm_playout_timer(client_id, surface_id, timer_gen, deadline, now);
                 }
                 Err(err)
             },

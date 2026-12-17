@@ -2104,6 +2104,7 @@ fn test_video_frame_wire_roundtrip_and_high_priority_preemption() {
         encoded_width: 320,
         encoded_height: 240,
         is_keyframe: true,
+        capture_ts_us: 9_876_543,
         payload: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42],
     };
     video_tx.send(Some(frame.clone())).unwrap();

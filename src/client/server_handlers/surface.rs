@@ -22,11 +22,15 @@ use crate::client::RemoteSurface;
 use crate::client::RemoteXdgPopup;
 use crate::client::RemoteXdgToplevel;
 use crate::client::Role;
+use crate::client::StagedPlayoutFrame;
 use crate::client::WprsClientState;
+use crate::client::playout_pacer::MAX_STAGED_PLAYOUT_FRAMES;
+use crate::client::playout_pacer::PlayoutDecision;
 use crate::client::proto_conv::IntoSctk;
 use crate::client::subsurface;
 use crate::client::subsurface::RemoteSubSurface;
 use crate::client::xdg_shell;
+use crate::client_utils::FrameDamage;
 use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
 use crate::serialization::ClientId;
@@ -35,6 +39,7 @@ use crate::serialization::SendType;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::SurfaceEvent;
@@ -111,6 +116,30 @@ impl WprsClientState {
                 })
                 .location(loc!())?;
 
+            if !remote_surface.staged_playout.is_empty() {
+                let keep_queued = had_new_buffer
+                    && surface_state.content_type == ContentType::Video
+                    && remote_surface
+                        .pending_video_timing
+                        .is_some_and(|t| t.is_full_surface)
+                    && !matches!(
+                        &surface_state.role,
+                        Some(wayland::Role::SubSurface(s)) if s.sync
+                    )
+                    && !matches!(&remote_surface.role, Some(Role::XdgToplevel(t)) if !t.configured)
+                    && !matches!(&remote_surface.role, Some(Role::XdgPopup(p)) if !p.configured);
+                let flush_at = keep_queued.then(Instant::now);
+                let next = remote_surface
+                    .flush_staged_playout_preserving_incoming(&self.qh, flush_at)
+                    .location(loc!())?;
+                if next.is_none() {
+                    remote_surface.playout_pacer.clear_pending();
+                }
+            }
+            if surface_state.content_type != ContentType::Video {
+                remote_surface.playout_pacer.reset();
+            }
+
             let pause_transition = remote_surface
                 .apply_buffer(
                     buffer_assignment.clone(),
@@ -146,6 +175,11 @@ impl WprsClientState {
             remote_surface.set_alpha_multiplier(
                 surface_state.alpha_multiplier,
                 self.globals.alpha_modifier_manager.as_ref(),
+                &self.qh,
+            );
+            remote_surface.set_presentation_hint(
+                surface_state.presentation_hint,
+                self.globals.tearing_control_manager.as_ref(),
                 &self.qh,
             );
             remote_surface
@@ -273,6 +307,8 @@ impl WprsClientState {
         // in flight for pause detection.
         subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
         let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
+        let video_timing = remote_surface.pending_video_timing.take();
+        let mut playout_timer_to_arm = None;
         match &remote_surface.role {
             Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
             Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
@@ -281,9 +317,53 @@ impl WprsClientState {
             Some(Role::XdgPopup(popup)) if !popup.configured => {
                 popup.commit();
             },
-            _ => remote_surface
-                .draw_buffer_send_frame(&self.qh)
-                .location(loc!())?,
+            _ => {
+                let commit_now = Instant::now();
+                let mut delayed = false;
+                if had_new_buffer
+                    && let Some(timing) = video_timing
+                    && timing.is_full_surface
+                    && let PlayoutDecision::DelayUntil { deadline, .. } =
+                        remote_surface.playout_pacer.schedule(
+                            remote_surface.current_content_type,
+                            timing.capture_ts_us,
+                            timing.is_keyframe,
+                            commit_now,
+                        )
+                    && let Some(buffer) = remote_surface.buffer.take()
+                {
+                    let monotonic_deadline = remote_surface
+                        .staged_playout
+                        .back()
+                        .map_or(deadline, |back| deadline.max(back.deadline));
+                    remote_surface.frame_damage = FrameDamage::Empty;
+                    remote_surface.staged_playout.push_back(StagedPlayoutFrame {
+                        buffer,
+                        deadline: monotonic_deadline,
+                    });
+                    while remote_surface.staged_playout.len() > MAX_STAGED_PLAYOUT_FRAMES {
+                        remote_surface
+                            .flush_oldest_staged_playout(&self.qh)
+                            .location(loc!())?;
+                    }
+                    if let Some(front) = remote_surface.staged_playout.front() {
+                        let next_deadline = front.deadline;
+                        let timer_gen = remote_surface.playout_pacer.arm_next(next_deadline);
+                        playout_timer_to_arm = Some((timer_gen, next_deadline, commit_now));
+                    }
+                    delayed = true;
+                }
+                if !delayed {
+                    if !remote_surface.staged_playout.is_empty() {
+                        remote_surface.staged_playout.clear();
+                        remote_surface.playout_pacer.clear_pending();
+                        remote_surface.frame_damage = FrameDamage::Full;
+                    }
+                    remote_surface
+                        .draw_buffer_send_frame(&self.qh)
+                        .location(loc!())?;
+                }
+            },
         }
 
         let is_buffered_cursor = surfaces
@@ -302,6 +382,9 @@ impl WprsClientState {
                     .resize_pacer
                     .on_commit(buffer_assignment.as_ref(), now)
             });
+        if let Some((timer_gen, deadline, now)) = playout_timer_to_arm {
+            self.arm_playout_timer(client_id, surface_id, timer_gen, deadline, now);
+        }
         if let Some(paused) = withheld_transition {
             self.send_surface_paused(surface_id, paused);
         }
