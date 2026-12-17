@@ -134,7 +134,7 @@ pub enum Request {
     Tablet(tablet::TabletRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
-    HeartbeatAck { seq: u64 },
+    HeartbeatAck { seq: u64, uplink_congested: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -433,7 +433,18 @@ impl Serializable for Request {
             | Self::CursorImage(wayland::CursorImage {
                 status: wayland::CursorImageStatus::Hidden | wayland::CursorImageStatus::Named(_),
                 ..
-            }) => OutboundPriority::High,
+            })
+            | Self::Toplevel(xdg_shell::ToplevelRequest {
+                payload:
+                    xdg_shell::ToplevelRequestPayload::Move(_)
+                    | xdg_shell::ToplevelRequestPayload::Resize(_)
+                    | xdg_shell::ToplevelRequestPayload::ShowWindowMenu { .. },
+                ..
+            })
+            | Self::TextInput(
+                wayland::TextInputRequest::Commit { .. }
+                | wayland::TextInputRequest::Deactivate { .. },
+            ) => OutboundPriority::High,
             Self::Selection(wayland::SelectionMessage::Data { .. })
             | Self::Data(wayland::DataRequest::TransferData(..)) => OutboundPriority::Bulk,
             Self::Surface(_)
@@ -453,7 +464,6 @@ impl Serializable for Request {
             | Self::Activation(_)
             | Self::PointerConstraint(_)
             | Self::PointerWarp(_)
-            | Self::TextInput(_)
             | Self::IdleInhibit(_)
             | Self::IdleNotify(_)
             | Self::KeyboardShortcutsInhibit(_)
@@ -1637,6 +1647,34 @@ where
                         uncompressed_size += next_uncomp;
                         compressed_size += next_comp;
                         batch_wire_bytes += next_comp + OBJECT_FRAME_OVERHEAD_BYTES;
+                    }
+                } else {
+                    let rate = pacing_bps.load(Ordering::Relaxed);
+                    if rate > 0 {
+                        stream.flush().location(loc!())?;
+                        let wire_bytes = compressed_size + OBJECT_FRAME_OVERHEAD_BYTES;
+                        let wait = pacer.charge(wire_bytes, rate, Instant::now());
+                        if !wait.is_zero() {
+                            let mut notify = Some(input_channel.high_notify_rx());
+                            let mut drain_high = |s: &mut BufWriter<W>| {
+                                drain_high_objects(
+                                    MessageType::Object,
+                                    &input_channel,
+                                    &mut serialize_buf,
+                                    &mut object_compressor,
+                                    s,
+                                )
+                            };
+                            let _ = pace_wait_with_high_drain(
+                                wait,
+                                &mut notify,
+                                &mut stream,
+                                &mut drain_high,
+                            )
+                            .location(loc!())?;
+                        }
+                    } else {
+                        pacer.reset();
                     }
                 }
                 (uncompressed_size, compressed_size)

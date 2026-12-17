@@ -94,6 +94,7 @@ use crate::server::DrainedDirtySync;
 use crate::server::InFlightEncode;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
+use crate::server::SurfacePriorityClass;
 use crate::server::SyncedSurfaceBuffer;
 use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
@@ -102,6 +103,7 @@ use crate::server::encode_worker::EncodeJobKind;
 use crate::server::fallback_fractional_scale;
 use crate::server::link_estimator::DegradedQuads;
 use crate::server::link_estimator::LinkSpeedTier;
+use crate::server::link_estimator::degraded_epoch_tick;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::SurfaceStateExt;
@@ -403,6 +405,11 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     let was_deferred_before = state
         .active_session()
         .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id));
+    let priority_class = if state.is_connected() {
+        state.surface_priority_class(surface)
+    } else {
+        SurfacePriorityClass::Interactive
+    };
     let res = state
         .insert_surface(surface)
         .location(loc!())
@@ -417,6 +424,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
                     subsurface_location,
                     surface_order,
                     children_dirty,
+                    priority_class,
                 )
             })
             .location(loc!())
@@ -592,7 +600,52 @@ impl WprsServerState {
         prepared.set_fast_link(link_tier == LinkSpeedTier::FastLink);
         let surface_id = header.surface;
         let sent_at = Instant::now();
-        let (conn_id, frame_seq) = {
+        #[cfg(feature = "av1")]
+        let touches_video_region = {
+            let rects_intersect = |ax: u32, ay: u32, aw: u32, ah: u32, b: VideoRect| -> bool {
+                let ax0 = u64::from(ax);
+                let ay0 = u64::from(ay);
+                let ax1 = ax0 + u64::from(aw);
+                let ay1 = ay0 + u64::from(ah);
+                let bx0 = u64::from(b.x);
+                let by0 = u64::from(b.y);
+                let bx1 = bx0 + u64::from(b.width);
+                let by1 = by0 + u64::from(b.height);
+                ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+            };
+            let w = synced.metadata.width as u32;
+            let h = synced.metadata.height as u32;
+            let video_rect = self.session_ref().surfaces.get(&surface_id).and_then(|s| {
+                let active = s.video_tracker.active_region().map(|r| r.resolve(w, h));
+                let pending = s.video_tracker.pending_video_refresh().map(|r| match r {
+                    crate::video::tracker::PendingVideoRefresh::FullSurface => {
+                        VideoRect::full(w, h)
+                    },
+                    crate::video::tracker::PendingVideoRefresh::SubRect(rect) => rect,
+                });
+                match (active, pending) {
+                    (Some(a), Some(p)) => Some(a.union(p)),
+                    (a, p) => a.or(p),
+                }
+            });
+            match video_rect {
+                None => false,
+                Some(_) if !header.incremental => true,
+                Some(rect) => {
+                    header
+                        .tile_rects
+                        .iter()
+                        .any(|t| rects_intersect(t.x, t.y, t.w, t.h, rect))
+                        || header
+                            .copy_rects
+                            .iter()
+                            .any(|c| rects_intersect(c.dst_x, c.dst_y, c.w, c.h, rect))
+                },
+            }
+        };
+        #[cfg(not(feature = "av1"))]
+        let touches_video_region = false;
+        let (conn_id, frame_seq, degraded_tick) = {
             let session = self.session_mut();
             #[cfg(feature = "av1")]
             if !header.incremental
@@ -600,9 +653,13 @@ impl WprsServerState {
             {
                 surface_state.video_tracker.clear_full_speshka_refresh();
             }
+            let tick = degraded_epoch_tick(sent_at.saturating_duration_since(session.connected_at));
             (
                 session.conn_id,
-                session.frame_backpressure.allocate_seq(surface_id, sent_at),
+                session
+                    .frame_backpressure
+                    .allocate_seq(surface_id, sent_at, touches_video_region),
+                tick,
             )
         };
         header.frame_seq = frame_seq;
@@ -664,6 +721,7 @@ impl WprsServerState {
                 surface_id,
                 generation,
                 frame_seq,
+                degraded_tick,
                 compressor,
                 tile_cache,
                 synced,
@@ -700,13 +758,16 @@ impl WprsServerState {
         force_keyframe: bool,
     ) {
         let sent_at = Instant::now();
-        let (conn_id, frame_seq, encoder, fps_num) = {
+        let (conn_id, frame_seq, degraded_tick, encoder, fps_num) = {
             let session = self.session_mut();
             let conn_id = session.conn_id;
-            let frame_seq = session.frame_backpressure.allocate_seq(surface_id, sent_at);
+            let frame_seq = session
+                .frame_backpressure
+                .allocate_seq(surface_id, sent_at, true);
+            let tick = degraded_epoch_tick(sent_at.saturating_duration_since(session.connected_at));
             let encoder = session.take_video_encoder(surface_id);
             let fps_num = session.link_estimator.target_framerate_hz().max(1);
-            (conn_id, frame_seq, encoder, fps_num)
+            (conn_id, frame_seq, tick, encoder, fps_num)
         };
         let uncompressed_size = (dst_rect.width as usize)
             .saturating_mul(dst_rect.height as usize)
@@ -750,6 +811,7 @@ impl WprsServerState {
                 surface_id,
                 generation,
                 frame_seq,
+                degraded_tick,
                 compressor,
                 tile_cache,
                 synced,
@@ -805,7 +867,10 @@ impl WprsServerState {
             },
         }
 
-        debug_assert!(self.can_start_encode());
+        assert!(
+            self.encode_in_flight.is_none(),
+            "encode_and_send_buffer called while an encode job is already in flight.",
+        );
 
         // Remove the existing shadow buffer before reading `wl_shm` so a
         // `BadMap` or validation failure never leaves a half-updated shadow
@@ -1461,7 +1526,8 @@ fn commit_single_pixel_buffer(
 }
 
 #[instrument(skip(state), level = "debug")]
-pub fn commit_impl(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_impl(
     surface: &WlSurface,
     surface_data: &SurfaceData,
     state: &mut WprsServerState,
@@ -1470,6 +1536,7 @@ pub fn commit_impl(
     subsurface_location: Point<i32>,
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
+    priority_class: SurfacePriorityClass,
 ) -> Result<CommitOutcome> {
     let tracked = &mut surface_data
         .data_map
@@ -1682,7 +1749,13 @@ pub fn commit_impl(
                         },
                     }
                 } else if is_paused
-                    || !state.can_start_encode()
+                    || !state.can_start_encode_for(
+                        if matches!(tracked.state.role, Some(Role::Cursor(_))) {
+                            SurfacePriorityClass::Cursor
+                        } else {
+                            priority_class
+                        },
+                    )
                     || state
                         .session_ref()
                         .frame_backpressure

@@ -482,6 +482,7 @@ fn test_degraded_quads_selective_tracking_copy_rect_and_coalescing() {
             h: 256,
         },
         0,
+        0,
     );
     dq.apply_tile_mask(
         512,
@@ -493,6 +494,7 @@ fn test_degraded_quads_selective_tracking_copy_rect_and_coalescing() {
             h: 256,
         },
         LOSSY_MASK_SPLIT | LOSSY_MASK_TOP_LEFT | LOSSY_MASK_BOTTOM_RIGHT,
+        0,
     );
     assert_eq!(dq.len(), 2);
     assert_eq!(
@@ -524,6 +526,7 @@ fn test_degraded_quads_selective_tracking_copy_rect_and_coalescing() {
             h: 64,
         },
         0,
+        0,
     );
     assert_eq!(dq.len(), 2);
 
@@ -537,6 +540,7 @@ fn test_degraded_quads_selective_tracking_copy_rect_and_coalescing() {
             w: 128,
             h: 128,
         },
+        0,
         0,
     );
     assert_eq!(dq.len(), 1);
@@ -594,6 +598,7 @@ fn test_degraded_quads_selective_tracking_copy_rect_and_coalescing() {
             h: 256,
         },
         LOSSY_MASK_FULL,
+        0,
     );
     assert_eq!(dq.len(), 4);
     assert_eq!(
@@ -617,6 +622,7 @@ fn test_degraded_quads_selective_tracking_copy_rect_and_coalescing() {
             h: 256,
         },
         0,
+        0,
     );
     assert!(dq.is_empty());
     assert!(dq.collect_refresh_rects(512, 256).is_empty());
@@ -632,6 +638,7 @@ fn test_degraded_quads_selective_tracking_copy_rect_and_coalescing() {
             h: 200,
         },
         LOSSY_MASK_SPLIT | LOSSY_MASK_TOP_LEFT,
+        0,
     );
     assert_eq!(
         dq.collect_refresh_rects(300, 200),
@@ -1381,4 +1388,103 @@ fn test_lyapunov_dpp_four_tier_light_vs_heavy_and_pacing_bps() {
         1,
     ));
     assert_eq!(lan.pacing_bps(), 0);
+}
+
+#[test]
+fn test_degraded_quads_per_quad_epoch_wrap_copy_and_focus_order() {
+    use crate::serialization::framing::CopyRect;
+    use crate::server::link_estimator::degraded_epoch_tick;
+
+    let mut dq = DegradedQuads::default();
+    let delay = Duration::from_millis(150); // 3 ticks at 50 ms
+    let q = |x, y| TileRect {
+        x,
+        y,
+        w: 128,
+        h: 128,
+    };
+    let t0 = Instant::now();
+
+    // Mark far-left quad at tick u16::MAX - 1 (wraparound boundary) and far-right
+    // quad (blinking area) 3 ticks later (tick 1).
+    let old_tick = u16::MAX - 1;
+    let fresh_tick = old_tick.wrapping_add(3); // 1
+    dq.apply_tile_mask(512, 128, q(0, 0), LOSSY_MASK_FULL, old_tick);
+    dq.apply_tile_mask(512, 128, q(384, 0), LOSSY_MASK_FULL, fresh_tick);
+
+    // At `fresh_tick`, only `(0, 0)` has aged >= 3 ticks (blinking `(384, 0)`
+    // cannot starve it).
+    assert_eq!(
+        dq.collect_eligible_refresh_rects(512, 128, fresh_tick, delay, None, None),
+        vec![q(0, 0)]
+    );
+
+    // Propagate epoch and dither-suppressed flag via CopyRect.
+    dq.mark_dither_suppressed(512, 128, q(128, 0), old_tick);
+    dq.apply_copy_rects(
+        512,
+        128,
+        &[CopyRect {
+            src_x: 128,
+            src_y: 0,
+            dst_x: 256,
+            dst_y: 0,
+            w: 128,
+            h: 128,
+        }],
+    );
+    assert!(dq.has_dither_suppressed_in(&[q(256, 0)]));
+    assert!(!dq.has_dither_suppressed_in(&[q(0, 0)]));
+
+    // Focus near `(320, 64)` picks `(256, 0)` before `(128, 0)` before `(0, 0)`,
+    // and `max_quads = Some(2)` caps the batch.
+    assert_eq!(
+        dq.collect_eligible_refresh_rects(
+            512,
+            128,
+            fresh_tick,
+            delay,
+            Some((320.0, 64.0)),
+            Some(2),
+        ),
+        vec![q(256, 0), q(128, 0)]
+    );
+
+    // Overwriting `(256, 0)` with a CopyRect from non-dither `(0, 0)` clears its
+    // dither flag while keeping `(128, 0)` dither-suppressed.
+    dq.apply_copy_rects(
+        512,
+        128,
+        &[CopyRect {
+            src_x: 0,
+            src_y: 0,
+            dst_x: 256,
+            dst_y: 0,
+            w: 128,
+            h: 128,
+        }],
+    );
+    assert!(!dq.has_dither_suppressed_in(&[q(256, 0)]));
+    assert!(dq.has_dither_suppressed_in(&[q(128, 0)]));
+
+    // Verify `earliest_due_at` aligns with `collect_eligible_refresh_rects` for
+    // non-multiple-of-50ms delays (120 ms -> 3 ticks = 150 ms).
+    let mut dq2 = DegradedQuads::default();
+    let non_mult_delay = Duration::from_millis(120);
+    dq2.apply_tile_mask(
+        128,
+        128,
+        q(0, 0),
+        LOSSY_MASK_FULL,
+        degraded_epoch_tick(Duration::ZERO),
+    );
+    let due = dq2
+        .earliest_due_at(t0, t0 + Duration::from_millis(100), non_mult_delay)
+        .expect("due instant must exist");
+    assert_eq!(due, t0 + Duration::from_millis(150));
+    let due_tick = degraded_epoch_tick(due.saturating_duration_since(t0));
+    assert_eq!(
+        dq2.collect_eligible_refresh_rects(128, 128, due_tick, non_mult_delay, None, None),
+        vec![q(0, 0)]
+    );
 }

@@ -117,6 +117,7 @@ use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::TextInputEvent;
+use crate::serialization::wayland::Transform;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::serialization::xdg_shell::FullscreenState;
@@ -133,9 +134,12 @@ use crate::server::DrainedDirtySync;
 use crate::server::FrameAckTelemetry;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
+use crate::server::SessionSurfaceState;
+use crate::server::SurfacePriorityClass;
 use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::fallback_fractional_scale;
+use crate::server::link_estimator::degraded_epoch_tick;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
@@ -272,26 +276,80 @@ fn window_root_surface_id(
     WlSurfaceId::from_surface(&cur)
 }
 
+/// Default estimated wire bytes per dirty pixel used by Smith's Rule before a
+/// surface has completed its first encoded frame.
+const DEFAULT_BYTES_PER_DIRTY_PX: f64 = 0.25;
+
+/// Nominal pixel area of a single `128x128` degraded quadrant used to size
+/// progressive WAN idle-sharpening batches.
+const QUAD_AREA_PX: f64 = 128.0 * 128.0;
+
+struct DeferredPriorityContext {
+    kb_root: Option<WlSurfaceId>,
+    ptr_root: Option<WlSurfaceId>,
+    kb_is_newer: bool,
+    cursor_surface_id: Option<WlSurfaceId>,
+}
+
+fn is_cursor_surface(
+    surface: &WlSurface,
+    surface_id: WlSurfaceId,
+    cursor_surface_id: Option<WlSurfaceId>,
+) -> bool {
+    if cursor_surface_id == Some(surface_id) {
+        return true;
+    }
+    compositor::with_states(surface, |surface_data| {
+        surface_data.role == Some("cursor")
+            || surface_data
+                .data_map
+                .get::<LockedSurfaceState>()
+                .is_some_and(|locked| {
+                    matches!(locked.0.lock().unwrap().state.role, Some(Role::Cursor(_)))
+                })
+    })
+}
+
 fn deferred_surface_priority(
     dh: &DisplayHandle,
     object_map: &HashMap<WlSurfaceId, ObjectId>,
+    surfaces: &HashMap<WlSurfaceId, SessionSurfaceState>,
     surface_id: WlSurfaceId,
-    focused_root: Option<WlSurfaceId>,
+    ctx: &DeferredPriorityContext,
 ) -> DeferredPriority {
     let Ok((_, _, surface)) = object_client_surface_from_map(dh, object_map, &surface_id) else {
         return DeferredPriority {
-            is_focused_tree: false,
-            damage_area_px: u64::MAX,
+            class: SurfacePriorityClass::Background,
+            input_recency_rank: 1,
+            estimated_wire_bytes: u64::MAX,
         };
     };
     if !surface.is_alive() {
         return DeferredPriority {
-            is_focused_tree: false,
-            damage_area_px: u64::MAX,
+            class: SurfacePriorityClass::Background,
+            input_recency_rank: 1,
+            estimated_wire_bytes: u64::MAX,
         };
     }
-    let is_focused_tree =
-        focused_root.is_some_and(|root| window_root_surface_id(dh, object_map, &surface) == root);
+    if is_cursor_surface(&surface, surface_id, ctx.cursor_surface_id) {
+        return DeferredPriority {
+            class: SurfacePriorityClass::Cursor,
+            input_recency_rank: 0,
+            estimated_wire_bytes: 1,
+        };
+    }
+    let root = window_root_surface_id(dh, object_map, &surface);
+    let matches_kb = ctx.kb_root == Some(root);
+    let matches_ptr = ctx.ptr_root == Some(root);
+    let (class, input_recency_rank) = match (matches_kb, matches_ptr) {
+        (true, true) => (SurfacePriorityClass::Interactive, 0),
+        (true, false) => (
+            SurfacePriorityClass::Interactive,
+            u8::from(!ctx.kb_is_newer),
+        ),
+        (false, true) => (SurfacePriorityClass::Interactive, u8::from(ctx.kb_is_newer)),
+        (false, false) => (SurfacePriorityClass::Background, 1),
+    };
     let damage_area_px = compositor::with_states(&surface, |surface_data| {
         surface_data
             .data_map
@@ -300,9 +358,19 @@ fn deferred_surface_priority(
                 locked.0.lock().unwrap().pending_damage_area_px()
             })
     });
+    let bpp = surfaces
+        .get(&surface_id)
+        .and_then(|s| s.bytes_per_dirty_px)
+        .unwrap_or(DEFAULT_BYTES_PER_DIRTY_PX);
+    let estimated_wire_bytes = if damage_area_px == u64::MAX {
+        u64::MAX
+    } else {
+        ((damage_area_px as f64) * bpp).round().max(1.0) as u64
+    };
     DeferredPriority {
-        is_focused_tree,
-        damage_area_px,
+        class,
+        input_recency_rank,
+        estimated_wire_bytes,
     }
 }
 
@@ -379,6 +447,7 @@ impl WprsServerState {
                         let session = self.session_mut();
                         session.last_pointer_pos =
                             Some((event.surface_id, (event.position.x, event.position.y)));
+                        session.last_pointer_input_at = Some(Instant::now());
                         session.last_pointer_enter_serial = Some(serial);
                         session.serial_map.insert(serial)
                     };
@@ -456,6 +525,7 @@ impl WprsServerState {
                             }
                         }
                         session.last_pointer_pos = Some((event.surface_id, cur));
+                        session.last_pointer_input_at = Some(Instant::now());
                     }
                     pointer.motion(
                         self,
@@ -473,6 +543,7 @@ impl WprsServerState {
                         let session = self.session_mut();
                         session.last_pointer_pos =
                             Some((event.surface_id, (event.position.x, event.position.y)));
+                        session.last_pointer_input_at = Some(Instant::now());
                         session.serial_map.insert(serial)
                     };
                     pointer.button(
@@ -520,7 +591,9 @@ impl WprsServerState {
                     let dx = -axis_delta(horizontal);
                     let dy = -axis_delta(vertical);
                     if dx != 0.0 || dy != 0.0 {
-                        self.session_mut().record_pointer_hint(
+                        let session = self.session_mut();
+                        session.last_pointer_input_at = Some(Instant::now());
+                        session.record_pointer_hint(
                             event.surface_id,
                             (event.position.x, event.position.y),
                             dx,
@@ -1097,7 +1170,11 @@ impl WprsServerState {
                         .location(loc!())?;
                 }
 
-                let serial = self.session_mut().serial_map.insert(serial);
+                let serial = {
+                    let session = self.session_mut();
+                    session.last_keyboard_input_at = Some(Instant::now());
+                    session.serial_map.insert(serial)
+                };
 
                 debug!("setting keyboard focus to surface {surface:?}");
                 // Send selection offers immediately before `wl_keyboard.enter`
@@ -1118,7 +1195,11 @@ impl WprsServerState {
                 raw_code,
                 state: istate,
             }) => {
-                let serial = self.session_mut().serial_map.insert(serial);
+                let serial = {
+                    let session = self.session_mut();
+                    session.last_keyboard_input_at = Some(Instant::now());
+                    session.serial_map.insert(serial)
+                };
 
                 self.set_key_state(raw_code, istate, serial)
                     .location(loc!())?;
@@ -1459,7 +1540,7 @@ impl WprsServerState {
         let Some(mut session) = self.session.take() else {
             return;
         };
-        self.serializer.set_pacing_bps(0);
+        self.sync_link_limits();
         let pressed_keys: Vec<u32> = mem::take(&mut session.pressed_keys).into_iter().collect();
         let pressed_buttons: Vec<u32> = mem::take(&mut session.pressed_buttons)
             .into_iter()
@@ -1730,15 +1811,15 @@ impl WprsServerState {
         }
     }
 
-    fn run_idle_sharp_refresh(&mut self, surface_id: WlSurfaceId) {
-        if !self.is_connected() || !self.can_start_encode() {
+    fn run_idle_sharp_refresh(&mut self, surface_id: WlSurfaceId, now: Instant, delay: Duration) {
+        if !self.is_connected() || !self.can_start_encode_for(SurfacePriorityClass::Background) {
             return;
         }
         let tier0_mode = self.session_ref().compression_mode;
         let CompressionMode::Hybrid { .. } = tier0_mode else {
             return;
         };
-        let (synced_meta, refresh_rects, optimize_coding) = {
+        let (synced_meta, now_tick, optimize_coding, is_wan, budget, avg_bpp, pointer_pos) = {
             let session = self.session_ref();
             if session.session_locked
                 || session.is_surface_paused(surface_id)
@@ -1749,23 +1830,25 @@ impl WprsServerState {
             {
                 return;
             }
-            let Some(synced) = session
-                .surfaces
-                .get(&surface_id)
-                .and_then(|s| s.synced_buffer.as_ref())
-            else {
+            let Some(surface_state) = session.surfaces.get(&surface_id) else {
                 return;
             };
-            let rects = synced
-                .degraded_quads
-                .collect_refresh_rects(synced.metadata.width as u32, synced.metadata.height as u32);
-            if rects.is_empty() {
+            let Some(synced) = surface_state.synced_buffer.as_ref() else {
+                return;
+            };
+            if synced.degraded_quads.is_empty() {
                 return;
             }
             (
                 synced.metadata,
-                rects,
+                degraded_epoch_tick(now.saturating_duration_since(session.connected_at)),
                 session.link_estimator.should_optimize_jpeg_coding(),
+                session.link_estimator.is_wan_constrained(),
+                session.link_estimator.in_flight_wire_byte_budget(),
+                surface_state
+                    .bytes_per_dirty_px
+                    .unwrap_or(DEFAULT_BYTES_PER_DIRTY_PX),
+                session.last_pointer_pos,
             )
         };
 
@@ -1831,6 +1914,71 @@ impl WprsServerState {
             RefreshSurfaceCheck::DeferToPendingCommit => return,
         };
 
+        let (max_quads, focus_px) = if is_wan {
+            let avg_quad_bytes = (QUAD_AREA_PX * avg_bpp).max(1024.0);
+            let cap = ((budget.unwrap_or(108_000).max(108_000) as f64 / 3.0) / avg_quad_bytes)
+                .round()
+                .clamp(4.0, 16.0) as usize;
+            let focus_logical = self
+                .text_input_manager_state
+                .active_cursor_rectangle_for(surface_id)
+                .map(|rect| {
+                    (
+                        f64::from(rect.loc.x) + f64::from(rect.size.w) * 0.5,
+                        f64::from(rect.loc.y) + f64::from(rect.size.h) * 0.5,
+                    )
+                })
+                .or_else(|| {
+                    pointer_pos
+                        .filter(|&(sid, _)| sid == surface_id)
+                        .map(|(_, p)| p)
+                });
+            let focus = focus_logical
+                .and_then(|pt| {
+                    compositor_utils::surface_point_to_buffer(
+                        pt,
+                        surface_state_to_send.buffer_scale,
+                        surface_state_to_send
+                            .buffer_transform
+                            .unwrap_or(Transform::Normal)
+                            .into_smithay(),
+                        surface_state_to_send.viewport_state.as_ref(),
+                        (synced_meta.width, synced_meta.height),
+                    )
+                })
+                .map_or(
+                    (
+                        f64::from(synced_meta.width) * 0.5,
+                        f64::from(synced_meta.height) * 0.5,
+                    ),
+                    |(fx, fy)| (f64::from(fx), f64::from(fy)),
+                );
+            (Some(cap), Some(focus))
+        } else {
+            (None, None)
+        };
+        let refresh_rects = {
+            let Some(synced) = self
+                .session_ref()
+                .surfaces
+                .get(&surface_id)
+                .and_then(|s| s.synced_buffer.as_ref())
+            else {
+                return;
+            };
+            synced.degraded_quads.collect_eligible_refresh_rects(
+                synced_meta.width as u32,
+                synced_meta.height as u32,
+                now_tick,
+                delay,
+                focus_px,
+                max_quads,
+            )
+        };
+        if refresh_rects.is_empty() {
+            return;
+        }
+
         let Some(mut synced) = self
             .session_mut()
             .surfaces
@@ -1852,7 +2000,9 @@ impl WprsServerState {
         // stay bit-aligned with the client; sync exact pixels from the live
         // committed `wl_shm` buffer and encode the idle settle losslessly.
         let mut dither_synced_from_buf = false;
-        if synced.degraded_quads.has_dither_suppressed()
+        if synced
+            .degraded_quads
+            .has_dither_suppressed_in(&refresh_rects)
             && let Some(wl_buf) = committed_wl_buffer.as_ref().filter(|b| b.is_alive())
         {
             match compositor_utils::with_buffer_contents(wl_buf, |data, spec| {
@@ -1944,7 +2094,7 @@ impl WprsServerState {
 
     #[cfg(feature = "av1")]
     fn run_idle_video_lossless_refresh(&mut self, surface_id: WlSurfaceId) {
-        if !self.is_connected() || !self.can_start_encode() {
+        if !self.is_connected() || !self.can_start_encode_for(SurfacePriorityClass::Background) {
             return;
         }
         let (synced_meta, pending_refresh) = {
@@ -2037,6 +2187,7 @@ impl WprsServerState {
         let Some(pending_refresh) = pending_refresh else {
             return;
         };
+
         let Some(mut synced) = self
             .session_mut()
             .surfaces
@@ -2182,11 +2333,10 @@ impl WprsServerState {
                             WlSurfaceId,
                         )> = None;
                         let hybrid_due = hybrid_delay.and_then(|delay| {
-                            (!synced.degraded_quads.is_empty()).then_some((
-                                synced.last_active + delay,
-                                IdleRefreshKind::HybridSharp,
-                                id,
-                            ))
+                            synced
+                                .degraded_quads
+                                .earliest_due_at(session.connected_at, now, delay)
+                                .map(|due_at| (due_at, IdleRefreshKind::HybridSharp, id))
                         });
                         match (video_due, hybrid_due) {
                             (Some(v), Some(h)) => Some(if v.0 <= h.0 { v } else { h }),
@@ -2205,7 +2355,7 @@ impl WprsServerState {
         };
 
         if due_at <= now {
-            if self.can_start_encode() {
+            if self.can_start_encode_for(SurfacePriorityClass::Background) {
                 self.idle_refresh_timer_deadline = None;
                 match kind {
                     #[cfg(feature = "av1")]
@@ -2213,7 +2363,9 @@ impl WprsServerState {
                         self.run_idle_video_lossless_refresh(surface_id);
                     },
                     IdleRefreshKind::HybridSharp => {
-                        self.run_idle_sharp_refresh(surface_id);
+                        if let Some(delay) = hybrid_delay {
+                            self.run_idle_sharp_refresh(surface_id, now, delay);
+                        }
                     },
                 }
             }
@@ -2248,26 +2400,90 @@ impl WprsServerState {
         Some(window_root_surface_id(&self.dh, &self.object_map, &focused))
     }
 
-    fn pop_next_deferred_surface(&mut self) -> Option<WlSurfaceId> {
-        let focused_root = if self.session_ref().frame_backpressure.needs_priority_pop() {
-            self.focused_window_root_id()
-        } else {
-            None
+    fn pointer_window_root_id(&self) -> Option<WlSurfaceId> {
+        let (surface_id, _) = self.session.as_ref()?.last_pointer_pos?;
+        let (_, _, surface) =
+            object_client_surface_from_map(&self.dh, &self.object_map, &surface_id).ok()?;
+        if !surface.is_alive() {
+            return None;
+        }
+        Some(window_root_surface_id(&self.dh, &self.object_map, &surface))
+    }
+
+    fn active_cursor_surface_id(&self) -> Option<WlSurfaceId> {
+        match &self.cursor_status {
+            Some(SmithayCursorImageStatus::Surface(surface)) if surface.is_alive() => {
+                Some(WlSurfaceId::from_surface(surface))
+            },
+            _ => None,
+        }
+    }
+
+    fn deferred_priority_context(&self) -> DeferredPriorityContext {
+        let (kb_at, ptr_at) = self.session.as_ref().map_or((None, None), |session| {
+            (
+                session.last_keyboard_input_at,
+                session.last_pointer_input_at,
+            )
+        });
+        let kb_is_newer = match (kb_at, ptr_at) {
+            (Some(k), Some(p)) => k >= p,
+            (Some(_) | None, None) => true,
+            (None, Some(_)) => false,
         };
+        DeferredPriorityContext {
+            kb_root: self.focused_window_root_id(),
+            ptr_root: self.pointer_window_root_id(),
+            kb_is_newer,
+            cursor_surface_id: self.active_cursor_surface_id(),
+        }
+    }
+
+    /// Resolves `surface`'s scheduling class. Must be called outside any
+    /// `compositor::with_states` callback because Smithay's per-surface mutex
+    /// is non-reentrant.
+    pub(crate) fn surface_priority_class(&self, surface: &WlSurface) -> SurfacePriorityClass {
+        let surface_id = WlSurfaceId::from_surface(surface);
+        if is_cursor_surface(surface, surface_id, self.active_cursor_surface_id()) {
+            return SurfacePriorityClass::Cursor;
+        }
+        let kb_root = self.focused_window_root_id();
+        let ptr_root = self.pointer_window_root_id();
+        if kb_root.is_none() && ptr_root.is_none() {
+            return SurfacePriorityClass::Background;
+        }
+        let root = window_root_surface_id(&self.dh, &self.object_map, surface);
+        if kb_root == Some(root) || ptr_root == Some(root) {
+            SurfacePriorityClass::Interactive
+        } else {
+            SurfacePriorityClass::Background
+        }
+    }
+
+    fn pop_next_deferred_surface(&mut self) -> Option<WlSurfaceId> {
+        if self.session_ref().frame_backpressure.deferred_len() == 0 {
+            return None;
+        }
+        let ctx = self.deferred_priority_context();
+        let has_multi = self.has_multiple_mapped_surfaces();
         let dh = &self.dh;
         let object_map = &self.object_map;
-        self.session
+        let session = self
+            .session
             .as_mut()
-            .expect("active wprsc session must exist")
+            .expect("active wprsc session must exist");
+        let budget = session.link_estimator.in_flight_wire_byte_budget();
+        let surfaces = &session.surfaces;
+        session
             .frame_backpressure
-            .pop_deferred_prioritized(|surface_id| {
-                deferred_surface_priority(dh, object_map, surface_id, focused_root)
+            .pop_deferred_for_credit(budget, has_multi, |surface_id| {
+                deferred_surface_priority(dh, object_map, surfaces, surface_id, &ctx)
             })
     }
 
     #[instrument(skip_all, level = "debug")]
     pub(crate) fn flush_deferred_surfaces(&mut self) {
-        while self.is_connected() && self.can_start_encode() {
+        while self.is_connected() && self.encode_in_flight.is_none() {
             let Some(surface_id) = self.pop_next_deferred_surface() else {
                 break;
             };
@@ -2302,13 +2518,21 @@ impl WprsServerState {
                     debug!("ignoring stale or duplicate FrameAck({seq})");
                     return Ok(());
                 },
-                AckOutcome::Acked { surface_id, sample } => {
+                AckOutcome::Acked {
+                    surface_id,
+                    sample,
+                    touches_video_region,
+                } => {
                     if let Some(sample) = sample {
                         session.link_estimator.record_delivery(sample);
                     }
+                    #[cfg(not(feature = "av1"))]
+                    let _ = touches_video_region;
                     if let Some(surface_state) = session.surfaces.get_mut(&surface_id) {
                         #[cfg(feature = "av1")]
-                        surface_state.video_tracker.note_frame_acked(now);
+                        if touches_video_region {
+                            surface_state.video_tracker.note_frame_acked(now);
+                        }
                         if let Some(synced) = surface_state.synced_buffer.as_mut()
                             && !synced.shadow.is_compressed()
                         {
@@ -2333,9 +2557,13 @@ impl WprsServerState {
                 .record_heartbeat_rtt(Duration::from_micros(u64::from(rtt_us)), now);
             self.sync_link_limits();
         }
+        let uplink_congested = self.session_ref().link_estimator.is_uplink_congested();
         self.serializer
             .writer()
-            .send(SendType::Object(Request::HeartbeatAck { seq }));
+            .send(SendType::Object(Request::HeartbeatAck {
+                seq,
+                uplink_congested,
+            }));
         Ok(())
     }
 
@@ -2359,6 +2587,7 @@ impl WprsServerState {
             let subsurface_location =
                 committed_subsurface_location(WlSurfaceId::from_surface(surface), parent.as_ref());
             let z_ordered_children = get_surface_z_order(surface);
+            let priority_class = self.surface_priority_class(surface);
             compositor::with_states(surface, |surface_data| {
                 let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                     return;
@@ -2391,7 +2620,12 @@ impl WprsServerState {
 
                 match &surface_state.buffer {
                     Some(BufferAssignment::New(_)) => {
-                        if !self.can_start_encode() {
+                        let class = if matches!(surface_state.role, Some(Role::Cursor(_))) {
+                            SurfacePriorityClass::Cursor
+                        } else {
+                            priority_class
+                        };
+                        if !self.can_start_encode_for(class) {
                             tracked.pending_damage.mark_full();
                             tracked.dirty = true;
                             self.session_mut().frame_backpressure.defer(surface_id);

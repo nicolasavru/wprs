@@ -35,6 +35,8 @@ use crate::serialization::SendType;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::CursorImage;
+use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
@@ -290,6 +292,9 @@ impl WprsClientState {
             remote_surface.commit();
         }
 
+        let is_buffered_cursor = surfaces
+            .get(&surface_id)
+            .is_some_and(|s| matches!(s.role, Some(Role::Cursor)) && s.has_committed_buffer);
         let now = Instant::now();
         let withheld_transition = surfaces
             .get_mut(&surface_id)
@@ -312,6 +317,17 @@ impl WprsClientState {
                 .send(SendType::Object(Event::Toplevel(ToplevelEvent::Configure(
                     configure,
                 ))));
+        }
+        if is_buffered_cursor
+            && matches!(
+                self.input.current_cursor_image,
+                Some(CursorImage {
+                    status: CursorImageStatus::Surface { client_surface, .. },
+                    ..
+                }) if client_surface == target
+            )
+        {
+            self.apply_current_cursor_image(None).log_and_ignore(loc!());
         }
         if !had_toplevel_role_before && self.remote_display.toplevel_window(target).is_some() {
             self.materialize_pending_children_for_parent(target);

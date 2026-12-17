@@ -53,7 +53,6 @@ use smithay::wayland::shm::ShmState;
 pub(crate) use surface::EncodeBufferOutcome;
 pub(crate) use surface::ScanDamage;
 pub use surface::commit;
-pub use surface::commit_impl;
 pub(crate) use surface::committed_subsurface_location;
 pub(crate) use surface::get_surface_z_order;
 pub use surface::set_alpha_multiplier;

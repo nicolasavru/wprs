@@ -123,6 +123,11 @@ pub(crate) enum ReadStep {
     CapExceeded,
 }
 
+/// WAN outbound `Bulk` transfer chunk cap (`16 KiB`), bounding head-of-line
+/// blocking behind clipboard/DnD transfers while keeping `DATA_TRANSFER_CHUNK_BYTES`
+/// (`64 KiB`) untouched on LAN links.
+pub const WAN_DATA_TRANSFER_CHUNK_BYTES: usize = 16 * 1024;
+
 /// Pure-Rust chunk accumulator for non-blocking outbound pipe reads.
 #[derive(Debug, Default)]
 pub(crate) struct ChunkReaderState {
@@ -143,17 +148,38 @@ impl ChunkReaderState {
         }
     }
 
-    pub(crate) fn step<R: Read>(
+    pub(crate) fn step_with_chunk_bytes<R: Read>(
         &mut self,
         reader: &mut R,
         max_transfer_bytes: usize,
         max_chunks: usize,
+        max_chunk_bytes: usize,
         on_chunk: &mut impl FnMut(DataToTransfer) -> bool,
     ) -> ReadStep {
+        let chunk_bytes = max_chunk_bytes.clamp(1, DATA_TRANSFER_CHUNK_BYTES);
         let mut made_progress = false;
         let mut chunks_emitted = 0usize;
 
         while chunks_emitted < max_chunks {
+            if self.filled >= chunk_bytes {
+                let chunk = if self.filled == chunk_bytes && self.buf.len() == chunk_bytes {
+                    self.filled = 0;
+                    mem::replace(&mut self.buf, vec![0u8; chunk_bytes])
+                } else {
+                    let chunk = self.buf[..chunk_bytes].to_vec();
+                    let leftover = self.filled - chunk_bytes;
+                    if leftover > 0 {
+                        self.buf.copy_within(chunk_bytes..self.filled, 0);
+                    }
+                    self.filled = leftover;
+                    chunk
+                };
+                chunks_emitted += 1;
+                if !on_chunk(DataToTransfer::chunk(chunk, false)) {
+                    return ReadStep::Done;
+                }
+                continue;
+            }
             let remaining = max_transfer_bytes.saturating_sub(self.total_read);
             if remaining == 0 {
                 // Probe 1 byte to distinguish an exact-cap EOF from overflow.
@@ -183,10 +209,10 @@ impl ChunkReaderState {
                 }
             }
 
-            if self.buf.len() < DATA_TRANSFER_CHUNK_BYTES {
-                self.buf.resize(DATA_TRANSFER_CHUNK_BYTES, 0);
+            if self.buf.len() < chunk_bytes {
+                self.buf.resize(chunk_bytes, 0);
             }
-            let space = (DATA_TRANSFER_CHUNK_BYTES - self.filled).min(remaining);
+            let space = (chunk_bytes - self.filled).min(remaining);
             match reader.read(&mut self.buf[self.filled..self.filled + space]) {
                 Ok(0) => {
                     let tail = self.take_partial();
@@ -197,9 +223,12 @@ impl ChunkReaderState {
                     made_progress = true;
                     self.filled += n;
                     self.total_read += n;
-                    if self.filled == DATA_TRANSFER_CHUNK_BYTES {
-                        let chunk =
-                            mem::replace(&mut self.buf, vec![0u8; DATA_TRANSFER_CHUNK_BYTES]);
+                    if self.filled == chunk_bytes {
+                        let chunk = if self.buf.len() == chunk_bytes {
+                            mem::replace(&mut self.buf, vec![0u8; chunk_bytes])
+                        } else {
+                            self.buf[..chunk_bytes].to_vec()
+                        };
                         self.filled = 0;
                         chunks_emitted += 1;
                         if !on_chunk(DataToTransfer::chunk(chunk, false)) {
@@ -221,6 +250,23 @@ impl ChunkReaderState {
         }
 
         ReadStep::Continue { made_progress }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn step<R: Read>(
+        &mut self,
+        reader: &mut R,
+        max_transfer_bytes: usize,
+        max_chunks: usize,
+        on_chunk: &mut impl FnMut(DataToTransfer) -> bool,
+    ) -> ReadStep {
+        self.step_with_chunk_bytes(
+            reader,
+            max_transfer_bytes,
+            max_chunks,
+            DATA_TRANSFER_CHUNK_BYTES,
+            on_chunk,
+        )
     }
 }
 
@@ -368,6 +414,7 @@ struct RelayEntry {
 pub struct PipePump<D: PipePumpHost> {
     lh: LoopHandle<'static, D>,
     config: PipePumpConfig,
+    max_chunk_bytes: usize,
     readers: HashMap<TransferId, ReaderEntry>,
     writers: HashMap<TransferId, WriterEntry>,
     relays: HashMap<u64, RelayEntry>,
@@ -394,11 +441,19 @@ impl<D: PipePumpHost> PipePump<D> {
         Self {
             lh,
             config,
+            max_chunk_bytes: DATA_TRANSFER_CHUNK_BYTES,
             readers: HashMap::new(),
             writers: HashMap::new(),
             relays: HashMap::new(),
             next_relay_id: 1,
         }
+    }
+
+    /// Sets the outbound read chunk cap (clamped to
+    /// `1..=DATA_TRANSFER_CHUNK_BYTES`), used to cap WAN `Bulk` writes to
+    /// [`WAN_DATA_TRANSFER_CHUNK_BYTES`] while keeping `64 KiB` on LAN.
+    pub fn set_max_chunk_bytes(&mut self, bytes: usize) {
+        self.max_chunk_bytes = bytes.clamp(1, DATA_TRANSFER_CHUNK_BYTES);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -522,10 +577,11 @@ impl<D: PipePumpHost> PipePump<D> {
         let Some(entry) = self.readers.get_mut(&transfer_id) else {
             return Ok(PostAction::Remove);
         };
-        let step = entry.state.step(
+        let step = entry.state.step_with_chunk_bytes(
             &mut file,
             self.config.max_transfer_bytes,
             MAX_CHUNKS_PER_DISPATCH,
+            self.max_chunk_bytes,
             &mut entry.on_chunk,
         );
         match step {

@@ -87,14 +87,19 @@ impl WprsClientState {
                 client_surface,
                 hotspot,
             } => {
-                let cursor_wl_surface = self
+                let remote_surface = self
                     .remote_display
                     .clients
                     .get(&client_surface.client)
                     .and_then(|client| client.surfaces.get(&client_surface.surface))
-                    .map(WaylandSurface::wl_surface)
                     .context(loc!(), "current_cursor_image references unknown surface")?;
-                host_pointer.set_surface(serial, cursor_wl_surface, hotspot);
+                // Calling `wl_pointer.set_cursor` on a surface with no
+                // committed buffer hides the host cursor; defer binding until
+                // the cursor surface commits a buffer.
+                if !remote_surface.has_committed_buffer {
+                    return Ok(());
+                }
+                host_pointer.set_surface(serial, remote_surface.wl_surface(), hotspot);
             },
             CursorImageStatus::Hidden => {
                 host_pointer.hide(serial);

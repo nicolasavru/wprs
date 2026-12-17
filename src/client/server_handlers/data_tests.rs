@@ -7391,20 +7391,43 @@ fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
             ]
         );
 
-        // Transitions to custom Surface, Hidden, and back to Named(Wait).
+        // Transitions to custom Surface (deferred until first buffer commits),
+        // Hidden, and back to Named(Wait).
         let _cursor_surf = h.create_remote_surface(1, 51);
+        let cursor_cs = ClientSurface {
+            client: ClientId(1),
+            surface: WlSurfaceId(51),
+        };
         h.client
             .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
                 serial: Some(101),
                 seq: 5,
                 status: CursorImageStatus::Surface {
-                    client_surface: ClientSurface {
-                        client: ClientId(1),
-                        surface: WlSurfaceId(51),
-                    },
+                    client_surface: cursor_cs,
                     hotspot: (3, 4).into(),
                 },
             })));
+        h.sync();
+        assert!(
+            h.host.cursor_set_has_surface.is_empty(),
+            "Unbuffered cursor surface must not bind before its first buffer commits.",
+        );
+        let mut cursor_commit = make_client_surface_state(ClientId(1), WlSurfaceId(51), None);
+        cursor_commit.buffer = Some(wayland::BufferAssignment::SinglePixel(
+            wayland::SinglePixelBuffer {
+                r: u32::MAX,
+                g: u32::MAX,
+                b: u32::MAX,
+                a: u32::MAX,
+            },
+        ));
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                surface: cursor_cs,
+                payload: SurfaceRequestPayload::Commit(cursor_commit),
+            })));
+        h.sync();
+        assert_eq!(h.host.cursor_set_has_surface, vec![true]);
         h.client
             .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
                 serial: Some(101),
@@ -15038,7 +15061,10 @@ fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
 
     // 4. `Request::HeartbeatAck` clears stall -> new key + pointer motion forward again.
     h.client
-        .handle_request(RecvType::Object(Request::HeartbeatAck { seq: 1 }));
+        .handle_request(RecvType::Object(Request::HeartbeatAck {
+            seq: 1,
+            uplink_congested: false,
+        }));
     h.client
         .press_key(&h.conn, &qh, &client_kbd, 12, make_key(32));
     host_ptr.motion(7, 80.0, 90.0);

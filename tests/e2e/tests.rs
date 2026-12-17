@@ -12666,30 +12666,55 @@ fn e2e_adaptive_hybrid_stepdown_cache_reuse_and_selective_idle_sharp_refresh() {
     );
 
     // Stay completely idle (no app commits) until selective idle sharp refresh runs.
-    let expected_after_refresh = commit_count + 1;
+    // Under contention after the 15 Mbps step-down burst, `LinkEstimator` may
+    // still classify the link as WAN-constrained (`< WAN_CONSTRAINED_MAX_BPS` or `>= WAN_CONSTRAINED_MIN_RTT`),
+    // sending 12 uncoalesced cursor-centered 128x128 photo quads (possibly over
+    // >1 wave) instead of 6 coalesced rects (4 mixed 128x128 + 2 full 256x256).
+    let st_before_refresh = h.server.state().adaptive_hybrid_status().unwrap();
+    let is_wan_before = !st_before_refresh.fast_link
+        && (st_before_refresh
+            .estimated_bps
+            .is_some_and(|bps| bps < wprs::server::link_estimator::WAN_CONSTRAINED_MAX_BPS)
+            || st_before_refresh
+                .min_rtt
+                .is_some_and(|rtt| rtt >= wprs::constants::WAN_CONSTRAINED_MIN_RTT));
     h.pump_until(
         DEFAULT_TIMEOUT,
         "selective idle sharp refresh updates degraded photo tiles to Tier 0",
         |h| {
-            h.server
-                .state()
-                .adaptive_hybrid_status()
-                .is_some_and(|st| st.idle_refresh_frames == 1)
+            let Some(st) = h.server.state().adaptive_hybrid_status() else {
+                return false;
+            };
+            st.idle_refresh_frames >= 1
                 && h.server.state().total_degraded_quad_count() == 0
                 && h.server.state().in_flight_frame_count() == 0
                 && !h.server.state().has_encode_in_flight()
-                && h.host
-                    .toplevel_buffer(0)
-                    .is_some_and(|snap| snap.commit_count >= expected_after_refresh)
+                && h.host.toplevel_buffer(0).is_some_and(|snap| {
+                    snap.commit_count >= commit_count + st.idle_refresh_frames as usize
+                })
         },
     );
 
     let st_refreshed = h.server.state().adaptive_hybrid_status().unwrap();
-    assert_eq!(st_refreshed.idle_refresh_frames, 1);
-    assert_eq!(
-        st_refreshed.idle_refresh_tiles, 6,
-        "Idle sharp refresh must re-encode ONLY the 4 degraded 128x128 mixed-tile photo quads + 2 coalesced 256x256 photo tiles (never lossless UI tiles)."
-    );
+    let refresh_frames = st_refreshed.idle_refresh_frames;
+    let expected_after_refresh = commit_count + refresh_frames as usize;
+    if !is_wan_before {
+        assert_eq!(refresh_frames, 1);
+        assert_eq!(
+            st_refreshed.idle_refresh_tiles, 6,
+            "Unconstrained idle sharp refresh must re-encode ONLY the 6 coalesced photo rects (got {st_refreshed:?})."
+        );
+    } else if refresh_frames == 1 {
+        assert_eq!(
+            st_refreshed.idle_refresh_tiles, 12,
+            "Single-wave WAN idle sharp refresh must re-encode ONLY the 12 uncoalesced photo quads (got {st_refreshed:?})."
+        );
+    } else {
+        assert!(
+            (6..=12).contains(&st_refreshed.idle_refresh_tiles),
+            "Multi-wave WAN idle sharp refresh must re-encode only photo quads (6..=12, got {st_refreshed:?})."
+        );
+    }
     let host_frame6_sharp = h
         .host
         .toplevel_buffer(0)
@@ -12722,7 +12747,7 @@ fn e2e_adaptive_hybrid_stepdown_cache_reuse_and_selective_idle_sharp_refresh() {
         thread::sleep(Duration::from_millis(10));
     }
     let st_final = h.server.state().adaptive_hybrid_status().unwrap();
-    assert_eq!(st_final.idle_refresh_frames, 1);
+    assert_eq!(st_final.idle_refresh_frames, refresh_frames);
     assert_eq!(
         h.host.toplevel_buffer(0).unwrap().commit_count,
         expected_after_refresh,
@@ -12830,6 +12855,18 @@ fn e2e_focused_surface_jumps_ahead_of_deferred_background_surface() {
         .find(|id| **id != host_fg_id)
         .expect("Focused subsurface missing from z-order.")
         .clone();
+
+    // Give pointer focus to `filler_tl` (so it can saturate all 3
+    // `MAX_IN_FLIGHT_FRAMES` slots including the interactive headroom slot)
+    // and then newer keyboard focus to `fg_tl` so `fg_tl` + `fg_sub` rank
+    // highest while `bg_tl` stays `Background`.
+    let host_filler_surface = h.host.toplevel_surface(2);
+    h.host.pointer_motion(&host_filler_surface, 8.0, 8.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives pointer enter on filler_tl",
+        |h| !h.app.state.pointer_events.is_empty(),
+    );
 
     // Give keyboard focus to `fg_tl` and wait for `wprsd` + `RemoteApp` to observe it.
     let app_fg_surface_id = fg_tl.surface.id();

@@ -2393,17 +2393,18 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
     let s2 = WlSurfaceId(2);
     let s3 = WlSurfaceId(3);
     let equal_prio = |_| DeferredPriority {
-        is_focused_tree: false,
-        damage_area_px: 1_000,
+        class: SurfacePriorityClass::Background,
+        input_recency_rank: 1,
+        estimated_wire_bytes: 1_000,
     };
 
     assert!(bp.has_credit(None));
     assert_eq!(bp.in_flight_count(), 0);
     assert_eq!(bp.in_flight_wire_bytes(), 0);
 
-    let seq1 = bp.allocate_seq(s1, t0);
-    let seq2 = bp.allocate_seq(s2, t0 + Duration::from_millis(5));
-    let seq3 = bp.allocate_seq(s3, t0 + Duration::from_millis(10));
+    let seq1 = bp.allocate_seq(s1, t0, false);
+    let seq2 = bp.allocate_seq(s2, t0 + Duration::from_millis(5), true);
+    let seq3 = bp.allocate_seq(s3, t0 + Duration::from_millis(10), false);
     assert_eq!((seq1, seq2, seq3), (1, 2, 3));
     assert!(!bp.has_credit(None));
     assert_eq!(bp.in_flight_count(), 3);
@@ -2423,7 +2424,8 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
     );
     assert!(!bp.has_credit(None));
 
-    // Deferring deduplicates while preserving FIFO arrival order on equal priority.
+    // Deferring deduplicates while preserving FIFO arrival order on equal priority
+    // once credit is available.
     bp.defer(s1);
     bp.defer(s2);
     bp.defer(s1);
@@ -2433,9 +2435,7 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
     assert!(bp.remove_deferred(s2));
     assert!(!bp.remove_deferred(s2));
     assert_eq!(bp.deferred_len(), 2);
-    assert_eq!(bp.pop_deferred_prioritized(equal_prio), Some(s1));
-    assert_eq!(bp.pop_deferred_prioritized(equal_prio), Some(s3));
-    assert_eq!(bp.pop_deferred_prioritized(equal_prio), None);
+    assert_eq!(bp.pop_deferred_for_credit(None, false, equal_prio), None);
 
     // Ordering A: `EncodeJobDone::wire_bytes` arrives before `FrameAck`,
     // stripping Phase-B encode duration (`encode_done_at`) from delivery RTT.
@@ -2448,9 +2448,19 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
         AckOutcome::Acked {
             surface_id: s2,
             sample: Some(FrameDeliverySample::new(enc2_done, ack2_at, 42_000, 3)),
+            touches_video_region: true,
         }
     );
     assert!(bp.has_credit(None));
+    assert_eq!(
+        bp.pop_deferred_for_credit(None, false, equal_prio),
+        Some(s1)
+    );
+    assert_eq!(
+        bp.pop_deferred_for_credit(None, false, equal_prio),
+        Some(s3)
+    );
+    assert_eq!(bp.pop_deferred_for_credit(None, false, equal_prio), None);
     assert_eq!(bp.in_flight_count(), 2);
     assert_eq!(bp.in_flight_wire_bytes(), 0);
     // Duplicate ack is ignored.
@@ -2466,6 +2476,7 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
         AckOutcome::Acked {
             surface_id: s1,
             sample: None,
+            touches_video_region: false,
         }
     );
     assert_eq!(bp.in_flight_count(), 1);
@@ -2483,7 +2494,7 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
     let dispatch_t = t0 + Duration::from_millis(36);
     let late_ack_t = t0 + Duration::from_millis(37);
     let late_enc_t = t0 + Duration::from_millis(42);
-    let seq_late = bp.allocate_seq(s1, dispatch_t);
+    let seq_late = bp.allocate_seq(s1, dispatch_t, false);
     let telemetry = FrameAckTelemetry {
         queue_depth: 1,
         decode_us: 250,
@@ -2498,6 +2509,7 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
         AckOutcome::Acked {
             surface_id: s1,
             sample: None,
+            touches_video_region: false,
         }
     );
     assert_eq!(
@@ -2567,7 +2579,7 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
         ),
         AckOutcome::Unknown
     );
-    assert!(bp.allocate_seq(s1, t0 + Duration::from_millis(45)) > seq3);
+    assert!(bp.allocate_seq(s1, t0 + Duration::from_millis(45), false) > seq3);
 }
 
 #[test]
@@ -2585,37 +2597,56 @@ fn test_frame_backpressure_focused_first_smallest_damage_and_fifo() {
 
     let prio = |sid: WlSurfaceId| match sid {
         s if s == bg_large => DeferredPriority {
-            is_focused_tree: false,
-            damage_area_px: 1920 * 1080,
+            class: SurfacePriorityClass::Background,
+            input_recency_rank: 1,
+            estimated_wire_bytes: 1920 * 1080,
         },
         s if s == bg_small => DeferredPriority {
-            is_focused_tree: false,
-            damage_area_px: 64 * 64,
+            class: SurfacePriorityClass::Background,
+            input_recency_rank: 1,
+            estimated_wire_bytes: 64 * 64,
         },
         s if s == bg_small_later => DeferredPriority {
-            is_focused_tree: false,
-            damage_area_px: 64 * 64,
+            class: SurfacePriorityClass::Background,
+            input_recency_rank: 1,
+            estimated_wire_bytes: 64 * 64,
         },
         s if s == fg_large => DeferredPriority {
-            is_focused_tree: true,
-            damage_area_px: 512 * 512,
+            class: SurfacePriorityClass::Interactive,
+            input_recency_rank: 0,
+            estimated_wire_bytes: 512 * 512,
         },
         s if s == fg_small => DeferredPriority {
-            is_focused_tree: true,
-            damage_area_px: 32 * 32,
+            class: SurfacePriorityClass::Interactive,
+            input_recency_rank: 0,
+            estimated_wire_bytes: 32 * 32,
         },
         _ => unreachable!(),
     };
 
-    // Focused tree beats unfocused even when unfocused has smaller damage;
-    // within focused tree, smaller damage wins first.
-    assert_eq!(bp.pop_deferred_prioritized(prio), Some(fg_small));
-    assert_eq!(bp.pop_deferred_prioritized(prio), Some(fg_large));
-    // Among unfocused surfaces, smallest damage wins, tie-broken by FIFO order.
-    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_small));
-    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_small_later));
-    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_large));
-    assert_eq!(bp.pop_deferred_prioritized(prio), None);
+    // Interactive beats background even when background is smaller; within a
+    // tier, smaller Smith cost wins first, tie-broken by FIFO order.
+    assert_eq!(
+        bp.pop_deferred_for_credit(None, false, prio),
+        Some(fg_small)
+    );
+    assert_eq!(
+        bp.pop_deferred_for_credit(None, false, prio),
+        Some(fg_large)
+    );
+    assert_eq!(
+        bp.pop_deferred_for_credit(None, false, prio),
+        Some(bg_small)
+    );
+    assert_eq!(
+        bp.pop_deferred_for_credit(None, false, prio),
+        Some(bg_small_later)
+    );
+    assert_eq!(
+        bp.pop_deferred_for_credit(None, false, prio),
+        Some(bg_large)
+    );
+    assert_eq!(bp.pop_deferred_for_credit(None, false, prio), None);
 }
 
 #[test]
@@ -2624,32 +2655,40 @@ fn test_frame_backpressure_starvation_prevention() {
     let bg_a = WlSurfaceId(10);
     let bg_b = WlSurfaceId(11);
     let focused = WlSurfaceId(20);
+    let cursor = WlSurfaceId(30);
 
-    let prio = |sid: WlSurfaceId| {
-        if sid == focused {
-            DeferredPriority {
-                is_focused_tree: true,
-                damage_area_px: 32 * 32,
-            }
-        } else {
-            DeferredPriority {
-                is_focused_tree: false,
-                damage_area_px: 1920 * 1080,
-            }
-        }
+    let prio = |sid: WlSurfaceId| match sid {
+        s if s == cursor => DeferredPriority {
+            class: SurfacePriorityClass::Cursor,
+            input_recency_rank: 0,
+            estimated_wire_bytes: 1,
+        },
+        s if s == focused => DeferredPriority {
+            class: SurfacePriorityClass::Interactive,
+            input_recency_rank: 0,
+            estimated_wire_bytes: 32 * 32,
+        },
+        _ => DeferredPriority {
+            class: SurfacePriorityClass::Background,
+            input_recency_rank: 1,
+            estimated_wire_bytes: 1920 * 1080,
+        },
     };
 
     // Continuous focused commits skip `bg_a` up to `MAX_DEFERRED_SKIPS` times,
-    // then `bg_a` is promoted ahead of `focused`.
+    // then `bg_a` is promoted ahead of `focused`, while `cursor` still preempts
+    // even a starvation-promoted `bg_a`.
     bp.defer(bg_a);
     for _ in 0..MAX_DEFERRED_SKIPS {
         bp.defer(focused);
-        assert_eq!(bp.pop_deferred_prioritized(prio), Some(focused));
+        assert_eq!(bp.pop_deferred_for_credit(None, false, prio), Some(focused));
         assert!(bp.is_deferred(bg_a));
     }
     bp.defer(focused);
-    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_a));
-    assert_eq!(bp.pop_deferred_prioritized(prio), Some(focused));
+    bp.defer(cursor);
+    assert_eq!(bp.pop_deferred_for_credit(None, false, prio), Some(cursor));
+    assert_eq!(bp.pop_deferred_for_credit(None, false, prio), Some(bg_a));
+    assert_eq!(bp.pop_deferred_for_credit(None, false, prio), Some(focused));
     assert_eq!(bp.deferred_len(), 0);
 
     // Two background surfaces queued together both drain in bounded FIFO order
@@ -2658,13 +2697,98 @@ fn test_frame_backpressure_starvation_prevention() {
     bp.defer(bg_b);
     for _ in 0..MAX_DEFERRED_SKIPS {
         bp.defer(focused);
-        assert_eq!(bp.pop_deferred_prioritized(prio), Some(focused));
+        assert_eq!(bp.pop_deferred_for_credit(None, false, prio), Some(focused));
     }
     bp.defer(focused);
-    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_a));
-    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_b));
-    assert_eq!(bp.pop_deferred_prioritized(prio), Some(focused));
+    assert_eq!(bp.pop_deferred_for_credit(None, false, prio), Some(bg_a));
+    assert_eq!(bp.pop_deferred_for_credit(None, false, prio), Some(bg_b));
+    assert_eq!(bp.pop_deferred_for_credit(None, false, prio), Some(focused));
     assert_eq!(bp.deferred_len(), 0);
+}
+
+#[test]
+fn test_frame_backpressure_tiers_headroom_and_smiths_rule() {
+    let t0 = Instant::now();
+    let mut bp = FrameBackpressure::new(3);
+    let bg = WlSurfaceId(1);
+    let kb_fresh = WlSurfaceId(2);
+    let ptr_older = WlSurfaceId(3);
+    let cursor = WlSurfaceId(4);
+    let budget = Some(100_000u64);
+
+    // Zero max_in_flight denies even Cursor.
+    let empty_cap = FrameBackpressure::new(0);
+    assert!(!empty_cap.has_credit_for(SurfacePriorityClass::Cursor, None, false));
+
+    // Multi-window headroom reserves 1 frame slot and 50% byte budget from
+    // Background, while single-window lets Background use the full budget.
+    let s1 = bp.allocate_seq(bg, t0, false);
+    let _ = bp.record_wire_bytes(s1, 60_000, t0);
+    assert!(bp.has_credit_for(SurfacePriorityClass::Background, budget, false));
+    assert!(!bp.has_credit_for(SurfacePriorityClass::Background, budget, true));
+    assert!(bp.has_credit_for(SurfacePriorityClass::Interactive, budget, true));
+
+    // At 2/3 in flight with small bytes, Background is blocked under multi-window
+    // while Interactive still fits.
+    let s2 = bp.allocate_seq(bg, t0, false);
+    let _ = bp.record_wire_bytes(s2, 10_000, t0);
+    assert!(!bp.has_credit_for(SurfacePriorityClass::Background, None, true));
+    assert!(bp.has_credit_for(SurfacePriorityClass::Background, None, false));
+    assert!(bp.has_credit_for(SurfacePriorityClass::Interactive, None, true));
+
+    // At 3/3 in flight and over byte budget, Cursor still gets 1 reserved slot
+    // bypassing `budget`, then stops at 4/3.
+    let _s3 = bp.allocate_seq(bg, t0, false);
+    assert!(!bp.has_credit_for(SurfacePriorityClass::Interactive, Some(1), true));
+    assert!(bp.has_credit_for(SurfacePriorityClass::Cursor, Some(1), true));
+    let _sc = bp.allocate_seq(cursor, t0, false);
+    assert!(!bp.has_credit_for(SurfacePriorityClass::Cursor, None, false));
+
+    // Ineligible Background entries must NOT accrue skip counts while blocked
+    // on headroom (only Interactive is eligible).
+    bp.reset();
+    let hold1 = bp.allocate_seq(WlSurfaceId(99), t0, false);
+    let _hold2 = bp.allocate_seq(WlSurfaceId(98), t0, false);
+    bp.defer(bg);
+    let prio_smith = |sid: WlSurfaceId| match sid {
+        s if s == bg => DeferredPriority {
+            class: SurfacePriorityClass::Background,
+            input_recency_rank: 1,
+            estimated_wire_bytes: 500,
+        },
+        s if s == kb_fresh => DeferredPriority {
+            class: SurfacePriorityClass::Interactive,
+            input_recency_rank: 0,
+            estimated_wire_bytes: 1_500, // smith_cost = 1_500
+        },
+        s if s == ptr_older => DeferredPriority {
+            class: SurfacePriorityClass::Interactive,
+            input_recency_rank: 1,
+            estimated_wire_bytes: 1_000, // smith_cost = 2_000
+        },
+        _ => unreachable!(),
+    };
+    for _ in 0..(MAX_DEFERRED_SKIPS + 2) {
+        bp.defer(kb_fresh);
+        assert_eq!(
+            bp.pop_deferred_for_credit(None, true, prio_smith),
+            Some(kb_fresh)
+        );
+    }
+    // Free a slot so `bg` becomes eligible: since its skipped counter stayed 0,
+    // `kb_fresh` (smith_cost 1500) beats `ptr_older` (smith_cost 2000) and `bg`.
+    let _ = bp.ack(hold1, t0, FrameAckTelemetry::default());
+    bp.defer(ptr_older);
+    bp.defer(kb_fresh);
+    assert_eq!(
+        bp.pop_deferred_for_credit(None, true, prio_smith),
+        Some(kb_fresh)
+    );
+    assert_eq!(
+        bp.pop_deferred_for_credit(None, true, prio_smith),
+        Some(ptr_older)
+    );
+    assert_eq!(bp.pop_deferred_for_credit(None, true, prio_smith), Some(bg));
 }
 
 #[test]
@@ -2681,7 +2805,7 @@ fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
 
     // Dispatch a 2 MiB frame: once `wire_bytes` is recorded, a 2nd frame is
     // blocked even though `in_flight_count == 1 < max_in_flight (3)`.
-    let seq1 = bp.allocate_seq(sid, t0);
+    let seq1 = bp.allocate_seq(sid, t0, false);
     assert_eq!(
         bp.record_wire_bytes(seq1, 2_000_000, t0 + Duration::from_millis(5)),
         None
@@ -2703,20 +2827,21 @@ fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
         AckOutcome::Acked {
             surface_id,
             sample: Some(_),
+            touches_video_region: false,
         } if surface_id == sid
     ));
     assert_eq!(bp.in_flight_wire_bytes(), 0);
     assert!(bp.has_credit(wan_budget));
 
     // Small frames under the byte budget pipeline up to `max_in_flight` (3).
-    let s1 = bp.allocate_seq(sid, t0 + Duration::from_millis(210));
+    let s1 = bp.allocate_seq(sid, t0 + Duration::from_millis(210), false);
     let _ = bp.record_wire_bytes(s1, 15_000, t0 + Duration::from_millis(211));
     assert!(bp.has_credit(wan_budget));
-    let s2 = bp.allocate_seq(sid, t0 + Duration::from_millis(212));
+    let s2 = bp.allocate_seq(sid, t0 + Duration::from_millis(212), false);
     let _ = bp.record_wire_bytes(s2, 15_000, t0 + Duration::from_millis(213));
     assert_eq!(bp.in_flight_wire_bytes(), 30_000);
     assert!(bp.has_credit(wan_budget));
-    let s3 = bp.allocate_seq(sid, t0 + Duration::from_millis(214));
+    let s3 = bp.allocate_seq(sid, t0 + Duration::from_millis(214), false);
     let _ = bp.record_wire_bytes(s3, 5_000, t0 + Duration::from_millis(215));
     // Still under byte budget (35_000 < 40_000), but `max_in_flight == 3` caps it.
     assert!(!bp.has_credit(wan_budget));
@@ -2733,13 +2858,14 @@ fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
             AckOutcome::Acked {
                 surface_id,
                 sample: Some(_),
+            touches_video_region: false,
             } if surface_id == sid
         ));
     }
-    let small = bp.allocate_seq(sid, t0 + Duration::from_millis(240));
+    let small = bp.allocate_seq(sid, t0 + Duration::from_millis(240), false);
     let _ = bp.record_wire_bytes(small, 15_000, t0 + Duration::from_millis(241));
     assert!(bp.has_credit(wan_budget));
-    let big = bp.allocate_seq(sid, t0 + Duration::from_millis(242));
+    let big = bp.allocate_seq(sid, t0 + Duration::from_millis(242), false);
     let _ = bp.record_wire_bytes(big, 60_000, t0 + Duration::from_millis(243));
     assert_eq!(bp.in_flight_wire_bytes(), 75_000);
     assert!(!bp.has_credit(wan_budget));
@@ -2773,9 +2899,9 @@ fn test_frame_backpressure_per_surface_in_flight_tracking() {
     assert!(!bp.has_in_flight_for_surface(s2));
     assert!(!bp.has_in_flight_for_surface(s3));
 
-    let seq1 = bp.allocate_seq(s1, t0);
-    let seq2 = bp.allocate_seq(s1, t0 + Duration::from_millis(5));
-    let seq3 = bp.allocate_seq(s2, t0 + Duration::from_millis(10));
+    let seq1 = bp.allocate_seq(s1, t0, false);
+    let seq2 = bp.allocate_seq(s1, t0 + Duration::from_millis(5), false);
+    let seq3 = bp.allocate_seq(s2, t0 + Duration::from_millis(10), false);
     assert!(bp.has_in_flight_for_surface(s1));
     assert!(bp.has_in_flight_for_surface(s2));
     assert!(!bp.has_in_flight_for_surface(s3));
@@ -2790,6 +2916,7 @@ fn test_frame_backpressure_per_surface_in_flight_tracking() {
         AckOutcome::Acked {
             surface_id: s1,
             sample: None,
+            touches_video_region: false,
         }
     );
     assert!(bp.has_in_flight_for_surface(s1));
@@ -2810,6 +2937,7 @@ fn test_frame_backpressure_per_surface_in_flight_tracking() {
         AckOutcome::Acked {
             surface_id: s2,
             sample: None,
+            touches_video_region: false,
         }
     );
     assert!(!bp.has_in_flight_for_surface(s2));
@@ -2953,7 +3081,10 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     let ack = test_rx.try_recv().unwrap();
     assert!(matches!(
         ack,
-        SendType::Object(Request::HeartbeatAck { seq: 42 })
+        SendType::Object(Request::HeartbeatAck {
+            seq: 42,
+            uplink_congested: false
+        })
     ));
 
     // 2. Real UnixStream peer with held key and pointer button stalls past

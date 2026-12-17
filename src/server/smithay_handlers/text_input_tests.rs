@@ -148,11 +148,20 @@ fn test_registry_double_buffering_enable_reset_incremental_update_and_single_act
         }
     );
     assert_eq!(reg.active_text_input(), Some(ti1));
+    assert_eq!(
+        reg.active_cursor_rectangle_for(s1.surface),
+        Some(Rectangle::new(10, 20, 2, 18))
+    );
+    assert_eq!(reg.active_cursor_rectangle_for(WlSurfaceId(9999)), None);
 
     // Incremental update without `enable()` forwards `Update` with only newly
     // staged fields (text_change_cause reset after prior commit).
     assert!(reg.set_cursor_rectangle(ti1, Rectangle::new(15, 25, 2, 18)));
     let update_req = reg.commit(ti1, true).expect("Update commit must forward");
+    assert_eq!(
+        reg.active_cursor_rectangle_for(s1.surface),
+        Some(Rectangle::new(15, 25, 2, 18))
+    );
     assert_eq!(
         update_req,
         TextInputRequest::Commit {

@@ -31,3 +31,8 @@ pub const DORMANT_SHADOW_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum number of dormant shadow buffers attempted per sweep tick so
 /// aging-out multi-window sessions never stall the Wayland event loop.
 pub const MAX_DORMANT_COMPRESS_PER_TICK: usize = 2;
+
+/// Baseline RTT floor (10 ms) above which `wprsd` and `wprsc` treat the link
+/// as WAN-constrained for progressive idle-sharpening budgets and `16 KiB`
+/// outbound `Bulk` transfer chunking.
+pub const WAN_CONSTRAINED_MIN_RTT: Duration = Duration::from_millis(10);

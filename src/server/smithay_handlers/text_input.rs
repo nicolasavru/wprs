@@ -99,6 +99,7 @@ pub(crate) struct TextInputEntry<R> {
     pub(crate) commit_serial: u32,
     pub(crate) entered_surface: Option<ClientSurface>,
     pub(crate) enabled: bool,
+    committed_cursor_rectangle: Option<Rectangle<i32>>,
     pending: PendingTextInputState,
 }
 
@@ -148,6 +149,20 @@ impl<R> TextInputRegistry<R> {
         self.focused_surface
     }
 
+    pub(crate) fn active_cursor_rectangle_for(
+        &self,
+        surface_id: WlSurfaceId,
+    ) -> Option<Rectangle<i32>> {
+        let active_id = self.active_text_input?;
+        let entry = self.by_id.get(&active_id)?;
+        (entry.enabled
+            && entry
+                .entered_surface
+                .is_some_and(|s| s.surface == surface_id))
+        .then_some(entry.committed_cursor_rectangle)
+        .flatten()
+    }
+
     #[cfg(test)]
     pub(crate) fn active_text_input(&self) -> Option<TextInputId> {
         self.active_text_input
@@ -189,6 +204,7 @@ impl<R> TextInputRegistry<R> {
                 commit_serial: 0,
                 entered_surface,
                 enabled: false,
+                committed_cursor_rectangle: None,
                 pending: PendingTextInputState::default(),
             },
         );
@@ -301,10 +317,12 @@ impl<R> TextInputRegistry<R> {
 
         let Some(focused) = self.focused_surface else {
             entry.enabled = false;
+            entry.committed_cursor_rectangle = None;
             return None;
         };
         if entry.entered_surface != Some(focused) || !can_forward {
             entry.enabled = false;
+            entry.committed_cursor_rectangle = None;
             return None;
         }
 
@@ -319,6 +337,7 @@ impl<R> TextInputRegistry<R> {
                     return None;
                 }
                 entry.enabled = true;
+                entry.committed_cursor_rectangle = pending.cursor_rectangle;
                 self.active_text_input = Some(id);
                 Some(TextInputRequest::Commit {
                     id,
@@ -330,6 +349,7 @@ impl<R> TextInputRegistry<R> {
             Some(PendingActivation::Disable) => {
                 let was_active = self.active_text_input == Some(id) || entry.enabled;
                 entry.enabled = false;
+                entry.committed_cursor_rectangle = None;
                 if self.active_text_input == Some(id) {
                     self.active_text_input = None;
                 }
@@ -342,6 +362,9 @@ impl<R> TextInputRegistry<R> {
             },
             None => {
                 if self.active_text_input == Some(id) && entry.enabled {
+                    if let Some(rect) = pending.cursor_rectangle {
+                        entry.committed_cursor_rectangle = Some(rect);
+                    }
                     Some(TextInputRequest::Commit {
                         id,
                         surface: focused,
@@ -391,6 +414,7 @@ impl<R> TextInputRegistry<R> {
                 && let Some(surface) = entry.entered_surface.take()
             {
                 entry.enabled = false;
+                entry.committed_cursor_rectangle = None;
                 entry.pending = PendingTextInputState::default();
                 leaves.push((entry.resource.clone(), surface));
             }
@@ -431,6 +455,7 @@ impl<R> TextInputRegistry<R> {
             if let Some(entry) = self.by_id.get_mut(&id) {
                 entry.entered_surface = Some(surface);
                 entry.enabled = false;
+                entry.committed_cursor_rectangle = None;
                 entry.pending = PendingTextInputState::default();
                 enters.push(entry.resource.clone());
             }
@@ -560,6 +585,13 @@ impl TextInputManagerState {
 
     pub fn live_count(&self) -> usize {
         self.registry.len()
+    }
+
+    pub(crate) fn active_cursor_rectangle_for(
+        &self,
+        surface_id: WlSurfaceId,
+    ) -> Option<Rectangle<i32>> {
+        self.registry.active_cursor_rectangle_for(surface_id)
     }
 }
 

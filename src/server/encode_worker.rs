@@ -122,6 +122,7 @@ pub(crate) struct EncodeJob {
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) generation: u64,
     pub(crate) frame_seq: u64,
+    pub(crate) degraded_tick: u16,
     pub(crate) compressor: ShardingCompressor,
     pub(crate) tile_cache: ServerTileCache,
     pub(crate) synced: SyncedSurfaceBuffer,
@@ -157,6 +158,7 @@ pub(crate) struct EncodeJobDone {
     pub(crate) generation: u64,
     pub(crate) frame_seq: u64,
     pub(crate) wire_bytes: u64,
+    pub(crate) dirty_pixels: u64,
     pub(crate) encode_done_at: Instant,
     pub(crate) compressor: ShardingCompressor,
     pub(crate) tile_cache: ServerTileCache,
@@ -239,21 +241,32 @@ fn run_encode_job(
             }
             if track_lossy {
                 for (rect, mask) in stats.tile_lossy_masks {
-                    job.synced
-                        .degraded_quads
-                        .apply_tile_mask(width, height, rect, mask);
+                    job.synced.degraded_quads.apply_tile_mask(
+                        width,
+                        height,
+                        rect,
+                        mask,
+                        job.degraded_tick,
+                    );
                 }
             } else if !clear_rects.is_empty() {
                 for rect in clear_rects {
-                    job.synced
-                        .degraded_quads
-                        .apply_tile_mask(width, height, rect, 0);
+                    job.synced.degraded_quads.apply_tile_mask(
+                        width,
+                        height,
+                        rect,
+                        0,
+                        job.degraded_tick,
+                    );
                 }
             }
             for rect in dither_suppressed_rects {
-                job.synced
-                    .degraded_quads
-                    .mark_dither_suppressed(width, height, rect);
+                job.synced.degraded_quads.mark_dither_suppressed(
+                    width,
+                    height,
+                    rect,
+                    job.degraded_tick,
+                );
             }
 
             let wire_bytes = header_wire_bytes.saturating_add(stats.tiles_wire_bytes);
@@ -263,6 +276,7 @@ fn run_encode_job(
                 generation: job.generation,
                 frame_seq: job.frame_seq,
                 wire_bytes,
+                dirty_pixels: stats.dirty_pixels,
                 encode_done_at,
                 compressor: job.compressor,
                 tile_cache: job.tile_cache,
@@ -406,6 +420,7 @@ fn run_encode_job(
                             height,
                             TileRect { x, y, w, h },
                             0,
+                            job.degraded_tick,
                         );
                     }
                 }
@@ -416,6 +431,7 @@ fn run_encode_job(
                 generation: job.generation,
                 frame_seq: job.frame_seq,
                 wire_bytes,
+                dirty_pixels: if failed { 0 } else { dst_rect.area_px() },
                 encode_done_at,
                 compressor: job.compressor,
                 tile_cache: job.tile_cache,
