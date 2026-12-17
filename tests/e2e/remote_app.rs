@@ -694,6 +694,7 @@ pub struct AppClientState {
     pending_toplevel_configures: HashMap<ObjectId, PendingToplevelConfigure>,
     pending_popup_configures: HashMap<ObjectId, PendingPopupConfigure>,
     pub toplevel_configures: Vec<AppToplevelConfigure>,
+    pub toplevel_closes: Vec<ObjectId>,
     pub popup_configures: Vec<AppPopupConfigure>,
     pub popup_done_surfaces: Vec<ObjectId>,
     pub fractional_scales: HashMap<ObjectId, Vec<u32>>,
@@ -2620,6 +2621,9 @@ impl Dispatch<XdgToplevel, ObjectId> for AppClientState {
                     .entry(xdg_surface_id.clone())
                     .or_default()
                     .configure_bounds = Some((width, height));
+            },
+            xdg_toplevel::Event::Close => {
+                state.toplevel_closes.push(xdg_surface_id.clone());
             },
             _ => {},
         }

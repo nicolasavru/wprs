@@ -1928,6 +1928,11 @@ pub enum OutputEvent {
     New(OutputInfo),
     Update(OutputInfo),
     Destroy(OutputInfo),
+    /// Sent by a client once its initial batch of [`OutputEvent::New`] events
+    /// (plus initial session configuration such as compression mode and lock
+    /// state) has been emitted for the current connection, signaling `wprsd` to
+    /// dispatch initial surface sync.
+    SyncComplete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]

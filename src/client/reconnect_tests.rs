@@ -19,6 +19,7 @@ use crate::client::reconnect::DEFAULT_INITIAL_BACKOFF;
 use crate::client::reconnect::DEFAULT_MAX_BACKOFF;
 use crate::client::reconnect::DEFAULT_STABILITY_WINDOW;
 use crate::client::reconnect::ReconnectBackoff;
+use crate::client::reconnect::should_preserve_windows_on_disconnect;
 use crate::client::reconnect::should_retry_disconnect;
 use crate::serialization::Capabilities;
 use crate::serialization::DisconnectReason;
@@ -237,4 +238,53 @@ fn test_backoff_suspend_jump_resets_only_when_server_message_received() {
         backoff.on_disconnect_or_failure(t_conn + Duration::from_secs(3600)),
         DEFAULT_INITIAL_BACKOFF,
     );
+}
+
+#[test]
+fn test_should_preserve_windows_on_disconnect_matrix() {
+    let instance_id = Some([0xAB; 16]);
+    let retryable_reasons = [
+        DisconnectReason::PeerClosed,
+        DisconnectReason::StallTimeout,
+        DisconnectReason::TransportError("io".to_string()),
+    ];
+    let terminal_reasons = [
+        DisconnectReason::Displaced,
+        DisconnectReason::AlreadyConnected,
+        DisconnectReason::VersionMismatch {
+            client_version: "v1".to_string(),
+            server_version: "v2".to_string(),
+        },
+        DisconnectReason::LocalClose,
+    ];
+
+    for reason in &retryable_reasons {
+        assert!(should_preserve_windows_on_disconnect(
+            true,
+            reason,
+            instance_id
+        ));
+        assert!(!should_preserve_windows_on_disconnect(
+            false,
+            reason,
+            instance_id
+        ));
+        assert!(!should_preserve_windows_on_disconnect(true, reason, None));
+        assert!(!should_preserve_windows_on_disconnect(false, reason, None));
+    }
+
+    for reason in &terminal_reasons {
+        assert!(!should_preserve_windows_on_disconnect(
+            true,
+            reason,
+            instance_id
+        ));
+        assert!(!should_preserve_windows_on_disconnect(
+            false,
+            reason,
+            instance_id
+        ));
+        assert!(!should_preserve_windows_on_disconnect(true, reason, None));
+        assert!(!should_preserve_windows_on_disconnect(false, reason, None));
+    }
 }

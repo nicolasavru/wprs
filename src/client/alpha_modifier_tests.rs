@@ -70,3 +70,24 @@ fn test_plan_alpha_modifier_update_transitions() {
         AlphaModifierAction::DestroySurface
     );
 }
+
+#[test]
+fn test_dimmed_reconnecting_alpha_multiplier_edge_cases() {
+    let dimmed_default = dimmed_reconnecting_alpha_multiplier(None);
+    assert_eq!(
+        dimmed_default,
+        dimmed_reconnecting_alpha_multiplier(Some(u32::MAX))
+    );
+    assert!(dimmed_default < u32::MAX);
+    assert!(dimmed_default > u32::MAX / 2);
+
+    // Half opacity * 0.75 = 0.375 (`0x6000_0000`).
+    assert_eq!(
+        dimmed_reconnecting_alpha_multiplier(Some(0x8000_0000)),
+        0x6000_0000,
+    );
+
+    // Zero stays zero; smallest positive factor stays visible.
+    assert_eq!(dimmed_reconnecting_alpha_multiplier(Some(0)), 0);
+    assert_eq!(dimmed_reconnecting_alpha_multiplier(Some(1)), 1);
+}

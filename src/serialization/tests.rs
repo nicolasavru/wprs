@@ -288,6 +288,7 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
             seq: u64::MAX,
             uplink_congested: false,
         },
+        Request::InitialSyncComplete,
     ];
     for req in &requests {
         let req_bytes = rkyv::to_bytes::<RancorError>(req).unwrap();
@@ -562,6 +563,15 @@ fn test_request_and_event_priority_classification() {
         })
         .priority(),
         OutboundPriority::Bulk
+    );
+    assert_eq!(
+        Request::InitialSyncComplete.priority(),
+        OutboundPriority::Normal
+    );
+    assert!(
+        Request::InitialSyncComplete
+            .try_coalesce(Request::InitialSyncComplete)
+            .is_err()
     );
     assert_eq!(
         Request::Data(wayland::DataRequest::SourceRequest(
@@ -2081,6 +2091,7 @@ fn test_capabilities_wire_roundtrip() {
         Request::Capabilities(Capabilities::default()),
         Request::Capabilities(Capabilities {
             xwayland: true,
+            server_instance_id: [0xA5; 16],
             tile_cache_session_id: [0xAB; 16],
             tile_cache_resumed: true,
             supported_video_codecs: vec![VideoCodec::Av1],
