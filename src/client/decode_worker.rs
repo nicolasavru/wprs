@@ -19,7 +19,7 @@
 //! frame decodes never stall `wprsc`'s main Wayland `calloop` thread while
 //! preserving strict wire commit order and connection-wide tile-cache lockstep.
 
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", test))]
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -53,7 +53,7 @@ use crate::serialization::framing::TileRect;
 use crate::serialization::load_recv_timestamp_us;
 use crate::serialization::monotonic_clock_us;
 use crate::serialization::wayland::BufferFormat;
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", test))]
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
@@ -234,6 +234,111 @@ fn decode_frame(
     })
 }
 
+/// Maximum number of resident per-surface CPU AV1 decoders retained in
+/// `wprsc` before LRU-evicting the oldest idle decoder.
+#[cfg(any(feature = "av1", test))]
+const MAX_RESIDENT_VIDEO_DECODERS: usize = 8;
+
+#[cfg(all(feature = "av1", target_os = "linux", target_env = "gnu", not(miri)))]
+fn release_freed_heap_to_os() {
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and returns unused
+    // non-mmap heap pages to the OS after dropping `rav1d` decoder allocations.
+    unsafe {
+        nix::libc::malloc_trim(0);
+    }
+}
+
+#[cfg(all(
+    feature = "av1",
+    not(all(target_os = "linux", target_env = "gnu", not(miri)))
+))]
+fn release_freed_heap_to_os() {}
+
+/// Bounded per-surface LRU table with monotonic timestamp eviction and
+/// deterministic `(last_used, client, surface)` tie-breaking.
+#[cfg(any(feature = "av1", test))]
+struct VideoDecoderLru<V> {
+    entries: HashMap<ClientSurface, (u64, V)>,
+    clock: u64,
+    cap: usize,
+}
+
+#[cfg(any(feature = "av1", test))]
+impl<V> VideoDecoderLru<V> {
+    fn new(cap: usize) -> Self {
+        assert!(cap > 0, "VideoDecoderLru capacity must be non-zero.");
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+            cap,
+        }
+    }
+
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn get(&self, key: &ClientSurface) -> Option<&V> {
+        self.entries.get(key).map(|(_, v)| v)
+    }
+
+    fn get_mut_touch(&mut self, key: &ClientSurface) -> Option<&mut V> {
+        let stamp = self.next_stamp();
+        let (last_used, value) = self.entries.get_mut(key)?;
+        *last_used = stamp;
+        Some(value)
+    }
+
+    /// Inserts `value` at `key`, evicting the least-recently-used entry when
+    /// inserting a new key at capacity. Returns the number of dropped values.
+    fn insert(&mut self, key: ClientSurface, value: V) -> usize {
+        let stamp = self.next_stamp();
+        let mut dropped = 0usize;
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.cap
+            && let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(cs, (used, _))| (*used, cs.client.0, cs.surface.0))
+                .map(|(&cs, _)| cs)
+        {
+            self.entries.remove(&victim);
+            dropped += 1;
+        }
+        if self.entries.insert(key, (stamp, value)).is_some() {
+            dropped += 1;
+        }
+        dropped
+    }
+
+    fn remove(&mut self, key: &ClientSurface) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
+    fn retain_client_not(&mut self, client: ClientId) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|cs, _| cs.client != client);
+        before - self.entries.len()
+    }
+
+    fn clear(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries.clear();
+        before
+    }
+}
+
 #[cfg(feature = "av1")]
 struct VideoDecoderEntry {
     encoded_width: u32,
@@ -244,19 +349,27 @@ struct VideoDecoderEntry {
 
 #[cfg(feature = "av1")]
 struct VideoDecoderMap {
-    decoders: HashMap<ClientSurface, VideoDecoderEntry>,
+    decoders: VideoDecoderLru<VideoDecoderEntry>,
 }
 
 #[cfg(feature = "av1")]
 impl VideoDecoderMap {
     fn new() -> Self {
         Self {
-            decoders: HashMap::new(),
+            decoders: VideoDecoderLru::new(MAX_RESIDENT_VIDEO_DECODERS),
+        }
+    }
+
+    fn insert(&mut self, key: ClientSurface, entry: VideoDecoderEntry) {
+        if self.decoders.insert(key, entry) > 0 {
+            release_freed_heap_to_os();
         }
     }
 
     fn remove(&mut self, client: ClientId, surface: WlSurfaceId) {
-        self.decoders.remove(&ClientSurface { client, surface });
+        if self.decoders.remove(&ClientSurface { client, surface }) {
+            release_freed_heap_to_os();
+        }
     }
 
     /// Evicts the cached AV1 decoder only when `header` overwrites the whole
@@ -289,17 +402,21 @@ impl VideoDecoderMap {
                     dst,
                 )
             });
-        if overlaps {
-            self.decoders.remove(&key);
+        if overlaps && self.decoders.remove(&key) {
+            release_freed_heap_to_os();
         }
     }
 
     fn drop_client(&mut self, client: ClientId) {
-        self.decoders.retain(|cs, _| cs.client != client);
+        if self.decoders.retain_client_not(client) > 0 {
+            release_freed_heap_to_os();
+        }
     }
 
     fn clear(&mut self) {
-        self.decoders.clear();
+        if self.decoders.clear() > 0 {
+            release_freed_heap_to_os();
+        }
     }
 }
 
@@ -404,7 +521,7 @@ fn decode_video_frame(
                         });
                     },
                 };
-                video_decoders.decoders.insert(
+                video_decoders.insert(
                     key,
                     VideoDecoderEntry {
                         encoded_width: video_frame.encoded_width,
@@ -416,7 +533,7 @@ fn decode_video_frame(
             }
             let entry = video_decoders
                 .decoders
-                .get_mut(&key)
+                .get_mut_touch(&key)
                 .expect("video decoder inserted above");
             entry.last_dst_rect = dst_rect;
             match entry.decoder.decode_picture_checked(
@@ -427,7 +544,7 @@ fn decode_video_frame(
             ) {
                 Ok(pic) => pic,
                 Err(err) => {
-                    video_decoders.decoders.remove(&key);
+                    video_decoders.remove(key.client, key.surface);
                     return Err(DecodeError::VideoKeyframe {
                         err,
                         restored_buffer: has_matching_prev
@@ -452,7 +569,7 @@ fn decode_video_frame(
 
     let decoder = &mut video_decoders
         .decoders
-        .get_mut(&key)
+        .get_mut_touch(&key)
         .expect("video decoder present after decode_picture_checked")
         .decoder;
     if is_full {
@@ -463,7 +580,7 @@ fn decode_video_frame(
         if let Err(err) =
             decoder.write_bgra(decoded_pic, canvas, canvas_stride, dst_rect.w, dst_rect.h)
         {
-            video_decoders.decoders.remove(&key);
+            video_decoders.remove(key.client, key.surface);
             return Err(DecodeError::VideoKeyframe {
                 err,
                 restored_buffer: None,
@@ -488,7 +605,7 @@ fn decode_video_frame(
             dst_rect.w,
             dst_rect.h,
         ) {
-            video_decoders.decoders.remove(&key);
+            video_decoders.remove(key.client, key.surface);
             return Err(DecodeError::VideoKeyframe {
                 err,
                 restored_buffer: None,

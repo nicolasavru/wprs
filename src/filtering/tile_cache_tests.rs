@@ -1962,3 +1962,95 @@ fn test_guillotine_direct_l2_quad_hit() {
         }
     }
 }
+
+#[test]
+fn test_client_l1_ewma_thrash_guard_bypass_and_recovery() {
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 4,
+    };
+    let tile_bytes = (rect.w * rect.h * 4) as usize;
+    let n = L1_THRASH_MIN_ELIGIBLE_HITS;
+    let cfg = TileCacheConfig::new(64 * 1024, 128).unwrap();
+    // L1 fits exactly one frame (`n` tiles); toggling two disjoint frames thrashes.
+    let mut cli = ClientTileCache::with_budgets(tile_bytes * n, cfg);
+    let puts: Vec<Option<FramePut>> = (0..(2 * n) as u32)
+        .map(|slot_id| {
+            Some(FramePut {
+                put: CachePut::small(slot_id),
+                rect,
+                payload: make_synthetic_payload(u64::from(slot_id) + 1, 16),
+            })
+        })
+        .collect();
+    cli.commit_frame_s3fifo(&[], puts, false).unwrap();
+
+    let run_tab = |cli: &mut ClientTileCache, start: u32| -> usize {
+        let rects = vec![rect; n];
+        let hits: Vec<AtomicU32> = (start..start + n as u32)
+            .map(|slot_id| {
+                AtomicU32::new(
+                    CacheHitRef {
+                        slot_id,
+                        region: CacheHitRegion::Full,
+                    }
+                    .to_u24()
+                    .unwrap()
+                        + 1,
+                )
+            })
+            .collect();
+        let plan = cli.prepare_step2_hits(&hits, &rects, &[], false).unwrap();
+        let promoted = plan.l1_promote_jobs.len();
+        {
+            let (sync_l1, _, _) = cli.step2_views();
+            for (w, &job) in plan.l1_promote_jobs.iter().enumerate() {
+                // SAFETY: disjoint `l1_idx` per promote job from `prepare_step2_hits`.
+                let mut claimed = unsafe { sync_l1.claim_l1_slot(w, job) };
+                {
+                    let mut view = claimed.pixels_spare_view_mut();
+                    for ry in 0..view.height() {
+                        view.row_mut(ry)
+                            .fill(MaybeUninit::new(Vec4u8(1, 2, 3, 255)));
+                    }
+                }
+                // SAFETY: every pixel in `rect` was initialized above.
+                let _ = unsafe { claimed.commit() };
+            }
+        }
+        cli.finalize_step2_promotions(&plan.l1_promote_jobs);
+        promoted
+    };
+
+    // 6 consecutive 0%-hit alternating frames decay EWMA 256 -> 45 (< 51),
+    // arming bypass for the next `L1_THRASH_BYPASS_FRAMES` frames.
+    for i in 0..6 {
+        let start = if i % 2 == 0 { 0 } else { n as u32 };
+        assert_eq!(
+            run_tab(&mut cli, start),
+            n,
+            "frame {i} should still promote"
+        );
+    }
+    for i in 0..L1_THRASH_BYPASS_FRAMES {
+        let start = if i % 2 == 0 { 0 } else { n as u32 };
+        assert_eq!(
+            run_tab(&mut cli, start),
+            0,
+            "bypass frame {i} must skip L1 promote"
+        );
+    }
+    // After bypass window expires, probe frame promotes again (and hitting the
+    // same tab twice keeps L1 active instead of re-entering bypass).
+    let last_start = if L1_THRASH_BYPASS_FRAMES.is_multiple_of(2) {
+        0
+    } else {
+        n as u32
+    };
+    let _ = run_tab(&mut cli, last_start);
+    assert_eq!(run_tab(&mut cli, last_start), 0);
+    assert_eq!(cli.l1_bypass_remaining, 0);
+    assert!(cli.l1_ewma_hit_q8 >= 128);
+}

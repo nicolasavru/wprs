@@ -3358,6 +3358,13 @@ fn should_skip_l1(payload: &TilePayload, region: CacheHitRegion) -> bool {
     }
 }
 
+const L1_TRIM_OS_MIN_BYTES: usize = 16 * 1024 * 1024;
+const L1_THRASH_EWMA_INIT_Q8: u16 = 256;
+const L1_THRASH_EWMA_MIN_Q8: u16 = 51;
+const L1_THRASH_PROBE_RESET_Q8: u16 = 80;
+const L1_THRASH_BYPASS_FRAMES: u8 = 8;
+const L1_THRASH_MIN_ELIGIBLE_HITS: usize = 16;
+
 /// Two-tier connection-wide tile cache owned by `wprsc`:
 /// - **L2**: compressed S3-FIFO (`Small` 10% + `Main` 90%) in lockstep with
 ///   [`ServerTileCache`], bounded by `active_l2` (`<= configured_l2`).
@@ -3384,6 +3391,8 @@ pub struct ClientTileCache {
     l1_used_bytes: usize,
     l1_occupied_count: usize,
     l1_gen: u64,
+    l1_ewma_hit_q8: u16,
+    l1_bypass_remaining: u8,
     recycled_256k: Box<[RecycleShard; RECYCLE_SHARDS]>,
     recycled_256k_count: AtomicUsize,
     band_dicts: ClientBandDictTable,
@@ -3421,6 +3430,8 @@ impl ClientTileCache {
             l1_used_bytes: 0,
             l1_occupied_count: 0,
             l1_gen: 0,
+            l1_ewma_hit_q8: L1_THRASH_EWMA_INIT_Q8,
+            l1_bypass_remaining: 0,
             recycled_256k: Box::new(std::array::from_fn(|_| RecycleShard::default())),
             recycled_256k_count: AtomicUsize::new(0),
             band_dicts: ClientBandDictTable::new(),
@@ -3572,6 +3583,8 @@ impl ClientTileCache {
         self.l1_lru_tail = NONE_SLOT;
         self.l1_used_bytes = 0;
         self.l1_occupied_count = 0;
+        self.l1_ewma_hit_q8 = L1_THRASH_EWMA_INIT_Q8;
+        self.l1_bypass_remaining = 0;
         if recycled_count != 0 {
             for shard in self.recycled_256k.iter_mut() {
                 let stack = shard.0.get_mut().unwrap();
@@ -3591,6 +3604,8 @@ impl ClientTileCache {
     /// client's local L2 cap.
     pub fn reset_in_band(&mut self, cfg: TileCacheConfig) -> Result<()> {
         cfg.validate().location(loc!())?;
+        self.l1_ewma_hit_q8 = L1_THRASH_EWMA_INIT_Q8;
+        self.l1_bypass_remaining = 0;
         if cfg.is_enabled()
             && (!self.configured_l2.is_enabled()
                 || cfg.l2_budget_bytes > self.configured_l2.l2_budget_bytes
@@ -3835,6 +3850,7 @@ impl ClientTileCache {
         if capacity_bytes <= budget {
             return;
         }
+        let initial_capacity = capacity_bytes;
         if recycled_count != 0 {
             for shard in self.recycled_256k.iter_mut() {
                 let stack = shard.0.get_mut().unwrap();
@@ -3880,6 +3896,9 @@ impl ClientTileCache {
                     }
                 }
             }
+        }
+        if initial_capacity.saturating_sub(capacity_bytes) >= L1_TRIM_OS_MIN_BYTES {
+            release_freed_heap_to_os();
         }
     }
 
@@ -4044,6 +4063,17 @@ impl ClientTileCache {
             }
         }
 
+        let pressure_floor = self
+            .configured_l1_bytes
+            .saturating_sub(self.configured_l1_bytes / 8);
+        let under_pressure = self.configured_l1_bytes > 0 && self.l1_used_bytes >= pressure_floor;
+        let bypass_l1 = if under_pressure && self.l1_bypass_remaining > 0 {
+            self.l1_bypass_remaining -= 1;
+            true
+        } else {
+            false
+        };
+        let mut direct_eligible = 0usize;
         let mut l1_ready_hits = Vec::new();
         let mut l1_promote_jobs = Vec::new();
         let mut direct_l2_hits = Vec::new();
@@ -4086,6 +4116,7 @@ impl ClientTileCache {
                             src_y,
                         });
                     } else if !skip_l1
+                        && !bypass_l1
                         && let Some(new_l1) = self.l1_alloc_for_promote(slot_id, slot_w, slot_h)
                     {
                         promoted_this_frame.insert(slot_id, new_l1);
@@ -4099,6 +4130,9 @@ impl ClientTileCache {
                             src_y,
                         });
                     } else {
+                        if !skip_l1 {
+                            direct_eligible += 1;
+                        }
                         direct_l2_hits.push(DirectL2Hit {
                             tile_idx,
                             source,
@@ -4110,6 +4144,24 @@ impl ClientTileCache {
                         });
                     }
                 },
+            }
+        }
+
+        let eligible_hits = l1_ready_hits.len() + l1_promote_jobs.len() + direct_eligible;
+        if !bypass_l1
+            && eligible_hits >= L1_THRASH_MIN_ELIGIBLE_HITS
+            && self.configured_l1_bytes > 0
+            && (under_pressure || self.l1_used_bytes >= pressure_floor)
+        {
+            let frame_q8 = ((l1_ready_hits.len() as u64) * 256 / (eligible_hits as u64)) as u16;
+            self.l1_ewma_hit_q8 = if frame_q8 >= 128 {
+                (self.l1_ewma_hit_q8 + frame_q8) / 2
+            } else {
+                (self.l1_ewma_hit_q8 * 3 + frame_q8) / 4
+            };
+            if self.l1_ewma_hit_q8 < L1_THRASH_EWMA_MIN_Q8 {
+                self.l1_bypass_remaining = L1_THRASH_BYPASS_FRAMES;
+                self.l1_ewma_hit_q8 = L1_THRASH_PROBE_RESET_Q8;
             }
         }
 
