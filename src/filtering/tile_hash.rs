@@ -131,6 +131,58 @@ pub(crate) struct RowTileHasher {
 
 const _: () = assert!(std::mem::size_of::<RowTileHasher>() == 272);
 
+/// 32-byte-aligned 256-byte AEGIS band-screening state (4 cache lines, zero
+/// split YMM loads/stores).
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+#[derive(Copy, Clone)]
+pub(crate) struct BandHashState(pub(crate) [[u8; 32]; 8]);
+
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(std::mem::size_of::<BandHashState>() == 256);
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(std::mem::align_of::<BandHashState>() == 32);
+
+/// Reusable per-worker Phase-A hasher scratch avoiding per-band heap
+/// allocations on 4K+ frames while keeping SIMD stack frames below one 4 KiB
+/// guard page.
+#[derive(Default)]
+pub(crate) struct BandHasherScratch {
+    hashers: Vec<MaybeUninit<RowTileHasher>>,
+    #[cfg(target_arch = "x86_64")]
+    screen_states: Vec<MaybeUninit<BandHashState>>,
+    #[cfg(target_arch = "x86_64")]
+    screen_hashes: Vec<TileHash>,
+}
+
+impl BandHasherScratch {
+    #[inline]
+    pub(crate) fn ensure_hashers(&mut self, n_qx: usize) -> &mut [MaybeUninit<RowTileHasher>] {
+        if self.hashers.len() < n_qx {
+            self.hashers.resize_with(n_qx, MaybeUninit::uninit);
+        }
+        &mut self.hashers[..n_qx]
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn ensure_screen(
+        &mut self,
+        n_qx: usize,
+    ) -> (&mut [MaybeUninit<BandHashState>], &mut [TileHash]) {
+        if self.screen_states.len() < n_qx {
+            self.screen_states.resize_with(n_qx, MaybeUninit::uninit);
+        }
+        if self.screen_hashes.len() < n_qx {
+            self.screen_hashes.resize(n_qx, [0u8; 16]);
+        }
+        (
+            &mut self.screen_states[..n_qx],
+            &mut self.screen_hashes[..n_qx],
+        )
+    }
+}
+
 impl RowTileHasher {
     #[inline(always)]
     pub(crate) const fn width(&self) -> u16 {
@@ -640,6 +692,40 @@ pub(crate) mod x86_aes {
         s[0] = _mm_aesenc_si128(t, _mm_xor_si128(s[0], m0));
     }
 
+    /// Absorbs one full 128-pixel (`512`-byte) row into `s`.
+    ///
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `row_ptr` is readable for
+    /// `512` bytes.
+    #[inline]
+    #[target_feature(enable = "aes")]
+    pub(crate) unsafe fn absorb_512b<const HAS_ALPHA: bool>(
+        s: &mut [__m128i; 8],
+        row_ptr: *const u8,
+        alpha_mask: __m128i,
+    ) {
+        for off in [0usize, 64, 128, 192, 256, 320, 384, 448] {
+            // SAFETY: Caller guarantees `row_ptr` is readable for `512` bytes.
+            unsafe {
+                let mut m0 = _mm_loadu_si128(row_ptr.add(off).cast());
+                let mut m1 = _mm_loadu_si128(row_ptr.add(off + 16).cast());
+                if !HAS_ALPHA {
+                    m0 = _mm_or_si128(m0, alpha_mask);
+                    m1 = _mm_or_si128(m1, alpha_mask);
+                }
+                aegis128l_step(s, m0, m1);
+
+                let mut m2 = _mm_loadu_si128(row_ptr.add(off + 32).cast());
+                let mut m3 = _mm_loadu_si128(row_ptr.add(off + 48).cast());
+                if !HAS_ALPHA {
+                    m2 = _mm_or_si128(m2, alpha_mask);
+                    m3 = _mm_or_si128(m3, alpha_mask);
+                }
+                aegis128l_step(s, m2, m3);
+            }
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "aes")]
     fn load_init_state(key: &TileHashKey) -> [__m128i; 8] {
@@ -1014,17 +1100,27 @@ pub(crate) mod x86_aes {
             let mut dummy_dacc = _mm_setzero_si128();
             let zero_px = _mm_setzero_si128();
             let row_bytes = $row_bytes;
-            let pf_rows = $copy
-                && $stride > row_bytes
-                && $stride >= crate::filtering::prefetch::MIN_PAGE_STRIDE_BYTES;
+            let pf_strided =
+                $stride > row_bytes && $stride >= crate::filtering::prefetch::MIN_PAGE_STRIDE_BYTES;
+            let pf_copy = $copy && pf_strided;
+            let pf_read = !$copy && pf_strided;
             if $has_alpha && $still_opaque {
                 let mut aand = _mm_set1_epi8(-1);
                 for ry in 0..n_rows {
-                    if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
+                    if pf_copy && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
                             src_ptr
                                 .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            row_bytes,
+                        );
+                    } else if pf_read
+                        && ry + crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD < n_rows
+                    {
+                        crate::filtering::prefetch::row_t0(
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }
@@ -1048,11 +1144,20 @@ pub(crate) mod x86_aes {
             } else {
                 let mut dummy_aand = _mm_setzero_si128();
                 for ry in 0..n_rows {
-                    if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
+                    if pf_copy && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
                             src_ptr
                                 .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            row_bytes,
+                        );
+                    } else if pf_read
+                        && ry + crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD < n_rows
+                    {
+                        crate::filtering::prefetch::row_t0(
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }
@@ -1621,9 +1726,22 @@ pub(crate) mod x86_aes {
         let mut dummy_dacc = _mm_setzero_si128();
         let mut dummy_aand = _mm_setzero_si128();
         let zero_px = _mm_setzero_si128();
+        let pf_read =
+            stride > row_bytes && stride >= crate::filtering::prefetch::MIN_PAGE_STRIDE_BYTES;
         // SAFETY: Caller guarantees `(rect.y + ry, rect.x * 4 .. rect.x * 4 + row_bytes)` is readable.
         let mut row_ptr = unsafe { base.add(rect.y as usize * stride + rect.x as usize * 4) };
-        for _ in 0..th {
+        for ry in 0..th {
+            if pf_read && ry + crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+                // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th` stays within `rect`.
+                unsafe {
+                    crate::filtering::prefetch::row_t0(
+                        row_ptr.wrapping_add(
+                            crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD * stride,
+                        ),
+                        row_bytes,
+                    );
+                }
+            }
             // SAFETY: `row_ptr` is readable for `row_bytes` bytes.
             unsafe {
                 absorb_row::<HAS_ALPHA, false, false, false, false>(
@@ -2110,6 +2228,32 @@ pub(crate) mod x86_vaes256 {
         s[0] = _mm256_aesenc_epi128(t, _mm256_xor_si256(s[0], m0));
     }
 
+    /// Absorbs one full 128-pixel (`512`-byte) row into `s`.
+    ///
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`, and
+    /// `row_ptr` is readable for `512` bytes.
+    #[inline]
+    #[target_feature(enable = "vaes,avx2,aes")]
+    pub(crate) unsafe fn absorb_512b<const HAS_ALPHA: bool>(
+        s: &mut [__m256i; 8],
+        row_ptr: *const u8,
+        alpha_mask: __m256i,
+    ) {
+        for off in [0usize, 64, 128, 192, 256, 320, 384, 448] {
+            // SAFETY: Caller guarantees `row_ptr` is readable for `512` bytes.
+            unsafe {
+                let mut m0 = _mm256_loadu_si256(row_ptr.add(off).cast());
+                let mut m1 = _mm256_loadu_si256(row_ptr.add(off + 32).cast());
+                if !HAS_ALPHA {
+                    m0 = _mm256_or_si256(m0, alpha_mask);
+                    m1 = _mm256_or_si256(m1, alpha_mask);
+                }
+                aegis128x2_step(s, m0, m1);
+            }
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     fn load_init_state(key: &TileHashKey) -> [__m256i; 8] {
@@ -2349,17 +2493,27 @@ pub(crate) mod x86_vaes256 {
             let mut dummy_dacc = _mm256_setzero_si256();
             let zero_px = _mm256_setzero_si256();
             let row_bytes = $full64 + $rem;
-            let pf_rows = $copy
-                && $stride > row_bytes
-                && $stride >= crate::filtering::prefetch::MIN_PAGE_STRIDE_BYTES;
+            let pf_strided =
+                $stride > row_bytes && $stride >= crate::filtering::prefetch::MIN_PAGE_STRIDE_BYTES;
+            let pf_copy = $copy && pf_strided;
+            let pf_read = !$copy && pf_strided;
             if $has_alpha && $still_opaque {
                 let mut aand = _mm256_set1_epi8(-1);
                 for ry in 0..n_rows {
-                    if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
+                    if pf_copy && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
                             src_ptr
                                 .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            row_bytes,
+                        );
+                    } else if pf_read
+                        && ry + crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD < n_rows
+                    {
+                        crate::filtering::prefetch::row_t0(
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }
@@ -2384,11 +2538,20 @@ pub(crate) mod x86_vaes256 {
             } else {
                 let mut dummy_aand = _mm256_setzero_si256();
                 for ry in 0..n_rows {
-                    if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
+                    if pf_copy && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
                             src_ptr
                                 .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            row_bytes,
+                        );
+                    } else if pf_read
+                        && ry + crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD < n_rows
+                    {
+                        crate::filtering::prefetch::row_t0(
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }
@@ -2981,9 +3144,22 @@ pub(crate) mod x86_vaes256 {
         let mut dummy_dacc = _mm256_setzero_si256();
         let mut dummy_aand = _mm256_setzero_si256();
         let zero_px = _mm256_setzero_si256();
+        let pf_read =
+            stride > row_bytes && stride >= crate::filtering::prefetch::MIN_PAGE_STRIDE_BYTES;
         // SAFETY: Caller guarantees `(rect.y + ry, rect.x * 4 .. rect.x * 4 + row_bytes)` is readable.
         let mut row_ptr = unsafe { base.add(rect.y as usize * stride + rect.x as usize * 4) };
-        for _ in 0..th {
+        for ry in 0..th {
+            if pf_read && ry + crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+                // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th` stays within `rect`.
+                unsafe {
+                    crate::filtering::prefetch::row_t0(
+                        row_ptr.wrapping_add(
+                            crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD * stride,
+                        ),
+                        row_bytes,
+                    );
+                }
+            }
             // SAFETY: `row_ptr` is readable for `full64 + rem` bytes.
             unsafe {
                 absorb_row::<HAS_ALPHA, false, false, false, false>(
@@ -6374,10 +6550,6 @@ fn init_full_band_hashers<const HAS_ALPHA: bool>(
     }
 }
 
-/// Stack capacity for per-band quadrant hashers (`10 * 272 B = 2,720 B < 4 KiB`
-/// so frames stay under one guard page with zero `probestack`).
-const BAND_STACK_QX_CAP: usize = 10;
-
 /// Static action slice (`32 B`, covering widths up to `32 * 128 = 4096 px`) so
 /// 4K full-band overwrites never allocate an action vector.
 const FULL_BAND_ACTIONS: [BandRowAction; 32] = [BandRowAction::CopyAndAbsorb; 32];
@@ -6461,6 +6633,7 @@ pub(crate) unsafe fn overwrite_and_hash_band_row_major<const HAS_ALPHA: bool>(
     y1: usize,
     slot_base: usize,
     scans: &SlotScans,
+    band_scratch: &mut BandHasherScratch,
 ) {
     if y0 >= y1 || width == 0 {
         return;
@@ -6475,14 +6648,7 @@ pub(crate) unsafe fn overwrite_and_hash_band_row_major<const HAS_ALPHA: bool>(
 
     let ch = y1 - y0;
     let n_qx = width.div_ceil(SUBTILE_W);
-    let mut stack_hashers = [MaybeUninit::<RowTileHasher>::uninit(); BAND_STACK_QX_CAP];
-    let mut heap_hashers;
-    let qx_hashers: &mut [MaybeUninit<RowTileHasher>] = if n_qx <= BAND_STACK_QX_CAP {
-        &mut stack_hashers[..n_qx]
-    } else {
-        heap_hashers = vec![MaybeUninit::<RowTileHasher>::uninit(); n_qx];
-        &mut heap_hashers
-    };
+    let qx_hashers = band_scratch.ensure_hashers(n_qx);
 
     {
         let full_cw = width.min(SUBTILE_W);

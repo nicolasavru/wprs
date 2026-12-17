@@ -1817,6 +1817,7 @@ pub(crate) struct CompressorWorkerState {
     pub(crate) worker_idx: usize,
     shadow_decompressor: Option<Decompressor<'static>>,
     strip_rans_enc: Option<Box<StripRansEncScratch>>,
+    pub(crate) band_scratch: crate::filtering::tile_hash::BandHasherScratch,
 }
 
 impl CompressorWorkerState {
@@ -1838,6 +1839,7 @@ impl CompressorWorkerState {
             worker_idx,
             shadow_decompressor: None,
             strip_rans_enc: None,
+            band_scratch: crate::filtering::tile_hash::BandHasherScratch::default(),
         })
     }
 

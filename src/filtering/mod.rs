@@ -271,6 +271,16 @@ pub(crate) trait RowDiffKernel: Copy {
         shadow: &mut [Vec4u8],
     ) -> Option<(usize, usize)>;
 
+    /// Fused scroll-copy + row diff: writes each pixel of `dst_shadow` from
+    /// `prev_shadow` (when equal to `src`) or `src` (when differing), returning
+    /// `Some((first_diff_x, last_diff_x_exclusive))` iff any pixel differed.
+    fn diff_and_update_copied_row<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        prev_shadow: &[Vec4u8],
+        dst_shadow: &mut [Vec4u8],
+    ) -> Option<(usize, usize)>;
+
     /// Copies `n_px` 4-byte pixels from `src` into (possibly uninitialized)
     /// `dst`, checking in-register whether every canonical pixel equals
     /// `first_word` (with byte 3 normalized to `0xFF` when `!HAS_ALPHA`) and
@@ -381,10 +391,14 @@ pub(crate) trait RowDiffKernel: Copy {
     /// `Some`, slots `ctx.slot_base..ctx.slot_base + ctx.dirty_slots.len()` are
     /// exclusively owned by this worker.
     #[inline(always)]
-    unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(self, ctx: &ActiveRowBandCtx<'_>) {
+    unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(
+        self,
+        ctx: &ActiveRowBandCtx<'_>,
+        band_scratch: &mut tile_hash::BandHasherScratch,
+    ) {
         // SAFETY: Caller upholds disjoint-row shadow and slot-scan invariants.
         unsafe {
-            phase_a::diff_and_update_row_band_2d_with::<Self, HAS_ALPHA>(self, ctx);
+            phase_a::diff_and_update_row_band_2d_with::<Self, HAS_ALPHA>(self, ctx, band_scratch);
         }
     }
 
@@ -410,11 +424,17 @@ pub(crate) trait RowDiffKernel: Copy {
         qx_bboxes: &mut [QuadBbox],
         trigger_y: usize,
         full_count: usize,
+        band_scratch: &mut tile_hash::BandHasherScratch,
     ) {
         // SAFETY: Caller upholds disjoint-row shadow bounds invariants.
         unsafe {
             phase_a::finish_active_row_band_2d_with::<Self, HAS_ALPHA>(
-                self, ctx, qx_bboxes, trigger_y, full_count,
+                self,
+                ctx,
+                qx_bboxes,
+                trigger_y,
+                full_count,
+                band_scratch,
             );
         }
     }
@@ -442,6 +462,7 @@ pub(crate) trait RowDiffKernel: Copy {
         ctx: &ActiveRowBandCtx<'_>,
         scans: &tile_cache::SlotScans,
         prev_hashes: &mut [tile_hash::TileHash],
+        band_scratch: &mut tile_hash::BandHasherScratch,
     ) -> bool {
         // SAFETY: Caller upholds disjoint-row shadow bounds and hash-slice invariants.
         unsafe {
@@ -450,6 +471,7 @@ pub(crate) trait RowDiffKernel: Copy {
                 ctx,
                 scans,
                 prev_hashes,
+                band_scratch,
             )
         }
     }

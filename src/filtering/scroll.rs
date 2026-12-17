@@ -1855,26 +1855,28 @@ fn scratch_slice<'a, T: Copy>(
     }
 }
 
-/// Evaluates an `n x n` 2D verification grid over `cr` under per-channel RGB
+/// Evaluates an `N x N` 2D verification grid over `cr` under per-channel RGB
 /// tolerance `TOL`, returning
 /// `(n_match, n_changed, n_strict_win, n_regression, has_two_colors)`.
 #[inline(never)]
-fn eval_verify_grid<const TOL: u8>(
+fn eval_verify_grid<const TOL: u8, const N: usize>(
     view: FrameView<'_>,
     cr: CopyRect,
-    n: usize,
 ) -> (usize, usize, usize, usize, bool) {
+    const {
+        assert!(N > 0 && N.is_power_of_two());
+    }
     let has_alpha = view.has_alpha();
     let (mut matched, mut ch, mut win, mut reg) = (0, 0, 0, 0);
     let (mut first, mut two) = (None, false);
     let (cw, ch_h) = (cr.w as usize, cr.h as usize);
-    for gy in 0..n {
-        let dy_off = ((gy * 2 + 1) * ch_h) / (n * 2);
+    for gy in 0..N {
+        let dy_off = ((gy * 2 + 1) * ch_h) / (N * 2);
         let (dst_y, src_y) = (cr.dst_y as usize + dy_off, cr.src_y as usize + dy_off);
         let prow_s = view.prev_row(src_y);
         let prow_d = view.prev_row(dst_y);
-        for gx in 0..n {
-            let dx_off = ((gx * 2 + 1) * cw) / (n * 2);
+        for gx in 0..N {
+            let dx_off = ((gx * 2 + 1) * cw) / (N * 2);
             let (dst_x, src_x) = (cr.dst_x as usize + dx_off, cr.src_x as usize + dx_off);
             let c = view.curr_px(dst_y, dst_x);
             let ps = view.key(prow_s[src_x]);
@@ -1903,7 +1905,7 @@ fn score_copy_rect_16x16<const TOL: u8>(
     min_changed_match_pct: usize,
 ) -> Option<usize> {
     let (n_match, n_changed, n_strict_win, n_regression, has_two_colors) =
-        eval_verify_grid::<TOL>(view, cr, 16);
+        eval_verify_grid::<TOL, 16>(view, cr);
     let min_win = if TOL == 0 { 2 } else { 16 };
     (n_match * 100 >= 256 * min_match_pct
         && has_two_colors
@@ -1918,7 +1920,7 @@ fn score_copy_rect_16x16<const TOL: u8>(
 /// changed-pixel match for `TOL == 0`; `>= 85% / >= 85%` for tolerant `TOL > 0`).
 #[inline]
 fn score_remembered_copy_rect<const TOL: u8>(view: FrameView<'_>, cr: CopyRect) -> Option<usize> {
-    let (match4, changed4, win4, _, _) = eval_verify_grid::<TOL>(view, cr, 4);
+    let (match4, changed4, win4, _, _) = eval_verify_grid::<TOL, 4>(view, cr);
     if match4 < 13 || (changed4 > 0 && win4 * 4 < changed4 * 3) {
         return None;
     }
@@ -2851,7 +2853,10 @@ fn stage3_2d(
 
     let mut slot_buf = [0u32; 2048];
     let mut table = SlotTable::new(&mut slot_buf);
-    let (patch_stride, mask64) = (sx * sy, view.mask64());
+    // 13-bit slot ID `(pi << 12) | (ly << 6) | lx` (max `0x1FFF < SLOT_DUP`)
+    // eliminates runtime division and modulo on every Stage-3 hash hit.
+    assert!(n_picked <= 2 && sx <= 64 && sy <= 64);
+    let mask64 = view.mask64();
     let mut patch_origins = [(0usize, 0usize); 2];
     for (pi, &(cx, cy)) in picked[..n_picked].iter().enumerate() {
         let ax = cx
@@ -2867,11 +2872,11 @@ fn stage3_2d(
         }
         for ly in 0..sy {
             let crow = view.curr.sub_row(ay + ly, ax, sx + H_W).ptr();
-            let row_id = pi * patch_stride + ly * sx;
+            let row_id = (pi << 12) | (ly << 6);
             for lx in 0..sx {
                 // SAFETY: `crow` is valid for `sx + H_W` pixels and `lx < sx`, so `crow + lx` has `>= H_W`.
                 if let Some(hv) = unsafe { hash_8px_ptr(crow.add(lx), mask64) } {
-                    table.insert(hv, (row_id + lx) as u16);
+                    table.insert(hv, (row_id | lx) as u16);
                 }
             }
         }
@@ -2916,14 +2921,9 @@ fn stage3_2d(
                 }),
             };
             if let Some((id, probe_y)) = hit {
-                let (pi, rem) = (
-                    usize::from(id) / patch_stride,
-                    usize::from(id) % patch_stride,
-                );
-                let (xc, yc) = (
-                    patch_origins[pi].0 + rem % sx,
-                    patch_origins[pi].1 + rem / sx,
-                );
+                let id = usize::from(id);
+                let (pi, ly, lx) = (id >> 12, (id >> 6) & 63, id & 63);
+                let (xc, yc) = (patch_origins[pi].0 + lx, patch_origins[pi].1 + ly);
                 let (dx, dy) = (xc as i32 - xp as i32, yc as i32 - probe_y as i32);
                 if (dx != 0 || dy != 0)
                     && wide_confirm_2d(view, band_y0, band_y1, xc, yc, xp, probe_y)

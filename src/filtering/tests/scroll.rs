@@ -1431,6 +1431,7 @@ fn test_thin_hshift_intraline_copy_rect_roundtrip_and_false_positives_miri_safe(
                 let data = BufferPointer::from_slice(&cur[..band_bytes]);
                 let src_img = ImagePointer::new(data.cast::<Vec4u8>(), w, band_h, stride_px);
                 let shadow_rows = DisjointImageMut::from_slice(shadow, stride);
+                let mut band_scratch = tile_hash::BandHasherScratch::default();
                 // SAFETY: Single-threaded test; `sub_bands` covers `[0, band_h)` in bounds.
                 unsafe {
                     diff_and_update_worker(
@@ -1447,6 +1448,7 @@ fn test_thin_hshift_intraline_copy_rect_roundtrip_and_false_positives_miri_safe(
                         Some(&phase_a_qh),
                         &schedule,
                         0,
+                        &mut band_scratch,
                     );
                 }
                 let crs = collector.into_coalesced();
@@ -2960,6 +2962,7 @@ fn test_fused_diag_copy_rect_phase_a_parity_miri_safe() {
                 let ref_scans = SlotScans::new(total_slots, key);
                 let bucket = WorkBucket::new(0, sub_bands.len());
                 let schedule = PhaseASchedule::single(&bucket, None);
+                let mut ref_scratch = tile_hash::BandHasherScratch::default();
                 let ref_rows = DisjointImageMut::from_slice(&mut ref_shadow, stride);
                 // SAFETY: Single-threaded test owns `ref_shadow` and `ref_scans`.
                 unsafe {
@@ -2977,6 +2980,7 @@ fn test_fused_diag_copy_rect_phase_a_parity_miri_safe() {
                         None,
                         &schedule,
                         0,
+                        &mut ref_scratch,
                     );
                 }
 
@@ -2997,6 +3001,7 @@ fn test_fused_diag_copy_rect_phase_a_parity_miri_safe() {
                     .collect();
                 let got_scans = SlotScans::new(total_slots, key);
                 let next_task = AtomicUsize::new(0);
+                let mut got_scratch = tile_hash::BandHasherScratch::default();
                 let got_rows = DisjointImageMut::from_slice(&mut got_shadow, stride);
                 // SAFETY: Single-threaded test owns `got_shadow`, `got_scans`, and `seam_buf`.
                 unsafe {
@@ -3019,6 +3024,7 @@ fn test_fused_diag_copy_rect_phase_a_parity_miri_safe() {
                         None,
                         0,
                         &next_task,
+                        &mut got_scratch,
                     );
                 }
 

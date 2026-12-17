@@ -2558,6 +2558,7 @@ fn test_overwrite_and_hash_band_row_major_parity() {
         let bp = BufferPointer::from_slice(&src);
         let mut shadow: Vec<u8> = Vec::with_capacity(src.len());
         let mut scans = SlotScans::new(n_qx, key);
+        let mut band_scratch = BandHasherScratch::default();
         // SAFETY: `shadow` has capacity `src.len()`, disjoint from `bp`; `scans` has `n_qx` slots.
         unsafe {
             overwrite_and_hash_band_row_major::<false>(
@@ -2570,6 +2571,7 @@ fn test_overwrite_and_hash_band_row_major_parity() {
                 0,
                 0,
                 &scans,
+                &mut band_scratch,
             );
             overwrite_and_hash_band_row_major::<false>(
                 &key,
@@ -2581,6 +2583,7 @@ fn test_overwrite_and_hash_band_row_major_parity() {
                 ch,
                 0,
                 &scans,
+                &mut band_scratch,
             );
         }
         for qx in 0..n_qx {

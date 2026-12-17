@@ -174,6 +174,42 @@ impl RowDiffKernel for ScalarKernel {
     }
 
     #[inline(always)]
+    fn diff_and_update_copied_row<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        prev_shadow: &[Vec4u8],
+        dst_shadow: &mut [Vec4u8],
+    ) -> Option<(usize, usize)> {
+        let n = src.len();
+        assert_eq!(prev_shadow.len(), n);
+        assert_eq!(dst_shadow.len(), n);
+        let mut first = usize::MAX;
+        let mut last_end = 0usize;
+        for (j, ((s, &d), dst)) in (&src)
+            .into_iter()
+            .zip(prev_shadow.iter())
+            .zip(dst_shadow.iter_mut())
+            .enumerate()
+        {
+            let differs = if HAS_ALPHA {
+                s != d
+            } else {
+                s.0 != d.0 || s.1 != d.1 || s.2 != d.2
+            };
+            if differs {
+                *dst = s;
+                if first == usize::MAX {
+                    first = j;
+                }
+                last_end = j + 1;
+            } else {
+                *dst = d;
+            }
+        }
+        (first != usize::MAX).then_some((first, last_end))
+    }
+
+    #[inline(always)]
     unsafe fn copy_and_scan_row<const HAS_ALPHA: bool>(
         self,
         src: *const u8,
@@ -439,11 +475,19 @@ impl AosKernel for ScalarKernel {
         assert_eq!(prev.len(), len);
         assert_eq!(dst.len(), len);
         assert!(len.is_multiple_of(3));
-        let mut acc = [0u8; 3];
-        for j in 0..len {
-            let ch = j % 3;
-            acc[ch] = acc[ch].wrapping_add(src[j]);
-            dst[j] = acc[ch].wrapping_add(prev[j]);
+        let (src_px, _) = src.as_chunks::<3>();
+        let (prev_px, _) = prev.as_chunks::<3>();
+        let (dst_px, _) = dst.as_chunks_mut::<3>();
+        let (mut a0, mut a1, mut a2) = (0u8, 0u8, 0u8);
+        for ((&[s0, s1, s2], &[p0, p1, p2]), out) in src_px.iter().zip(prev_px).zip(dst_px) {
+            a0 = a0.wrapping_add(s0);
+            a1 = a1.wrapping_add(s1);
+            a2 = a2.wrapping_add(s2);
+            *out = [
+                a0.wrapping_add(p0),
+                a1.wrapping_add(p1),
+                a2.wrapping_add(p2),
+            ];
         }
     }
 
@@ -458,20 +502,20 @@ impl AosKernel for ScalarKernel {
         let tw = dst.len();
         assert_eq!(src_bgr.len(), tw * 3);
         assert!(CONST_ALPHA || alpha_row.len() == tw);
-        for (i, out) in dst.iter_mut().enumerate() {
-            let s = i * 3;
-            let g = src_bgr[s + 1];
-            let a = if CONST_ALPHA {
-                const_alpha
-            } else {
-                alpha_row[i]
-            };
-            out.write(Vec4u8(
-                src_bgr[s].wrapping_add(g),
-                g,
-                src_bgr[s + 2].wrapping_add(g),
-                a,
-            ));
+        let (src_px, _) = src_bgr.as_chunks::<3>();
+        if CONST_ALPHA {
+            for (out, &[db, g, dr]) in dst.iter_mut().zip(src_px) {
+                out.write(Vec4u8(
+                    db.wrapping_add(g),
+                    g,
+                    dr.wrapping_add(g),
+                    const_alpha,
+                ));
+            }
+        } else {
+            for ((out, &[db, g, dr]), &a) in dst.iter_mut().zip(src_px).zip(alpha_row) {
+                out.write(Vec4u8(db.wrapping_add(g), g, dr.wrapping_add(g), a));
+            }
         }
     }
 
@@ -495,22 +539,61 @@ impl AosKernel for ScalarKernel {
         assert_eq!(prev_bgr.len(), row_b);
         assert!(!WRITE_DEC || cur_dec.len() == row_b);
         assert!(CONST_ALPHA || alpha_row.len() == tw);
-        for (i, out) in dst.iter_mut().enumerate() {
-            let s = i * 3;
-            let db = filt_bgr[s].wrapping_add(prev_bgr[s]);
-            let dg = filt_bgr[s + 1].wrapping_add(prev_bgr[s + 1]);
-            let dr = filt_bgr[s + 2].wrapping_add(prev_bgr[s + 2]);
-            if WRITE_DEC {
-                cur_dec[s] = db;
-                cur_dec[s + 1] = dg;
-                cur_dec[s + 2] = dr;
-            }
-            let a = if CONST_ALPHA {
-                const_alpha
+        let (filt_px, _) = filt_bgr.as_chunks::<3>();
+        let (prev_px, _) = prev_bgr.as_chunks::<3>();
+        if WRITE_DEC {
+            let (dec_px, _) = cur_dec.as_chunks_mut::<3>();
+            if CONST_ALPHA {
+                for (((out, &[fb, fg, fr]), &[pb, pg, pr]), dec) in
+                    dst.iter_mut().zip(filt_px).zip(prev_px).zip(dec_px)
+                {
+                    let db = fb.wrapping_add(pb);
+                    let dg = fg.wrapping_add(pg);
+                    let dr = fr.wrapping_add(pr);
+                    *dec = [db, dg, dr];
+                    out.write(Vec4u8(
+                        db.wrapping_add(dg),
+                        dg,
+                        dr.wrapping_add(dg),
+                        const_alpha,
+                    ));
+                }
             } else {
-                alpha_row[i]
-            };
-            out.write(Vec4u8(db.wrapping_add(dg), dg, dr.wrapping_add(dg), a));
+                for ((((out, &[fb, fg, fr]), &[pb, pg, pr]), dec), &a) in dst
+                    .iter_mut()
+                    .zip(filt_px)
+                    .zip(prev_px)
+                    .zip(dec_px)
+                    .zip(alpha_row)
+                {
+                    let db = fb.wrapping_add(pb);
+                    let dg = fg.wrapping_add(pg);
+                    let dr = fr.wrapping_add(pr);
+                    *dec = [db, dg, dr];
+                    out.write(Vec4u8(db.wrapping_add(dg), dg, dr.wrapping_add(dg), a));
+                }
+            }
+        } else if CONST_ALPHA {
+            for ((out, &[fb, fg, fr]), &[pb, pg, pr]) in dst.iter_mut().zip(filt_px).zip(prev_px) {
+                let db = fb.wrapping_add(pb);
+                let dg = fg.wrapping_add(pg);
+                let dr = fr.wrapping_add(pr);
+                out.write(Vec4u8(
+                    db.wrapping_add(dg),
+                    dg,
+                    dr.wrapping_add(dg),
+                    const_alpha,
+                ));
+            }
+        } else {
+            for (((out, &[fb, fg, fr]), &[pb, pg, pr]), &a) in
+                dst.iter_mut().zip(filt_px).zip(prev_px).zip(alpha_row)
+            {
+                let db = fb.wrapping_add(pb);
+                let dg = fg.wrapping_add(pg);
+                let dr = fr.wrapping_add(pr);
+                out.write(Vec4u8(db.wrapping_add(dg), dg, dr.wrapping_add(dg), a));
+            }
         }
     }
 
@@ -525,13 +608,18 @@ impl AosKernel for ScalarKernel {
         let tw = dst.len();
         assert_eq!(src.len(), tw);
         assert!(CONST_ALPHA || alpha_row.len() == tw);
-        for (i, (out, &px)) in dst.iter_mut().zip(src).enumerate() {
-            let a = if CONST_ALPHA {
-                const_alpha
-            } else {
-                alpha_row[i]
-            };
-            out.write(Vec4u8(px.0, px.1, px.2, a));
+        if CONST_ALPHA {
+            let a_hi = u32::from(const_alpha) << 24;
+            for (out, &px) in dst.iter_mut().zip(src) {
+                let v = (u32::from_le_bytes([px.0, px.1, px.2, px.3]) & 0x00FF_FFFF) | a_hi;
+                out.write(bytemuck::cast(v.to_le_bytes()));
+            }
+        } else {
+            for ((out, &px), &a) in dst.iter_mut().zip(src).zip(alpha_row) {
+                let v = (u32::from_le_bytes([px.0, px.1, px.2, px.3]) & 0x00FF_FFFF)
+                    | (u32::from(a) << 24);
+                out.write(bytemuck::cast(v.to_le_bytes()));
+            }
         }
     }
 
@@ -557,7 +645,16 @@ impl AosKernel for ScalarKernel {
     #[inline(always)]
     fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
         let first = *data.first()?;
-        data[1..].iter().all(|&b| b == first).then_some(first)
+        let pat = u64::from(first) * 0x0101_0101_0101_0101;
+        let (chunks, tail) = data.as_chunks::<8>();
+        let mut diff = 0u64;
+        for chunk in chunks {
+            diff |= u64::from_ne_bytes(*chunk) ^ pat;
+        }
+        if diff != 0 {
+            return None;
+        }
+        tail.iter().all(|&b| b == first).then_some(first)
     }
 
     #[inline(always)]

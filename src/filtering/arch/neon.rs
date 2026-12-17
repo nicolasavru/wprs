@@ -50,6 +50,7 @@ use std::arch::aarch64::vand_u8;
 use std::arch::aarch64::vandq_s16;
 use std::arch::aarch64::vandq_u8;
 use std::arch::aarch64::vandq_u32;
+use std::arch::aarch64::vbicq_u32;
 use std::arch::aarch64::vbslq_u8;
 use std::arch::aarch64::vbslq_u32;
 use std::arch::aarch64::vceq_u8;
@@ -73,9 +74,11 @@ use std::arch::aarch64::veorq_s16;
 use std::arch::aarch64::veorq_u32;
 use std::arch::aarch64::veorq_u64;
 use std::arch::aarch64::vextq_u8;
+use std::arch::aarch64::vextq_u32;
 use std::arch::aarch64::vget_high_u8;
 use std::arch::aarch64::vget_low_u8;
 use std::arch::aarch64::vget_low_u32;
+use std::arch::aarch64::vgetq_lane_u32;
 use std::arch::aarch64::vgetq_lane_u64;
 use std::arch::aarch64::vld1_u8;
 use std::arch::aarch64::vld1q_s16;
@@ -101,7 +104,9 @@ use std::arch::aarch64::vmulq_u32;
 use std::arch::aarch64::vnegq_s32;
 use std::arch::aarch64::vorrq_u8;
 use std::arch::aarch64::vorrq_u32;
+use std::arch::aarch64::vpadd_u8;
 use std::arch::aarch64::vpaddlq_u8;
+use std::arch::aarch64::vpaddq_u8;
 use std::arch::aarch64::vqsubq_u8;
 use std::arch::aarch64::vqtbl1q_u8;
 use std::arch::aarch64::vreinterpret_s8_u8;
@@ -319,6 +324,23 @@ impl RowDiffKernel for Kernel {
     ) -> Option<(usize, usize)> {
         // SAFETY: NEON is architecturally mandatory on AArch64.
         unsafe { simd_bytes::diff_and_update_row::<NeonBytes, HAS_ALPHA>(src, shadow) }
+    }
+
+    #[inline(always)]
+    fn diff_and_update_copied_row<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        prev_shadow: &[Vec4u8],
+        dst_shadow: &mut [Vec4u8],
+    ) -> Option<(usize, usize)> {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe {
+            simd_bytes::diff_and_update_copied_row::<NeonBytes, HAS_ALPHA>(
+                src,
+                prev_shadow,
+                dst_shadow,
+            )
+        }
     }
 
     #[inline(always)]
@@ -1136,18 +1158,24 @@ impl PaletteKernel for Kernel {
             let src = indices.as_ptr();
             let dst = packed.as_mut_ptr();
             if n_colors <= 2 {
-                let lim = (n / 16) * 16;
+                // Pairwise-add tree packs 64 pixels -> 8 bytes per iteration
+                // with zero horizontal `addv` SIMD->GPR stalls.
+                let lim = (n / 64) * 64;
                 let ones = vdupq_n_u8(1);
                 let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
                 let mut i = 0usize;
                 let mut oi = 0usize;
                 while i < lim {
-                    let v = vld1q_u8(src.add(i));
-                    let w = vandq_u8(vtstq_u8(v, ones), weights);
-                    *dst.add(oi) = vaddv_u8(vget_low_u8(w));
-                    *dst.add(oi + 1) = vaddv_u8(vget_high_u8(w));
-                    i += 16;
-                    oi += 2;
+                    let w0 = vandq_u8(vtstq_u8(vld1q_u8(src.add(i)), ones), weights);
+                    let w1 = vandq_u8(vtstq_u8(vld1q_u8(src.add(i + 16)), ones), weights);
+                    let w2 = vandq_u8(vtstq_u8(vld1q_u8(src.add(i + 32)), ones), weights);
+                    let w3 = vandq_u8(vtstq_u8(vld1q_u8(src.add(i + 48)), ones), weights);
+                    let p01 = vpaddq_u8(w0, w1);
+                    let p23 = vpaddq_u8(w2, w3);
+                    let q = vpaddq_u8(p01, p23);
+                    vst1_u8(dst.add(oi), vpadd_u8(vget_low_u8(q), vget_high_u8(q)));
+                    i += 64;
+                    oi += 8;
                 }
                 if lim < n {
                     pack_palette_indices_scalar(&indices[lim..], 2, &mut packed[oi..]);
@@ -1409,38 +1437,48 @@ impl PaletteKernel for Kernel {
         // 4-pixel (`16 B`) load at `x - 1` and `x` (`1 <= x <= tw - 4`) stays
         // strictly inside `[0..tw)`.
         unsafe {
-            let mask_rgb = vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF));
-            let v_smooth = vdupq_n_u8(BIMODAL_SMOOTH_MAX_DELTA);
-            let v_sharp_m1 = vdupq_n_u8(BIMODAL_SHARP_MIN_DELTA - 1);
-            let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+            // Folding `0xFF` into alpha byte 3 makes `vqsubq_u8(alpha_diff, 0xFF)`
+            // unconditionally zero, avoiding a per-iteration RGB mask `vandq_u8`.
+            let sm_b = u32::from(BIMODAL_SMOOTH_MAX_DELTA);
+            let sh_b = u32::from(BIMODAL_SHARP_MIN_DELTA - 1);
+            let v_smooth =
+                vreinterpretq_u8_u32(vdupq_n_u32(0xFF00_0000 | (sm_b << 16) | (sm_b << 8) | sm_b));
+            let v_sharp_m1 =
+                vreinterpretq_u8_u32(vdupq_n_u32(0xFF00_0000 | (sh_b << 16) | (sh_b << 8) | sh_b));
             let mut v_smooth_acc = vdupq_n_u32(0);
-
-            let mut sharp = 0usize;
-            let mut runs = 0usize;
-            let mut prev_sharp = 0u32;
+            let mut v_not_sh_acc = vdupq_n_u32(0);
+            let mut v_runs_acc = vdupq_n_u32(0);
+            let mut prev_not_sh = vdupq_n_u32(u32::MAX);
             let mut x = 1usize;
 
+            // Keep rising-edge detection and all three counters strictly in
+            // NEON registers (zero SIMD<->GPR `fmov`/`cnt` crossings per loop).
             while x + 4 <= tw {
                 let a = vld1q_u8(row_ptr.add(x - 1).cast::<u8>());
                 let b = vld1q_u8(row_ptr.add(x).cast::<u8>());
-                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                let diff = vabdq_u8(a, b);
                 let sm_lane = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_smooth)));
-                v_smooth_acc = vsubq_u32(v_smooth_acc, sm_lane);
                 let not_sh = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sharp_m1)));
-                let sh = vaddvq_u32(vandq_u32(not_sh, lane_bits)) ^ 0xF;
-                sharp += sh.count_ones() as usize;
-                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
-                prev_sharp = sh >> 3;
+                let shifted_prev = vextq_u32::<3>(prev_not_sh, not_sh);
+                let rising = vbicq_u32(shifted_prev, not_sh);
+                v_smooth_acc = vsubq_u32(v_smooth_acc, sm_lane);
+                v_not_sh_acc = vsubq_u32(v_not_sh_acc, not_sh);
+                v_runs_acc = vsubq_u32(v_runs_acc, rising);
+                prev_not_sh = not_sh;
                 x += 4;
             }
 
             let mut smooth = vaddvq_u32(v_smooth_acc) as usize;
+            let mut sharp = (x - 1) - vaddvq_u32(v_not_sh_acc) as usize;
+            let mut runs = vaddvq_u32(v_runs_acc) as usize;
 
             if x < tw {
+                let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+                let prev_sharp = u32::from(vgetq_lane_u32::<3>(prev_not_sh) == 0);
                 let shift = 4 - (tw - x);
                 let a = vld1q_u8(row_ptr.add(tw - 5).cast::<u8>());
                 let b = vld1q_u8(row_ptr.add(tw - 4).cast::<u8>());
-                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                let diff = vabdq_u8(a, b);
                 let sm_lane = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_smooth)));
                 let sm = vaddvq_u32(vandq_u32(sm_lane, lane_bits)) >> shift;
                 let not_sh = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sharp_m1)));

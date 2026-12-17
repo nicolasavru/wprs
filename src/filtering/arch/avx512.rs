@@ -1485,6 +1485,25 @@ fn diff_and_update_row_impl<const HAS_ALPHA: bool>(
     unsafe { simd_bytes::diff_and_update_row::<Avx512Bytes, HAS_ALPHA>(src, shadow) }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn diff_and_update_copied_row_impl<const HAS_ALPHA: bool>(
+    src: BufferPointer<Vec4u8>,
+    prev_shadow: &[Vec4u8],
+    dst_shadow: &mut [Vec4u8],
+) -> Option<(usize, usize)> {
+    // SAFETY: This function requires AVX-512BW/VL/VBMI via `#[target_feature]`.
+    unsafe {
+        simd_bytes::diff_and_update_copied_row::<Avx512Bytes, HAS_ALPHA>(
+            src,
+            prev_shadow,
+            dst_shadow,
+        )
+    }
+}
+
 /// Zero-sized capability token witnessing runtime-verified AVX-512
 /// (`avx512bw + avx512vl + avx512vbmi`) CPU support.
 #[derive(Copy, Clone)]
@@ -1680,6 +1699,17 @@ impl RowDiffKernel for Kernel {
     }
 
     #[inline(always)]
+    fn diff_and_update_copied_row<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        prev_shadow: &[Vec4u8],
+        dst_shadow: &mut [Vec4u8],
+    ) -> Option<(usize, usize)> {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { diff_and_update_copied_row_impl::<HAS_ALPHA>(src, prev_shadow, dst_shadow) }
+    }
+
+    #[inline(always)]
     unsafe fn copy_and_scan_row<const HAS_ALPHA: bool>(
         self,
         src: *const u8,
@@ -1760,9 +1790,13 @@ impl RowDiffKernel for Kernel {
     }
 
     #[inline(always)]
-    unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(self, ctx: &ActiveRowBandCtx<'_>) {
+    unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(
+        self,
+        ctx: &ActiveRowBandCtx<'_>,
+        band_scratch: &mut tile_hash::BandHasherScratch,
+    ) {
         // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller upholds disjoint-row invariants.
-        unsafe { diff_and_update_row_band_2d_impl::<HAS_ALPHA>(self, ctx) };
+        unsafe { diff_and_update_row_band_2d_impl::<HAS_ALPHA>(self, ctx, band_scratch) };
     }
 
     #[inline(always)]
@@ -1772,6 +1806,7 @@ impl RowDiffKernel for Kernel {
         qx_bboxes: &mut [QuadBbox],
         trigger_y: usize,
         full_count: usize,
+        band_scratch: &mut tile_hash::BandHasherScratch,
     ) {
         if let Some(scans) = ctx.slot_scans {
             if tile_hash::has_hw_vaes() {
@@ -1780,7 +1815,13 @@ impl RowDiffKernel for Kernel {
                 // shadow invariants.
                 unsafe {
                     diff_and_update_active_band_vaes::<HAS_ALPHA>(
-                        self, ctx, scans, qx_bboxes, trigger_y, full_count,
+                        self,
+                        ctx,
+                        scans,
+                        qx_bboxes,
+                        trigger_y,
+                        full_count,
+                        band_scratch,
                     );
                 }
                 return;
@@ -1790,7 +1831,13 @@ impl RowDiffKernel for Kernel {
                 // verified AES-NI, and caller upholds disjoint-row shadow invariants.
                 unsafe {
                     diff_and_update_active_band_aes::<HAS_ALPHA>(
-                        self, ctx, scans, qx_bboxes, trigger_y, full_count,
+                        self,
+                        ctx,
+                        scans,
+                        qx_bboxes,
+                        trigger_y,
+                        full_count,
+                        band_scratch,
                     );
                 }
                 return;
@@ -1799,7 +1846,12 @@ impl RowDiffKernel for Kernel {
         // SAFETY: `self` witnesses AVX-512BW/VL/VBMI and caller upholds disjoint-row invariants.
         unsafe {
             diff_and_update_active_band_fallback::<HAS_ALPHA>(
-                self, ctx, qx_bboxes, trigger_y, full_count,
+                self,
+                ctx,
+                qx_bboxes,
+                trigger_y,
+                full_count,
+                band_scratch,
             );
         }
     }
@@ -1810,23 +1862,44 @@ impl RowDiffKernel for Kernel {
         ctx: &ActiveRowBandCtx<'_>,
         scans: &crate::filtering::tile_cache::SlotScans,
         prev_hashes: &mut [tile_hash::TileHash],
+        band_scratch: &mut tile_hash::BandHasherScratch,
     ) -> bool {
         if tile_hash::has_hw_vaes() {
             // SAFETY: `self` witnesses AVX-512BW/VL/VBMI, `has_hw_vaes()` verified `vaes + avx2 + aes`,
             // and caller upholds disjoint-row shadow and hash-slice invariants.
             return unsafe {
-                screen_and_diff_row_band_vaes256::<HAS_ALPHA>(self, ctx, scans, prev_hashes)
+                screen_and_diff_row_band_vaes256::<HAS_ALPHA>(
+                    self,
+                    ctx,
+                    scans,
+                    prev_hashes,
+                    band_scratch,
+                )
             };
         }
         if tile_hash::has_hw_aes() {
             // SAFETY: `self` witnesses AVX-512BW/VL/VBMI, `has_hw_aes()` verified AES-NI,
             // and caller upholds disjoint-row shadow and hash-slice invariants.
             return unsafe {
-                screen_and_diff_row_band_aes::<HAS_ALPHA>(self, ctx, scans, prev_hashes)
+                screen_and_diff_row_band_aes::<HAS_ALPHA>(
+                    self,
+                    ctx,
+                    scans,
+                    prev_hashes,
+                    band_scratch,
+                )
             };
         }
         // SAFETY: `self` witnesses AVX-512BW/VL/VBMI and caller upholds disjoint-row invariants.
-        unsafe { screen_and_diff_row_band_fallback::<HAS_ALPHA>(self, ctx, scans, prev_hashes) }
+        unsafe {
+            screen_and_diff_row_band_fallback::<HAS_ALPHA>(
+                self,
+                ctx,
+                scans,
+                prev_hashes,
+                band_scratch,
+            )
+        }
     }
 }
 
@@ -2278,29 +2351,35 @@ unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, us
     // `tw >= 17` pixels; every 16-pixel (`64 B`) load at `x - 1` and `x`
     // (`1 <= x <= tw - 16`) stays strictly inside `[0..tw)`.
     unsafe {
-        let mask_rgb = _mm512_set1_epi32(0x00FF_FFFF);
-        let v_smooth = _mm512_set1_epi8(BIMODAL_SMOOTH_MAX_DELTA.cast_signed());
-        let v_sharp_m1 = _mm512_set1_epi8((BIMODAL_SHARP_MIN_DELTA - 1).cast_signed());
+        // Folding `0xFF` into alpha byte 3 makes `subs_epu8(alpha_diff, 0xFF)`
+        // unconditionally zero, avoiding a per-iteration RGB mask `vpandq`.
+        let sm_b = u32::from(BIMODAL_SMOOTH_MAX_DELTA);
+        let sh_b = u32::from(BIMODAL_SHARP_MIN_DELTA - 1);
+        let v_smooth =
+            _mm512_set1_epi32((0xFF00_0000u32 | (sm_b << 16) | (sm_b << 8) | sm_b).cast_signed());
+        let v_sharp_m1 =
+            _mm512_set1_epi32((0xFF00_0000u32 | (sh_b << 16) | (sh_b << 8) | sh_b).cast_signed());
         let zero = _mm512_setzero_si512();
+        let neg1 = _mm512_set1_epi32(-1);
 
-        let mut smooth = 0usize;
-        let mut sharp = 0usize;
-        let mut runs = 0usize;
+        // Accumulating all three counts in ZMM lanes via masked subtract-of-`-1`
+        // avoids LLVM's SLP XMM nibble-LUT popcount miscompilation.
+        let mut v_smooth_acc = zero;
+        let mut v_sharp_acc = zero;
+        let mut v_runs_acc = zero;
         let mut prev_sharp = 0u16;
         let mut x = 1usize;
 
         while x + 16 <= tw {
             let a = _mm512_loadu_si512(row_ptr.add(x - 1).cast::<__m512i>());
             let b = _mm512_loadu_si512(row_ptr.add(x).cast::<__m512i>());
-            let diff = _mm512_and_si512(
-                _mm512_sub_epi8(_mm512_max_epu8(a, b), _mm512_min_epu8(a, b)),
-                mask_rgb,
-            );
+            let diff = _mm512_sub_epi8(_mm512_max_epu8(a, b), _mm512_min_epu8(a, b));
             let sm = _mm512_cmpeq_epi32_mask(_mm512_subs_epu8(diff, v_smooth), zero);
             let sh = _mm512_cmpneq_epi32_mask(_mm512_subs_epu8(diff, v_sharp_m1), zero);
-            smooth += sm.count_ones() as usize;
-            sharp += sh.count_ones() as usize;
-            runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+            let rn = sh & !((sh << 1) | prev_sharp);
+            v_smooth_acc = _mm512_mask_sub_epi32(v_smooth_acc, sm, v_smooth_acc, neg1);
+            v_sharp_acc = _mm512_mask_sub_epi32(v_sharp_acc, sh, v_sharp_acc, neg1);
+            v_runs_acc = _mm512_mask_sub_epi32(v_runs_acc, rn, v_runs_acc, neg1);
             prev_sharp = sh >> 15;
             x += 16;
         }
@@ -2309,18 +2388,20 @@ unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, us
             let shift = 16 - (tw - x);
             let a = _mm512_loadu_si512(row_ptr.add(tw - 17).cast::<__m512i>());
             let b = _mm512_loadu_si512(row_ptr.add(tw - 16).cast::<__m512i>());
-            let diff = _mm512_and_si512(
-                _mm512_sub_epi8(_mm512_max_epu8(a, b), _mm512_min_epu8(a, b)),
-                mask_rgb,
-            );
+            let diff = _mm512_sub_epi8(_mm512_max_epu8(a, b), _mm512_min_epu8(a, b));
             let sm = _mm512_cmpeq_epi32_mask(_mm512_subs_epu8(diff, v_smooth), zero) >> shift;
             let sh = _mm512_cmpneq_epi32_mask(_mm512_subs_epu8(diff, v_sharp_m1), zero) >> shift;
-            smooth += sm.count_ones() as usize;
-            sharp += sh.count_ones() as usize;
-            runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+            let rn = sh & !((sh << 1) | prev_sharp);
+            v_smooth_acc = _mm512_mask_sub_epi32(v_smooth_acc, sm, v_smooth_acc, neg1);
+            v_sharp_acc = _mm512_mask_sub_epi32(v_sharp_acc, sh, v_sharp_acc, neg1);
+            v_runs_acc = _mm512_mask_sub_epi32(v_runs_acc, rn, v_runs_acc, neg1);
         }
 
-        (smooth, sharp, runs)
+        (
+            _mm512_reduce_add_epi32(v_smooth_acc).cast_unsigned() as usize,
+            _mm512_reduce_add_epi32(v_sharp_acc).cast_unsigned() as usize,
+            _mm512_reduce_add_epi32(v_runs_acc).cast_unsigned() as usize,
+        )
     }
 }
 

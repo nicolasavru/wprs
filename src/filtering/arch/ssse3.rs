@@ -939,6 +939,25 @@ fn diff_and_update_row_impl<const HAS_ALPHA: bool>(
     unsafe { simd_bytes::diff_and_update_row::<Ssse3Bytes, HAS_ALPHA>(src, shadow) }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn diff_and_update_copied_row_impl<const HAS_ALPHA: bool>(
+    src: BufferPointer<Vec4u8>,
+    prev_shadow: &[Vec4u8],
+    dst_shadow: &mut [Vec4u8],
+) -> Option<(usize, usize)> {
+    // SAFETY: `#[target_feature(enable = "ssse3")]` is active.
+    unsafe {
+        simd_bytes::diff_and_update_copied_row::<Ssse3Bytes, HAS_ALPHA>(
+            src,
+            prev_shadow,
+            dst_shadow,
+        )
+    }
+}
+
 /// Zero-sized capability token witnessing runtime-verified SSSE3 CPU support.
 #[derive(Copy, Clone)]
 pub(super) struct Kernel(());
@@ -1176,6 +1195,17 @@ impl RowDiffKernel for Kernel {
     }
 
     #[inline(always)]
+    fn diff_and_update_copied_row<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        prev_shadow: &[Vec4u8],
+        dst_shadow: &mut [Vec4u8],
+    ) -> Option<(usize, usize)> {
+        // SAFETY: `Kernel` witnesses SSSE3 support.
+        unsafe { diff_and_update_copied_row_impl::<HAS_ALPHA>(src, prev_shadow, dst_shadow) }
+    }
+
+    #[inline(always)]
     unsafe fn copy_and_scan_row<const HAS_ALPHA: bool>(
         self,
         src: *const u8,
@@ -1256,9 +1286,13 @@ impl RowDiffKernel for Kernel {
     }
 
     #[inline(always)]
-    unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(self, ctx: &ActiveRowBandCtx<'_>) {
+    unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(
+        self,
+        ctx: &ActiveRowBandCtx<'_>,
+        band_scratch: &mut tile_hash::BandHasherScratch,
+    ) {
         // SAFETY: `self` witnesses `ssse3`; caller upholds disjoint-row shadow invariants.
-        unsafe { diff_and_update_row_band_2d_impl::<HAS_ALPHA>(self, ctx) };
+        unsafe { diff_and_update_row_band_2d_impl::<HAS_ALPHA>(self, ctx, band_scratch) };
     }
 
     #[inline(always)]
@@ -1268,6 +1302,7 @@ impl RowDiffKernel for Kernel {
         qx_bboxes: &mut [QuadBbox],
         trigger_y: usize,
         full_count: usize,
+        band_scratch: &mut tile_hash::BandHasherScratch,
     ) {
         if let Some(scans) = ctx.slot_scans
             && tile_hash::has_hw_aes()
@@ -1278,14 +1313,25 @@ impl RowDiffKernel for Kernel {
             // `AEGIS-128L`, and caller upholds disjoint-row shadow invariants.
             unsafe {
                 diff_and_update_active_band_aes::<HAS_ALPHA>(
-                    self, ctx, scans, qx_bboxes, trigger_y, full_count,
+                    self,
+                    ctx,
+                    scans,
+                    qx_bboxes,
+                    trigger_y,
+                    full_count,
+                    band_scratch,
                 );
             }
         } else {
             // SAFETY: `self` witnesses `ssse3` and caller upholds disjoint-row shadow invariants.
             unsafe {
                 diff_and_update_active_band_fallback::<HAS_ALPHA>(
-                    self, ctx, qx_bboxes, trigger_y, full_count,
+                    self,
+                    ctx,
+                    qx_bboxes,
+                    trigger_y,
+                    full_count,
+                    band_scratch,
                 );
             }
         }
@@ -1297,16 +1343,32 @@ impl RowDiffKernel for Kernel {
         ctx: &ActiveRowBandCtx<'_>,
         scans: &crate::filtering::tile_cache::SlotScans,
         prev_hashes: &mut [tile_hash::TileHash],
+        band_scratch: &mut tile_hash::BandHasherScratch,
     ) -> bool {
-        if tile_hash::has_hw_aes() {
+        if tile_hash::has_hw_aes() && !tile_hash::has_hw_vaes() {
             // SAFETY: `self` witnesses `ssse3`, `has_hw_aes()` verified `aes`,
+            // `!has_hw_vaes()` ensures active tile_hash tier is `AEGIS-128L`,
             // and caller upholds disjoint-row shadow and hash-slice invariants.
             return unsafe {
-                screen_and_diff_row_band_aes::<HAS_ALPHA>(self, ctx, scans, prev_hashes)
+                screen_and_diff_row_band_aes::<HAS_ALPHA>(
+                    self,
+                    ctx,
+                    scans,
+                    prev_hashes,
+                    band_scratch,
+                )
             };
         }
         // SAFETY: `self` witnesses `ssse3` and caller upholds disjoint-row shadow invariants.
-        unsafe { screen_and_diff_row_band_fallback::<HAS_ALPHA>(self, ctx, scans, prev_hashes) }
+        unsafe {
+            screen_and_diff_row_band_fallback::<HAS_ALPHA>(
+                self,
+                ctx,
+                scans,
+                prev_hashes,
+                band_scratch,
+            )
+        }
     }
 }
 

@@ -24,6 +24,7 @@ use crate::filtering::ClientTileCache;
 use crate::filtering::FrameHints;
 use crate::filtering::MIN_DORMANT_COMPRESS_BYTES;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::RowKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
@@ -44,7 +45,7 @@ use crate::filtering::phase_a::MAX_STACK_OWNERS;
 use crate::filtering::phase_a::PhaseASchedule;
 use crate::filtering::phase_a::QuadBbox;
 #[cfg(not(miri))]
-use crate::filtering::phase_a::STACK_HASH_CAP;
+use crate::filtering::phase_a::STACK_QX_CAP;
 use crate::filtering::phase_a::ScanSubBand;
 use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::WorkBucket;
@@ -1133,6 +1134,7 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
             let mut scans = tile_cache::SlotScans::new(n_qx, key);
             let bucket = WorkBucket::new(0, sub_bands.len());
             let schedule = PhaseASchedule::single(&bucket, None);
+            let mut band_scratch = tile_hash::BandHasherScratch::default();
             // SAFETY: Single worker owns the entire band exclusively.
             unsafe {
                 diff_and_update_worker(
@@ -1149,6 +1151,7 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
                     None,
                     &schedule,
                     0,
+                    &mut band_scratch,
                 );
             }
 
@@ -1320,17 +1323,17 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
         }
     }
 
-    // Case 3: Wide frame exceeding `STACK_HASH_CAP` (`35` quadrants = 4463 px)
+    // Case 3: Wide frame exceeding `STACK_QX_CAP` (`67` quadrants = 8559 px)
     // to exercise heap fallback in both active-band paths.
     #[cfg(not(miri))]
     {
-        let wide_w = (STACK_HASH_CAP + 3) * SUBTILE_W - 17;
+        let wide_w = (STACK_QX_CAP + 3) * SUBTILE_W - 17;
         let wide_h = 20usize;
         let wide_stride = wide_w * 4;
         let base = fill_frame(wide_w, wide_h, wide_stride, 7, true);
         let mut src = base.clone();
         // Trigger `bbox.full` on first, middle, and clipped last quadrant.
-        for qx in [0, STACK_HASH_CAP, STACK_HASH_CAP + 2] {
+        for qx in [0, STACK_QX_CAP, STACK_QX_CAP + 2] {
             let x0 = qx * SUBTILE_W;
             let cw = (wide_w - x0).min(SUBTILE_W);
             for y in 0..wide_h {
@@ -1444,6 +1447,7 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
                         .collect();
                     let mut scans = tile_cache::SlotScans::new(total_s_slots, key);
                     let next_sub = AtomicUsize::new(0);
+                    let mut band_scratch = tile_hash::BandHasherScratch::default();
                     // SAFETY: Single worker owns all columns and sub-bands exclusively.
                     unsafe {
                         diff_and_update_scroll_worker(
@@ -1459,6 +1463,7 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
                             Some(&scans),
                             cache_non_empty,
                             &next_sub,
+                            &mut band_scratch,
                         );
                     }
                     let raw_slots: Vec<u32> = dirty_slots
@@ -2904,5 +2909,128 @@ fn test_dormant_shadow_zstd_roundtrip_hashes_prescreen_incompressible_and_resize
         drop(st_sm);
         assert!(!shadow.is_compressed());
         assert_eq!(shadow.pixels(), f_small.as_slice());
+    }
+}
+
+#[test]
+fn test_diff_and_update_copied_row_parity_miri_safe() {
+    use crate::filtering::arch::WithRowKernel;
+
+    struct CallCopied<'a, const HAS_ALPHA: bool> {
+        src: BufferPointer<'a, Vec4u8>,
+        prev: &'a [Vec4u8],
+        dst: &'a mut [Vec4u8],
+    }
+    impl<const HAS_ALPHA: bool> WithRowKernel for CallCopied<'_, HAS_ALPHA> {
+        type Output = Option<(usize, usize)>;
+        fn call<K: RowKernel>(self, kernel: K) -> Self::Output {
+            kernel.diff_and_update_copied_row::<HAS_ALPHA>(self.src, self.prev, self.dst)
+        }
+    }
+    struct CallRef<'a, const HAS_ALPHA: bool> {
+        src: BufferPointer<'a, Vec4u8>,
+        dst: &'a mut [Vec4u8],
+    }
+    impl<const HAS_ALPHA: bool> WithRowKernel for CallRef<'_, HAS_ALPHA> {
+        type Output = Option<(usize, usize)>;
+        fn call<K: RowKernel>(self, kernel: K) -> Self::Output {
+            kernel.diff_and_update_row::<HAS_ALPHA>(self.src, self.dst)
+        }
+    }
+
+    let tiers = arch::Tier::supported_tiers();
+    let lengths: &[usize] = if cfg!(miri_tree_borrows) {
+        &[0, 1, 7, 16, 33, 65]
+    } else if cfg!(miri) {
+        &[0, 1, 7, 15, 16, 32, 33, 65]
+    } else {
+        &[0, 1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 128, 131]
+    };
+    for &n in lengths {
+        let mut prev = vec![Vec4u8(0, 0, 0, 0); n];
+        for (i, p) in prev.iter_mut().enumerate() {
+            *p = Vec4u8(
+                ((i * 17 + 3) & 0xFF) as u8,
+                ((i * 31 + 7) & 0xFF) as u8,
+                ((i * 47 + 11) & 0xFF) as u8,
+                ((i * 13 + 5) & 0xFF) as u8,
+            );
+        }
+
+        // Cases: clean, X-byte-only diff, single pixel diff (start/mid/end), sparse, full diff.
+        let mut cases: Vec<Vec<Vec4u8>> = vec![prev.clone()];
+        let mut x_only = prev.clone();
+        for (i, p) in x_only.iter_mut().enumerate() {
+            if i % 3 == 0 {
+                p.3 ^= 0xA5;
+            }
+        }
+        cases.push(x_only);
+        if n > 0 {
+            for pos in [0, n / 2, n - 1] {
+                let mut single = prev.clone();
+                single[pos].1 ^= 0x01;
+                cases.push(single);
+            }
+        }
+        let mut sparse = prev.clone();
+        for (i, p) in sparse.iter_mut().enumerate() {
+            if i % 11 == 5 {
+                p.0 ^= 0x40;
+            } else if i % 5 == 2 {
+                p.3 ^= 0x80;
+            }
+        }
+        cases.push(sparse);
+        let full: Vec<Vec4u8> = prev
+            .iter()
+            .map(|p| Vec4u8(p.0 ^ 0xFF, p.1 ^ 0x55, p.2 ^ 0xAA, p.3 ^ 0x33))
+            .collect();
+        cases.push(full);
+
+        for src_vec in &cases {
+            let src_bp = BufferPointer::from_slice(src_vec);
+            for has_alpha in [false, true] {
+                for &tier in &tiers {
+                    let mut ref_dst = vec![Vec4u8(0xDE, 0xAD, 0xBE, 0xEF); n];
+                    ref_dst.copy_from_slice(&prev);
+                    let ref_span = if has_alpha {
+                        tier.dispatch(CallRef::<true> {
+                            src: src_bp,
+                            dst: &mut ref_dst,
+                        })
+                    } else {
+                        tier.dispatch(CallRef::<false> {
+                            src: src_bp,
+                            dst: &mut ref_dst,
+                        })
+                    };
+
+                    let mut got_dst = vec![Vec4u8(0xCA, 0xFE, 0xBA, 0xBE); n];
+                    let got_span = if has_alpha {
+                        tier.dispatch(CallCopied::<true> {
+                            src: src_bp,
+                            prev: &prev,
+                            dst: &mut got_dst,
+                        })
+                    } else {
+                        tier.dispatch(CallCopied::<false> {
+                            src: src_bp,
+                            prev: &prev,
+                            dst: &mut got_dst,
+                        })
+                    };
+
+                    assert_eq!(
+                        got_span, ref_span,
+                        "span mismatch n={n} alpha={has_alpha} tier={tier:?}"
+                    );
+                    assert_eq!(
+                        got_dst, ref_dst,
+                        "shadow mismatch n={n} alpha={has_alpha} tier={tier:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1868,3 +1868,140 @@ fn test_dom_bg_high_threshold_and_subrect_classify_miri_safe() {
     assert_eq!(&scratch.quad_palette(2)[..7], saved_pal.as_slice());
     assert_eq!(&scratch.indices[start..start + 128], saved_idx.as_slice());
 }
+
+#[test]
+fn test_swar_palette_pack_validate_and_simd_4bpp_miri_safe() {
+    struct ValidateTier<'a> {
+        n_colors: usize,
+        packed: &'a [u8],
+    }
+    impl arch::WithRowKernel for ValidateTier<'_> {
+        type Output = bool;
+        fn call<K: crate::filtering::RowKernel>(self, kernel: K) -> bool {
+            kernel.validate_palette_indices(self.n_colors, self.packed)
+        }
+    }
+    struct PackTier<'a> {
+        indices: &'a [u8],
+        n_colors: usize,
+        packed: &'a mut [u8],
+    }
+    impl arch::WithRowKernel for PackTier<'_> {
+        type Output = usize;
+        fn call<K: crate::filtering::RowKernel>(self, kernel: K) -> usize {
+            kernel.pack_palette_indices(self.indices, self.n_colors, self.packed)
+        }
+    }
+    let validate_tier = |tier: arch::Tier, n_colors: usize, packed: &[u8]| {
+        tier.dispatch(ValidateTier { n_colors, packed })
+    };
+    let pack_tier = |tier: arch::Tier, indices: &[u8], n_colors: usize, packed: &mut [u8]| {
+        tier.dispatch(PackTier {
+            indices,
+            n_colors,
+            packed,
+        })
+    };
+
+    let tier = arch::Tier::detect();
+
+    // 1. `validate_palette_indices_scalar` + SIMD tier parity across 4-bpp
+    //    (`5..16`) and 8-bpp (`17..256`), including hoisted `andnot` nibble
+    //    interactions where `lo > hi` or `hi > lo` across 16/32/64-byte lanes.
+    let n_colors_list: Vec<usize> = if cfg!(miri) {
+        vec![3, 5, 9, 15, 17, 127, 128, 129, 255]
+    } else {
+        (2..=256).collect()
+    };
+    let byte_samples: Vec<u8> = if cfg!(miri) {
+        vec![
+            0x00, 0x01, 0x04, 0x05, 0x0F, 0x10, 0x4F, 0x50, 0x5F, 0x7E, 0x7F, 0x80, 0x81, 0xEF,
+            0xF0, 0xFE, 0xFF,
+        ]
+    } else {
+        (0u8..=255).collect()
+    };
+    for &n_colors in &n_colors_list {
+        let valid_byte = |b: u8| -> bool {
+            if n_colors == 3 {
+                (b & (b >> 1) & 0x55) == 0
+            } else if (5..16).contains(&n_colors) {
+                usize::from(b & 0x0F) < n_colors && usize::from(b >> 4) < n_colors
+            } else if (17..MAX_PALETTE_COLORS).contains(&n_colors) {
+                usize::from(b) < n_colors
+            } else {
+                true
+            }
+        };
+        let fill = 0u8;
+        let len = if cfg!(miri) { 73 } else { 137 };
+        let mut buf = vec![fill; len];
+        assert!(validate_palette_indices_scalar(n_colors, &buf));
+        assert!(validate_tier(tier, n_colors, &buf));
+        for &b in &byte_samples {
+            let exp = valid_byte(b);
+            for &pos in &[0usize, 7, 15, 31, 63, len - 1] {
+                buf[pos] = b;
+                assert_eq!(
+                    validate_palette_indices_scalar(n_colors, &buf),
+                    exp,
+                    "scalar validate mismatch n_colors={n_colors} b=0x{b:02x} pos={pos}",
+                );
+                assert_eq!(
+                    validate_tier(tier, n_colors, &buf),
+                    exp,
+                    "tier validate mismatch n_colors={n_colors} b=0x{b:02x} pos={pos}",
+                );
+                buf[pos] = fill;
+            }
+        }
+        // Check lexicographic max-hi nibble carry case: a byte with smaller
+        // high nibble and larger low nibble (e.g., `(n-2, 15)`) alongside
+        // `(n-1, 0)` must still validate/reject solely on each nibble `< n`.
+        if (5..16).contains(&n_colors) {
+            let max_ok = (n_colors - 1) as u8;
+            let mut mixed = vec![((max_ok - 1) << 4) | max_ok; len];
+            mixed[1] = max_ok << 4;
+            assert!(validate_palette_indices_scalar(n_colors, &mixed));
+            assert!(validate_tier(tier, n_colors, &mixed));
+            mixed[1] = (max_ok + 1) << 4;
+            assert!(!validate_palette_indices_scalar(n_colors, &mixed));
+            assert!(!validate_tier(tier, n_colors, &mixed));
+        }
+    }
+
+    // 2. `pack_palette_indices_scalar` + SIMD tier parity across 1/2/4-bpp and
+    //    lengths spanning 4/8/16/32/64-px seams (including NEON 64-px pairwise).
+    let lengths: Vec<usize> = if cfg!(miri) {
+        vec![0, 1, 3, 4, 7, 8, 9, 15, 16, 31, 32, 63, 64, 65, 73]
+    } else {
+        (0..=100).collect()
+    };
+    for &n_colors in &[2usize, 4, 16] {
+        for &n in &lengths {
+            let indices: Vec<u8> = (0..n)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) % n_colors) as u8)
+                .collect();
+            let out_len = packed_palette_indices_len(n, n_colors);
+            let mut oracle = vec![0u8; out_len];
+            for (i, &v) in indices.iter().enumerate() {
+                if n_colors <= 2 {
+                    oracle[i / 8] |= (v & 1) << (i % 8);
+                } else if n_colors <= 4 {
+                    oracle[i / 4] |= (v & 3) << ((i % 4) * 2);
+                } else {
+                    oracle[i / 2] |= (v & 0x0F) << ((i % 2) * 4);
+                }
+            }
+            let mut got_scalar = vec![0xAAu8; out_len + 3];
+            let w_scalar = pack_palette_indices_scalar(&indices, n_colors, &mut got_scalar);
+            assert_eq!(w_scalar, out_len);
+            assert_eq!(&got_scalar[..out_len], oracle.as_slice());
+
+            let mut got_tier = vec![0x55u8; out_len + 3];
+            let w_tier = pack_tier(tier, &indices, n_colors, &mut got_tier);
+            assert_eq!(w_tier, out_len);
+            assert_eq!(&got_tier[..out_len], oracle.as_slice());
+        }
+    }
+}

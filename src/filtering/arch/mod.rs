@@ -248,19 +248,18 @@ macro_rules! impl_diff_and_update_active_band_body {
             qx_bboxes: &mut [crate::filtering::phase_a::QuadBbox],
             trigger_y: usize,
             mut full_count: usize,
+            band_scratch: &mut crate::filtering::tile_hash::BandHasherScratch,
         ) {
-            use std::mem::MaybeUninit;
             use std::ptr;
             use std::slice;
             use std::sync::atomic::Ordering;
 
             use crate::filtering::phase_a::CROP_CACHE_LOOKUP_MIN_PIXELS;
             use crate::filtering::phase_a::CROP_MAX_AREA_PCT;
-            use crate::filtering::phase_a::STACK_HASH_CAP;
+            use crate::filtering::phase_a::STACK_QX_CAP;
             use crate::filtering::phase_a::SlotDirty;
             use crate::filtering::tile_hash::$hash_mod;
             use crate::filtering::tile_hash::BandRowAction;
-            use crate::filtering::tile_hash::RowTileHasher;
             use crate::serialization::framing::SUBTILE_W;
             use crate::vec4u8::Vec4u8;
 
@@ -281,22 +280,15 @@ macro_rules! impl_diff_and_update_active_band_body {
             assert!(ch <= u16::MAX as usize);
             let key = scans.key();
 
-            let mut stack_actions = [BandRowAction::Skip; STACK_HASH_CAP];
+            let mut stack_actions = [BandRowAction::Skip; STACK_QX_CAP];
             let mut heap_actions;
-            let qx_actions: &mut [BandRowAction] = if n_qx <= STACK_HASH_CAP {
+            let qx_actions: &mut [BandRowAction] = if n_qx <= STACK_QX_CAP {
                 &mut stack_actions[..n_qx]
             } else {
                 heap_actions = vec![BandRowAction::Skip; n_qx];
                 &mut heap_actions
             };
-            let mut stack_hashers = [MaybeUninit::<RowTileHasher>::uninit(); STACK_HASH_CAP];
-            let mut heap_hashers;
-            let qx_hashers: &mut [MaybeUninit<RowTileHasher>] = if n_qx <= STACK_HASH_CAP {
-                &mut stack_hashers[..n_qx]
-            } else {
-                heap_hashers = vec![MaybeUninit::<RowTileHasher>::uninit(); n_qx];
-                &mut heap_hashers
-            };
+            let qx_hashers = band_scratch.ensure_hashers(n_qx);
 
             let absorbed_init = (trigger_y - y0) + 1;
             let mut init_full_count = 0usize;
@@ -512,11 +504,14 @@ macro_rules! impl_finish_active_row_band_aes {
         unsafe fn diff_and_update_row_band_2d_impl<const HAS_ALPHA: bool>(
             kernel: Kernel,
             ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            band_scratch: &mut crate::filtering::tile_hash::BandHasherScratch,
         ) {
             // SAFETY: Caller upholds disjoint-row shadow bounds invariants.
             unsafe {
                 crate::filtering::phase_a::diff_and_update_row_band_2d_with::<Kernel, HAS_ALPHA>(
-                    kernel, ctx,
+                    kernel,
+                    ctx,
+                    band_scratch,
                 );
             }
         }
@@ -530,11 +525,17 @@ macro_rules! impl_finish_active_row_band_aes {
             qx_bboxes: &mut [crate::filtering::phase_a::QuadBbox],
             trigger_y: usize,
             full_count: usize,
+            band_scratch: &mut crate::filtering::tile_hash::BandHasherScratch,
         ) {
             // SAFETY: Caller upholds disjoint-row shadow bounds invariants.
             unsafe {
                 crate::filtering::phase_a::finish_active_row_band_2d_with::<Kernel, HAS_ALPHA>(
-                    kernel, ctx, qx_bboxes, trigger_y, full_count,
+                    kernel,
+                    ctx,
+                    qx_bboxes,
+                    trigger_y,
+                    full_count,
+                    band_scratch,
                 );
             }
         }
@@ -575,6 +576,7 @@ macro_rules! impl_finish_active_row_band_aes {
             ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
             scans: &crate::filtering::tile_cache::SlotScans,
             prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+            band_scratch: &mut crate::filtering::tile_hash::BandHasherScratch,
         ) -> bool {
             // SAFETY: Caller upholds disjoint-row shadow bounds and hash-slice invariants.
             unsafe {
@@ -583,6 +585,7 @@ macro_rules! impl_finish_active_row_band_aes {
                     ctx,
                     scans,
                     prev_hashes,
+                    band_scratch,
                 )
             }
         }
@@ -596,6 +599,7 @@ macro_rules! impl_finish_active_row_band_aes {
             scans: &crate::filtering::tile_cache::SlotScans,
             start_qx: usize,
             prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+            band_scratch: &mut crate::filtering::tile_hash::BandHasherScratch,
         ) -> bool {
             use crate::filtering::phase_a::ActiveRowBandCtx;
             use crate::serialization::framing::SUBTILE_W;
@@ -621,7 +625,7 @@ macro_rules! impl_finish_active_row_band_aes {
             // SAFETY: Shifted `rem_ctx` covers `[x_start, ctx.src.width()) x [ctx.y0, ctx.y1)`
             // exclusively owned by this worker.
             unsafe {
-                diff_and_update_row_band_2d_impl::<HAS_ALPHA>(kernel, &rem_ctx);
+                diff_and_update_row_band_2d_impl::<HAS_ALPHA>(kernel, &rem_ctx, band_scratch);
                 crate::filtering::phase_a::sync_band_quad_hashes::<HAS_ALPHA>(
                     ctx,
                     scans,
@@ -640,10 +644,12 @@ macro_rules! impl_finish_active_row_band_aes {
             ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
             scans: &crate::filtering::tile_cache::SlotScans,
             prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+            band_scratch: &mut crate::filtering::tile_hash::BandHasherScratch,
         ) -> bool {
-            use std::arch::x86_64::_mm_loadu_si128;
-            use std::arch::x86_64::_mm_or_si128;
+            use std::arch::x86_64::__m128i;
+            use std::arch::x86_64::_mm_load_si128;
             use std::arch::x86_64::_mm_set1_epi32;
+            use std::arch::x86_64::_mm_store_si128;
 
             use crate::filtering::phase_a::SCREEN_MAX_MISMATCHES;
             use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
@@ -678,79 +684,143 @@ macro_rules! impl_finish_active_row_band_aes {
             let key = scans.key();
             let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
             let src_base = ctx.data.ptr();
-            let (full_meta_lo, full_meta_hi) = leaf_meta(SUBTILE_W as u32, ch as u32);
-            let full_data_bits = (32u64 + (SUBTILE_W as u64 * 4) * (ch as u64)) * 8;
-            let mut mismatches = 0usize;
-            let mut thin_probed = false;
-            let mut prefetched_qx = usize::MAX;
-            let mut prefetched_hash = [0u8; 16];
+            let n_full = width / SUBTILE_W;
+            let (states, curr_hashes) = band_scratch.ensure_screen(n_qx);
 
-            // Screen one `<= 128x128` quadrant at a time (`64 KiB` L2-hot working
-            // set, 8 `AEGIS-128L` state XMMs + `alpha_mask` with zero XMM spills
-            // and no software prefetch so hardware L2 stride/stream prefetchers
-            // run uncontended across 1T..16C and avoid PC-alignment cliffs).
+            // Stream all full 128-px (`512 B`) quadrants linearly row-major
+            // across the full band width so the hardware L2 stream prefetcher
+            // stays locked with zero per-row TLB page jumps, keeping `n_full`
+            // `128 B` AEGIS-128L states L1d-hot (`3.84 KiB` at 4K).
             const { assert!(SUBTILE_W == 128) };
-            for qx in 0..n_qx {
-                let x0 = qx * SUBTILE_W;
-                let cw = (width - x0).min(SUBTILE_W);
-                let q_hash = if qx == prefetched_qx {
-                    prefetched_hash
-                } else if cw == SUBTILE_W {
-                    let mut s = x86_aes::init_state(key, full_meta_lo, full_meta_hi);
-                    // SAFETY: Validated `last_end <= ctx.data.len()` above.
-                    let mut row_ptr = unsafe { src_base.add(y0 * stride + x0 * 4) };
-                    for _ in 0..ch {
-                        // SAFETY: `cw == SUBTILE_W == 128` (`512` bytes) is strictly in bounds.
+            if n_full > 0 {
+                let (full_meta_lo, full_meta_hi) = leaf_meta(SUBTILE_W as u32, ch as u32);
+                let full_data_bits = (32u64 + (SUBTILE_W as u64 * 4) * (ch as u64)) * 8;
+                let init = x86_aes::init_state(key, full_meta_lo, full_meta_hi);
+                // SAFETY: Validated `last_end <= ctx.data.len()` above.
+                let mut row_ptr = unsafe { src_base.add(y0 * stride) };
+                if ch == 1 {
+                    for (qx, hash_slot) in curr_hashes.iter_mut().enumerate().take(n_full) {
+                        let mut s = init;
+                        // SAFETY: `qx < n_full` implies `(qx + 1) * 512 <= row_bytes`.
                         unsafe {
-                            for off in [0usize, 64, 128, 192, 256, 320, 384, 448] {
-                                let mut m0 = _mm_loadu_si128(row_ptr.add(off).cast());
-                                let mut m1 = _mm_loadu_si128(row_ptr.add(off + 16).cast());
-                                if !HAS_ALPHA {
-                                    m0 = _mm_or_si128(m0, alpha_mask);
-                                    m1 = _mm_or_si128(m1, alpha_mask);
-                                }
-                                x86_aes::aegis128l_step(&mut s, m0, m1);
-
-                                let mut m2 = _mm_loadu_si128(row_ptr.add(off + 32).cast());
-                                let mut m3 = _mm_loadu_si128(row_ptr.add(off + 48).cast());
-                                if !HAS_ALPHA {
-                                    m2 = _mm_or_si128(m2, alpha_mask);
-                                    m3 = _mm_or_si128(m3, alpha_mask);
-                                }
-                                x86_aes::aegis128l_step(&mut s, m2, m3);
+                            x86_aes::absorb_512b::<HAS_ALPHA>(
+                                &mut s,
+                                row_ptr.add(qx * 512),
+                                alpha_mask,
+                            );
+                        }
+                        *hash_slot = x86_aes::finalize(s, full_data_bits);
+                    }
+                } else {
+                    for (qx, state_slot) in states.iter_mut().enumerate().take(n_full) {
+                        let mut s = init;
+                        // SAFETY: `qx < n_full` implies `(qx + 1) * 512 <= row_bytes`, and
+                        // `BandHashState` is 256 bytes, 32-byte aligned (`>= 16`).
+                        unsafe {
+                            x86_aes::absorb_512b::<HAS_ALPHA>(
+                                &mut s,
+                                row_ptr.add(qx * 512),
+                                alpha_mask,
+                            );
+                            let dst = state_slot.as_mut_ptr().cast::<__m128i>();
+                            for (k, lane) in s.iter().enumerate() {
+                                _mm_store_si128(dst.add(k), *lane);
                             }
-                            row_ptr = row_ptr.wrapping_add(stride);
                         }
                     }
-                    x86_aes::finalize(s, full_data_bits)
-                } else {
-                    let qrect = TileRect {
-                        x: x0 as u32,
-                        y: y0 as u32,
-                        w: cw as u32,
-                        h: ch as u32,
-                    };
-                    // SAFETY: Validated `last_end <= ctx.data.len()` above.
-                    unsafe {
-                        x86_aes::hash_rect_only_raw::<HAS_ALPHA>(key, src_base, stride, qrect)
+                    for _ in 1..(ch - 1) {
+                        row_ptr = row_ptr.wrapping_add(stride);
+                        for (qx, state_slot) in states.iter_mut().enumerate().take(n_full) {
+                            // SAFETY: Row 0 initialized all 8 `__m128i` lanes of `state_slot`,
+                            // `BandHashState` is 32-byte aligned, and `qx < n_full` is in bounds.
+                            unsafe {
+                                let st_ptr = state_slot.as_mut_ptr().cast::<__m128i>();
+                                let mut s = [
+                                    _mm_load_si128(st_ptr),
+                                    _mm_load_si128(st_ptr.add(1)),
+                                    _mm_load_si128(st_ptr.add(2)),
+                                    _mm_load_si128(st_ptr.add(3)),
+                                    _mm_load_si128(st_ptr.add(4)),
+                                    _mm_load_si128(st_ptr.add(5)),
+                                    _mm_load_si128(st_ptr.add(6)),
+                                    _mm_load_si128(st_ptr.add(7)),
+                                ];
+                                x86_aes::absorb_512b::<HAS_ALPHA>(
+                                    &mut s,
+                                    row_ptr.add(qx * 512),
+                                    alpha_mask,
+                                );
+                                for (k, lane) in s.iter().enumerate() {
+                                    _mm_store_si128(st_ptr.add(k), *lane);
+                                }
+                            }
+                        }
                     }
+                    row_ptr = row_ptr.wrapping_add(stride);
+                    for (qx, (state_slot, hash_slot)) in states
+                        .iter()
+                        .zip(curr_hashes.iter_mut())
+                        .enumerate()
+                        .take(n_full)
+                    {
+                        // SAFETY: Row 0 initialized all 8 `__m128i` lanes of `state_slot`,
+                        // `BandHashState` is 32-byte aligned, and `qx < n_full` is in bounds.
+                        let s = unsafe {
+                            let st_ptr = state_slot.as_ptr().cast::<__m128i>();
+                            let mut s = [
+                                _mm_load_si128(st_ptr),
+                                _mm_load_si128(st_ptr.add(1)),
+                                _mm_load_si128(st_ptr.add(2)),
+                                _mm_load_si128(st_ptr.add(3)),
+                                _mm_load_si128(st_ptr.add(4)),
+                                _mm_load_si128(st_ptr.add(5)),
+                                _mm_load_si128(st_ptr.add(6)),
+                                _mm_load_si128(st_ptr.add(7)),
+                            ];
+                            x86_aes::absorb_512b::<HAS_ALPHA>(
+                                &mut s,
+                                row_ptr.add(qx * 512),
+                                alpha_mask,
+                            );
+                            s
+                        };
+                        *hash_slot = x86_aes::finalize(s, full_data_bits);
+                    }
+                }
+            }
+            if n_full < n_qx {
+                let x0 = n_full * SUBTILE_W;
+                let qrect = TileRect {
+                    x: x0 as u32,
+                    y: y0 as u32,
+                    w: (width - x0) as u32,
+                    h: ch as u32,
                 };
+                // SAFETY: Validated `last_end <= ctx.data.len()` above.
+                curr_hashes[n_full] = unsafe {
+                    x86_aes::hash_rect_only_raw::<HAS_ALPHA>(key, src_base, stride, qrect)
+                };
+            }
 
+            let mut mismatches = 0usize;
+            let mut thin_probed = false;
+            for qx in 0..n_qx {
+                let q_hash = curr_hashes[qx];
                 if q_hash != prev_hashes[qx] {
-                    if !thin_probed && ctx.thin_hshift.is_some() && qx + 1 < n_qx {
+                    if !thin_probed
+                        && ctx.thin_hshift.is_some()
+                        && qx + 1 < n_qx
+                        && curr_hashes[qx + 1] != prev_hashes[qx + 1]
+                    {
                         thin_probed = true;
                         // SAFETY: Rows `[y0, y1)` and `prev_hashes` are exclusively owned,
                         // and `qx + 1 < n_qx`.
                         if unsafe {
-                            crate::filtering::phase_a::probe_thin_hshift_on_first_mismatch::<
-                                HAS_ALPHA,
-                            >(
+                            crate::filtering::phase_a::try_apply_thin_hshift_on_pair::<HAS_ALPHA>(
                                 ctx,
                                 scans,
                                 qx,
                                 prev_hashes,
-                                &mut prefetched_qx,
-                                &mut prefetched_hash,
                             )
                         } && q_hash == prev_hashes[qx]
                         {
@@ -770,16 +840,29 @@ macro_rules! impl_finish_active_row_band_aes {
                     if dirty {
                         mismatches += 1;
                         if mismatches > SCREEN_MAX_MISMATCHES && qx + 1 < n_qx {
-                            // SAFETY: `qx + 1 < n_qx` and band is exclusively owned.
-                            return unsafe {
-                                finish_screen_bailout_impl::<HAS_ALPHA>(
-                                    kernel,
-                                    ctx,
-                                    scans,
-                                    qx + 1,
-                                    prev_hashes,
-                                )
-                            };
+                            let rem_quads = n_qx - (qx + 1);
+                            let mut rem_mismatches = 0usize;
+                            for (c, p) in curr_hashes[qx + 1..n_qx]
+                                .iter()
+                                .zip(&prev_hashes[qx + 1..n_qx])
+                            {
+                                if c != p {
+                                    rem_mismatches += 1;
+                                }
+                            }
+                            if rem_mismatches * 2 >= rem_quads {
+                                // SAFETY: `qx + 1 < n_qx` and band is exclusively owned.
+                                return unsafe {
+                                    finish_screen_bailout_impl::<HAS_ALPHA>(
+                                        kernel,
+                                        ctx,
+                                        scans,
+                                        qx + 1,
+                                        prev_hashes,
+                                        band_scratch,
+                                    )
+                                };
+                            }
                         }
                     }
                 }
@@ -829,10 +912,12 @@ macro_rules! impl_finish_active_row_band_vaes {
             ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
             scans: &crate::filtering::tile_cache::SlotScans,
             prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+            band_scratch: &mut crate::filtering::tile_hash::BandHasherScratch,
         ) -> bool {
-            use std::arch::x86_64::_mm256_loadu_si256;
-            use std::arch::x86_64::_mm256_or_si256;
+            use std::arch::x86_64::__m256i;
+            use std::arch::x86_64::_mm256_load_si256;
             use std::arch::x86_64::_mm256_set1_epi32;
+            use std::arch::x86_64::_mm256_store_si256;
 
             use crate::filtering::phase_a::SCREEN_MAX_MISMATCHES;
             use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
@@ -867,70 +952,144 @@ macro_rules! impl_finish_active_row_band_vaes {
             let key = scans.key();
             let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
             let src_base = ctx.data.ptr();
-            let (full_meta_lo, full_meta_hi) = leaf_meta(SUBTILE_W as u32, ch as u32);
-            let full_data_bits = (64u64 + (SUBTILE_W as u64 * 4) * (ch as u64)) * 8;
-            let mut mismatches = 0usize;
-            let mut thin_probed = false;
-            let mut prefetched_qx = usize::MAX;
-            let mut prefetched_hash = [0u8; 16];
+            let n_full = width / SUBTILE_W;
+            let (states, curr_hashes) = band_scratch.ensure_screen(n_qx);
 
-            // Screen one `<= 128x128` quadrant at a time using 256-bit VAES
-            // `AEGIS-128X2` (`8` × `64 B` steps per `512 B` row, 8 state YMMs +
-            // `alpha_mask` with zero YMM spills and no software prefetch).
+            // Stream all full 128-px (`512 B`) quadrants linearly row-major
+            // across the full band width using 256-bit VAES `AEGIS-128X2` so
+            // hardware L2 stream prefetchers stay locked with zero per-row TLB
+            // page jumps while `n_full` 32B-aligned `256 B` states stay L1d-hot
+            // (`7.68 KiB` at 4K).
             const { assert!(SUBTILE_W == 128) };
-            for qx in 0..n_qx {
-                let x0 = qx * SUBTILE_W;
-                let cw = (width - x0).min(SUBTILE_W);
-                let q_hash = if qx == prefetched_qx {
-                    prefetched_hash
-                } else if cw == SUBTILE_W {
-                    let mut s = x86_vaes256::init_state(key, full_meta_lo, full_meta_hi);
-                    // SAFETY: Validated `last_end <= ctx.data.len()` above.
-                    let mut row_ptr = unsafe { src_base.add(y0 * stride + x0 * 4) };
-                    for _ in 0..ch {
-                        // SAFETY: `cw == SUBTILE_W == 128` (`512` bytes) is strictly in bounds.
+            if n_full > 0 {
+                let (full_meta_lo, full_meta_hi) = leaf_meta(SUBTILE_W as u32, ch as u32);
+                let full_data_bits = (64u64 + (SUBTILE_W as u64 * 4) * (ch as u64)) * 8;
+                let init = x86_vaes256::init_state(key, full_meta_lo, full_meta_hi);
+                // SAFETY: Validated `last_end <= ctx.data.len()` above.
+                let mut row_ptr = unsafe { src_base.add(y0 * stride) };
+                if ch == 1 {
+                    for (qx, hash_slot) in curr_hashes.iter_mut().enumerate().take(n_full) {
+                        let mut s = init;
+                        // SAFETY: `qx < n_full` implies `(qx + 1) * 512 <= row_bytes`.
                         unsafe {
-                            for off in [0usize, 64, 128, 192, 256, 320, 384, 448] {
-                                let mut m0 = _mm256_loadu_si256(row_ptr.add(off).cast());
-                                let mut m1 = _mm256_loadu_si256(row_ptr.add(off + 32).cast());
-                                if !HAS_ALPHA {
-                                    m0 = _mm256_or_si256(m0, alpha_mask);
-                                    m1 = _mm256_or_si256(m1, alpha_mask);
-                                }
-                                x86_vaes256::aegis128x2_step(&mut s, m0, m1);
+                            x86_vaes256::absorb_512b::<HAS_ALPHA>(
+                                &mut s,
+                                row_ptr.add(qx * 512),
+                                alpha_mask,
+                            );
+                        }
+                        *hash_slot = x86_vaes256::finalize(s, full_data_bits);
+                    }
+                } else {
+                    for (qx, state_slot) in states.iter_mut().enumerate().take(n_full) {
+                        let mut s = init;
+                        // SAFETY: `qx < n_full` implies `(qx + 1) * 512 <= row_bytes`, and
+                        // `BandHashState` is 256 bytes, 32-byte aligned.
+                        unsafe {
+                            x86_vaes256::absorb_512b::<HAS_ALPHA>(
+                                &mut s,
+                                row_ptr.add(qx * 512),
+                                alpha_mask,
+                            );
+                            let dst = state_slot.as_mut_ptr().cast::<__m256i>();
+                            for (k, lane) in s.iter().enumerate() {
+                                _mm256_store_si256(dst.add(k), *lane);
                             }
-                            row_ptr = row_ptr.wrapping_add(stride);
                         }
                     }
-                    x86_vaes256::finalize(s, full_data_bits)
-                } else {
-                    let qrect = TileRect {
-                        x: x0 as u32,
-                        y: y0 as u32,
-                        w: cw as u32,
-                        h: ch as u32,
-                    };
-                    // SAFETY: Validated `last_end <= ctx.data.len()` above.
-                    unsafe {
-                        x86_vaes256::hash_rect_only_raw::<HAS_ALPHA>(key, src_base, stride, qrect)
+                    for _ in 1..(ch - 1) {
+                        row_ptr = row_ptr.wrapping_add(stride);
+                        for (qx, state_slot) in states.iter_mut().enumerate().take(n_full) {
+                            // SAFETY: Row 0 initialized all 8 `__m256i` lanes of `state_slot`,
+                            // `BandHashState` is 32-byte aligned, and `qx < n_full` is in bounds.
+                            unsafe {
+                                let st_ptr = state_slot.as_mut_ptr().cast::<__m256i>();
+                                let mut s = [
+                                    _mm256_load_si256(st_ptr),
+                                    _mm256_load_si256(st_ptr.add(1)),
+                                    _mm256_load_si256(st_ptr.add(2)),
+                                    _mm256_load_si256(st_ptr.add(3)),
+                                    _mm256_load_si256(st_ptr.add(4)),
+                                    _mm256_load_si256(st_ptr.add(5)),
+                                    _mm256_load_si256(st_ptr.add(6)),
+                                    _mm256_load_si256(st_ptr.add(7)),
+                                ];
+                                x86_vaes256::absorb_512b::<HAS_ALPHA>(
+                                    &mut s,
+                                    row_ptr.add(qx * 512),
+                                    alpha_mask,
+                                );
+                                for (k, lane) in s.iter().enumerate() {
+                                    _mm256_store_si256(st_ptr.add(k), *lane);
+                                }
+                            }
+                        }
                     }
+                    row_ptr = row_ptr.wrapping_add(stride);
+                    for (qx, (state_slot, hash_slot)) in states
+                        .iter()
+                        .zip(curr_hashes.iter_mut())
+                        .enumerate()
+                        .take(n_full)
+                    {
+                        // SAFETY: Row 0 initialized all 8 `__m256i` lanes of `state_slot`,
+                        // `BandHashState` is 32-byte aligned, and `qx < n_full` is in bounds.
+                        let s = unsafe {
+                            let st_ptr = state_slot.as_ptr().cast::<__m256i>();
+                            let mut s = [
+                                _mm256_load_si256(st_ptr),
+                                _mm256_load_si256(st_ptr.add(1)),
+                                _mm256_load_si256(st_ptr.add(2)),
+                                _mm256_load_si256(st_ptr.add(3)),
+                                _mm256_load_si256(st_ptr.add(4)),
+                                _mm256_load_si256(st_ptr.add(5)),
+                                _mm256_load_si256(st_ptr.add(6)),
+                                _mm256_load_si256(st_ptr.add(7)),
+                            ];
+                            x86_vaes256::absorb_512b::<HAS_ALPHA>(
+                                &mut s,
+                                row_ptr.add(qx * 512),
+                                alpha_mask,
+                            );
+                            s
+                        };
+                        *hash_slot = x86_vaes256::finalize(s, full_data_bits);
+                    }
+                }
+            }
+            if n_full < n_qx {
+                let x0 = n_full * SUBTILE_W;
+                let qrect = TileRect {
+                    x: x0 as u32,
+                    y: y0 as u32,
+                    w: (width - x0) as u32,
+                    h: ch as u32,
                 };
+                // SAFETY: Validated `last_end <= ctx.data.len()` above.
+                curr_hashes[n_full] = unsafe {
+                    x86_vaes256::hash_rect_only_raw::<HAS_ALPHA>(key, src_base, stride, qrect)
+                };
+            }
 
+            let mut mismatches = 0usize;
+            let mut thin_probed = false;
+            for qx in 0..n_qx {
+                let q_hash = curr_hashes[qx];
                 if q_hash != prev_hashes[qx] {
-                    if !thin_probed && ctx.thin_hshift.is_some() && qx + 1 < n_qx {
+                    if !thin_probed
+                        && ctx.thin_hshift.is_some()
+                        && qx + 1 < n_qx
+                        && curr_hashes[qx + 1] != prev_hashes[qx + 1]
+                    {
                         thin_probed = true;
                         // SAFETY: Rows `[y0, y1)` and `prev_hashes` are exclusively owned,
                         // and `qx + 1 < n_qx`.
                         if unsafe {
-                            crate::filtering::phase_a::probe_thin_hshift_on_first_mismatch::<
-                                HAS_ALPHA,
-                            >(
+                            crate::filtering::phase_a::try_apply_thin_hshift_on_pair::<HAS_ALPHA>(
                                 ctx,
                                 scans,
                                 qx,
                                 prev_hashes,
-                                &mut prefetched_qx,
-                                &mut prefetched_hash,
                             )
                         } && q_hash == prev_hashes[qx]
                         {
@@ -950,16 +1109,29 @@ macro_rules! impl_finish_active_row_band_vaes {
                     if dirty {
                         mismatches += 1;
                         if mismatches > SCREEN_MAX_MISMATCHES && qx + 1 < n_qx {
-                            // SAFETY: `qx + 1 < n_qx` and band is exclusively owned.
-                            return unsafe {
-                                finish_screen_bailout_impl::<HAS_ALPHA>(
-                                    kernel,
-                                    ctx,
-                                    scans,
-                                    qx + 1,
-                                    prev_hashes,
-                                )
-                            };
+                            let rem_quads = n_qx - (qx + 1);
+                            let mut rem_mismatches = 0usize;
+                            for (c, p) in curr_hashes[qx + 1..n_qx]
+                                .iter()
+                                .zip(&prev_hashes[qx + 1..n_qx])
+                            {
+                                if c != p {
+                                    rem_mismatches += 1;
+                                }
+                            }
+                            if rem_mismatches * 2 >= rem_quads {
+                                // SAFETY: `qx + 1 < n_qx` and band is exclusively owned.
+                                return unsafe {
+                                    finish_screen_bailout_impl::<HAS_ALPHA>(
+                                        kernel,
+                                        ctx,
+                                        scans,
+                                        qx + 1,
+                                        prev_hashes,
+                                        band_scratch,
+                                    )
+                                };
+                            }
                         }
                     }
                 }

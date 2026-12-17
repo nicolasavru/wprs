@@ -584,6 +584,116 @@ pub(super) unsafe fn diff_and_update_row<V: SimdBytes, const HAS_ALPHA: bool>(
     (first != usize::MAX).then_some((first, last_end))
 }
 
+/// Fused single-pass scroll-copy + TOCTOU-safe row diff and shadow update.
+///
+/// Semantically bit-identical to copying `prev_shadow -> dst_shadow` followed
+/// by [`diff_and_update_row`] on `(src, dst_shadow)`, without the intermediate
+/// `memcpy` call, re-read of `dst_shadow`, or double store on dirty pixels.
+///
+/// # Safety
+/// Caller must run under `V`'s required target features.
+#[inline(always)]
+pub(super) unsafe fn diff_and_update_copied_row<V: SimdBytes, const HAS_ALPHA: bool>(
+    src: BufferPointer<Vec4u8>,
+    prev_shadow: &[Vec4u8],
+    dst_shadow: &mut [Vec4u8],
+) -> Option<(usize, usize)> {
+    const {
+        assert!(matches!(V::BYTES, 16 | 32 | 64) && V::PIXELS == V::BYTES / 4);
+    }
+    let n = src.len();
+    assert_eq!(prev_shadow.len(), n);
+    assert_eq!(dst_shadow.len(), n);
+    let src_p = src.ptr();
+    let prev_p = prev_shadow.as_ptr();
+    let dst_p = dst_shadow.as_mut_ptr();
+    let lim4 = n & !(4 * V::PIXELS - 1);
+    let lim1 = n & !(V::PIXELS - 1);
+    let mut first = usize::MAX;
+    let mut last_end = 0usize;
+    // SAFETY: Caller runs under `V`'s required target features; `src_p`,
+    // `prev_p`, and `dst_p` are valid for `n` `Vec4u8` pixels (`n * 4` bytes),
+    // `dst_shadow` is exclusively borrowed (disjoint from `prev_shadow` and
+    // `src`), and `lim4 <= lim1 <= n` keeps every vector op strictly in bounds.
+    unsafe {
+        let mut i = 0usize;
+        while i < lim4 {
+            let s0 = V::loadu(src_p.add(i).cast::<u8>());
+            let p0 = V::loadu(prev_p.add(i).cast::<u8>());
+            let x0 = s0.xor(p0);
+            let s1 = V::loadu(src_p.add(i + V::PIXELS).cast::<u8>());
+            let p1 = V::loadu(prev_p.add(i + V::PIXELS).cast::<u8>());
+            let x1 = s1.xor(p1);
+            let s2 = V::loadu(src_p.add(i + 2 * V::PIXELS).cast::<u8>());
+            let p2 = V::loadu(prev_p.add(i + 2 * V::PIXELS).cast::<u8>());
+            let x2 = s2.xor(p2);
+            let s3 = V::loadu(src_p.add(i + 3 * V::PIXELS).cast::<u8>());
+            let p3 = V::loadu(prev_p.add(i + 3 * V::PIXELS).cast::<u8>());
+            let x3 = s3.xor(p3);
+            let any = x0.or(x1).or(x2.or(x3));
+            if any.any_px_nonzero::<HAS_ALPHA>() {
+                let m0 = x0.px_neq_mask::<HAS_ALPHA>();
+                let m1 = x1.px_neq_mask::<HAS_ALPHA>();
+                let m2 = x2.px_neq_mask::<HAS_ALPHA>();
+                let m3 = x3.px_neq_mask::<HAS_ALPHA>();
+                (if m0 != 0 { s0 } else { p0 }).storeu(dst_p.add(i).cast::<u8>());
+                (if m1 != 0 { s1 } else { p1 }).storeu(dst_p.add(i + V::PIXELS).cast::<u8>());
+                (if m2 != 0 { s2 } else { p2 }).storeu(dst_p.add(i + 2 * V::PIXELS).cast::<u8>());
+                (if m3 != 0 { s3 } else { p3 }).storeu(dst_p.add(i + 3 * V::PIXELS).cast::<u8>());
+                let mask =
+                    m0 | (m1 << V::PIXELS) | (m2 << (2 * V::PIXELS)) | (m3 << (3 * V::PIXELS));
+                if first == usize::MAX {
+                    first = i + mask.trailing_zeros() as usize;
+                }
+                last_end = i + (64 - mask.leading_zeros() as usize);
+            } else {
+                p0.storeu(dst_p.add(i).cast::<u8>());
+                p1.storeu(dst_p.add(i + V::PIXELS).cast::<u8>());
+                p2.storeu(dst_p.add(i + 2 * V::PIXELS).cast::<u8>());
+                p3.storeu(dst_p.add(i + 3 * V::PIXELS).cast::<u8>());
+            }
+            i += 4 * V::PIXELS;
+        }
+
+        while i < lim1 {
+            let s = V::loadu(src_p.add(i).cast::<u8>());
+            let p = V::loadu(prev_p.add(i).cast::<u8>());
+            let diff = s.xor(p);
+            if diff.any_px_nonzero::<HAS_ALPHA>() {
+                s.storeu(dst_p.add(i).cast::<u8>());
+                let neq = diff.px_neq_mask::<HAS_ALPHA>();
+                if first == usize::MAX {
+                    first = i + neq.trailing_zeros() as usize;
+                }
+                last_end = i + (64 - neq.leading_zeros() as usize);
+            } else {
+                p.storeu(dst_p.add(i).cast::<u8>());
+            }
+            i += V::PIXELS;
+        }
+
+        for j in lim1..n {
+            let s = src_p.add(j).read();
+            let d = prev_p.add(j).read();
+            let differs = if HAS_ALPHA {
+                s != d
+            } else {
+                s.0 != d.0 || s.1 != d.1 || s.2 != d.2
+            };
+            if differs {
+                dst_p.add(j).write(s);
+                if first == usize::MAX {
+                    first = j;
+                }
+                last_end = j + 1;
+            } else {
+                dst_p.add(j).write(d);
+            }
+        }
+    }
+    (first != usize::MAX).then_some((first, last_end))
+}
+
 /// Copies `n_px` 4-byte pixels from `src` into `dst` while checking in-register
 /// whether every canonical pixel equals `first_word` and (when `HAS_ALPHA`)
 /// whether every alpha byte equals `0xFF`.
@@ -686,10 +796,13 @@ pub(super) unsafe fn validate_palette_indices<V: SimdBytes>(
             while i < lim {
                 let v = V::loadu(packed.as_ptr().add(i));
                 max_lo = max_lo.max_u8(v.and(mask_0f));
-                max_hi = max_hi.max_u8(mask_0f.andnot(v));
+                // Unsigned byte max is lexicographic in `(hi_nibble, lo_nibble)`,
+                // so `max(a, b) >> 4 == max(a >> 4, b >> 4)`; mask low nibbles
+                // once after the loop before `shr_u16_4_hi_nibbles`.
+                max_hi = max_hi.max_u8(v);
                 i += V::BYTES;
             }
-            let combined = max_lo.max_u8(max_hi.shr_u16_4_hi_nibbles());
+            let combined = max_lo.max_u8(mask_0f.andnot(max_hi).shr_u16_4_hi_nibbles());
             if combined.any_gt_u8((n_colors - 1) as u8) {
                 return false;
             }
