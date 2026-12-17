@@ -1061,6 +1061,14 @@ struct MgSuffix<'a> {
 /// `suffix.img` (`x0 + tw <= img.width()` and `y0 + th <= img.height()`)
 /// pointing to initialized `Vec4u8` values valid for reads for the duration of
 /// the call.
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
 #[inline]
 unsafe fn mg_pass1_scalar(suffix: MgSuffix<'_>, threshold: usize, state: &mut MgState) -> bool {
     let x0 = suffix.rect.x as usize;
@@ -1099,17 +1107,26 @@ unsafe fn mg_pass1_scalar(suffix: MgSuffix<'_>, threshold: usize, state: &mut Mg
     false
 }
 
-/// Counts exact suffix occurrences of `c0` (and `c1` when `check1` is true)
-/// over `(ovf_ry, ovf_x)..end`, returning `(suffix0, suffix1)`.
-///
-/// Uses `u32` accumulators (`n_px <= u32::MAX`) with `check1` hoisted outside
-/// the inner pixel loop so LLVM auto-vectorizes both paths while sharing one
-/// row/prefetch loop.
+/// Scalar fallback for [`mg_count_suffix`]: counts exact suffix occurrences of
+/// `c0` (and `c1` when `check1` is true) over `(ovf_ry, ovf_x)..end`.
 ///
 /// # Safety
 /// Same `# Safety` preconditions on `suffix` as [`mg_pass1_scalar`].
-#[inline(always)]
-unsafe fn mg_count_suffix(suffix: MgSuffix<'_>, c0: u32, c1: u32, check1: bool) -> (u32, u32) {
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
+#[inline]
+unsafe fn mg_count_suffix_scalar(
+    suffix: MgSuffix<'_>,
+    c0: u32,
+    c1: u32,
+    check1: bool,
+) -> (u32, u32) {
     let x0 = suffix.rect.x as usize;
     let y0 = suffix.rect.y as usize;
     let tw = suffix.rect.w as usize;
@@ -1466,6 +1483,537 @@ mod mg_avx2 {
         *state = local;
         false
     }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn hsum_epi32(v: __m256i) -> u32 {
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let lo = _mm256_castsi256_si128(v);
+        let s1 = _mm_add_epi32(lo, hi);
+        let s2 = _mm_add_epi32(s1, _mm_shuffle_epi32::<0b01_00_11_10>(s1));
+        let s3 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0b10_11_00_01>(s2));
+        _mm_cvtsi128_si32(s3).cast_unsigned()
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn count_suffix_impl<const CHECK1: bool>(
+        suffix: MgSuffix<'_>,
+        c0: u32,
+        c1: u32,
+    ) -> (u32, u32) {
+        let x0 = suffix.rect.x as usize;
+        let y0 = suffix.rect.y as usize;
+        let tw = suffix.rect.w as usize;
+        let th = suffix.rect.h as usize;
+        let stride_px = suffix.img.stride();
+
+        let alpha = _mm256_set1_epi32(0xFF00_0000u32.cast_signed());
+        let vc0 = _mm256_set1_epi32(c0.cast_signed());
+        let vc1 = _mm256_set1_epi32(c1.cast_signed());
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut tail0 = 0u32;
+        let mut tail1 = 0u32;
+
+        for ry in suffix.ovf_ry..th {
+            let row_start = (y0 + ry) * stride_px + x0;
+            // SAFETY: Caller guarantees every row of `rect` lies within `img`.
+            let row_ptr = unsafe { suffix.img.as_ptr().add(row_start) };
+            if suffix.pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+                // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th` keeps the row in bounds.
+                unsafe {
+                    prefetch::row_t0(
+                        row_ptr
+                            .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                            .cast::<u8>(),
+                        tw * 4,
+                    );
+                }
+            }
+            let mut x = if ry == suffix.ovf_ry { suffix.ovf_x } else { 0 };
+            while x + 16 <= tw {
+                // SAFETY: `x + 16 <= tw` keeps all 64 bytes strictly within `row_ptr`.
+                let p = unsafe { row_ptr.add(x).cast::<__m256i>() };
+                // SAFETY: `p` and `p.add(1)` cover the 64-byte valid span above.
+                let va = _mm256_or_si256(unsafe { _mm256_loadu_si256(p) }, alpha);
+                // SAFETY: `p.add(1)` is within the same 64-byte valid pixel span.
+                let vb = _mm256_or_si256(unsafe { _mm256_loadu_si256(p.add(1)) }, alpha);
+                let eq0 =
+                    _mm256_add_epi32(_mm256_cmpeq_epi32(va, vc0), _mm256_cmpeq_epi32(vb, vc0));
+                acc0 = _mm256_sub_epi32(acc0, eq0);
+                if CHECK1 {
+                    let eq1 =
+                        _mm256_add_epi32(_mm256_cmpeq_epi32(va, vc1), _mm256_cmpeq_epi32(vb, vc1));
+                    acc1 = _mm256_sub_epi32(acc1, eq1);
+                }
+                x += 16;
+            }
+            while x < tw {
+                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
+                let c = unsafe { load_pixel_le(row_ptr, x) } | 0xFF00_0000;
+                tail0 += u32::from(c == c0);
+                if CHECK1 {
+                    tail1 += u32::from(c == c1);
+                }
+                x += 1;
+            }
+        }
+        (
+            hsum_epi32(acc0) + tail0,
+            if CHECK1 { hsum_epi32(acc1) + tail1 } else { 0 },
+        )
+    }
+
+    /// Vectorized 16-pixel/iter AVX2 Misra-Gries Pass-2 suffix recount.
+    ///
+    /// # Safety
+    /// Caller must ensure AVX2 is supported on the current CPU and satisfy all
+    /// `# Safety` preconditions of [`super::mg_pass1_scalar`] on `suffix`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn count_suffix(
+        suffix: MgSuffix<'_>,
+        c0: u32,
+        c1: u32,
+        check1: bool,
+    ) -> (u32, u32) {
+        if check1 {
+            // SAFETY: Caller guarantees AVX2 and `suffix` bounds.
+            unsafe { count_suffix_impl::<true>(suffix, c0, c1) }
+        } else {
+            // SAFETY: Caller guarantees AVX2 and `suffix` bounds.
+            unsafe { count_suffix_impl::<false>(suffix, c0, c1) }
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod mg_neon {
+    use std::arch::aarch64::uint32x4_t;
+    use std::arch::aarch64::vaddq_u32;
+    use std::arch::aarch64::vaddvq_u32;
+    use std::arch::aarch64::vandq_u32;
+    use std::arch::aarch64::vbicq_u32;
+    use std::arch::aarch64::vceqq_u32;
+    use std::arch::aarch64::vdupq_n_u32;
+    use std::arch::aarch64::vgetq_lane_u32;
+    use std::arch::aarch64::vld1q_u32;
+    use std::arch::aarch64::vorrq_u32;
+    use std::arch::aarch64::vst1q_u32;
+    use std::arch::aarch64::vsubq_u32;
+
+    use crate::filtering::palette::MgState;
+    use crate::filtering::palette::MgSuffix;
+    use crate::filtering::palette::load_pixel_le;
+    use crate::filtering::prefetch;
+
+    #[derive(Copy, Clone)]
+    struct Lanes4 {
+        c0: uint32x4_t,
+        n0: uint32x4_t,
+        c1: uint32x4_t,
+        n1: uint32x4_t,
+    }
+
+    impl Lanes4 {
+        #[inline(always)]
+        fn zero(zero: uint32x4_t) -> Self {
+            Self {
+                c0: zero,
+                n0: zero,
+                c1: zero,
+                n1: zero,
+            }
+        }
+
+        /// Branchless 4-lane 2-slot Misra-Gries step over non-zero RGB pixels
+        /// `v` (`v | 0xFF00_0000`), mirroring `mg_avx2::Lanes8::step`.
+        #[inline(always)]
+        unsafe fn step(&mut self, v: uint32x4_t, zero: uint32x4_t) {
+            // SAFETY: NEON is mandatory on AArch64.
+            unsafe {
+                let z0 = vceqq_u32(self.n0, zero);
+                let c0_clean = vbicq_u32(self.c0, z0);
+                let m0 = vceqq_u32(v, c0_clean);
+
+                let z1 = vceqq_u32(self.n1, zero);
+                let c1_clean = vbicq_u32(self.c1, z1);
+                let m1 = vceqq_u32(v, c1_clean);
+
+                let ins0 = vbicq_u32(z0, m1);
+                let m0z0 = vorrq_u32(m0, z0);
+                self.n0 = vsubq_u32(self.n0, vorrq_u32(m0, ins0));
+                self.c0 = vorrq_u32(c0_clean, vandq_u32(v, ins0));
+
+                let ins1 = vbicq_u32(z1, m0z0);
+                self.c1 = vorrq_u32(c1_clean, vandq_u32(v, ins1));
+                let m1z1 = vorrq_u32(m1, z1);
+                let dec = vceqq_u32(vorrq_u32(m0z0, m1z1), zero);
+                self.n0 = vaddq_u32(self.n0, dec);
+                self.n1 = vsubq_u32(vaddq_u32(self.n1, dec), vorrq_u32(m1, ins1));
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn count_cand_16(cand: u32, a: Lanes4, b: Lanes4, c: Lanes4, d: Lanes4) -> usize {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            let vc = vdupq_n_u32(cand);
+            let sa = vaddq_u32(
+                vandq_u32(vceqq_u32(a.c0, vc), a.n0),
+                vandq_u32(vceqq_u32(a.c1, vc), a.n1),
+            );
+            let sb = vaddq_u32(
+                vandq_u32(vceqq_u32(b.c0, vc), b.n0),
+                vandq_u32(vceqq_u32(b.c1, vc), b.n1),
+            );
+            let sc = vaddq_u32(
+                vandq_u32(vceqq_u32(c.c0, vc), c.n0),
+                vandq_u32(vceqq_u32(c.c1, vc), c.n1),
+            );
+            let sd = vaddq_u32(
+                vandq_u32(vceqq_u32(d.c0, vc), d.n0),
+                vandq_u32(vceqq_u32(d.c1, vc), d.n1),
+            );
+            vaddvq_u32(vaddq_u32(vaddq_u32(sa, sb), vaddq_u32(sc, sd))) as usize
+        }
+    }
+
+    /// Branchless 16-lane (`4 x 4`) NEON Misra-Gries Pass-1 suffix scan.
+    ///
+    /// # Safety
+    /// `suffix.rect` must be non-empty, `suffix.ovf_ry < suffix.rect.h`,
+    /// `suffix.ovf_x < suffix.rect.w`, and `suffix.rect` must lie within
+    /// `suffix.img` (`x0 + tw <= img.width()` and `y0 + th <= img.height()`)
+    /// pointing to initialized `Vec4u8` values valid for reads for the duration
+    /// of the call.
+    #[inline]
+    pub(super) unsafe fn pass1(
+        suffix: MgSuffix<'_>,
+        threshold: usize,
+        state: &mut MgState,
+    ) -> bool {
+        let x0 = suffix.rect.x as usize;
+        let y0 = suffix.rect.y as usize;
+        let tw = suffix.rect.w as usize;
+        let th = suffix.rect.h as usize;
+        let stride_px = suffix.img.stride();
+
+        let mut local = *state;
+        // SAFETY: NEON is mandatory on AArch64; `x + 16 <= tw` keeps all four
+        // 16-byte loads strictly inside `row_ptr[..tw]`.
+        unsafe {
+            let zero = vdupq_n_u32(0);
+            let alpha = vdupq_n_u32(0xFF00_0000);
+            let mut a = Lanes4::zero(zero);
+            let mut b = Lanes4::zero(zero);
+            let mut c = Lanes4::zero(zero);
+            let mut d = Lanes4::zero(zero);
+
+            for ry in suffix.ovf_ry..th {
+                let row_start = (y0 + ry) * stride_px + x0;
+                let row_ptr = suffix.img.as_ptr().add(row_start);
+                if suffix.pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+                    prefetch::row_t0(
+                        row_ptr
+                            .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                            .cast::<u8>(),
+                        tw * 4,
+                    );
+                }
+                let mut x = if ry == suffix.ovf_ry { suffix.ovf_x } else { 0 };
+                while x + 16 <= tw {
+                    let p = row_ptr.add(x).cast::<u32>();
+                    a.step(vorrq_u32(vld1q_u32(p), alpha), zero);
+                    b.step(vorrq_u32(vld1q_u32(p.add(4)), alpha), zero);
+                    c.step(vorrq_u32(vld1q_u32(p.add(8)), alpha), zero);
+                    d.step(vorrq_u32(vld1q_u32(p.add(12)), alpha), zero);
+                    x += 16;
+                }
+                while x < tw {
+                    let px = load_pixel_le(row_ptr, x) | 0xFF00_0000;
+                    local.push(px);
+                    x += 1;
+                }
+
+                if (ry & 7) == 7 && ry + 1 < th {
+                    if local.c0 != 0 {
+                        let sum = local.n0 + count_cand_16(local.c0, a, b, c, d);
+                        if sum >= threshold {
+                            state.c0 = local.c0;
+                            state.n0 = sum;
+                            return true;
+                        }
+                    }
+                    let cand = vgetq_lane_u32::<0>(c.c0);
+                    if cand != 0 && cand != local.c0 {
+                        let mut sum = count_cand_16(cand, a, b, c, d);
+                        if cand == local.c1 {
+                            sum += local.n1;
+                        }
+                        if sum >= threshold {
+                            state.c0 = cand;
+                            state.n0 = sum;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            let mut lane_c0 = [0u32; 16];
+            let mut lane_n0 = [0u32; 16];
+            let mut lane_c1 = [0u32; 16];
+            let mut lane_n1 = [0u32; 16];
+            vst1q_u32(lane_c0.as_mut_ptr(), a.c0);
+            vst1q_u32(lane_c0.as_mut_ptr().add(4), b.c0);
+            vst1q_u32(lane_c0.as_mut_ptr().add(8), c.c0);
+            vst1q_u32(lane_c0.as_mut_ptr().add(12), d.c0);
+            vst1q_u32(lane_n0.as_mut_ptr(), a.n0);
+            vst1q_u32(lane_n0.as_mut_ptr().add(4), b.n0);
+            vst1q_u32(lane_n0.as_mut_ptr().add(8), c.n0);
+            vst1q_u32(lane_n0.as_mut_ptr().add(12), d.n0);
+            vst1q_u32(lane_c1.as_mut_ptr(), a.c1);
+            vst1q_u32(lane_c1.as_mut_ptr().add(4), b.c1);
+            vst1q_u32(lane_c1.as_mut_ptr().add(8), c.c1);
+            vst1q_u32(lane_c1.as_mut_ptr().add(12), d.c1);
+            vst1q_u32(lane_n1.as_mut_ptr(), a.n1);
+            vst1q_u32(lane_n1.as_mut_ptr().add(4), b.n1);
+            vst1q_u32(lane_n1.as_mut_ptr().add(8), c.n1);
+            vst1q_u32(lane_n1.as_mut_ptr().add(12), d.n1);
+
+            for i in 0..16 {
+                local.merge_weighted(lane_c0[i], lane_n0[i] as usize);
+                local.merge_weighted(lane_c1[i], lane_n1[i] as usize);
+            }
+        }
+        *state = local;
+        false
+    }
+
+    #[inline]
+    unsafe fn count_suffix_impl<const CHECK1: bool>(
+        suffix: MgSuffix<'_>,
+        c0: u32,
+        c1: u32,
+    ) -> (u32, u32) {
+        let x0 = suffix.rect.x as usize;
+        let y0 = suffix.rect.y as usize;
+        let tw = suffix.rect.w as usize;
+        let th = suffix.rect.h as usize;
+        let stride_px = suffix.img.stride();
+
+        let mut tail0 = 0u32;
+        let mut tail1 = 0u32;
+        // SAFETY: NEON is mandatory on AArch64; `x + 16 <= tw` keeps all four
+        // 16-byte loads strictly inside `row_ptr[..tw]`.
+        unsafe {
+            let alpha = vdupq_n_u32(0xFF00_0000);
+            let vc0 = vdupq_n_u32(c0);
+            let vc1 = vdupq_n_u32(c1);
+            let mut acc0 = vdupq_n_u32(0);
+            let mut acc1 = vdupq_n_u32(0);
+            for ry in suffix.ovf_ry..th {
+                let row_start = (y0 + ry) * stride_px + x0;
+                let row_ptr = suffix.img.as_ptr().add(row_start);
+                if suffix.pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+                    prefetch::row_t0(
+                        row_ptr
+                            .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                            .cast::<u8>(),
+                        tw * 4,
+                    );
+                }
+                let mut x = if ry == suffix.ovf_ry { suffix.ovf_x } else { 0 };
+                while x + 16 <= tw {
+                    let p = row_ptr.add(x).cast::<u32>();
+                    let v0 = vorrq_u32(vld1q_u32(p), alpha);
+                    let v1 = vorrq_u32(vld1q_u32(p.add(4)), alpha);
+                    let v2 = vorrq_u32(vld1q_u32(p.add(8)), alpha);
+                    let v3 = vorrq_u32(vld1q_u32(p.add(12)), alpha);
+                    let eq0 = vaddq_u32(
+                        vaddq_u32(vceqq_u32(v0, vc0), vceqq_u32(v1, vc0)),
+                        vaddq_u32(vceqq_u32(v2, vc0), vceqq_u32(v3, vc0)),
+                    );
+                    acc0 = vsubq_u32(acc0, eq0);
+                    if CHECK1 {
+                        let eq1 = vaddq_u32(
+                            vaddq_u32(vceqq_u32(v0, vc1), vceqq_u32(v1, vc1)),
+                            vaddq_u32(vceqq_u32(v2, vc1), vceqq_u32(v3, vc1)),
+                        );
+                        acc1 = vsubq_u32(acc1, eq1);
+                    }
+                    x += 16;
+                }
+                while x < tw {
+                    let px = load_pixel_le(row_ptr, x) | 0xFF00_0000;
+                    tail0 += u32::from(px == c0);
+                    if CHECK1 {
+                        tail1 += u32::from(px == c1);
+                    }
+                    x += 1;
+                }
+            }
+            (
+                vaddvq_u32(acc0) + tail0,
+                if CHECK1 { vaddvq_u32(acc1) + tail1 } else { 0 },
+            )
+        }
+    }
+
+    /// Vectorized 16-pixel/iter NEON Misra-Gries Pass-2 suffix recount.
+    ///
+    /// # Safety
+    /// `suffix.rect` must be non-empty, `suffix.ovf_ry < suffix.rect.h`,
+    /// `suffix.ovf_x < suffix.rect.w`, and `suffix.rect` must lie within
+    /// `suffix.img` (`x0 + tw <= img.width()` and `y0 + th <= img.height()`)
+    /// pointing to initialized `Vec4u8` values valid for reads for the duration
+    /// of the call.
+    #[inline]
+    pub(super) unsafe fn count_suffix(
+        suffix: MgSuffix<'_>,
+        c0: u32,
+        c1: u32,
+        check1: bool,
+    ) -> (u32, u32) {
+        if check1 {
+            // SAFETY: Caller guarantees `suffix` bounds.
+            unsafe { count_suffix_impl::<true>(suffix, c0, c1) }
+        } else {
+            // SAFETY: Caller guarantees `suffix` bounds.
+            unsafe { count_suffix_impl::<false>(suffix, c0, c1) }
+        }
+    }
+}
+
+/// Counts exact suffix occurrences of `c0` (and `c1` when `check1` is true)
+/// over `(ovf_ry, ovf_x)..end`, dispatching to SIMD when available.
+///
+/// # Safety
+/// Same `# Safety` preconditions on `suffix` as [`mg_pass1_scalar`].
+#[inline(always)]
+unsafe fn mg_count_suffix(suffix: MgSuffix<'_>, c0: u32, c1: u32, check1: bool) -> (u32, u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support;
+            // caller guarantees `suffix` bounds.
+            return unsafe { mg_avx2::count_suffix(suffix, c0, c1, check1) };
+        }
+        // SAFETY: Caller guarantees `suffix` bounds.
+        unsafe { mg_count_suffix_scalar(suffix, c0, c1, check1) }
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: NEON is mandatory on AArch64; caller guarantees `suffix` bounds.
+        unsafe { mg_neon::count_suffix(suffix, c0, c1, check1) }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
+    {
+        // SAFETY: Caller guarantees `suffix` bounds.
+        unsafe { mg_count_suffix_scalar(suffix, c0, c1, check1) }
+    }
+}
+
+/// Returns `true` iff all 8 pixels at `row_ptr[..8]` equal `last_color`
+/// (comparing all 32 bits when `TRACK_ALPHA`, or RGB bits `[23:0]` otherwise).
+///
+/// # Safety
+/// `row_ptr` must be valid for 8 `Vec4u8` (32-byte) reads.
+#[inline(always)]
+unsafe fn run8_eq<const TRACK_ALPHA: bool>(row_ptr: *const Vec4u8, last_color: u32) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::__m256i;
+        use std::arch::x86_64::_mm256_and_si256;
+        use std::arch::x86_64::_mm256_loadu_si256;
+        use std::arch::x86_64::_mm256_set1_epi32;
+        use std::arch::x86_64::_mm256_testz_si256;
+        use std::arch::x86_64::_mm256_xor_si256;
+
+        // SAFETY: Caller guarantees `row_ptr` is valid for 8 `Vec4u8` reads and
+        // `target_feature = "avx2"` is statically enabled.
+        unsafe {
+            let v = _mm256_loadu_si256(row_ptr.cast::<__m256i>());
+            let xor = _mm256_xor_si256(v, _mm256_set1_epi32(last_color.cast_signed()));
+            let masked = if TRACK_ALPHA {
+                xor
+            } else {
+                _mm256_and_si256(xor, _mm256_set1_epi32(0x00FF_FFFF))
+            };
+            _mm256_testz_si256(masked, masked) != 0
+        }
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        use std::arch::aarch64::vandq_u32;
+        use std::arch::aarch64::vdupq_n_u32;
+        use std::arch::aarch64::veorq_u32;
+        use std::arch::aarch64::vld1q_u32;
+        use std::arch::aarch64::vmaxvq_u32;
+        use std::arch::aarch64::vorrq_u32;
+
+        // SAFETY: Caller guarantees `row_ptr` is valid for 8 `Vec4u8` reads;
+        // NEON is mandatory on AArch64.
+        unsafe {
+            let target = vdupq_n_u32(last_color);
+            let p = row_ptr.cast::<u32>();
+            let d0 = veorq_u32(vld1q_u32(p), target);
+            let d1 = veorq_u32(vld1q_u32(p.add(4)), target);
+            let acc = vorrq_u32(d0, d1);
+            let masked = if TRACK_ALPHA {
+                acc
+            } else {
+                vandq_u32(acc, vdupq_n_u32(0x00FF_FFFF))
+            };
+            vmaxvq_u32(masked) == 0
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
+    {
+        let mask64 = if TRACK_ALPHA {
+            u64::MAX
+        } else {
+            0x00FF_FFFF_00FF_FFFFu64
+        };
+        let target64 = u64::from(last_color) | (u64::from(last_color) << 32);
+        let p = row_ptr.cast::<u64>();
+        // SAFETY: Caller guarantees `row_ptr` is valid for 8 `Vec4u8` (32 B) reads.
+        unsafe {
+            let d0 = u64::from_le(p.read_unaligned()) ^ target64;
+            let d1 = u64::from_le(p.add(1).read_unaligned()) ^ target64;
+            let d2 = u64::from_le(p.add(2).read_unaligned()) ^ target64;
+            let d3 = u64::from_le(p.add(3).read_unaligned()) ^ target64;
+            ((d0 | d1 | d2 | d3) & mask64) == 0
+        }
+    }
 }
 
 #[inline(always)]
@@ -1786,7 +2334,22 @@ impl ColorTable {
             // verified `rect` lies within `img` and `(ovf_ry, ovf_x)` is in bounds.
             unsafe { mg_pass1_scalar(suffix, threshold, &mut state) }
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        // SAFETY: `img.assert_rect_in_bounds(rect)` and the `assert!` above
+        // verified `rect` lies within `img` and `(ovf_ry, ovf_x)` is in bounds.
+        let early_ts = unsafe { mg_neon::pass1(suffix, threshold, &mut state) };
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        )))]
         // SAFETY: `img.assert_rect_in_bounds(rect)` and the `assert!` above
         // verified `rect` lies within `img` and `(ovf_ry, ovf_x)` is in bounds.
         let early_ts = unsafe { mg_pass1_scalar(suffix, threshold, &mut state) };
@@ -2118,13 +2681,8 @@ impl ColorTable {
                     last_run += 1;
                     x += 1;
                     while let Some(dst8) = row_out.get_mut(x..x + 8) {
-                        let mut diff = 0u32;
-                        for i in 0..8 {
-                            // SAFETY: `x + 8 <= tw` and `row_ptr` is valid for `tw` reads.
-                            diff |=
-                                (unsafe { load_pixel_le(row_ptr, x + i) } | alpha_or) ^ last_color;
-                        }
-                        if diff != 0 {
+                        // SAFETY: `x + 8 <= tw` and `row_ptr` is valid for `tw` reads.
+                        if !unsafe { run8_eq::<TRACK_ALPHA>(row_ptr.add(x), last_color) } {
                             break;
                         }
                         dst8.fill(last_idx);
@@ -2336,13 +2894,8 @@ impl PaletteScratch {
                     row_out[x] = last_idx;
                     x += 1;
                     while let Some(dst8) = row_out.get_mut(x..x + 8) {
-                        let mut diff = 0u32;
-                        for i in 0..8 {
-                            // SAFETY: `x + 8 <= tw` and `row_ptr` is valid for `tw` reads.
-                            diff |=
-                                (unsafe { load_pixel_le(row_ptr, x + i) } | alpha_or) ^ last_color;
-                        }
-                        if diff != 0 {
+                        // SAFETY: `x + 8 <= tw` and `row_ptr` is valid for `tw` reads.
+                        if !unsafe { run8_eq::<HAS_ALPHA>(row_ptr.add(x), last_color) } {
                             break;
                         }
                         dst8.fill(last_idx);
@@ -2783,6 +3336,55 @@ pub(crate) fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
         }
     }
     Ok(stream_rows)
+}
+
+struct DecodePaletteTile<'a> {
+    pal_has_alpha: bool,
+    palette_bytes: &'a [u8],
+    n_colors: usize,
+    packed: &'a [u8],
+    dst: TileViewMut<'a, MaybeUninit<Vec4u8>>,
+    allow_stream: bool,
+}
+
+impl WithRowKernel for DecodePaletteTile<'_> {
+    type Output = Result<bool>;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> Result<bool> {
+        decode_palette_tile(
+            kernel,
+            self.pal_has_alpha,
+            self.palette_bytes,
+            self.n_colors,
+            self.packed,
+            self.dst,
+            self.allow_stream,
+        )
+    }
+}
+
+/// Dispatches [`decode_palette_tile`] out-of-line on `tier` so decode worker
+/// loops share one SIMD palette decoder per tier rather than duplicating all
+/// four bit-depth paths at every call site.
+#[inline]
+pub(super) fn decode_palette_tile_with_tier(
+    tier: arch::Tier,
+    pal_has_alpha: bool,
+    palette_bytes: &[u8],
+    n_colors: usize,
+    packed: &[u8],
+    dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    allow_stream: bool,
+) -> Result<bool> {
+    tier.dispatch_out_of_line(DecodePaletteTile {
+        pal_has_alpha,
+        palette_bytes,
+        n_colors,
+        packed,
+        dst,
+        allow_stream,
+    })
 }
 
 /// Validates `palette_bytes` and `packed` up front (including all active 2/4/8-bpp

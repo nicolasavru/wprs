@@ -425,16 +425,19 @@ const fn pack_hit_ref(hit: CacheHitRef) -> u32 {
 
 #[inline(always)]
 const fn unpack_hit_ref(packed: u32) -> CacheHitRef {
-    let region = match packed & 7 {
-        0 => CacheHitRegion::Full,
-        1 => CacheHitRegion::TopLeft,
-        2 => CacheHitRegion::TopRight,
-        3 => CacheHitRegion::BottomLeft,
-        _ => CacheHitRegion::BottomRight,
-    };
+    const REGION_LUT: [CacheHitRegion; 8] = [
+        CacheHitRegion::Full,
+        CacheHitRegion::TopLeft,
+        CacheHitRegion::TopRight,
+        CacheHitRegion::BottomLeft,
+        CacheHitRegion::BottomRight,
+        CacheHitRegion::BottomRight,
+        CacheHitRegion::BottomRight,
+        CacheHitRegion::BottomRight,
+    ];
     CacheHitRef {
         slot_id: packed >> 3,
-        region,
+        region: REGION_LUT[(packed & 7) as usize],
     }
 }
 
@@ -471,18 +474,18 @@ const fn quad_index_to_region(parent_w: u32, q: usize) -> CacheHitRegion {
 /// `slot_w x slot_h` tile, matching [`tile_quadrants`].
 #[inline(always)]
 const fn region_dims(slot_w: u32, slot_h: u32, region: CacheHitRegion) -> (u32, u32) {
+    let r = region as u32;
+    if r == 0 {
+        return (slot_w, slot_h);
+    }
     let sw = SUBTILE_W as u32;
     let sh = SUBTILE_H as u32;
-    match region {
-        CacheHitRegion::Full => (slot_w, slot_h),
-        CacheHitRegion::TopLeft => (
-            if slot_w < sw { slot_w } else { sw },
-            if slot_h < sh { slot_h } else { sh },
-        ),
-        CacheHitRegion::TopRight => (slot_w - sw, if slot_h < sh { slot_h } else { sh }),
-        CacheHitRegion::BottomLeft => (if slot_w < sw { slot_w } else { sw }, slot_h - sh),
-        CacheHitRegion::BottomRight => (slot_w - sw, slot_h - sh),
-    }
+    let q = r - 1;
+    let left_w = if slot_w < sw { slot_w } else { sw };
+    let top_h = if slot_h < sh { slot_h } else { sh };
+    let rw = if (q & 1) != 0 { slot_w - sw } else { left_w };
+    let rh = if (q & 2) != 0 { slot_h - sh } else { top_h };
+    (rw, rh)
 }
 
 #[inline(always)]
@@ -676,24 +679,35 @@ fn packed_matches_key(
     packed: u32,
     key: &CacheKey,
 ) -> bool {
-    let hit = unpack_hit_ref(packed);
-    let slot = &slots[hit.slot_id as usize];
-    assert!(
-        slot.is_occupied(),
-        "Indexed ServerTileCache slot must be occupied."
-    );
-    if slot.has_alpha() != key.has_alpha || slot.region_quality(hit.region) != key.quality {
-        return false;
+    let slot = &slots[(packed >> 3) as usize];
+    let r = packed & 7;
+    // Compare the 128-bit hash first (fast-pathing `Full` == 0) and fold
+    // `FLAG_OCCUPIED` + `FLAG_HAS_ALPHA` into one mask test so `RawTable::find`
+    // inlines with zero panic paths.
+    if r == 0 {
+        if slot.primary_hash != key.hash {
+            return false;
+        }
+        let want_flags = FLAG_OCCUPIED | (u8::from(key.has_alpha) << 1);
+        (slot.meta_flags & (FLAG_OCCUPIED | FLAG_HAS_ALPHA)) == want_flags
+            && slot.width() == key.w
+            && slot.height() == key.h
+            && slot.region_quality(CacheHitRegion::Full) == key.quality
+    } else {
+        let hit = unpack_hit_ref(packed);
+        let q_idx = (hit.region as usize) - 1;
+        if sub_hashes[slot.sub_base as usize][q_idx] != key.hash {
+            return false;
+        }
+        let want_flags = FLAG_OCCUPIED | (u8::from(key.has_alpha) << 1);
+        if (slot.meta_flags & (FLAG_OCCUPIED | FLAG_HAS_ALPHA)) != want_flags
+            || slot.region_quality(hit.region) != key.quality
+        {
+            return false;
+        }
+        let (rw, rh) = region_dims(slot.width(), slot.height(), hit.region);
+        rw == key.w && rh == key.h
     }
-    let (rw, rh) = region_dims(slot.width(), slot.height(), hit.region);
-    if rw != key.w || rh != key.h {
-        return false;
-    }
-    let entry_hash = match hit.region {
-        CacheHitRegion::Full => &slot.primary_hash,
-        _ => &sub_hashes[slot.sub_base as usize][(hit.region as usize) - 1],
-    };
-    *entry_hash == key.hash
 }
 
 #[inline(always)]
@@ -710,11 +724,15 @@ fn packed_lossy_match(
 ) -> Option<(CacheHitRef, u8, u8)> {
     let hit = unpack_hit_ref(packed);
     let slot = &slots[hit.slot_id as usize];
-    assert!(
-        slot.is_occupied(),
-        "Indexed ServerTileCache slot must be occupied."
-    );
-    if slot.has_alpha() != has_alpha {
+    let entry_hash = match hit.region {
+        CacheHitRegion::Full => &slot.primary_hash,
+        _ => &sub_hashes[slot.sub_base as usize][(hit.region as usize) - 1],
+    };
+    if *entry_hash != hash {
+        return None;
+    }
+    let want_flags = FLAG_OCCUPIED | (u8::from(has_alpha) << 1);
+    if (slot.meta_flags & (FLAG_OCCUPIED | FLAG_HAS_ALPHA)) != want_flags {
         return None;
     }
     let TileQuality::Lossy { quality, subsamp } = slot.region_quality(hit.region) else {
@@ -725,14 +743,7 @@ fn packed_lossy_match(
         return None;
     }
     let (rw, rh) = region_dims(slot.width(), slot.height(), hit.region);
-    if rw != w || rh != h {
-        return None;
-    }
-    let entry_hash = match hit.region {
-        CacheHitRegion::Full => &slot.primary_hash,
-        _ => &sub_hashes[slot.sub_base as usize][(hit.region as usize) - 1],
-    };
-    (*entry_hash == hash).then_some((hit, quality, rank))
+    (rw == w && rh == h).then_some((hit, quality, rank))
 }
 
 #[inline]

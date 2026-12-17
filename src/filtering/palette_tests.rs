@@ -2005,3 +2005,148 @@ fn test_swar_palette_pack_validate_and_simd_4bpp_miri_safe() {
         }
     }
 }
+
+#[test]
+fn test_mg_simd_and_run8_parity_miri_safe() {
+    // 1. `run8_eq` exact parity across alpha-tracking modes and every mismatch lane `0..8`.
+    let base = Vec4u8(0x12, 0x34, 0x56, 0x78);
+    let key_alpha = u32::from_le_bytes([base.0, base.1, base.2, base.3]);
+    let key_opaque = key_alpha | 0xFF00_0000;
+    let mut run = [base; 8];
+    // SAFETY: `run` has 8 initialized `Vec4u8` pixels.
+    unsafe {
+        assert!(run8_eq::<true>(run.as_ptr(), key_alpha));
+        assert!(run8_eq::<false>(run.as_ptr(), key_opaque));
+    }
+    for lane in 0..8 {
+        run = [base; 8];
+        run[lane].3 ^= 0x01;
+        // SAFETY: `run` has 8 initialized `Vec4u8` pixels.
+        unsafe {
+            assert!(
+                !run8_eq::<true>(run.as_ptr(), key_alpha),
+                "alpha lane={lane}"
+            );
+            assert!(
+                run8_eq::<false>(run.as_ptr(), key_opaque),
+                "opaque alpha-only lane={lane}"
+            );
+        }
+        run[lane].1 ^= 0x01;
+        // SAFETY: `run` has 8 initialized `Vec4u8` pixels.
+        unsafe {
+            assert!(
+                !run8_eq::<true>(run.as_ptr(), key_alpha),
+                "rgb+alpha lane={lane}"
+            );
+            assert!(
+                !run8_eq::<false>(run.as_ptr(), key_opaque),
+                "rgb lane={lane}"
+            );
+        }
+    }
+
+    // 2. `mg_count_suffix` (AVX2/NEON) vs `mg_count_suffix_scalar` + NEON Pass-1 parity.
+    let c0_px = Vec4u8(0x10, 0x20, 0x30, 0x40);
+    let c1_px = Vec4u8(0xAA, 0xBB, 0xCC, 0x11);
+    let c0 = u32::from_le_bytes([c0_px.0, c0_px.1, c0_px.2, 0xFF]);
+    let c1 = u32::from_le_bytes([c1_px.0, c1_px.1, c1_px.2, 0xFF]);
+    let shapes: &[(usize, usize)] = if cfg!(miri) {
+        &[(7, 9), (16, 9), (17, 9), (33, 9)]
+    } else {
+        &[
+            (1, 10),
+            (7, 16),
+            (15, 16),
+            (16, 16),
+            (17, 16),
+            (33, 18),
+            (64, 16),
+        ]
+    };
+    let mut rng = 0x5EED_CAFE_BEEF_1234u64;
+    for &(tw, th) in shapes {
+        let stride = tw + 3;
+        let mut buf = vec![Vec4u8(0, 0, 0, 0); stride * th];
+        for ry in 0..th {
+            for x in 0..tw {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let v = (rng >> 32) as usize;
+                let mut px = if v % 100 < 36 {
+                    c0_px
+                } else if v % 100 < 56 {
+                    c1_px
+                } else {
+                    Vec4u8(
+                        (v & 0xFF) as u8,
+                        ((v >> 8) & 0xFF) as u8,
+                        ((v >> 16) & 0xFF) as u8,
+                        ((v >> 24) & 0xFF) as u8,
+                    )
+                };
+                px.3 = (x ^ ry) as u8;
+                buf[ry * stride + x] = px;
+            }
+        }
+        let ovf_ry = 1usize.min(th - 1);
+        let ovf_x = (tw / 3).min(tw - 1);
+        let p = buf.as_ptr();
+        // SAFETY: `buf` outlives `bp` for the duration of this loop iteration.
+        let bp = unsafe { BufferPointer::new(&p, buf.len()) };
+        let img = ImagePointer::new(bp, tw, th, stride);
+        let suffix = MgSuffix {
+            img,
+            rect: TileRect {
+                x: 0,
+                y: 0,
+                w: tw as u32,
+                h: th as u32,
+            },
+            ovf_ry,
+            ovf_x,
+            pf_rows: false,
+        };
+        for check1 in [false, true] {
+            // SAFETY: `suffix.rect` matches `img` (`tw x th`) and `(ovf_ry, ovf_x)` is in bounds.
+            let got = unsafe { mg_count_suffix(suffix, c0, c1, check1) };
+            // SAFETY: Same preconditions as above.
+            let want = unsafe { mg_count_suffix_scalar(suffix, c0, c1, check1) };
+            assert_eq!(got, want, "mg_count_suffix tw={tw} th={th} check1={check1}");
+        }
+
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        {
+            let n = tw * th;
+            let thresh = (n * TEXT_SAFE_DOMINANT_BG_PCT).div_ceil(100);
+            let mut init = MgState::default();
+            for ry in 0..=ovf_ry {
+                let x_end = if ry == ovf_ry { ovf_x } else { tw };
+                for x in 0..x_end {
+                    let px = buf[ry * stride + x];
+                    init.push(u32::from_le_bytes([px.0, px.1, px.2, 0xFF]));
+                }
+            }
+            init.normalize();
+            let mut st_scalar = init;
+            let mut st_neon = init;
+            // SAFETY: `suffix` satisfies all bounds preconditions above.
+            let early_s = unsafe { mg_pass1_scalar(suffix, thresh, &mut st_scalar) };
+            // SAFETY: NEON is mandatory on AArch64 and `suffix` is in bounds.
+            let early_n = unsafe { mg_neon::pass1(suffix, thresh, &mut st_neon) };
+            if !early_n {
+                st_neon.normalize();
+                assert!(
+                    st_neon.n0 + st_neon.n1 <= n && (n - st_neon.n0 - st_neon.n1).is_multiple_of(3),
+                    "NEON MG invariant violated for tw={tw} th={th}"
+                );
+            }
+            let _ = early_s;
+        }
+    }
+}

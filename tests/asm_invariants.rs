@@ -1052,28 +1052,13 @@ mod tests {
                     "Expected `%ymm` SIMD instructions in `{}`.",
                     func.name,
                 );
+                assert_no_legacy_movntdq(func);
                 if super::is_two_bool_first_true(&func.name) {
                     assert!(
                         func.has_mnemonic("vmovntdq"),
                         "Expected VEX `vmovntdq` in streaming `{}`.",
                         func.name,
                     );
-                    // Hot 8-px/16-px horizontal loops must emit only VEX `vmovntdq`
-                    // (the once-per-row 4-px odd-width tail still uses `_mm_stream_si128`).
-                    let bad_loop_nt: Vec<&str> = func
-                        .true_innermost_call_free_loop_insns()
-                        .into_iter()
-                        .filter(|insn| insn.mnemonic == "movntdq")
-                        .map(|insn| insn.line.as_str())
-                        .collect();
-                    assert!(
-                        bad_loop_nt.is_empty(),
-                        "Legacy `movntdq` inside inner loop of `{}`:\n  {}",
-                        func.name,
-                        bad_loop_nt.join("\n  "),
-                    );
-                } else {
-                    assert_no_legacy_movntdq(func);
                 }
             }
 
@@ -1100,6 +1085,22 @@ mod tests {
                     func,
                     &["::row_", "subgreen_bgr3_to_bgra", "merge_bgrx_alpha_row"],
                 );
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_register("%ymm") && func.has_mnemonic("vmovntdq"),
+                    "Expected `%ymm` and `vmovntdq` in `{}`.",
+                    func.name,
+                );
+            }
+
+            let avx2_palettes =
+                bin.require_matching("dispatch_avx2_out_of_line::<DecodePaletteTile>", 1, |f| {
+                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
+                        && f.name.contains("DecodePaletteTile")
+                });
+            for func in avx2_palettes {
+                assert_no_stack_probes(func);
+                assert_no_forbidden_calls(func, &["decode_palette_", "validate_palette_indices"]);
                 assert_no_legacy_movntdq(func);
                 assert!(
                     func.has_register("%ymm") && func.has_mnemonic("vmovntdq"),
@@ -1245,6 +1246,22 @@ mod tests {
             );
         }
 
+        let avx512_palettes =
+            bin.require_matching("dispatch_avx512_out_of_line::<DecodePaletteTile>", 1, |f| {
+                f.name.contains("arch::dispatch_avx512_out_of_line::<")
+                    && f.name.contains("DecodePaletteTile")
+            });
+        for func in avx512_palettes {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(func, &["decode_palette_", "validate_palette_indices"]);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%zmm") && func.has_mnemonic("vmovntdq"),
+                "Expected `%zmm` and `vmovntdq` in `{}`.",
+                func.name,
+            );
+        }
+
         for func in bin.find_matching(|f| {
             f.name
                 .contains("arch::avx512::validate_palette_indices_impl")
@@ -1307,6 +1324,7 @@ mod tests {
                 &["row_up", "row_sub1_inverse", "merge_bgrx_alpha_row"],
             );
             assert_no_legacy_movntdq(func);
+            assert_no_masked_vmovdqu8_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm"),
                 "Expected `%zmm` SIMD instructions in `{}`.",

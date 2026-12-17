@@ -158,7 +158,6 @@ use std::arch::x86_64::_mm256_zextsi128_si256;
 use std::mem::MaybeUninit;
 
 use super::intrinsics::_mm_sfence;
-use super::intrinsics::_mm_stream_si128;
 use super::intrinsics::_mm256_stream_si256;
 use super::simd_bytes;
 use super::simd_bytes::Avx2Bytes;
@@ -655,9 +654,10 @@ fn store_24_exact(dst: &mut [u8; 24], lo: __m128i, hi: __m128i) {
     *dst.last_chunk_mut::<8>().unwrap() = _mm_cvtsi128_si64(b16_23).to_ne_bytes();
 }
 
-#[target_feature(enable = "avx2")]
-#[inline]
-fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
+/// # Safety
+/// Caller must guarantee AVX2 support on the current CPU.
+#[inline(always)]
+unsafe fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
     let len = src.len().min(dst.len());
     debug_assert_eq!(src.len(), dst.len());
     // Four parallel 128-bit lanes (48 B = 16 px) compute independent
@@ -775,9 +775,10 @@ fn row_up_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
     unsafe { simd_bytes::row_up_inverse::<Avx2Bytes>(src, prev, dst) };
 }
 
-#[target_feature(enable = "avx2")]
-#[inline]
-fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
+/// # Safety
+/// Caller must guarantee AVX2 support on the current CPU.
+#[inline(always)]
+unsafe fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
     let len = src.len().min(prev.len()).min(dst.len());
     debug_assert_eq!(src.len(), len);
     debug_assert_eq!(prev.len(), len);
@@ -1095,12 +1096,9 @@ unsafe fn subgreen_bgr3_to_bgra_impl<
                     _mm_shuffle_epi8(a32, _mm256_castsi256_si128(shuf_a256))
                 };
                 let bgra = _mm_or_si128(_mm_add_epi8(sg, g), alpha_vec);
-                let p = dst_p.add(x).cast::<__m128i>();
-                if STREAM {
-                    _mm_stream_si128(p, bgra);
-                } else {
-                    _mm_storeu_si128(p, bgra);
-                }
+                // Always use VEX `vmovdqu` on the 4-px tail (`_mm_stream_si128`
+                // emits legacy non-VEX `movntdq` and partial-line WC evictions).
+                _mm_storeu_si128(dst_p.add(x).cast::<__m128i>(), bgra);
                 x += 4;
                 si += 12;
             }
@@ -1286,12 +1284,9 @@ unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
                     _mm_shuffle_epi8(a32, _mm256_castsi256_si128(shuf_a256))
                 };
                 let bgra = _mm_or_si128(_mm_add_epi8(sg, g), alpha_vec);
-                let p = dst_p.add(x).cast::<__m128i>();
-                if STREAM {
-                    _mm_stream_si128(p, bgra);
-                } else {
-                    _mm_storeu_si128(p, bgra);
-                }
+                // Always use VEX `vmovdqu` on the 4-px tail (`_mm_stream_si128`
+                // emits legacy non-VEX `movntdq` and partial-line WC evictions).
+                _mm_storeu_si128(dst_p.add(x).cast::<__m128i>(), bgra);
                 x += 4;
                 si += 12;
             }
@@ -1392,13 +1387,6 @@ unsafe fn merge_bgrx_alpha_row_ptr<const STREAM: bool, const CONST_ALPHA: bool>(
 fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
     // SAFETY: `#[target_feature(enable = "avx2")]` is active.
     unsafe { simd_bytes::is_constant_plane::<Avx2Bytes>(data) }
-}
-
-#[target_feature(enable = "avx2")]
-#[inline]
-fn row_sub1_forward_impl(src: &[u8], dst: &mut [u8]) {
-    // SAFETY: `#[target_feature(enable = "avx2")]` is active.
-    unsafe { simd_bytes::row_sub1_forward::<Avx2Bytes>(src, dst) };
 }
 
 #[target_feature(enable = "avx2")]
@@ -1964,7 +1952,7 @@ impl AosKernel for Kernel {
     #[inline(always)]
     fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]) {
         // SAFETY: `Kernel` witnesses AVX2 support.
-        unsafe { row_sub1_forward_impl(src, dst) };
+        unsafe { simd_bytes::row_sub1_forward::<Avx2Bytes>(src, dst) };
     }
 
     #[inline(always)]
@@ -1978,13 +1966,6 @@ impl AosKernel for Kernel {
         // SAFETY: `Kernel` witnesses AVX2 support.
         unsafe { row_sub1_inverse_impl(src, dst) };
     }
-}
-
-#[target_feature(enable = "avx2")]
-#[inline]
-fn validate_palette_indices_impl(n_colors: usize, packed: &[u8]) -> bool {
-    // SAFETY: This function requires `avx2`.
-    unsafe { simd_bytes::validate_palette_indices::<Avx2Bytes>(n_colors, packed) }
 }
 
 #[target_feature(enable = "avx2")]
@@ -2063,8 +2044,10 @@ fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8])
     out_len
 }
 
-#[target_feature(enable = "avx2")]
-#[inline]
+/// # Safety
+/// Caller must guarantee AVX2 support and satisfy `packed` / `STREAM` alignment
+/// preconditions of [`PaletteKernel::decode_palette_1bpp_row`].
+#[inline(always)]
 unsafe fn decode_palette_1bpp_row_impl<const STREAM: bool>(
     c0: Vec4u8,
     c1: Vec4u8,
@@ -2180,8 +2163,10 @@ unsafe fn decode_palette_1bpp_row_impl<const STREAM: bool>(
     }
 }
 
-#[target_feature(enable = "avx2")]
-#[inline]
+/// # Safety
+/// Caller must guarantee AVX2 support and satisfy `packed` / `STREAM` alignment
+/// preconditions of [`PaletteKernel::decode_palette_2bpp_row`].
+#[inline(always)]
 unsafe fn decode_palette_2bpp_row_impl<const STREAM: bool>(
     lut: &[Vec4u8; 4],
     packed: &[u8],
@@ -2261,8 +2246,10 @@ unsafe fn decode_palette_2bpp_row_impl<const STREAM: bool>(
     }
 }
 
-#[target_feature(enable = "avx2")]
-#[inline]
+/// # Safety
+/// Caller must guarantee AVX2 support and satisfy `packed` / `STREAM` alignment
+/// preconditions of [`PaletteKernel::decode_palette_4bpp_row`].
+#[inline(always)]
 unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
     lut: &PaletteLut4,
     packed: &[u8],
@@ -2683,8 +2670,10 @@ unsafe fn scan_guillotine_strip_row_impl(
     }
 }
 
-#[target_feature(enable = "avx2")]
-#[inline]
+/// # Safety
+/// Caller must guarantee AVX2 support and satisfy `packed_row` / `STREAM`
+/// alignment preconditions of [`PaletteKernel::decode_palette_8bpp_row`].
+#[inline(always)]
 unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
     lut: &[u32; MAX_PALETTE_COLORS],
     packed_row: &[u8],
@@ -2733,7 +2722,7 @@ impl PaletteKernel for Kernel {
     #[inline(always)]
     fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool {
         // SAFETY: `self` witnesses `avx2` support.
-        unsafe { validate_palette_indices_impl(n_colors, packed) }
+        unsafe { simd_bytes::validate_palette_indices::<Avx2Bytes>(n_colors, packed) }
     }
 
     #[inline(always)]

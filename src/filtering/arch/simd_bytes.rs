@@ -437,44 +437,47 @@ pub(super) unsafe fn copy_bytes_stream<V: SimdBytes>(src: *const u8, dst: *mut u
         if head != 0 {
             V::copy_lt64(src, dst, head);
         }
-        let s = src.add(head);
-        let d = dst.add(head);
+        let mut s = src.add(head);
+        let mut d = dst.add(head);
         let rem = len - head;
         let stride4 = 4 * V::BYTES;
         let lim4 = rem & !(stride4 - 1);
         let lim64 = rem & !63;
-        let mut i = 0usize;
-        while i < lim4 {
-            let v0 = V::loadu(s.add(i));
-            let v1 = V::loadu(s.add(i + V::BYTES));
-            let v2 = V::loadu(s.add(i + 2 * V::BYTES));
-            let v3 = V::loadu(s.add(i + 3 * V::BYTES));
-            v0.store_stream(d.add(i));
-            v1.store_stream(d.add(i + V::BYTES));
-            v2.store_stream(d.add(i + 2 * V::BYTES));
-            v3.store_stream(d.add(i + 3 * V::BYTES));
-            i += stride4;
+        let s_end4 = s.add(lim4);
+        let s_end64 = s.add(lim64);
+        while s < s_end4 {
+            let v0 = V::loadu(s);
+            let v1 = V::loadu(s.add(V::BYTES));
+            let v2 = V::loadu(s.add(2 * V::BYTES));
+            let v3 = V::loadu(s.add(3 * V::BYTES));
+            v0.store_stream(d);
+            v1.store_stream(d.add(V::BYTES));
+            v2.store_stream(d.add(2 * V::BYTES));
+            v3.store_stream(d.add(3 * V::BYTES));
+            s = s.add(stride4);
+            d = d.add(stride4);
         }
-        while i < lim64 {
+        while s < s_end64 {
             match V::BYTES {
                 64 => {
-                    let v0 = V::loadu(s.add(i));
-                    v0.store_stream(d.add(i));
+                    let v0 = V::loadu(s);
+                    v0.store_stream(d);
                 },
                 32 => {
-                    let v0 = V::loadu(s.add(i));
-                    let v1 = V::loadu(s.add(i + 32));
-                    v0.store_stream(d.add(i));
-                    v1.store_stream(d.add(i + 32));
+                    let v0 = V::loadu(s);
+                    let v1 = V::loadu(s.add(32));
+                    v0.store_stream(d);
+                    v1.store_stream(d.add(32));
                 },
                 16 => unreachable!("16-byte tier already drains to 64-byte alignment in lim4"),
                 _ => unreachable!("SimdBytes::BYTES must be 16, 32, or 64"),
             }
-            i += 64;
+            s = s.add(64);
+            d = d.add(64);
         }
         let tail = rem - lim64;
         if tail != 0 {
-            V::copy_lt64(s.add(i), d.add(i), tail);
+            V::copy_lt64(s, d, tail);
         }
     }
 }

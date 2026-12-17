@@ -307,13 +307,10 @@ impl<'a> FrameView<'a> {
     fn prev_row(&self, y: usize) -> &'a [Vec4u8] {
         assert!(y < self.curr.height(), "FrameView::prev_row out of bounds");
         let off = y * self.curr.stride();
-        // SAFETY: `FrameView::new` validated
-        // `(height - 1) * stride + width <= prev.len()`.
-        unsafe {
-            std::hint::assert_unchecked(off <= self.prev.len());
-            std::hint::assert_unchecked(self.curr.width() <= self.prev.len() - off);
-        }
-        &self.prev[off..off + self.curr.width()]
+        // SAFETY: `y < self.curr.height()` was asserted above, and
+        // `FrameView::new` validated `(height - 1) * stride + width <= prev.len()`,
+        // so `off..off + self.curr.width()` is strictly in bounds of `self.prev`.
+        unsafe { self.prev.get_unchecked(off..off + self.curr.width()) }
     }
 
     #[inline(always)]
