@@ -1,1 +1,2 @@
 disable wprsd.service
+disable wprsd.socket

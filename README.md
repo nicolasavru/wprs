@@ -72,19 +72,22 @@ as `wprs-git`
 
 ## Usage
 
-On the remote host, put the `wprsd.service` file into place:
+On the remote host, put the `wprsd.service` and `wprsd.socket` files into place:
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp wprsd.service ~/.config/systemd/user
+cp wprsd.service wprsd.socket ~/.config/systemd/user
 ```
 
-and enable wprsd:
+and enable wprsd (either socket-activated on first connect, or always running):
 
 ```bash
 loginctl enable-linger
-systemctl --user enable wprsd.service
-systemctl --user start wprsd.service
+systemctl --user daemon-reload
+# Start wprsd on demand when wprs attaches:
+systemctl --user enable --now wprsd.socket
+# Or keep wprsd running eagerly (also starts wprsd.socket):
+systemctl --user enable --now wprsd.service
 ```
 
 On the local host:

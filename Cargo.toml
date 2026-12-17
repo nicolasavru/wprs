@@ -37,7 +37,7 @@ enum-as-inner = "0.7.0"
 futures-core = { version = "0.3.34", optional = true, default-features = false }
 hashbrown = { version = "0.17.2", default-features = false }
 home = "0.5.12"
-nix = { version = "0.32.0", features = ["fs", "socket", "user"] }
+nix = { version = "0.32.0", features = ["fs", "signal", "socket", "user"] }
 num_enum = "0.7.6"
 optional_struct = "0.5.2"
 # Keep `bitdepth_16` alongside `rav1d/asm`: `glycin-ng-rav1d 1.1.1` instantiates
