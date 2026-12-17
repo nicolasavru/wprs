@@ -237,7 +237,13 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     assert_eq!(session.serial_map.get(serial), None);
 
     // Stale events and stale `Disconnected` from `c1` do not affect `c2`.
-    state.handle_event(c1, RecvType::Object(Event::Heartbeat { seq: 11 }));
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::Heartbeat {
+            seq: 11,
+            last_rtt_us: None,
+        }),
+    );
     assert!(rx2.try_recv().is_err());
     state.handle_event(c1, RecvType::Disconnected);
     assert!(state.is_connected());
@@ -2408,7 +2414,11 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
 
     // Stale/unknown ack is ignored.
     assert_eq!(
-        bp.ack(999, t0 + Duration::from_millis(15)),
+        bp.ack(
+            999,
+            t0 + Duration::from_millis(15),
+            FrameAckTelemetry::default(),
+        ),
         AckOutcome::Unknown
     );
     assert!(!bp.has_credit(None));
@@ -2434,27 +2444,25 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
     assert_eq!(bp.in_flight_wire_bytes(), 42_000);
     let ack2_at = t0 + Duration::from_millis(30);
     assert_eq!(
-        bp.ack(seq2, ack2_at),
+        bp.ack(seq2, ack2_at, FrameAckTelemetry::default()),
         AckOutcome::Acked {
             surface_id: s2,
-            sample: Some(FrameDeliverySample {
-                sent_at: enc2_done,
-                ack_at: ack2_at,
-                wire_bytes: 42_000,
-                in_flight_before_ack: 3,
-            }),
+            sample: Some(FrameDeliverySample::new(enc2_done, ack2_at, 42_000, 3)),
         }
     );
     assert!(bp.has_credit(None));
     assert_eq!(bp.in_flight_count(), 2);
     assert_eq!(bp.in_flight_wire_bytes(), 0);
     // Duplicate ack is ignored.
-    assert_eq!(bp.ack(seq2, ack2_at), AckOutcome::Unknown);
+    assert_eq!(
+        bp.ack(seq2, ack2_at, FrameAckTelemetry::default()),
+        AckOutcome::Unknown
+    );
 
     // Ordering B (fast localhost): `FrameAck` arrives before `EncodeJobDone::wire_bytes`.
     let ack1_at = t0 + Duration::from_millis(35);
     assert_eq!(
-        bp.ack(seq1, ack1_at),
+        bp.ack(seq1, ack1_at, FrameAckTelemetry::default()),
         AckOutcome::Acked {
             surface_id: s1,
             sample: None,
@@ -2464,16 +2472,87 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
     let enc1_done = t0 + Duration::from_millis(2);
     assert_eq!(
         bp.record_wire_bytes(seq1, 88_000, enc1_done),
-        Some(FrameDeliverySample {
-            sent_at: enc1_done,
-            ack_at: ack1_at,
-            wire_bytes: 88_000,
-            in_flight_before_ack: 2,
-        })
+        Some(FrameDeliverySample::new(enc1_done, ack1_at, 88_000, 2))
     );
     assert_eq!(bp.in_flight_wire_bytes(), 0);
     // Duplicate late wire-bytes report for already-paired seq is ignored.
     assert_eq!(bp.record_wire_bytes(seq1, 88_000, enc1_done), None);
+
+    // Ordering B with `encode_done_at > ack_at` marks `rtt_valid = false` and
+    // preserves the dispatch `sent_at` instead of clamping past `ack_at`.
+    let dispatch_t = t0 + Duration::from_millis(36);
+    let late_ack_t = t0 + Duration::from_millis(37);
+    let late_enc_t = t0 + Duration::from_millis(42);
+    let seq_late = bp.allocate_seq(s1, dispatch_t);
+    let telemetry = FrameAckTelemetry {
+        queue_depth: 1,
+        decode_us: 250,
+        client_recv_us: Some(9_000),
+        pacing_delay: Some((
+            Duration::from_millis(2),
+            dispatch_t + Duration::from_millis(10),
+        )),
+    };
+    assert_eq!(
+        bp.ack(seq_late, late_ack_t, telemetry),
+        AckOutcome::Acked {
+            surface_id: s1,
+            sample: None,
+        }
+    );
+    assert_eq!(
+        bp.record_wire_bytes(seq_late, 50_000, late_enc_t),
+        Some(FrameDeliverySample {
+            sent_at: dispatch_t,
+            ack_at: late_ack_t,
+            wire_bytes: 50_000,
+            in_flight_before_ack: 2,
+            client_queue_depth: 1,
+            client_decode_time: Duration::from_micros(250),
+            client_recv_us: Some(9_000),
+            pacing_delay: Duration::from_millis(2),
+            rtt_valid: false,
+        })
+    );
+
+    // Pre-`encode_done_at` and partially overlapping pacing sleeps must be
+    // clamped to the post-`encode_done_at` window so `record_delivery` never
+    // subtracts pacing that happened while later tiles were still encoding.
+    let seq_pre = bp.allocate_seq(s1, t0 + Duration::from_millis(50), false);
+    assert_eq!(
+        bp.record_wire_bytes(seq_pre, 64_000, t0 + Duration::from_millis(60)),
+        None
+    );
+    let pre_sample = match bp.ack(
+        seq_pre,
+        t0 + Duration::from_millis(80),
+        FrameAckTelemetry {
+            pacing_delay: Some((Duration::from_millis(12), t0 + Duration::from_millis(58))),
+            ..FrameAckTelemetry::default()
+        },
+    ) {
+        AckOutcome::Acked { sample, .. } => sample.unwrap(),
+        other => panic!("Expected Acked, got {other:?}."),
+    };
+    assert_eq!(pre_sample.pacing_delay, Duration::ZERO);
+
+    let seq_part = bp.allocate_seq(s1, t0 + Duration::from_millis(90), false);
+    assert_eq!(
+        bp.record_wire_bytes(seq_part, 64_000, t0 + Duration::from_millis(100)),
+        None
+    );
+    let part_sample = match bp.ack(
+        seq_part,
+        t0 + Duration::from_millis(130),
+        FrameAckTelemetry {
+            pacing_delay: Some((Duration::from_millis(15), t0 + Duration::from_millis(104))),
+            ..FrameAckTelemetry::default()
+        },
+    ) {
+        AckOutcome::Acked { sample, .. } => sample.unwrap(),
+        other => panic!("Expected Acked, got {other:?}."),
+    };
+    assert_eq!(part_sample.pacing_delay, Duration::from_millis(4));
 
     // Reset clears in-flight and deferred state without reusing old seqs.
     bp.defer(s1);
@@ -2481,7 +2560,11 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
     assert_eq!(bp.in_flight_count(), 0);
     assert_eq!(bp.deferred_len(), 0);
     assert_eq!(
-        bp.ack(seq3, t0 + Duration::from_millis(40)),
+        bp.ack(
+            seq3,
+            t0 + Duration::from_millis(40),
+            FrameAckTelemetry::default(),
+        ),
         AckOutcome::Unknown
     );
     assert!(bp.allocate_seq(s1, t0 + Duration::from_millis(45)) > seq3);
@@ -2612,7 +2695,11 @@ fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
 
     // Acking the 2 MiB frame releases credit immediately.
     assert!(matches!(
-        bp.ack(seq1, t0 + Duration::from_millis(200)),
+        bp.ack(
+            seq1,
+            t0 + Duration::from_millis(200),
+            FrameAckTelemetry::default(),
+        ),
         AckOutcome::Acked {
             surface_id,
             sample: Some(_),
@@ -2638,7 +2725,11 @@ fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
     // frame still exceeds budget.
     for seq in [s1, s2, s3] {
         assert!(matches!(
-            bp.ack(seq, t0 + Duration::from_millis(230)),
+            bp.ack(
+                seq,
+                t0 + Duration::from_millis(230),
+                FrameAckTelemetry::default(),
+            ),
             AckOutcome::Acked {
                 surface_id,
                 sample: Some(_),
@@ -2653,11 +2744,19 @@ fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
     assert_eq!(bp.in_flight_wire_bytes(), 75_000);
     assert!(!bp.has_credit(wan_budget));
 
-    let _ = bp.ack(small, t0 + Duration::from_millis(260));
+    let _ = bp.ack(
+        small,
+        t0 + Duration::from_millis(260),
+        FrameAckTelemetry::default(),
+    );
     assert_eq!(bp.in_flight_wire_bytes(), 60_000);
     assert!(!bp.has_credit(wan_budget));
 
-    let _ = bp.ack(big, t0 + Duration::from_millis(320));
+    let _ = bp.ack(
+        big,
+        t0 + Duration::from_millis(320),
+        FrameAckTelemetry::default(),
+    );
     assert_eq!(bp.in_flight_wire_bytes(), 0);
     assert!(bp.has_credit(wan_budget));
 }
@@ -2683,7 +2782,11 @@ fn test_frame_backpressure_per_surface_in_flight_tracking() {
 
     // Acknowledging one of two frames for `s1` leaves `s1` in flight.
     assert_eq!(
-        bp.ack(seq1, t0 + Duration::from_millis(20)),
+        bp.ack(
+            seq1,
+            t0 + Duration::from_millis(20),
+            FrameAckTelemetry::default(),
+        ),
         AckOutcome::Acked {
             surface_id: s1,
             sample: None,
@@ -2699,7 +2802,11 @@ fn test_frame_backpressure_per_surface_in_flight_tracking() {
 
     // Acknowledging `s2`'s frame clears `s2`.
     assert_eq!(
-        bp.ack(seq3, t0 + Duration::from_millis(30)),
+        bp.ack(
+            seq3,
+            t0 + Duration::from_millis(30),
+            FrameAckTelemetry::default(),
+        ),
         AckOutcome::Acked {
             surface_id: s2,
             sample: None,
@@ -2707,7 +2814,11 @@ fn test_frame_backpressure_per_surface_in_flight_tracking() {
     );
     assert!(!bp.has_in_flight_for_surface(s2));
     assert_eq!(
-        bp.ack(seq3, t0 + Duration::from_millis(35)),
+        bp.ack(
+            seq3,
+            t0 + Duration::from_millis(35),
+            FrameAckTelemetry::default(),
+        ),
         AckOutcome::Unknown
     );
 }
@@ -2832,7 +2943,13 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     let (test_cid, test_rx) = test_state.serializer.connect_test_client();
     test_state.handle_event(test_cid, RecvType::Connected);
     while test_rx.try_recv().is_ok() {}
-    test_state.handle_event(test_cid, RecvType::Object(Event::Heartbeat { seq: 42 }));
+    test_state.handle_event(
+        test_cid,
+        RecvType::Object(Event::Heartbeat {
+            seq: 42,
+            last_rtt_us: None,
+        }),
+    );
     let ack = test_rx.try_recv().unwrap();
     assert!(matches!(
         ack,
@@ -2888,7 +3005,13 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     app.pointer_button_releases.clear();
 
     // Heartbeat refreshes activity timestamp; before timeout no disconnect.
-    state.handle_event(c1, RecvType::Object(Event::Heartbeat { seq: 1 }));
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::Heartbeat {
+            seq: 1,
+            last_rtt_us: None,
+        }),
+    );
     let now = Instant::now();
     assert!(!state.check_client_stall(now + constants::STALL_TIMEOUT - Duration::from_secs(1)));
     assert!(state.serializer.other_end_connected());

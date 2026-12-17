@@ -243,7 +243,11 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
             Duration::from_millis(2),
         );
     }
-    assert!(drain_events().contains(&Event::FrameAck { seq: 1 }));
+    assert!(
+        drain_events()
+            .iter()
+            .any(|ev| matches!(ev, Event::FrameAck { seq: 1, .. }))
+    );
     assert!(
         !client
             .remote_display
@@ -545,7 +549,10 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
                 })) => {
                     saw_key_press = true;
                 },
-                Event::Heartbeat { seq } => {
+                Event::Heartbeat {
+                    seq,
+                    last_rtt_us: _,
+                } => {
                     saw_heartbeat = true;
                     if !sent_hb_ack {
                         sent_hb_ack = true;
@@ -554,7 +561,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
                             .unwrap();
                     }
                 },
-                Event::FrameAck { seq: 2 } => {
+                Event::FrameAck { seq: 2, .. } => {
                     saw_frame2_ack = true;
                 },
                 _ => {},
@@ -678,7 +685,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
             Duration::from_millis(2),
         );
         for ev in drain_events() {
-            if ev == (Event::FrameAck { seq: 2 }) {
+            if matches!(ev, Event::FrameAck { seq: 2, .. }) {
                 saw_frame2_ack = true;
             }
         }
@@ -834,9 +841,24 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
     h.sync();
     h.fire_frame_callbacks();
 
-    assert_eq!(
-        h.drain_events(),
-        vec![Event::FrameAck { seq: 1 }, Event::FrameAck { seq: 2 }]
+    let events = h.drain_events();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::FrameAck {
+                    seq: 1,
+                    queue_depth: 1,
+                    ..
+                },
+                Event::FrameAck {
+                    seq: 2,
+                    queue_depth: 0,
+                    ..
+                }
+            ]
+        ),
+        "unexpected FrameAck events: {events:?}"
     );
     let bytes = h
         .client
@@ -945,9 +967,16 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
     h.client.drain_pending_decode();
     h.sync();
 
-    assert_eq!(
-        h.drain_events(),
-        vec![Event::FrameAck { seq: 3 }, Event::FrameAck { seq: 4 }]
+    let events = h.drain_events();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::FrameAck { seq: 3, .. },
+                Event::FrameAck { seq: 4, .. }
+            ]
+        ),
+        "unexpected FrameAck events: {events:?}"
     );
     let child_proto = h
         .client
@@ -1084,7 +1113,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     .unwrap();
     drop(tx1);
     h.client.drain_pending_decode();
-    assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 1 }]);
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [Event::FrameAck { seq: 1, .. }]
+    ));
     assert_eq!(
         h.client.input.current_cursor_image,
         Some(named_cursor),
@@ -1133,7 +1165,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     .unwrap();
     drop(tx1b);
     h.client.drain_pending_decode();
-    assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 10 }]);
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [Event::FrameAck { seq: 10, .. }]
+    ));
     assert_eq!(
         h.client.input.current_cursor_image,
         Some(newer_surface_cursor),
@@ -1235,11 +1270,11 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
         .expect("failed RawBuffer must emit BufferResyncRequested");
     let ack2_pos = events
         .iter()
-        .position(|e| *e == Event::FrameAck { seq: 2 })
+        .position(|e| matches!(e, Event::FrameAck { seq: 2, .. }))
         .expect("failed RawBuffer must emit FrameAck(2)");
     let ack3_pos = events
         .iter()
-        .position(|e| *e == Event::FrameAck { seq: 3 })
+        .position(|e| matches!(e, Event::FrameAck { seq: 3, .. }))
         .expect("subsequent RawBuffer must emit FrameAck(3)");
     assert!(
         resync_pos < ack2_pos,
@@ -1293,7 +1328,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
         .unwrap();
     drop(tx_cap);
     h.client.drain_pending_decode();
-    assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 4 }]);
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [Event::FrameAck { seq: 4, .. }]
+    ));
     assert_eq!(
         h.client.capabilities.get(Duration::ZERO),
         Some(Capabilities {
@@ -1352,7 +1390,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
         .unwrap();
     drop(tx_dest);
     h.client.drain_pending_decode();
-    assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 5 }]);
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [Event::FrameAck { seq: 5, .. }]
+    ));
     assert!(
         !h.client
             .remote_display
@@ -1404,7 +1445,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
         .unwrap();
     drop(tx_disc);
     h.client.drain_pending_decode();
-    assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 6 }]);
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [Event::FrameAck { seq: 6, .. }]
+    ));
     assert!(!h.client.remote_display.clients.contains_key(&client_id));
     assert!(
         h.client

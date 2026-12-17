@@ -14895,9 +14895,16 @@ fn test_wprsc_frame_ack_on_raw_buffer() {
     h.client
         .handle_request(RecvType::RawBuffer(make_stream(12, 0x24)));
     h.client.drain_pending_decode();
-    assert_eq!(
-        h.drain_events(),
-        vec![Event::FrameAck { seq: 11 }, Event::FrameAck { seq: 12 }]
+    let events = h.drain_events();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::FrameAck { seq: 11, .. },
+                Event::FrameAck { seq: 12, .. }
+            ]
+        ),
+        "unexpected FrameAck events: {events:?}"
     );
 }
 
@@ -14979,7 +14986,13 @@ fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
         h.client.handle_heartbeat_tick(stalled_sent_at),
         HeartbeatTickAction::Continue
     );
-    assert_eq!(h.drain_events(), vec![Event::Heartbeat { seq: 1 }]);
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::Heartbeat {
+            seq: 1,
+            last_rtt_us: None,
+        }]
+    );
 
     // 3. While stalled: blind typing (key 31 press/repeat/release) and blind
     //    pointer motion/click/scroll are suppressed, while releasing the
@@ -15055,7 +15068,17 @@ fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
         h.client.handle_heartbeat_tick(t_start),
         HeartbeatTickAction::Continue
     );
-    assert_eq!(h.drain_events(), vec![Event::Heartbeat { seq: 2 }]);
+    let hb_events = h.drain_events();
+    assert!(
+        matches!(
+            hb_events.as_slice(),
+            [Event::Heartbeat {
+                seq: 2,
+                last_rtt_us: Some(rtt_us),
+            }] if *rtt_us >= 1
+        ),
+        "expected Heartbeat(2) with measured RTT, got {hb_events:?}"
+    );
     assert!(!h.client.timed_out());
 
     assert_eq!(
@@ -15358,7 +15381,11 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
         };
         let seq = step as u64 + 1;
         send_wire_stream(&mut h, streaming.unwrap(), seq);
-        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq }]);
+        let events = h.drain_events();
+        assert!(
+            matches!(events.as_slice(), [Event::FrameAck { seq: got, .. }] if *got == seq),
+            "expected FrameAck({seq}), got {events:?}"
+        );
         commit_surface(&mut h, sid_a, damage.clone());
 
         let host_sid = h
@@ -15473,16 +15500,16 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
             tiles: rx,
         }));
     h.client.drain_pending_decode();
-    assert_eq!(
-        h.drain_events(),
-        vec![
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [
             Event::Surface(SurfaceEvent {
-                surface_id: sid_missing,
+                surface_id,
                 payload: SurfaceEventPayload::BufferResyncRequested,
             }),
-            Event::FrameAck { seq: 901 },
-        ]
-    );
+            Event::FrameAck { seq: 901, .. },
+        ] if *surface_id == sid_missing
+    ));
 
     // Now pipelined surface `sid_b` arrives as a full frame referencing `put_slot`
     // for both `(0,0,256,256)` and `(256,0,256,256)` via `CacheHit` -> MUST succeed!
@@ -15523,7 +15550,10 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
             tiles: rx,
         }));
     h.client.drain_pending_decode();
-    assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 902 }]);
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [Event::FrameAck { seq: 902, .. }]
+    ));
     let b_bytes = h
         .client
         .copy_active_buffer_bytes_for_test(client_id, sid_b)
@@ -15573,16 +15603,16 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
             tiles: rx,
         }));
     h.client.drain_pending_decode();
-    assert_eq!(
-        h.drain_events(),
-        vec![
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [
             Event::Surface(SurfaceEvent {
-                surface_id: sid_a,
+                surface_id,
                 payload: SurfaceEventPayload::BufferResyncRequested,
             }),
-            Event::FrameAck { seq: 903 },
-        ]
-    );
+            Event::FrameAck { seq: 903, .. },
+        ] if *surface_id == sid_a
+    ));
 
     // 4. `header.reset_tile_cache` clears `wprsc.tile_cache` in-band, and
     //    `Request::Capabilities` clears `wprsc.tile_cache` on reconnect.
@@ -15616,7 +15646,10 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
             tiles: rx,
         }));
     h.client.drain_pending_decode();
-    assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 904 }]);
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [Event::FrameAck { seq: 904, .. }]
+    ));
     assert_eq!(
         h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
         1
@@ -15776,7 +15809,11 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
         let seq = next_seq;
         next_seq += 1;
         send_wire_stream(&mut h, st.unwrap(), seq);
-        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq }]);
+        let events = h.drain_events();
+        assert!(
+            matches!(events.as_slice(), [Event::FrameAck { seq: got, .. }] if *got == seq),
+            "expected FrameAck({seq}), got {events:?}"
+        );
         commit_surface(&mut h, None);
         assert_active_slot_eq(&mut h, &f0, "initial full frame");
     }
@@ -15828,7 +15865,11 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
         let seq = next_seq;
         next_seq += 1;
         send_wire_stream(&mut h, st.unwrap(), seq);
-        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq }]);
+        let events = h.drain_events();
+        assert!(
+            matches!(events.as_slice(), [Event::FrameAck { seq: got, .. }] if *got == seq),
+            "expected FrameAck({seq}), got {events:?}"
+        );
         let dst = cr.dst_rect();
         let mut damage = vec![Rectangle::new(
             dst.x as i32,
@@ -15919,7 +15960,11 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
         let seq = next_seq;
         next_seq += 1;
         send_wire_stream(&mut h, st.unwrap(), seq);
-        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq }]);
+        let events = h.drain_events();
+        assert!(
+            matches!(events.as_slice(), [Event::FrameAck { seq: got, .. }] if *got == seq),
+            "expected FrameAck({seq}), got {events:?}"
+        );
         let dmg_rect = Rectangle::new(
             expected_rect.x as i32,
             expected_rect.y as i32,
@@ -16007,7 +16052,11 @@ fn test_wprsc_tight_decoded_damage_full_app_damage_scroll_dedup_and_coalescing()
                 tiles: rx,
             }));
         h.client.drain_pending_decode();
-        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq }]);
+        let events = h.drain_events();
+        assert!(
+            matches!(events.as_slice(), [Event::FrameAck { seq: got, .. }] if *got == seq),
+            "expected FrameAck({seq}), got {events:?}"
+        );
     };
 
     let commit_surface = |h: &mut ClientDndHarness,
@@ -16345,15 +16394,17 @@ fn test_wprsc_without_av1_rejects_unexpected_video_frame_and_requests_resync() {
     h.client.handle_request(RecvType::VideoFrame(video_frame));
     h.client.drain_pending_decode();
 
-    assert_eq!(
-        h.drain_events(),
-        vec![
-            Event::Surface(SurfaceEvent {
-                surface_id: sid,
-                payload: SurfaceEventPayload::BufferResyncRequested,
-            }),
-            Event::FrameAck { seq: 42 },
-        ],
+    assert!(
+        matches!(
+            h.drain_events().as_slice(),
+            [
+                Event::Surface(SurfaceEvent {
+                    surface_id,
+                    payload: SurfaceEventPayload::BufferResyncRequested,
+                }),
+                Event::FrameAck { seq: 42, .. },
+            ] if *surface_id == sid
+        ),
         "Unexpected AV1 VideoFrame without `av1` feature must trigger BufferResyncRequested before FrameAck.",
     );
 }
@@ -16464,6 +16515,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
                 tiles: rx1,
             },
             None,
+            None,
         )
         .unwrap();
     let res1 = pipeline.recv_result_for_test().unwrap();
@@ -16496,6 +16548,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             2,
             make_subrect_vf(2, 64, 48, 64, 64),
             None,
+            None,
         )
         .unwrap();
     let res_err = pipeline.recv_result_for_test().unwrap();
@@ -16518,6 +16571,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             3,
             make_subrect_vf(3, interior.x, interior.y, interior.w, interior.h),
             Some(buf),
+            None,
         )
         .unwrap();
     let res2 = pipeline.recv_result_for_test().unwrap();
@@ -16561,6 +16615,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             4,
             make_subrect_vf(4, top_left.x, top_left.y, top_left.w, top_left.h),
             Some(buf2),
+            None,
         )
         .unwrap();
     let res3 = pipeline.recv_result_for_test().unwrap();
@@ -16602,6 +16657,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
                 bottom_right.h,
             ),
             Some(buf3),
+            None,
         )
         .unwrap();
     let res4 = pipeline.recv_result_for_test().unwrap();

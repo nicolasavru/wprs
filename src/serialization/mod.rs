@@ -30,6 +30,7 @@ use std::str;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -37,9 +38,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::Scope;
 use std::thread::ScopedJoinHandle;
-#[cfg(test)]
 use std::time::Duration;
-#[cfg(test)]
 use std::time::Instant;
 
 use calloop::channel;
@@ -163,9 +162,13 @@ pub enum Event {
     },
     FrameAck {
         seq: u64,
+        queue_depth: u16,
+        decode_us: u32,
+        client_recv_us: u32,
     },
     Heartbeat {
         seq: u64,
+        last_rtt_us: Option<u32>,
     },
     SessionLocked(bool),
     SetCompressionMode(CompressionMode),
@@ -174,6 +177,211 @@ pub enum Event {
 }
 
 const CHANNEL_SIZE: usize = 1024;
+
+/// Token-bucket burst ceiling (`16 KiB`) for WAN-only slice pacing in
+/// `write_loop` (`~12.8 ms` at `10 Mbps`, `~6.4 ms` at `20 Mbps`).
+pub(crate) const WAN_PACER_BURST_BYTES: usize = 16 * 1024;
+
+/// Maximum per-slice sleep emitted by [`TokenBucketPacer`] so a transient low
+/// rate estimate never wedges `write_loop` across seconds.
+const MAX_PACER_WAIT: Duration = Duration::from_secs(1);
+
+/// Maximum number of recent in-flight frame timestamps / pacing delays cached
+/// between `read_loop`/`write_loop` and the main event loop.
+const MAX_RECENT_FRAME_META: usize = 64;
+
+/// Flag bit stored in `AtomicU64` receive-completion timestamp slots once the
+/// reader thread has stamped the low 32-bit wrapping microsecond counter.
+const RECV_STAMP_VALID_BIT: u64 = 1u64 << 32;
+
+/// Returns wrapping elapsed microseconds since a process-wide monotonic epoch.
+#[inline]
+pub(crate) fn monotonic_clock_us() -> u32 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u32
+}
+
+/// Decodes a stamped wrapping microsecond timestamp from an `AtomicU64` slot,
+/// returning `None` if the reader thread has not completed the frame yet.
+#[inline]
+pub(crate) fn load_recv_timestamp_us(slot: &AtomicU64) -> Option<u32> {
+    let raw = slot.load(Ordering::Acquire);
+    ((raw & RECV_STAMP_VALID_BIT) != 0).then_some(raw as u32)
+}
+
+#[inline]
+fn encode_recv_timestamp_us(us: u32) -> u64 {
+    u64::from(us) | RECV_STAMP_VALID_BIT
+}
+
+/// Bounded map of `frame_seq -> receive-completion timestamp slot` shared
+/// between `read_loop` and `wprsc`'s decode pipeline.
+#[derive(Default)]
+struct FrameRecvTimestamps {
+    count: AtomicUsize,
+    entries: Mutex<VecDeque<(u64, Arc<AtomicU64>)>>,
+}
+
+impl FrameRecvTimestamps {
+    fn insert(&self, seq: u64, slot: Arc<AtomicU64>) {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some((_, existing)) = entries.iter_mut().find(|(s, _)| *s == seq) {
+            *existing = slot;
+        } else {
+            if entries.len() >= MAX_RECENT_FRAME_META {
+                entries.pop_front();
+            }
+            entries.push_back((seq, slot));
+        }
+        self.count.store(entries.len(), Ordering::Release);
+    }
+
+    fn take(&self, seq: u64) -> Option<Arc<AtomicU64>> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut entries = self.entries.lock().unwrap();
+        let pos = entries.iter().position(|(s, _)| *s == seq)?;
+        let (_, slot) = entries.remove(pos).expect("pos is in bounds");
+        self.count.store(entries.len(), Ordering::Release);
+        Some(slot)
+    }
+
+    fn clear(&self) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut entries = self.entries.lock().unwrap();
+        entries.clear();
+        self.count.store(0, Ordering::Release);
+    }
+}
+
+/// Bounded map of `frame_seq -> intentional WAN pacer sleep duration` recorded
+/// strictly when `pacing_bps > 0` so `LinkEstimator` excludes intentional
+/// pacing delay from network RTT without touching a lock on LAN paths.
+#[derive(Default)]
+struct FramePacingDelays {
+    count: AtomicUsize,
+    entries: Mutex<VecDeque<(u64, Duration, Instant)>>,
+}
+
+impl FramePacingDelays {
+    fn record(&self, seq: u64, delay: Duration, completed_at: Option<Instant>) {
+        let Some(completed_at) = completed_at.filter(|_| !delay.is_zero()) else {
+            return;
+        };
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() >= MAX_RECENT_FRAME_META {
+            entries.pop_front();
+        }
+        entries.push_back((seq, delay, completed_at));
+        self.count.store(entries.len(), Ordering::Release);
+    }
+
+    fn take(&self, seq: u64) -> Option<(Duration, Instant)> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut entries = self.entries.lock().unwrap();
+        let pos = entries.iter().position(|(s, _, _)| *s == seq)?;
+        let (_, delay, completed_at) = entries.remove(pos).expect("pos is in bounds");
+        self.count.store(entries.len(), Ordering::Release);
+        Some((delay, completed_at))
+    }
+
+    fn clear(&self) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut entries = self.entries.lock().unwrap();
+        entries.clear();
+        self.count.store(0, Ordering::Release);
+    }
+}
+
+/// Pure-Rust token-bucket slice pacer used by `write_loop` strictly when
+/// `pacing_bps > 0` (`< 100 Mbps` WAN).
+#[derive(Debug, Clone)]
+pub(crate) struct TokenBucketPacer {
+    tokens_bytes: f64,
+    last_refill: Option<Instant>,
+    burst_bytes: f64,
+}
+
+impl TokenBucketPacer {
+    #[inline]
+    pub(crate) fn new(burst_bytes: usize) -> Self {
+        assert!(burst_bytes > 0, "TokenBucketPacer burst_bytes must be > 0.");
+        Self {
+            tokens_bytes: burst_bytes as f64,
+            last_refill: None,
+            burst_bytes: burst_bytes as f64,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.tokens_bytes = self.burst_bytes;
+        self.last_refill = None;
+    }
+
+    fn refill(&mut self, pacing_bps: u64, now: Instant) -> f64 {
+        let bytes_per_sec = (pacing_bps as f64) / 8.0;
+        match self.last_refill {
+            Some(last) => {
+                let elapsed_s = now.saturating_duration_since(last).as_secs_f64();
+                self.tokens_bytes =
+                    (self.tokens_bytes + elapsed_s * bytes_per_sec).min(self.burst_bytes);
+            },
+            None => {
+                self.tokens_bytes = self.burst_bytes;
+            },
+        }
+        self.last_refill = Some(now);
+        bytes_per_sec
+    }
+
+    /// Returns the remaining delay to clear any prior deficit before writing
+    /// the next paced slice, or `Duration::ZERO` when unthrottled (`0` bps) or
+    /// credits are available.
+    #[inline]
+    pub(crate) fn deficit_wait(&mut self, pacing_bps: u64, now: Instant) -> Duration {
+        if pacing_bps == 0 {
+            self.reset();
+            return Duration::ZERO;
+        }
+        let bytes_per_sec = self.refill(pacing_bps, now);
+        if self.tokens_bytes >= 0.0 || bytes_per_sec <= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(((-self.tokens_bytes) / bytes_per_sec).min(1.0))
+                .min(MAX_PACER_WAIT)
+        }
+    }
+
+    /// Debits `bytes` flushed at `now` and returns how long to wait before the
+    /// next paced slice when the bucket drops below zero (`Duration::ZERO` when
+    /// `pacing_bps == 0` or `bytes == 0`).
+    #[inline]
+    pub(crate) fn charge(&mut self, bytes: usize, pacing_bps: u64, now: Instant) -> Duration {
+        if pacing_bps == 0 {
+            self.reset();
+            return Duration::ZERO;
+        }
+        if bytes == 0 {
+            return Duration::ZERO;
+        }
+        let bytes_per_sec = self.refill(pacing_bps, now);
+        self.tokens_bytes = (self.tokens_bytes - bytes as f64).max(-bytes_per_sec);
+        if self.tokens_bytes >= 0.0 || bytes_per_sec <= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(((-self.tokens_bytes) / bytes_per_sec).min(1.0))
+                .min(MAX_PACER_WAIT)
+        }
+    }
+}
 
 /// Maximum number of `High`-priority objects interleaved inside a single
 /// `RawBuffer` tile stream. Keeping this strictly below `CHANNEL_SIZE` ensures
@@ -845,6 +1053,9 @@ struct ConnectionState<T> {
 
 struct ConnectionSlot<T> {
     state: Mutex<ConnectionState<T>>,
+    pacing_bps: Arc<AtomicU64>,
+    pacing_delays: Arc<FramePacingDelays>,
+    recv_timestamps: Arc<FrameRecvTimestamps>,
 }
 
 impl<T> ConnectionSlot<T> {
@@ -854,6 +1065,9 @@ impl<T> ConnectionSlot<T> {
                 next_conn_id: 0,
                 session: ConnectionSession::Disconnected,
             }),
+            pacing_bps: Arc::new(AtomicU64::new(0)),
+            pacing_delays: Arc::new(FramePacingDelays::default()),
+            recv_timestamps: Arc::new(FrameRecvTimestamps::default()),
         })
     }
 
@@ -867,10 +1081,16 @@ impl<T> ConnectionSlot<T> {
                     stream,
                 },
             }),
+            pacing_bps: Arc::new(AtomicU64::new(0)),
+            pacing_delays: Arc::new(FramePacingDelays::default()),
+            recv_timestamps: Arc::new(FrameRecvTimestamps::default()),
         })
     }
 
     fn begin_connection(&self, sender: PrioritySender<T>, stream: Option<UnixStream>) -> u64 {
+        self.pacing_bps.store(0, Ordering::Relaxed);
+        self.pacing_delays.clear();
+        self.recv_timestamps.clear();
         let (conn_id, _old_session) = {
             let mut guard = self.state.lock().unwrap();
             guard.next_conn_id += 1;
@@ -942,6 +1162,9 @@ impl<T> ConnectionSlot<T> {
                 | ConnectionSession::Active { conn_id: id, .. } => *id == conn_id,
             };
             if matches_id {
+                self.pacing_bps.store(0, Ordering::Relaxed);
+                self.pacing_delays.clear();
+                self.recv_timestamps.clear();
                 Some(mem::replace(
                     &mut guard.session,
                     ConnectionSession::Disconnected,
@@ -1073,6 +1296,7 @@ fn read_loop<R, RT>(
     conn_id: u64,
     stream: R,
     output_channel: channel::SyncSender<(u64, RecvType<RT>)>,
+    recv_timestamps: &FrameRecvTimestamps,
 ) -> Result<()>
 where
     R: Read,
@@ -1103,9 +1327,12 @@ where
                 .location(loc!())?;
             },
             MessageType::RawBuffer => {
-                CompressedTileStream::read_from_stream_with_interleave(
+                let recv_done = Arc::new(AtomicU64::new(0));
+                let recv_done_complete = Arc::clone(&recv_done);
+                CompressedTileStream::read_from_stream_with_interleave_and_complete(
                     &mut stream,
                     |tile_stream| {
+                        recv_timestamps.insert(tile_stream.header.frame_seq, recv_done);
                         let obj = RecvType::RawBuffer(tile_stream);
                         debug!("read obj: {obj:?}");
                         output_channel
@@ -1122,11 +1349,23 @@ where
                             &output_channel,
                         )
                     },
+                    || {
+                        recv_done_complete.store(
+                            encode_recv_timestamp_us(monotonic_clock_us()),
+                            Ordering::Release,
+                        );
+                    },
                 )
                 .location(loc!())?;
             },
             MessageType::VideoFrame => {
                 let frame = VideoFrame::framed_read(&mut stream).location(loc!())?;
+                recv_timestamps.insert(
+                    frame.frame_seq,
+                    Arc::new(AtomicU64::new(encode_recv_timestamp_us(
+                        monotonic_clock_us(),
+                    ))),
+                );
                 let obj = RecvType::VideoFrame(frame);
                 debug!("read obj: {obj:?}");
                 output_channel
@@ -1249,7 +1488,92 @@ where
     }
 }
 
-fn write_loop<W, ST>(stream: W, input_channel: PriorityReceiver<SendType<ST>>) -> Result<()>
+fn pace_wait_with_high_drain<W, F>(
+    wait: Duration,
+    high_notify: &mut Option<&Receiver<()>>,
+    stream: &mut W,
+    drain_high: &mut F,
+) -> Result<Duration>
+where
+    W: Write,
+    F: FnMut(&mut W) -> Result<bool>,
+{
+    let start = Instant::now();
+    let deadline = start + wait;
+    loop {
+        if drain_high(stream).location(loc!())? {
+            stream.flush().location(loc!())?;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let Some(notify_rx) = *high_notify else {
+            thread::sleep(remaining);
+            break;
+        };
+        match notify_rx.try_recv() {
+            Ok(()) | Err(crossbeam_channel::TryRecvError::Empty) => {},
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                *high_notify = None;
+                continue;
+            },
+        }
+        if drain_high(stream).location(loc!())? {
+            stream.flush().location(loc!())?;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        crossbeam_channel::select! {
+            recv(notify_rx) -> notify_res => {
+                if notify_res.is_err() {
+                    *high_notify = None;
+                }
+            },
+            default(remaining) => break,
+        }
+    }
+    Ok(start.elapsed())
+}
+
+fn drain_high_objects<W, ST>(
+    tag: MessageType,
+    input_channel: &PriorityReceiver<SendType<ST>>,
+    serialize_buf: &mut AlignedVec,
+    compressor: &mut ObjectCompressor,
+    stream: &mut W,
+) -> Result<bool>
+where
+    W: Write,
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    let mut wrote_any = false;
+    while let Some(high_msg) = input_channel.try_recv_high() {
+        match high_msg {
+            SendType::Object(high_obj) => {
+                write_serialized_object(tag, &high_obj, serialize_buf, compressor, stream)
+                    .location(loc!())?;
+                wrote_any = true;
+            },
+            SendType::RawBuffer(_) | SendType::VideoFrame(_) => {
+                unreachable!("frame streams are always enqueued at Normal priority");
+            },
+        }
+    }
+    Ok(wrote_any)
+}
+
+fn write_loop<W, ST>(
+    stream: W,
+    input_channel: PriorityReceiver<SendType<ST>>,
+    pacing_bps: &AtomicU64,
+    pacing_delays: &FramePacingDelays,
+) -> Result<()>
 where
     W: Write,
     ST: Serializable,
@@ -1264,6 +1588,7 @@ where
 
     let mut object_compressor = ObjectCompressor::new(1).location(loc!())?;
     let mut serialize_buf = AlignedVec::new();
+    let mut pacer = TokenBucketPacer::new(WAN_PACER_BURST_BYTES);
 
     Version::new().framed_write(&mut stream).location(loc!())?;
     stream.flush().location(loc!())?;
@@ -1318,43 +1643,101 @@ where
             },
             SendType::RawBuffer(streaming_tiles) => {
                 let uncompressed_size = streaming_tiles.uncompressed_size();
+                let frame_seq = streaming_tiles.header.frame_seq;
+                let initial_rate = pacing_bps.load(Ordering::Relaxed);
+                let mut frame_pacing_delay = Duration::ZERO;
+                let mut last_pace_end = None;
+                if initial_rate > 0 {
+                    let pre_wait = pacer.deficit_wait(initial_rate, Instant::now());
+                    if !pre_wait.is_zero() {
+                        let mut notify = Some(input_channel.high_notify_rx());
+                        let mut drain_pre = |s: &mut BufWriter<W>| {
+                            drain_high_objects(
+                                MessageType::Object,
+                                &input_channel,
+                                &mut serialize_buf,
+                                &mut object_compressor,
+                                s,
+                            )
+                        };
+                        frame_pacing_delay += pace_wait_with_high_drain(
+                            pre_wait,
+                            &mut notify,
+                            &mut stream,
+                            &mut drain_pre,
+                        )
+                        .location(loc!())?;
+                        last_pace_end = Some(Instant::now());
+                    }
+                } else {
+                    pacer.reset();
+                }
                 MessageType::RawBuffer
                     .framed_write(&mut stream)
                     .location(loc!())?;
                 let mut interleaved_count = 0usize;
-                let compressed_size = streaming_tiles
-                    .framed_write_with_interleave(
-                        &mut stream,
-                        Some(input_channel.high_notify_rx()),
-                        |stream| {
-                            let mut wrote_any = false;
-                            while interleaved_count < MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER
-                                && let Some(high_msg) = input_channel.try_recv_high()
-                            {
-                                match high_msg {
-                                    SendType::Object(high_obj) => {
-                                        write_serialized_object(
-                                            TileStreamMarker::InterleavedObject,
-                                            &high_obj,
-                                            &mut serialize_buf,
-                                            &mut object_compressor,
-                                            stream,
-                                        )
-                                        .location(loc!())?;
-                                        interleaved_count += 1;
-                                        wrote_any = true;
-                                    },
-                                    SendType::RawBuffer(_) | SendType::VideoFrame(_) => {
-                                        unreachable!(
-                                            "RawBuffer and VideoFrame are always enqueued at Normal priority"
-                                        );
-                                    },
+                let drain_interleaved = |stream: &mut BufWriter<W>| {
+                    let mut wrote_any = false;
+                    while interleaved_count < MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER
+                        && let Some(high_msg) = input_channel.try_recv_high()
+                    {
+                        match high_msg {
+                            SendType::Object(high_obj) => {
+                                write_serialized_object(
+                                    TileStreamMarker::InterleavedObject,
+                                    &high_obj,
+                                    &mut serialize_buf,
+                                    &mut object_compressor,
+                                    stream,
+                                )
+                                .location(loc!())?;
+                                interleaved_count += 1;
+                                wrote_any = true;
+                            },
+                            SendType::RawBuffer(_) | SendType::VideoFrame(_) => {
+                                unreachable!(
+                                    "RawBuffer and VideoFrame are always enqueued at Normal priority"
+                                );
+                            },
+                        }
+                    }
+                    Ok(wrote_any)
+                };
+                let compressed_size = if initial_rate == 0 {
+                    streaming_tiles
+                        .framed_write_with_interleave(
+                            &mut stream,
+                            Some(input_channel.high_notify_rx()),
+                            drain_interleaved,
+                        )
+                        .location(loc!())?
+                } else {
+                    let mut pace_notify = Some(input_channel.high_notify_rx());
+                    streaming_tiles
+                        .framed_write_with_interleave_and_pace(
+                            &mut stream,
+                            Some(input_channel.high_notify_rx()),
+                            drain_interleaved,
+                            WAN_PACER_BURST_BYTES,
+                            |stream, flushed_bytes, has_more, drain_high| {
+                                let rate = pacing_bps.load(Ordering::Relaxed);
+                                let wait = pacer.charge(flushed_bytes, rate, Instant::now());
+                                if has_more && !wait.is_zero() {
+                                    frame_pacing_delay += pace_wait_with_high_drain(
+                                        wait,
+                                        &mut pace_notify,
+                                        stream,
+                                        drain_high,
+                                    )
+                                    .location(loc!())?;
+                                    last_pace_end = Some(Instant::now());
                                 }
-                            }
-                            Ok(wrote_any)
-                        },
-                    )
-                    .location(loc!())?;
+                                Ok(())
+                            },
+                        )
+                        .location(loc!())?
+                };
+                pacing_delays.record(frame_seq, frame_pacing_delay, last_pace_end);
                 (uncompressed_size, compressed_size)
             },
             SendType::VideoFrame(pending) => {
@@ -1370,10 +1753,64 @@ where
                 {
                     Some(frame) => {
                         let wire_bytes = frame.wire_bytes() as usize;
-                        MessageType::VideoFrame
-                            .framed_write(&mut stream)
-                            .location(loc!())?;
-                        frame.framed_write(&mut stream).location(loc!())?;
+                        let frame_seq = frame.frame_seq;
+                        let initial_rate = pacing_bps.load(Ordering::Relaxed);
+                        if initial_rate == 0 {
+                            pacer.reset();
+                            MessageType::VideoFrame
+                                .framed_write(&mut stream)
+                                .location(loc!())?;
+                            frame.framed_write(&mut stream).location(loc!())?;
+                        } else {
+                            let mut frame_pacing_delay = Duration::ZERO;
+                            let mut last_pace_end = None;
+                            let pre_wait = pacer.deficit_wait(initial_rate, Instant::now());
+                            if !pre_wait.is_zero() {
+                                let mut notify = Some(input_channel.high_notify_rx());
+                                let mut drain_pre = |s: &mut BufWriter<W>| {
+                                    drain_high_objects(
+                                        MessageType::Object,
+                                        &input_channel,
+                                        &mut serialize_buf,
+                                        &mut object_compressor,
+                                        s,
+                                    )
+                                };
+                                frame_pacing_delay += pace_wait_with_high_drain(
+                                    pre_wait,
+                                    &mut notify,
+                                    &mut stream,
+                                    &mut drain_pre,
+                                )
+                                .location(loc!())?;
+                                last_pace_end = Some(Instant::now());
+                            }
+                            MessageType::VideoFrame
+                                .framed_write(&mut stream)
+                                .location(loc!())?;
+                            frame.write_header(&mut stream).location(loc!())?;
+                            let total_chunks = frame.payload.len().div_ceil(WAN_PACER_BURST_BYTES);
+                            for (idx, chunk) in
+                                frame.payload.chunks(WAN_PACER_BURST_BYTES).enumerate()
+                            {
+                                stream.write_all(chunk).location(loc!())?;
+                                stream.flush().location(loc!())?;
+                                let rate = pacing_bps.load(Ordering::Relaxed);
+                                let wait = pacer.charge(chunk.len(), rate, Instant::now());
+                                // `VideoFrame` wire framing has no interleaved
+                                // object marker, so sleep strictly between
+                                // `16 KiB` slices without emitting objects.
+                                if idx + 1 < total_chunks && !wait.is_zero() {
+                                    let sleep_start = Instant::now();
+                                    thread::sleep(wait);
+                                    let sleep_end = Instant::now();
+                                    frame_pacing_delay +=
+                                        sleep_end.saturating_duration_since(sleep_start);
+                                    last_pace_end = Some(sleep_end);
+                                }
+                            }
+                            pacing_delays.record(frame_seq, frame_pacing_delay, last_pace_end);
+                        }
                         wire_bytes
                     },
                     None => 0,
@@ -1422,6 +1859,7 @@ fn spawn_rw_loops<'scope, ST, RT>(
     stream: UnixStream,
     read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
     write_channel_rx: PriorityReceiver<SendType<ST>>,
+    slot: &'scope ConnectionSlot<SendType<ST>>,
 ) -> Result<(
     ScopedJoinHandle<'scope, Result<()>>,
     ScopedJoinHandle<'scope, Result<()>>,
@@ -1435,10 +1873,15 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     let read_stream = stream.try_clone().location(loc!())?;
-    let read_thread = scope.spawn(move || read_loop(conn_id, read_stream, read_channel_tx));
+    let recv_timestamps = &slot.recv_timestamps;
+    let read_thread =
+        scope.spawn(move || read_loop(conn_id, read_stream, read_channel_tx, recv_timestamps));
 
     let write_stream = stream.try_clone().location(loc!())?;
-    let write_thread = scope.spawn(move || write_loop(write_stream, write_channel_rx));
+    let pacing_bps = &slot.pacing_bps;
+    let pacing_delays = &slot.pacing_delays;
+    let write_thread =
+        scope.spawn(move || write_loop(write_stream, write_channel_rx, pacing_bps, pacing_delays));
 
     Ok((read_thread, write_thread))
 }
@@ -1479,6 +1922,7 @@ fn accept_loop<ST, RT>(
                 stream.try_clone().unwrap(),
                 read_channel_tx.clone(),
                 conn_rx,
+                &slot,
             )
             .unwrap();
             let read_thread_result = utils::join_unwrap(read_thread);
@@ -1519,7 +1963,8 @@ where
     thread::scope(|scope| {
         let shutdown_stream = stream.try_clone().location(loc!())?;
         let (read_thread, write_thread) =
-            spawn_rw_loops(scope, 1, stream, read_channel_tx, write_channel_rx).location(loc!())?;
+            spawn_rw_loops(scope, 1, stream, read_channel_tx, write_channel_rx, &slot)
+                .location(loc!())?;
 
         // TODO: consider actually look at the error and not printing the reason
         // if was actually just a disconnection and not some other error.
@@ -1640,6 +2085,28 @@ where
 
     pub fn writer(&self) -> SerializerWriter<ST> {
         SerializerWriter(self.slot.clone())
+    }
+
+    /// Updates the WAN-only token-bucket slice pacing rate in bits/s (`0`
+    /// bypasses pacing completely with zero extra delay or locks).
+    #[inline]
+    pub fn set_pacing_bps(&self, bps: u64) {
+        self.slot.pacing_bps.store(bps, Ordering::Relaxed);
+    }
+
+    /// Takes any intentional WAN pacing delay and the end timestamp of the last
+    /// pacing sleep recorded while sending `frame_seq` (`None` on unpaced
+    /// LAN/localhost paths).
+    #[inline]
+    pub fn take_frame_pacing_delay(&self, frame_seq: u64) -> Option<(Duration, Instant)> {
+        self.slot.pacing_delays.take(frame_seq)
+    }
+
+    /// Takes the receive-completion timestamp slot recorded by `read_loop` for
+    /// `frame_seq`, if available.
+    #[inline]
+    pub(crate) fn take_frame_recv_timestamp(&self, frame_seq: u64) -> Option<Arc<AtomicU64>> {
+        self.slot.recv_timestamps.take(frame_seq)
     }
 
     pub fn other_end_connected(&self) -> bool {

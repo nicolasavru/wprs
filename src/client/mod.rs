@@ -1278,7 +1278,7 @@ pub enum HeartbeatTickAction {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum ClientHeartbeatTick {
-    SendHeartbeat(u64),
+    SendHeartbeat { seq: u64, last_rtt_us: Option<u32> },
     TimedOut,
 }
 
@@ -1288,6 +1288,8 @@ pub(crate) struct ClientHeartbeatState {
     stall_timeout: Duration,
     next_seq: u64,
     oldest_unacked_sent_at: Option<Instant>,
+    pending_ping: Option<(u64, Instant)>,
+    last_rtt_us: Option<u32>,
     input_stalled_logged: bool,
 }
 
@@ -1298,7 +1300,22 @@ impl ClientHeartbeatState {
             stall_timeout,
             next_seq: 1,
             oldest_unacked_sent_at: None,
+            pending_ping: None,
+            last_rtt_us: None,
             input_stalled_logged: false,
+        }
+    }
+
+    pub(crate) fn on_heartbeat_ack(&mut self, seq: u64, now: Instant) {
+        if let Some((pending_seq, sent_at)) = self.pending_ping
+            && pending_seq == seq
+        {
+            let rtt_us = now
+                .saturating_duration_since(sent_at)
+                .as_micros()
+                .min(u128::from(u32::MAX)) as u32;
+            self.last_rtt_us = Some(rtt_us.max(1));
+            self.pending_ping = None;
         }
     }
 
@@ -1333,7 +1350,11 @@ impl ClientHeartbeatState {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         self.oldest_unacked_sent_at.get_or_insert(now);
-        ClientHeartbeatTick::SendHeartbeat(seq)
+        self.pending_ping = Some((seq, now));
+        ClientHeartbeatTick::SendHeartbeat {
+            seq,
+            last_rtt_us: self.last_rtt_us.take(),
+        }
     }
 }
 
@@ -1608,7 +1629,7 @@ impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     pub fn handle_heartbeat_tick(&mut self, now: Instant) -> HeartbeatTickAction {
         match self.heartbeat.on_tick(now) {
-            ClientHeartbeatTick::SendHeartbeat(seq) => {
+            ClientHeartbeatTick::SendHeartbeat { seq, last_rtt_us } => {
                 self.poll_withheld_frames(now);
                 if self.is_input_stalled(now) {
                     self.cancel_all_pointer_gestures();
@@ -1618,7 +1639,7 @@ impl WprsClientState {
                 }
                 self.serializer
                     .writer()
-                    .send(SendType::Object(Event::Heartbeat { seq }));
+                    .send(SendType::Object(Event::Heartbeat { seq, last_rtt_us }));
                 HeartbeatTickAction::Continue
             },
             ClientHeartbeatTick::TimedOut => {

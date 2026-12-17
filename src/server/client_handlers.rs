@@ -19,6 +19,7 @@ use std::collections::hash_map::Entry;
 use std::mem;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
+use std::time::Duration;
 use std::time::Instant;
 
 use smithay::backend::input::ButtonState;
@@ -129,6 +130,7 @@ use crate::server::ActivePointerGesture;
 use crate::server::ClientSession;
 use crate::server::DeferredPriority;
 use crate::server::DrainedDirtySync;
+use crate::server::FrameAckTelemetry;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
 use crate::server::TrackedSurfaceState;
@@ -1457,6 +1459,7 @@ impl WprsServerState {
         let Some(mut session) = self.session.take() else {
             return;
         };
+        self.serializer.set_pacing_bps(0);
         let pressed_keys: Vec<u32> = mem::take(&mut session.pressed_keys).into_iter().collect();
         let pressed_buttons: Vec<u32> = mem::take(&mut session.pressed_buttons)
             .into_iter()
@@ -2277,11 +2280,24 @@ impl WprsServerState {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn handle_frame_ack(&mut self, seq: u64) -> Result<()> {
+    fn handle_frame_ack(
+        &mut self,
+        seq: u64,
+        queue_depth: u16,
+        decode_us: u32,
+        client_recv_us: u32,
+    ) -> Result<()> {
         let now = Instant::now();
+        let pacing_delay = self.serializer.take_frame_pacing_delay(seq);
+        let telemetry = FrameAckTelemetry {
+            queue_depth,
+            decode_us,
+            client_recv_us: Some(client_recv_us),
+            pacing_delay,
+        };
         {
             let session = self.session_mut();
-            match session.frame_backpressure.ack(seq, now) {
+            match session.frame_backpressure.ack(seq, now, telemetry) {
                 AckOutcome::Unknown => {
                     debug!("ignoring stale or duplicate FrameAck({seq})");
                     return Ok(());
@@ -2302,13 +2318,21 @@ impl WprsServerState {
                 },
             }
         }
+        self.sync_link_limits();
         self.flush_deferred_surfaces();
         self.maybe_schedule_or_run_idle_refresh(now);
         Ok(())
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn handle_heartbeat(&self, seq: u64) -> Result<()> {
+    fn handle_heartbeat(&mut self, seq: u64, last_rtt_us: Option<u32>) -> Result<()> {
+        if let Some(rtt_us) = last_rtt_us {
+            let now = Instant::now();
+            self.session_mut()
+                .link_estimator
+                .record_heartbeat_rtt(Duration::from_micros(u64::from(rtt_us)), now);
+            self.sync_link_limits();
+        }
         self.serializer
             .writer()
             .send(SendType::Object(Request::HeartbeatAck { seq }));
@@ -2482,6 +2506,7 @@ impl WprsServerState {
         ));
         self.invalidate_all_shadows();
         self.reconfigure_tile_cache(TileCacheConfig::DISABLED);
+        self.sync_link_limits();
 
         self.serializer
             .writer()
@@ -3116,6 +3141,7 @@ impl WprsServerState {
                 }
             }
             self.idle_refresh_timer_deadline = None;
+            self.sync_link_limits();
         }
         Ok(())
     }
@@ -3217,8 +3243,15 @@ impl WprsServerState {
             RecvType::Object(Event::ActivationTokenDone { request_id, token }) => {
                 self.handle_activation_token_done(request_id, token)
             },
-            RecvType::Object(Event::FrameAck { seq }) => self.handle_frame_ack(seq),
-            RecvType::Object(Event::Heartbeat { seq }) => self.handle_heartbeat(seq),
+            RecvType::Object(Event::FrameAck {
+                seq,
+                queue_depth,
+                decode_us,
+                client_recv_us,
+            }) => self.handle_frame_ack(seq, queue_depth, decode_us, client_recv_us),
+            RecvType::Object(Event::Heartbeat { seq, last_rtt_us }) => {
+                self.handle_heartbeat(seq, last_rtt_us)
+            },
             RecvType::Object(Event::SessionLocked(locked)) => self.handle_session_locked(locked),
             RecvType::Object(Event::SetCompressionMode(mode)) => {
                 self.handle_set_compression_mode(mode)

@@ -28,6 +28,8 @@ mod tablet;
 mod text_input;
 mod xdg_shell;
 
+use std::time::Instant;
+
 use crate::client::DecodeResult;
 use crate::client::RemoteSurface;
 use crate::client::Role;
@@ -43,6 +45,8 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
+use crate::serialization::load_recv_timestamp_us;
+use crate::serialization::monotonic_clock_us;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::DataRequest;
@@ -155,12 +159,14 @@ impl WprsClientState {
             None
         };
 
+        let recv_done_us = self.serializer.take_frame_recv_timestamp(frame_seq);
         if let Err(err) = self.decode_pipeline.decode_frame(
             client_id,
             surface_id,
             frame_seq,
             buffer_stream,
             prev_buffer,
+            recv_done_us.clone(),
         ) {
             if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                 && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
@@ -168,9 +174,18 @@ impl WprsClientState {
                 remote_surface.decoding = false;
             }
             self.request_buffer_resync(client_id, surface_id);
+            let client_recv_us = recv_done_us
+                .as_deref()
+                .and_then(load_recv_timestamp_us)
+                .unwrap_or_else(monotonic_clock_us);
             self.serializer
                 .writer()
-                .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
+                .send(SendType::Object(Event::FrameAck {
+                    seq: frame_seq,
+                    queue_depth: self.decode_pipeline.pending_frame_count(),
+                    decode_us: 0,
+                    client_recv_us,
+                }));
             return Err(err).location(loc!());
         }
         Ok(())
@@ -199,12 +214,14 @@ impl WprsClientState {
             None
         };
 
+        let recv_done_us = self.serializer.take_frame_recv_timestamp(frame_seq);
         if let Err(err) = self.decode_pipeline.decode_video_frame(
             client_id,
             surface_id,
             frame_seq,
             video_frame,
             prev_buffer,
+            recv_done_us.clone(),
         ) {
             if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                 && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
@@ -212,9 +229,18 @@ impl WprsClientState {
                 remote_surface.decoding = false;
             }
             self.request_buffer_resync(client_id, surface_id);
+            let client_recv_us = recv_done_us
+                .as_deref()
+                .and_then(load_recv_timestamp_us)
+                .unwrap_or_else(monotonic_clock_us);
             self.serializer
                 .writer()
-                .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
+                .send(SendType::Object(Event::FrameAck {
+                    seq: frame_seq,
+                    queue_depth: self.decode_pipeline.pending_frame_count(),
+                    decode_us: 0,
+                    client_recv_us,
+                }));
             return Err(err).location(loc!());
         }
         Ok(())
@@ -237,7 +263,10 @@ impl WprsClientState {
 
     fn dispatch_immediate_request(&mut self, request: RecvType<Request>) -> Result<()> {
         match request {
-            RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
+            RecvType::Object(Request::HeartbeatAck { seq }) => {
+                self.heartbeat.on_heartbeat_ack(seq, Instant::now());
+                Ok(())
+            },
             RecvType::Object(Request::CursorImage(cursor_image)) => {
                 self.handle_cursor_image(cursor_image)
             },
@@ -286,7 +315,10 @@ impl WprsClientState {
                 self.handle_client_disconnected(client)
             },
             RecvType::Object(Request::Capabilities(caps)) => self.handle_capabilities(caps),
-            RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
+            RecvType::Object(Request::HeartbeatAck { seq }) => {
+                self.heartbeat.on_heartbeat_ack(seq, Instant::now());
+                Ok(())
+            },
             RecvType::RawBuffer(buffer) => self.dispatch_raw_buffer(buffer),
             RecvType::VideoFrame(frame) => self.dispatch_video_frame(frame),
         }
@@ -314,6 +346,8 @@ impl WprsClientState {
             client_id,
             surface_id,
             frame_seq,
+            decode_us,
+            client_recv_us,
             outcome,
         } = result;
 
@@ -365,7 +399,12 @@ impl WprsClientState {
         }
         self.serializer
             .writer()
-            .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
+            .send(SendType::Object(Event::FrameAck {
+                seq: frame_seq,
+                queue_depth: self.decode_pipeline.pending_frame_count(),
+                decode_us,
+                client_recv_us,
+            }));
 
         self.drain_pending_ordered_requests();
     }

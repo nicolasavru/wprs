@@ -18,11 +18,16 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Write;
+use std::net::Shutdown;
+use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -290,16 +295,128 @@ impl WprscNode {
     }
 }
 
+/// In-process Unix-socket proxy that rate-limits `wprsd -> wprsc` traffic so
+/// `wprsc`'s socket reader thread observes realistic WAN wire serialization
+/// latency before stamping `recv_done_us`.
+struct WanThrottleProxy {
+    s2c_bps: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl WanThrottleProxy {
+    fn start(listen_path: PathBuf, upstream_path: PathBuf) -> Self {
+        let listener =
+            UnixListener::bind(&listen_path).expect("Failed to bind E2E WAN throttle proxy.");
+        let s2c_bps = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2c_bps_thread = Arc::clone(&s2c_bps);
+        let stop_thread = Arc::clone(&stop);
+        let join = thread::Builder::new()
+            .name("e2e-wan-proxy".to_owned())
+            .spawn(move || {
+                let Ok((client_stream, _)) = listener.accept() else {
+                    return;
+                };
+                let Ok(upstream_stream) = UnixStream::connect(&upstream_path) else {
+                    return;
+                };
+                let Ok(mut c_read) = client_stream.try_clone() else {
+                    return;
+                };
+                let Ok(mut u_write) = upstream_stream.try_clone() else {
+                    return;
+                };
+                let mut u_read = upstream_stream;
+                let mut c_write = client_stream;
+
+                let c2s = thread::Builder::new()
+                    .name("e2e-wan-proxy-c2s".to_owned())
+                    .spawn(move || {
+                        let mut buf = [0u8; 16 * 1024];
+                        loop {
+                            match c_read.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if u_write.write_all(&buf[..n]).is_err() {
+                                        break;
+                                    }
+                                },
+                                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = u_write.shutdown(Shutdown::Write);
+                    })
+                    .expect("Failed to spawn e2e-wan-proxy-c2s thread.");
+
+                let mut buf = [0u8; 8 * 1024];
+                let mut next_release = Instant::now();
+                loop {
+                    if stop_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let n = match u_read.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    let bps = s2c_bps_thread.load(Ordering::Acquire);
+                    if bps > 0 {
+                        let now = Instant::now();
+                        if next_release < now {
+                            next_release = now;
+                        }
+                        let wire_us = (n as u128).saturating_mul(8_000_000) / u128::from(bps);
+                        next_release += Duration::from_micros(wire_us.max(1) as u64);
+                        if let Some(wait) = next_release.checked_duration_since(now) {
+                            thread::sleep(wait);
+                        }
+                    }
+                    if c_write.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = c_write.shutdown(Shutdown::Both);
+                let _ = u_read.shutdown(Shutdown::Both);
+                let _ = c2s.join();
+            })
+            .expect("Failed to spawn e2e-wan-proxy thread.");
+        Self {
+            s2c_bps,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn set_s2c_bps(&self, bps: u64) {
+        self.s2c_bps.store(bps, Ordering::Release);
+    }
+}
+
+impl Drop for WanThrottleProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.s2c_bps.store(0, Ordering::Release);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Complete in-process E2E stack: `RemoteApp <-> wprsd <-> Unix socket <-> wprsc <-> MockHost`.
 pub struct E2eHarness {
     // Drop order matters:
     // 1. `client` drops FIRST while `server` is still alive so `wprsc`'s
     //    `Serializer::drop` shuts down its client socket cleanly.
-    // 2. `app` and `extra_apps` close their Wayland sockets to `wprsd`.
-    // 3. `server` tears down `wprsd` and wakes `accept_loop`.
-    // 4. `host_client` and `host` tear down the mock host display.
-    // 5. `temp_dir` removes the socket directory last.
+    // 2. `wan_proxy` joins cleanly once `client` closes its socket.
+    // 3. `app` and `extra_apps` close their Wayland sockets to `wprsd`.
+    // 4. `server` tears down `wprsd` and wakes `accept_loop`.
+    // 5. `host_client` and `host` tear down the mock host display.
+    // 6. `temp_dir` removes the socket directory last.
     pub client: Option<WprscNode>,
+    wan_proxy: Option<WanThrottleProxy>,
     pub app: RemoteApp,
     pub extra_apps: Vec<RemoteApp>,
     pub server: WprsdNode,
@@ -314,6 +431,7 @@ impl E2eHarness {
         options: ClientOptions,
         mut host: MockHost,
         focus_host_data_device: bool,
+        use_wan_proxy: bool,
     ) -> Self {
         let temp_dir = TempSocketDir::new(tag);
         let socket_path = temp_dir.path().join("wprs.sock");
@@ -324,10 +442,18 @@ impl E2eHarness {
         server.insert_app_client(server_app_sock);
         let app = RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
 
-        let (client, host_client) = WprscNode::connect(&socket_path, &mut host, options);
+        let (client_connect_path, wan_proxy) = if use_wan_proxy {
+            let proxy_path = temp_dir.path().join("wan-proxy.sock");
+            let proxy = WanThrottleProxy::start(proxy_path.clone(), socket_path);
+            (proxy_path, Some(proxy))
+        } else {
+            (socket_path, None)
+        };
+        let (client, host_client) = WprscNode::connect(&client_connect_path, &mut host, options);
 
         let mut harness = Self {
             client: Some(client),
+            wan_proxy,
             app,
             extra_apps: Vec::new(),
             server,
@@ -344,11 +470,22 @@ impl E2eHarness {
     }
 
     pub fn with_mock_host(tag: &str, options: ClientOptions, host: MockHost) -> Self {
-        Self::with_mock_host_focus(tag, options, host, true)
+        Self::with_mock_host_focus(tag, options, host, true, false)
     }
 
     pub fn with_unfocused_mock_host(tag: &str, options: ClientOptions, host: MockHost) -> Self {
-        Self::with_mock_host_focus(tag, options, host, false)
+        Self::with_mock_host_focus(tag, options, host, false, false)
+    }
+
+    pub fn with_wan_throttle(tag: &str, options: ClientOptions) -> Self {
+        Self::with_mock_host_focus(tag, options, MockHost::new(), true, true)
+    }
+
+    pub fn set_wan_s2c_bps(&self, bps: u64) {
+        self.wan_proxy
+            .as_ref()
+            .expect("E2eHarness::with_wan_throttle() required for set_wan_s2c_bps().")
+            .set_s2c_bps(bps);
     }
 
     pub fn focus_host_data_device(&mut self) {
@@ -403,6 +540,7 @@ impl E2eHarness {
 
         let mut harness = Self {
             client: None,
+            wan_proxy: None,
             app,
             extra_apps: Vec::new(),
             server,
