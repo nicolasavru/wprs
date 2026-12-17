@@ -194,11 +194,17 @@ const MAX_RECENT_FRAME_META: usize = 64;
 /// reader thread has stamped the low 32-bit wrapping microsecond counter.
 const RECV_STAMP_VALID_BIT: u64 = 1u64 << 32;
 
+/// Returns elapsed microseconds (`u64`) since the process-wide monotonic epoch.
+#[inline]
+pub(crate) fn monotonic_clock_us_u64() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
 /// Returns wrapping elapsed microseconds since a process-wide monotonic epoch.
 #[inline]
 pub(crate) fn monotonic_clock_us() -> u32 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u32
+    monotonic_clock_us_u64() as u32
 }
 
 /// Decodes a stamped wrapping microsecond timestamp from an `AtomicU64` slot,

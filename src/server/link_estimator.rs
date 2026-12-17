@@ -1269,6 +1269,17 @@ impl LinkEstimator {
         }
     }
 
+    /// Returns whether the link has low enough queue delay and in-flight depth
+    /// for a `ContentType::Game` surface to wake `wl_surface.frame` immediately
+    /// instead of waiting for the next virtual vblank tick.
+    #[inline]
+    pub fn allows_immediate_game_frame_wake(&self, in_flight: usize) -> bool {
+        self.tier_idx == 0
+            && in_flight < self.max_in_flight_frames()
+            && self.last_queue_delay
+                < Duration::from_millis(u64::from(self.config.step_down_queue_delay_ms))
+    }
+
     /// Returns `(frame_period, extra_pace)` for `PresentationPacer`, applying
     /// light saturation pacing only once `in_flight` approaches the BDP-scaled
     /// [`Self::max_in_flight_frames`] limit.

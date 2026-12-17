@@ -657,4 +657,61 @@ fn test_video_mode_config_ron_cli_and_validation() {
         .unwrap()
         .unwrap();
     assert!(cli_on.enabled);
+
+    let with_rules: VideoModeConfig = ron::from_str(
+        "(content_type_rules: [(pattern: \"mpv\", content_type: \"none\"), (pattern: \"mygame*\", content_type: \"game\")])",
+    )
+    .unwrap();
+    assert_eq!(with_rules.content_type_rules.len(), 2);
+    assert_eq!(with_rules.content_type_rules[0].pattern, "mpv");
+    assert_eq!(
+        with_rules.content_type_rules[0].content_type,
+        crate::serialization::wayland::ContentType::None
+    );
+    assert_eq!(
+        with_rules.content_type_rules[1].content_type,
+        crate::serialization::wayland::ContentType::Game
+    );
+    assert!(
+        ron::from_str::<VideoModeConfig>(
+            "(content_type_rules: [(pattern: \"\", content_type: \"game\")])"
+        )
+        .is_err()
+    );
+    assert!(
+        ron::from_str::<VideoModeConfig>(
+            "(content_type_rules: [(pattern: \"foo\", content_type: \"invalid\")])"
+        )
+        .is_err()
+    );
+    let rule_opts = content_type_rules().to_options();
+    assert_eq!(rule_opts.run_inner(empty).unwrap(), None);
+    let parsed = rule_opts
+        .run_inner(
+            &[
+                "--content-type-rule",
+                "vlc=none",
+                "--content-type-rule",
+                "*.exe=GAME",
+            ][..],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].pattern, "vlc");
+    assert_eq!(parsed[1].pattern, "*.exe");
+    assert_eq!(
+        parsed[1].content_type,
+        crate::serialization::wayland::ContentType::Game
+    );
+    assert!(
+        rule_opts
+            .run_inner(&["--content-type-rule", "missing_eq"][..])
+            .is_err()
+    );
+    assert!(
+        rule_opts
+            .run_inner(&["--content-type-rule", "=video"][..])
+            .is_err()
+    );
 }

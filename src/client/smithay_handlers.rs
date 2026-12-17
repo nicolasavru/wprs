@@ -75,6 +75,8 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_warp::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
+use smithay_client_toolkit::reexports::protocols::wp::tearing_control::v1::client::wp_tearing_control_manager_v1::WpTearingControlManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::tearing_control::v1::client::wp_tearing_control_v1::WpTearingControlV1;
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
@@ -130,6 +132,7 @@ use crate::client::HostRelativePointerManager;
 use crate::client::HostSelectionOffer;
 use crate::client::HostSystemBell;
 use crate::client::HostTabletManager;
+use crate::client::HostTearingControlManager;
 use crate::client::HostTextInputManager;
 use crate::client::HostToplevelTagManager;
 use crate::client::HostTouch;
@@ -1507,6 +1510,8 @@ smithay_client_toolkit::delegate_registry!(WprsClientState);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpViewporter);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpAlphaModifierV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpAlphaModifierSurfaceV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpTearingControlManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpTearingControlV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtBackgroundEffectSurfaceV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
@@ -1540,6 +1545,7 @@ impl ProvidesRegistryState for WprsClientState {
         OutputState,
         SeatState,
         HostAlphaModifierManager,
+        HostTearingControlManager,
         HostBackgroundEffectManager,
         HostPointerGesturesManager,
         HostRelativePointerManager,

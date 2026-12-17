@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::args::ContentTypeRule;
 use crate::args::MIN_VIDEO_MODE_DIM;
 use crate::args::VideoModeConfig;
 use crate::serialization::framing::SUBTILE_H;
@@ -30,6 +31,7 @@ use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::TileRect;
 use crate::serialization::wayland::ContentType;
 use crate::video::VideoSnapshotStats;
+use crate::video::motion::MotionSummary;
 
 /// Consecutive low-dirty active video frames before exiting AV1 back to
 /// `speshka`.
@@ -49,6 +51,226 @@ const OUTSIDE_SUBRECT_EXIT_FRAMES: u32 = 3;
 /// that may trigger immediate exit when outside damage is also at least half
 /// of the active sub-rect area.
 const OUTSIDE_SUBRECT_LARGE_FLOOR_PX: u64 = 32_768;
+
+/// Window and commit count for behavioral fullscreen `Game` classification when
+/// an application leaves `wp_content_type_v1` unset and matches no `app_id` rule.
+const GAME_BEHAVIOR_WINDOW: Duration = Duration::from_millis(250);
+const GAME_BEHAVIOR_MIN_COMMITS: usize = 6;
+const GAME_BEHAVIOR_IDLE_EXPIRY: Duration = Duration::from_secs(1);
+
+const BUILTIN_GAME_APP_IDS: &[&str] = &[
+    "steam_app_*",
+    "gamescope*",
+    "*.exe",
+    "wine*",
+    "proton*",
+    "cs2",
+    "dota2",
+    "hl2_linux",
+    "minecraft*",
+    "retroarch*",
+    "dolphin-emu*",
+    "pcsx2*",
+    "rpcs3*",
+    "supertuxkart*",
+    "0ad*",
+    "factorio*",
+];
+
+const BUILTIN_VIDEO_APP_IDS: &[&str] = &[
+    "mpv",
+    "io.mpv.mpv",
+    "vlc",
+    "org.videolan.vlc",
+    "totem",
+    "org.gnome.totem",
+    "kodi",
+    "tv.kodi.kodi",
+    "celluloid",
+    "io.github.celluloid_player.celluloid",
+    "org.gnome.showtime",
+    "smplayer",
+    "haruna",
+    "org.kde.haruna",
+    "ffplay",
+    "obs",
+    "com.obsproject.studio",
+    "clapper",
+    "com.github.rafostar.clapper",
+];
+
+const BUILTIN_PHOTO_APP_IDS: &[&str] = &[
+    "loupe",
+    "org.gnome.loupe",
+    "eog",
+    "org.gnome.eog",
+    "gimp*",
+    "org.gimp.gimp",
+    "krita",
+    "org.kde.krita",
+    "darktable",
+    "org.darktable.darktable",
+    "rawtherapee*",
+    "feh",
+    "imv*",
+    "swayimg*",
+    "sxiv",
+    "nsxiv",
+    "gwenview",
+    "org.kde.gwenview",
+    "shotwell",
+    "org.gnome.shotwell",
+    "gthumb",
+    "inkscape",
+    "org.inkscape.inkscape",
+    "digikam",
+    "org.kde.digikam",
+];
+
+/// ASCII case-insensitive glob match supporting `*` wildcards (linear/two-pointer).
+fn match_app_id_pattern(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < p.len() && p[pi].eq_ignore_ascii_case(&t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Classifies an `xdg_toplevel` `app_id`, evaluating `user_rules` first (so a
+/// user rule can override a built-in default to `ContentType::None`) before
+/// built-in `Game`, `Video`, and `Photo` patterns.
+pub fn classify_app_id(app_id: &str, user_rules: &[ContentTypeRule]) -> Option<ContentType> {
+    if app_id.is_empty() {
+        return None;
+    }
+    for rule in user_rules {
+        if match_app_id_pattern(&rule.pattern, app_id) {
+            return Some(rule.content_type);
+        }
+    }
+    for (patterns, ct) in [
+        (BUILTIN_GAME_APP_IDS, ContentType::Game),
+        (BUILTIN_VIDEO_APP_IDS, ContentType::Video),
+        (BUILTIN_PHOTO_APP_IDS, ContentType::Photo),
+    ] {
+        if patterns.iter().any(|pat| match_app_id_pattern(pat, app_id)) {
+            return Some(ct);
+        }
+    }
+    None
+}
+
+/// Resolves a surface's effective [`ContentType`]: explicit non-`None`
+/// `wp_content_type_v1` wins, then [`classify_app_id`], then `behavioral_game`.
+#[inline]
+pub fn resolve_effective_content_type(
+    explicit: ContentType,
+    app_id: Option<&str>,
+    user_rules: &[ContentTypeRule],
+    behavioral_game: bool,
+) -> ContentType {
+    if explicit != ContentType::None {
+        return explicit;
+    }
+    if let Some(ct) = app_id.and_then(|id| classify_app_id(id, user_rules)) {
+        return ct;
+    }
+    if behavioral_game {
+        ContentType::Game
+    } else {
+        ContentType::None
+    }
+}
+
+/// Behavioral detector that tags an untagged fullscreen + pointer-constrained
+/// surface as `ContentType::Game` once it emits `>= 6` buffer commits within
+/// `250 ms`, expiring after `1 s` idle or whenever fullscreen/constraint drops.
+#[derive(Debug, Default)]
+pub struct GameBehaviorTracker {
+    recent_commits: VecDeque<Instant>,
+    last_commit_at: Option<Instant>,
+    active: bool,
+}
+
+impl GameBehaviorTracker {
+    pub fn reset(&mut self) {
+        self.recent_commits.clear();
+        self.last_commit_at = None;
+        self.active = false;
+    }
+
+    pub fn observe_commit(
+        &mut self,
+        fullscreen: bool,
+        pointer_constrained: bool,
+        now: Instant,
+    ) -> bool {
+        if !fullscreen || !pointer_constrained {
+            self.reset();
+            return false;
+        }
+        if let Some(last) = self.last_commit_at
+            && now.saturating_duration_since(last) > GAME_BEHAVIOR_IDLE_EXPIRY
+        {
+            self.active = false;
+            self.recent_commits.clear();
+        }
+        self.last_commit_at = Some(now);
+        self.recent_commits.push_back(now);
+        while let Some(&front) = self.recent_commits.front() {
+            if now.saturating_duration_since(front) > GAME_BEHAVIOR_WINDOW {
+                self.recent_commits.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent_commits.len() >= GAME_BEHAVIOR_MIN_COMMITS {
+            self.active = true;
+        }
+        self.active
+    }
+
+    pub fn is_active_at(&self, fullscreen: bool, pointer_constrained: bool, now: Instant) -> bool {
+        self.active
+            && fullscreen
+            && pointer_constrained
+            && self
+                .last_commit_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= GAME_BEHAVIOR_IDLE_EXPIRY)
+    }
+}
+
+/// Returns the outside-subrect dirty pixel threshold at or above which an
+/// active sub-rect falls back to full incremental `speshka` and exits.
+#[inline]
+pub const fn large_outside_subrect_threshold(rect: VideoRect) -> u64 {
+    let half = rect.area_px() / 2;
+    if half > OUTSIDE_SUBRECT_LARGE_FLOOR_PX {
+        half
+    } else {
+        OUTSIDE_SUBRECT_LARGE_FLOOR_PX
+    }
+}
 
 /// Upper bound on distinct `128x128` tiles retained concurrently in
 /// [`SubrectMotionTracker`] (covers beyond 8K `64 * 34 = 2,176` tiles).
@@ -221,14 +443,23 @@ pub struct LinkSnapshot {
 
 /// Classification features collected from a completed `speshka` frame while a
 /// surface is outside video mode.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct SpeshkaFrameObservation<'a> {
     pub width: u32,
     pub height: u32,
     pub dirty_pixels: u64,
     pub photo_pixels: u64,
+    /// Serialized wire bytes of this completed `speshka` frame (used by
+    /// Learning-Augmented Ski-Rental entry for full-surface video mode).
+    pub wire_bytes: u64,
     pub had_copy_rects: bool,
     pub has_translucent_alpha: bool,
+    /// Whether scroll, pointer-drag, or navigation-key input occurred on this
+    /// surface within [`crate::video::motion::SCROLL_INERTIA_WINDOW`].
+    pub scroll_inertia_active: bool,
+    /// Optional 16-probe coherent translation estimate computed when exact
+    /// `CopyRect` missed on a hybrid video-entry candidate frame.
+    pub motion: Option<MotionSummary>,
     pub content_type: ContentType,
     /// Deduplicated `128x128` grid coordinates `(tx, ty)` of dirty opaque
     /// photo-motion tiles observed in this `speshka` frame.
@@ -554,6 +785,12 @@ pub struct VideoModeTracker {
     /// cleared when a full `speshka` frame or scoped lossless refresh replaces it.
     dirty_video_region: Option<PendingVideoRefresh>,
     recent_enter_timestamps: VecDeque<Instant>,
+    /// Cumulative `max(0, wire_bytes - c_av1)` wasted bytes accumulated across
+    /// the current qualifying full-surface streak for Ski-Rental entry.
+    accumulated_rent_bytes: u64,
+    /// Most recent effective content type seen for this surface (omitted from
+    /// `is_empty()`); suppresses idle lossless refresh on `ContentType::Game`.
+    last_content_type: ContentType,
     subrect_tracker: SubrectMotionTracker,
     outside_subrect_streak: u32,
     low_motion_streak: u32,
@@ -576,6 +813,7 @@ impl VideoModeTracker {
         self.downscale_2x = false;
         self.force_next_keyframe = true;
         self.recent_enter_timestamps.clear();
+        self.accumulated_rent_bytes = 0;
         self.subrect_tracker.reset();
         self.outside_subrect_streak = 0;
         self.low_motion_streak = 0;
@@ -671,13 +909,49 @@ impl VideoModeTracker {
     pub fn note_resize(&mut self, now: Instant) {
         self.resize_settle_until = Some(now + VIDEO_RESIZE_SETTLE);
         self.recent_enter_timestamps.clear();
+        self.accumulated_rent_bytes = 0;
         self.subrect_tracker.reset();
+    }
+
+    /// Records the surface's current effective content type so idle lossless
+    /// refresh stays suppressed for `ContentType::Game`.
+    #[inline]
+    pub fn set_content_type(&mut self, content_type: ContentType) {
+        self.last_content_type = content_type;
+    }
+
+    /// Computes `(estimated_av1_bytes_per_frame, buy_threshold_bytes, min_frames)`
+    /// for Learning-Augmented Ski-Rental (`lambda = 0.5`) on full-surface entry.
+    pub fn ski_rental_params(
+        config: &VideoModeConfig,
+        width: u32,
+        height: u32,
+        content_type: ContentType,
+        link: LinkSnapshot,
+    ) -> (u64, u64, usize) {
+        let fps = u64::from(if link.target_framerate_hz == 0 {
+            30
+        } else {
+            link.target_framerate_hz
+        });
+        let target_kbps = compute_target_bitrate_kbps(config, width, height, link);
+        let c_av1 = u64::from(target_kbps).saturating_mul(125) / fps.max(1);
+        let kf_bytes = c_av1.saturating_mul(4).max(8 * 1024);
+        let exit_refresh_bytes =
+            (u64::from(width).saturating_mul(u64::from(height)) / 20).max(16 * 1024);
+        let base_buy = kf_bytes.saturating_add(exit_refresh_bytes);
+        match content_type {
+            ContentType::Video | ContentType::Game => (c_av1, (base_buy / 2).max(1), 1),
+            ContentType::None => (c_av1, base_buy.max(1), 2),
+            ContentType::Photo => (c_av1, base_buy.saturating_mul(2).max(1), 2),
+        }
     }
 
     /// Resets entry streak without clearing `dirty_video_region`.
     #[inline]
     pub fn reset_entry_streak(&mut self) {
         self.recent_enter_timestamps.clear();
+        self.accumulated_rent_bytes = 0;
         self.subrect_tracker.reset();
     }
 
@@ -689,6 +963,7 @@ impl VideoModeTracker {
         self.downscale_2x = false;
         self.force_next_keyframe = false;
         self.recent_enter_timestamps.clear();
+        self.accumulated_rent_bytes = 0;
         self.subrect_tracker.reset();
         self.outside_subrect_streak = 0;
         self.low_motion_streak = 0;
@@ -725,6 +1000,7 @@ impl VideoModeTracker {
         obs: SpeshkaFrameObservation<'_>,
         link: LinkSnapshot,
     ) -> bool {
+        self.last_content_type = obs.content_type;
         let dims = (obs.width, obs.height);
         let dims_changed = self.last_observed_dims.is_some_and(|prev| prev != dims);
         self.last_observed_dims = Some(dims);
@@ -736,8 +1012,7 @@ impl VideoModeTracker {
         }
         if let Some(until) = self.resize_settle_until {
             if obs.now < until {
-                self.recent_enter_timestamps.clear();
-                self.subrect_tracker.reset();
+                self.reset_entry_streak();
                 return false;
             }
             self.resize_settle_until = None;
@@ -747,12 +1022,32 @@ impl VideoModeTracker {
             || !surface_geometry_eligible(config, obs.width, obs.height)
             || !has_link_pressure(config, link)
         {
-            self.recent_enter_timestamps.clear();
-            self.subrect_tracker.reset();
+            self.reset_entry_streak();
             return false;
         }
 
-        // 1. Existing full-surface entry check (preserves 100% of full-surface behavior).
+        let is_tagged_video_or_game =
+            matches!(obs.content_type, ContentType::Video | ContentType::Game);
+        let photo_pct = obs
+            .photo_pixels
+            .saturating_mul(100)
+            .checked_div(obs.dirty_pixels)
+            .unwrap_or(0);
+        // 3-factor smooth-scroll veto: reject coherent rigid translation on
+        // untagged surfaces when backed by scroll inertia, near-exact desktop
+        // matching (`|Δ| <= 3` > 75%), or mixed text content (`photo_pct < 85%`),
+        // without vetoing genuine panning movie scenes.
+        let scroll_vetoed = !is_tagged_video_or_game
+            && obs.motion.is_some_and(|m| {
+                m.coherent_translation
+                    && (obs.scroll_inertia_active || m.near_exact_ratio > 0.75 || photo_pct < 85)
+            });
+        if scroll_vetoed {
+            self.reset_entry_streak();
+            return false;
+        }
+
+        // 1. Full-surface Learning-Augmented Ski-Rental entry (`lambda = 0.5`).
         let total_px = u64::from(obs.width).saturating_mul(u64::from(obs.height));
         let full_qualifies = if obs.has_translucent_alpha || total_px == 0 || obs.dirty_pixels == 0
         {
@@ -761,8 +1056,7 @@ impl VideoModeTracker {
             let dirty_pct = obs.dirty_pixels.saturating_mul(100) / total_px;
             if dirty_pct < u64::from(config.min_dirty_pct) {
                 false
-            } else if obs.content_type != ContentType::Video {
-                let photo_pct = obs.photo_pixels.saturating_mul(100) / obs.dirty_pixels;
+            } else if !is_tagged_video_or_game {
                 photo_pct >= u64::from(config.min_photo_pct)
             } else {
                 true
@@ -775,29 +1069,37 @@ impl VideoModeTracker {
                 && obs.now.saturating_duration_since(prev) > max_gap
             {
                 self.recent_enter_timestamps.clear();
+                self.accumulated_rent_bytes = 0;
             }
             self.recent_enter_timestamps.push_back(obs.now);
-            let target_len = config.enter_frames as usize;
-            while self.recent_enter_timestamps.len() > target_len {
+            let max_keep = (config.enter_frames as usize).max(2);
+            while self.recent_enter_timestamps.len() > max_keep {
                 self.recent_enter_timestamps.pop_front();
             }
-            let full_ready = if self.recent_enter_timestamps.len() < target_len {
-                false
-            } else if target_len >= 2 {
+            let (c_av1, buy_threshold, min_frames) =
+                Self::ski_rental_params(config, obs.width, obs.height, obs.content_type, link);
+            self.accumulated_rent_bytes = self
+                .accumulated_rent_bytes
+                .saturating_add(obs.wire_bytes.saturating_sub(c_av1));
+            let fps_ok = if self.recent_enter_timestamps.len() >= 2 {
                 let first = *self.recent_enter_timestamps.front().unwrap();
                 let elapsed = obs.now.saturating_duration_since(first);
-                let intervals = (target_len - 1) as f64;
+                let intervals = (self.recent_enter_timestamps.len() - 1) as f64;
                 let max_window = Duration::from_secs_f64(intervals / f64::from(config.min_fps));
                 elapsed <= max_window
             } else {
                 true
             };
+            let full_ready = self.recent_enter_timestamps.len() >= min_frames
+                && fps_ok
+                && self.accumulated_rent_bytes >= buy_threshold;
             if full_ready {
                 self.activate(ActiveVideoRegion::FullSurface);
                 return true;
             }
         } else {
             self.recent_enter_timestamps.clear();
+            self.accumulated_rent_bytes = 0;
         }
 
         // 2. Per-128x128-tile sub-rect photo-motion clustering for embedded video
@@ -842,6 +1144,14 @@ impl VideoModeTracker {
         }
     }
 
+    /// Records a commit where pixels strictly outside an active
+    /// [`ActiveVideoRegion::SubRect`] were transmitted as disjoint `speshka`
+    /// tiles without disturbing or tearing down the active video stream.
+    #[inline]
+    pub fn note_disjoint_outside_subrect_commit(&mut self) {
+        self.outside_subrect_streak = 0;
+    }
+
     /// Records a commit where pixels outside an active [`ActiveVideoRegion::SubRect`]
     /// changed (forcing an incremental `speshka` fallback for that commit).
     ///
@@ -859,7 +1169,7 @@ impl VideoModeTracker {
         if had_copy_rects {
             self.promote_dirty_video_refresh_to_full();
         }
-        let large_threshold = (rect.area_px() / 2).max(OUTSIDE_SUBRECT_LARGE_FLOOR_PX);
+        let large_threshold = large_outside_subrect_threshold(rect);
         self.outside_subrect_streak = self.outside_subrect_streak.saturating_add(1);
         if had_copy_rects
             || outside_dirty_px >= large_threshold
@@ -1087,7 +1397,9 @@ impl VideoModeTracker {
     /// native-resolution lossless refresh after video activity pauses.
     #[inline]
     pub fn idle_lossless_refresh_due_at(&self, config: &VideoModeConfig) -> Option<Instant> {
-        if self.active_region.is_none() && self.dirty_video_region.is_none() {
+        if self.last_content_type == ContentType::Game
+            || (self.active_region.is_none() && self.dirty_video_region.is_none())
+        {
             return None;
         }
         Some(self.last_video_frame_at? + config.exit_idle_duration())

@@ -1958,6 +1958,7 @@ fn test_f7_corrupt_av1_emits_pli_without_clearing_buffer_or_tile_cache() {
         encoded_width: 128,
         encoded_height: 128,
         is_keyframe: true,
+        capture_ts_us: 0,
         payload: vec![0xFF, 0xFF, 0x00, 0xDE, 0xAD],
     }));
     h.client.drain_pending_decode();

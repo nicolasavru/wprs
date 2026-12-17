@@ -2591,6 +2591,7 @@ fn test_video_frame_framing_roundtrip_and_bounds() {
                     encoded_width: encoded_w,
                     encoded_height: encoded_h,
                     is_keyframe,
+                    capture_ts_us: 123_456_789_012,
                     payload: vec![0x12, 0x00, 0x0A, 0xAB, 0xCD, 0xEF],
                 };
                 frame.validate().unwrap();
@@ -2612,6 +2613,7 @@ fn test_video_frame_framing_roundtrip_and_bounds() {
                 assert_eq!(decoded, frame);
                 let debug_str = format!("{decoded:?}");
                 assert!(debug_str.contains("payload_len: 6"));
+                assert!(debug_str.contains("capture_ts_us: 123456789012"));
                 assert!(debug_str.contains(&format!("dst_x: {dst_x}")));
                 assert!(debug_str.contains(&format!("dst_width: {dst_w}")));
             }
@@ -2643,7 +2645,8 @@ fn test_video_frame_framing_roundtrip_and_bounds() {
         hdr[52..56].copy_from_slice(&dst_h.to_be_bytes());
         hdr[56..60].copy_from_slice(&enc_w.to_be_bytes());
         hdr[60..64].copy_from_slice(&enc_h.to_be_bytes());
-        hdr[64..68].copy_from_slice(&payload_len.to_be_bytes());
+        hdr[64..72].copy_from_slice(&0u64.to_be_bytes());
+        hdr[72..76].copy_from_slice(&payload_len.to_be_bytes());
         hdr
     };
 
@@ -2718,6 +2721,7 @@ fn test_video_frame_framing_roundtrip_and_bounds() {
         encoded_width: 256,
         encoded_height: 128,
         is_keyframe: true,
+        capture_ts_us: 0,
         payload: vec![0xAA],
     };
     assert!(bad_frame.validate().is_err());

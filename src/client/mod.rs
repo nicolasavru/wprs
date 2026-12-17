@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -154,6 +155,7 @@ use crate::serialization::wayland::PointerConstraintId;
 use crate::serialization::wayland::PointerConstraintKind;
 use crate::serialization::wayland::PointerGestureEvent;
 use crate::serialization::wayland::PointerRelativeMotionEvent;
+use crate::serialization::wayland::PresentationHint;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SelectionMessage;
@@ -178,6 +180,7 @@ mod decode_worker;
 mod idle_inhibit;
 mod idle_notify;
 mod keyboard_shortcuts_inhibit;
+pub(crate) mod playout_pacer;
 mod pointer_coalescer;
 mod pointer_constraints;
 mod pointer_gestures;
@@ -191,6 +194,7 @@ pub mod smithay_handlers;
 mod subsurface;
 mod system_bell;
 mod tablet;
+mod tearing_control;
 #[cfg(test)]
 mod tests;
 mod text_input;
@@ -225,6 +229,8 @@ use idle_notify::HostIdleNotifier;
 use keyboard_shortcuts_inhibit::ClientKeyboardShortcutsInhibitState;
 use keyboard_shortcuts_inhibit::HostKeyboardShortcutsInhibitManager;
 use keyboard_shortcuts_inhibit::HostKeyboardShortcutsInhibitor;
+use playout_pacer::VideoFrameTiming;
+use playout_pacer::VideoPlayoutPacer;
 use pointer_coalescer::PointerCoalescer;
 use pointer_constraints::ClientPointerConstraintState;
 use pointer_constraints::HostPointerConstraint;
@@ -248,6 +254,10 @@ use subsurface::RemoteSubSurface;
 use system_bell::HostSystemBell;
 use tablet::ClientTabletState;
 use tablet::HostTabletManager;
+use tearing_control::HostTearingControlManager;
+use tearing_control::HostTearingControlSurface;
+use tearing_control::TearingControlAction;
+use tearing_control::plan_tearing_control_update;
 use text_input::HostTextInput;
 use text_input::HostTextInputManager;
 use toplevel_tag::HostToplevelTagManager;
@@ -546,6 +556,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) xdg_shell_state: XdgShell,
     pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
     pub(crate) wp_content_type_manager: Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
+    pub(crate) tearing_control_manager: Option<HostTearingControlManager>,
     pub(crate) alpha_modifier_manager: Option<HostAlphaModifierManager>,
     pub(crate) background_effect_manager: Option<HostBackgroundEffectManager>,
     pub(crate) wp_fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
@@ -597,6 +608,7 @@ impl WaylandGlobals {
                 .warn(loc!())
                 .ok(),
             alpha_modifier_manager: HostAlphaModifierManager::bind(globals, qh),
+            tearing_control_manager: HostTearingControlManager::bind(globals, qh),
             background_effect_manager: HostBackgroundEffectManager::bind(globals, qh),
             wp_fractional_scale_manager: SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(
                 globals, qh,
@@ -1820,6 +1832,59 @@ impl WprsClientState {
                 TimeoutAction::Drop
             })
             .expect("pointer flush timer registration should never fail");
+    }
+
+    pub(crate) fn arm_playout_timer(
+        &self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        deadline: Instant,
+        now: Instant,
+    ) {
+        let wait = deadline.saturating_duration_since(now);
+        self.lh
+            .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                let fired_at = Instant::now();
+                let next = state
+                    .remote_display
+                    .clients
+                    .get_mut(&client_id)
+                    .and_then(|c| c.surfaces.get_mut(&surface_id))
+                    .and_then(|surface| {
+                        if surface.playout_pacer.generation() != generation
+                            || surface.has_in_flight_buffer()
+                        {
+                            return None;
+                        }
+                        match surface.flush_staged_playout_frames(&state.qh, Some(fired_at)) {
+                            Ok(Some(next_deadline)) => {
+                                let next_gen = surface.playout_pacer.arm_next(next_deadline);
+                                Some((next_gen, next_deadline))
+                            },
+                            Ok(None) => {
+                                surface.playout_pacer.clear_pending();
+                                None
+                            },
+                            Err(err) => {
+                                Err::<(), _>(err).log_and_ignore(loc!());
+                                surface.clear_staged_playout();
+                                None
+                            },
+                        }
+                    });
+                if let Some((next_gen, next_deadline)) = next {
+                    state.arm_playout_timer(
+                        client_id,
+                        surface_id,
+                        next_gen,
+                        next_deadline,
+                        fired_at,
+                    );
+                }
+                TimeoutAction::Drop
+            })
+            .expect("playout pacer timer registration should never fail");
     }
 
     pub(crate) fn arm_resize_pacer_timer(
@@ -3216,6 +3281,61 @@ impl WprsClientState {
         self.globals.alpha_modifier_manager = None;
     }
 
+    fn clear_all_host_tearing_controls(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                surface.clear_host_tearing_control();
+            }
+        }
+    }
+
+    fn materialize_all_tearing_controls(&mut self) {
+        let Some(manager) = self.globals.tearing_control_manager.as_ref() else {
+            return;
+        };
+        for client in self.remote_display.clients.values_mut() {
+            let mut updated = Vec::new();
+            for (&surface_id, surface) in &mut client.surfaces {
+                if surface.desired_presentation_hint == PresentationHint::Async
+                    && surface.set_presentation_hint(
+                        surface.desired_presentation_hint,
+                        Some(manager),
+                        &self.qh,
+                    )
+                {
+                    updated.push(surface_id);
+                }
+            }
+            Self::commit_updated_surfaces_bottom_up(client, updated);
+        }
+    }
+
+    pub(crate) fn on_tearing_control_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.tearing_control_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostTearingControlManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.tearing_control_manager = Some(manager);
+        self.materialize_all_tearing_controls();
+    }
+
+    pub(crate) fn on_tearing_control_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .tearing_control_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        self.clear_all_host_tearing_controls();
+        self.globals.tearing_control_manager = None;
+    }
+
     fn clear_all_host_background_effects(&mut self) {
         for client in self.remote_display.clients.values_mut() {
             for surface in client.surfaces.values_mut() {
@@ -3459,6 +3579,7 @@ impl Drop for WprsClientState {
         // strictly before `globals` destroys manager globals and before
         // `remote_display` destroys host `xdg_toplevel`s and `wl_surface`s.
         self.clear_all_host_alpha_modifiers();
+        self.clear_all_host_tearing_controls();
         self.clear_all_host_background_effects();
         self.clear_all_host_xdg_dialogs();
         // Tear down any active host drag source and `xdg_toplevel_drag_v1`
@@ -4132,6 +4253,12 @@ fn reorder_children_list(
 }
 
 #[derive(Debug)]
+pub(crate) struct StagedPlayoutFrame {
+    pub(crate) buffer: RemoteBuffer,
+    pub(crate) deadline: Instant,
+}
+
+#[derive(Debug)]
 pub struct RemoteSurface {
     pub client: ClientId,
     pub id: WlSurfaceId,
@@ -4141,12 +4268,16 @@ pub struct RemoteSurface {
     pub(crate) decoding: bool,
     pub(crate) single_pixel_buffer: Option<SinglePixelSurfaceBuffer>,
     // Declared ahead of `local_surface` and `role` (and also dropped explicitly
-    // first in `Drop`) so `wp_alpha_modifier_surface_v1.destroy` and
+    // first in `Drop`) so `wp_alpha_modifier_surface_v1.destroy`,
+    // `wp_tearing_control_v1.destroy`, and
     // `ext_background_effect_surface_v1.destroy` always precede
     // `wl_surface.destroy`.
     pub(crate) alpha_modifier_surface: Option<HostAlphaModifierSurface>,
     pub(crate) desired_alpha_multiplier: Option<u32>,
     pub(crate) applied_alpha_multiplier: Option<u32>,
+    pub(crate) tearing_control_surface: Option<HostTearingControlSurface>,
+    pub(crate) desired_presentation_hint: PresentationHint,
+    pub(crate) applied_presentation_hint: PresentationHint,
     pub(crate) background_effect_surface: Option<HostBackgroundEffectSurface>,
     pub(crate) desired_blur_region: Option<Region>,
     pub(crate) applied_blur_region: Option<Region>,
@@ -4162,6 +4293,9 @@ pub struct RemoteSurface {
     pub(crate) pause_tracker: SurfacePauseTracker,
     pub frame_damage: FrameDamage,
     pub(crate) pending_decoded_damage: Option<DecodedDamage>,
+    pub(crate) playout_pacer: VideoPlayoutPacer,
+    pub(crate) pending_video_timing: Option<VideoFrameTiming>,
+    pub(crate) staged_playout: VecDeque<StagedPlayoutFrame>,
     pub pending_buffer_delta: Option<Point<i32>>,
     /// True once a non-null buffer has been attached and committed to this
     /// host `wl_surface` since creation or the last `BufferAssignment::Removed`
@@ -4214,6 +4348,9 @@ impl RemoteSurface {
             alpha_modifier_surface: None,
             desired_alpha_multiplier: None,
             applied_alpha_multiplier: None,
+            tearing_control_surface: None,
+            desired_presentation_hint: PresentationHint::Vsync,
+            applied_presentation_hint: PresentationHint::Vsync,
             background_effect_surface: None,
             desired_blur_region: None,
             applied_blur_region: None,
@@ -4231,6 +4368,9 @@ impl RemoteSurface {
             pause_tracker: SurfacePauseTracker::default(),
             frame_damage: FrameDamage::Empty,
             pending_decoded_damage: None,
+            playout_pacer: VideoPlayoutPacer::default(),
+            pending_video_timing: None,
+            staged_playout: VecDeque::new(),
             pending_buffer_delta: None,
             has_committed_buffer: false,
             viewport: None,
@@ -4272,6 +4412,8 @@ impl RemoteSurface {
         !self.has_in_flight_buffer()
             && !self.has_dirty_buffer()
             && self.pending_buffer_delta.is_none()
+            && !self.playout_pacer.has_pending()
+            && self.staged_playout.is_empty()
     }
 
     pub(crate) fn can_commit_surface_extension_update(&self) -> bool {
@@ -4285,9 +4427,80 @@ impl RemoteSurface {
         self.pending_buffer_delta = None;
     }
 
+    pub(crate) fn clear_staged_playout(&mut self) {
+        self.staged_playout.clear();
+        self.pending_video_timing = None;
+        self.playout_pacer.reset();
+    }
+
+    /// Commits staged full-surface video frames whose deadline has elapsed
+    /// (`now = Some(t)`) or all staged frames (`now = None`), collapsing
+    /// multiple due frames into the latest one. Returns the next remaining
+    /// staged frame's deadline, if any.
+    pub(crate) fn flush_staged_playout_frames(
+        &mut self,
+        qh: &QueueHandle<WprsClientState>,
+        now: Option<Instant>,
+    ) -> Result<Option<Instant>> {
+        let mut latest = None;
+        while let Some(front) = self.staged_playout.front() {
+            if now.is_some_and(|t| front.deadline > t) {
+                break;
+            }
+            latest = self.staged_playout.pop_front();
+        }
+        if let Some(mut frame) = latest {
+            frame.buffer.state = RemoteBufferState::Dirty;
+            self.buffer = Some(frame.buffer);
+            self.single_pixel_buffer = None;
+            self.frame_damage = FrameDamage::Full;
+            self.draw_buffer_send_frame(qh)?;
+        }
+        Ok(self.staged_playout.front().map(|f| f.deadline))
+    }
+
+    pub(crate) fn flush_staged_playout_preserving_incoming(
+        &mut self,
+        qh: &QueueHandle<WprsClientState>,
+        now: Option<Instant>,
+    ) -> Result<Option<Instant>> {
+        if self.staged_playout.is_empty() {
+            return Ok(None);
+        }
+        let incoming_is_prepared =
+            matches!(&self.buffer, Some(b) if b.state == RemoteBufferState::Prepared);
+        let incoming_buf = incoming_is_prepared.then(|| self.buffer.take()).flatten();
+        let incoming_dmg = incoming_is_prepared
+            .then(|| self.pending_decoded_damage.take())
+            .flatten();
+        let next = self.flush_staged_playout_frames(qh, now);
+        if let Some(buf) = incoming_buf {
+            self.buffer = Some(buf);
+        }
+        if let Some(dmg) = incoming_dmg {
+            self.pending_decoded_damage = Some(dmg);
+        }
+        next
+    }
+
+    pub(crate) fn flush_oldest_staged_playout(
+        &mut self,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> Result<Option<Instant>> {
+        if let Some(mut frame) = self.staged_playout.pop_front() {
+            frame.buffer.state = RemoteBufferState::Dirty;
+            self.buffer = Some(frame.buffer);
+            self.single_pixel_buffer = None;
+            self.frame_damage = FrameDamage::Full;
+            self.draw_buffer_send_frame(qh)?;
+        }
+        Ok(self.staged_playout.front().map(|f| f.deadline))
+    }
+
     pub(crate) fn drop_buffer(&mut self) {
         self.buffer = None;
         self.pending_decoded_damage = None;
+        self.clear_staged_playout();
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -4297,6 +4510,7 @@ impl RemoteSurface {
         self.single_pixel_buffer = None;
         self.frame_damage = FrameDamage::Empty;
         self.pending_decoded_damage = None;
+        self.clear_staged_playout();
         self.pending_buffer_delta = None;
         self.has_committed_buffer = false;
         wl_surface.attach(None, 0, 0);
@@ -4582,6 +4796,15 @@ impl RemoteSurface {
         wp_content_type_manager: &Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
         qh: &QueueHandle<WprsClientState>,
     ) {
+        // Skip unchanged transitions (including initial `ContentType::None` so
+        // no `wp_content_type_v1` object is created unnecessarily), and always
+        // record `current_content_type` even when the host compositor lacks
+        // `wp_content_type_manager_v1` so `VideoPlayoutPacer` gating stays accurate.
+        if self.current_content_type == content_type {
+            return;
+        }
+        self.current_content_type = content_type;
+
         let Some(wp_content_type_manager) = wp_content_type_manager else {
             return;
         };
@@ -4589,18 +4812,45 @@ impl RemoteSurface {
             return;
         };
 
-        // Skip unchanged transitions (including initial `ContentType::None` so
-        // no `wp_content_type_v1` object is created unnecessarily).
-        if self.current_content_type == content_type {
-            return;
-        }
-
         let wl_surface = self.wl_surface().clone();
         let content_type_obj = self.content_type_obj.get_or_insert_with(|| {
             wp_content_type_manager.get_surface_content_type(&wl_surface, qh, ())
         });
         content_type_obj.set_content_type(content_type.into_sctk());
-        self.current_content_type = content_type;
+    }
+
+    pub(crate) fn set_presentation_hint(
+        &mut self,
+        desired: PresentationHint,
+        manager: Option<&HostTearingControlManager>,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> bool {
+        self.desired_presentation_hint = desired;
+        let Some(manager) = manager else {
+            return false;
+        };
+        match plan_tearing_control_update(self.applied_presentation_hint, desired) {
+            TearingControlAction::Noop => false,
+            TearingControlAction::SetAsync => {
+                let wl_surface = self.wl_surface().clone();
+                let obj = self
+                    .tearing_control_surface
+                    .get_or_insert_with(|| manager.get_tearing_control(&wl_surface, qh));
+                obj.set_async();
+                self.applied_presentation_hint = PresentationHint::Async;
+                true
+            },
+            TearingControlAction::DestroySurface => {
+                self.tearing_control_surface = None;
+                self.applied_presentation_hint = PresentationHint::Vsync;
+                true
+            },
+        }
+    }
+
+    pub(crate) fn clear_host_tearing_control(&mut self) {
+        self.tearing_control_surface = None;
+        self.applied_presentation_hint = PresentationHint::Vsync;
     }
 
     pub(crate) fn set_alpha_multiplier(
@@ -4785,6 +5035,7 @@ impl RemoteSurface {
 impl Drop for RemoteSurface {
     fn drop(&mut self) {
         self.alpha_modifier_surface = None;
+        self.tearing_control_surface = None;
         self.background_effect_surface = None;
         if let Some(viewport) = &self.viewport {
             viewport.destroy();

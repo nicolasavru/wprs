@@ -86,6 +86,7 @@ use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
 use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::PointerGestureKind;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
@@ -99,8 +100,13 @@ use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::default_worker_count;
 use crate::utils::SerialMap;
 #[cfg(feature = "av1")]
+use crate::video::motion::MotionProbeSnapshot;
+#[cfg(feature = "av1")]
+use crate::video::motion::SCROLL_INERTIA_WINDOW;
+#[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1Encoder;
 use crate::video::tracker::ActiveVideoRegion;
+use crate::video::tracker::GameBehaviorTracker;
 #[cfg(feature = "av1")]
 use crate::video::tracker::SpeshkaFrameObservation;
 #[cfg(feature = "av1")]
@@ -133,6 +139,7 @@ use smithay_handlers::IdleNotifyManagerState;
 use smithay_handlers::KeyboardShortcutsInhibitManagerState;
 use smithay_handlers::PointerConstraintsManagerState;
 use smithay_handlers::TabletManagerState;
+use smithay_handlers::TearingControlManagerState;
 use smithay_handlers::TextInputManagerState;
 use smithay_handlers::XdgActivationManagerState;
 use smithay_handlers::XdgDialogManagerState;
@@ -871,6 +878,16 @@ pub(crate) struct SessionSurfaceState {
     /// EWMA of encoded wire bytes per dirty pixel for Smith's Rule deferred
     /// scheduling (`0.7 * prev + 0.3 * sample`); omitted from `is_empty()`.
     pub(crate) bytes_per_dirty_px: Option<f64>,
+    /// Most recent scroll, pointer-drag, or navigation-key input on this
+    /// surface (for `1.5 s` smooth-scroll inertia veto); omitted from `is_empty()`.
+    pub(crate) last_scroll_input_at: Option<Instant>,
+    /// Behavioral fullscreen + pointer-constrained `Game` classifier; omitted
+    /// from `is_empty()`.
+    pub(crate) game_behavior: GameBehaviorTracker,
+    /// Per-surface compact 16-probe luma snapshot from the previous candidate
+    /// `speshka` frame; omitted from `is_empty()`.
+    #[cfg(feature = "av1")]
+    pub(crate) motion_probe: Option<MotionProbeSnapshot>,
     /// Per-surface AV1 video-mode classification, ABR, and auto-downscale state.
     #[cfg(feature = "av1")]
     pub(crate) video_tracker: VideoModeTracker,
@@ -1060,6 +1077,7 @@ impl ClientSession {
         let dropped = self
             .clear_surface_field(surface_id, |s| {
                 s.video_tracker.reset_all();
+                s.motion_probe = None;
                 s.video_encoder.take().is_some()
             })
             .unwrap_or(false);
@@ -1125,9 +1143,9 @@ impl ClientSession {
         dx: f64,
         dy: f64,
     ) {
-        self.surfaces
-            .entry(surface_id)
-            .or_default()
+        let entry = self.surfaces.entry(surface_id).or_default();
+        entry.last_scroll_input_at = Some(Instant::now());
+        entry
             .pending_pointer_hint
             .get_or_insert_default()
             .record_drag(focus, dx, dy);
@@ -1140,12 +1158,18 @@ impl ClientSession {
         dx: f64,
         dy: f64,
     ) {
-        self.surfaces
-            .entry(surface_id)
-            .or_default()
+        let entry = self.surfaces.entry(surface_id).or_default();
+        entry.last_scroll_input_at = Some(Instant::now());
+        entry
             .pending_pointer_hint
             .get_or_insert_default()
             .record_axis(focus, dx, dy);
+    }
+
+    pub(crate) fn record_scroll_input(&mut self, surface_id: WlSurfaceId, now: Instant) {
+        if let Some(entry) = self.surfaces.get_mut(&surface_id) {
+            entry.last_scroll_input_at = Some(now);
+        }
     }
 
     pub(crate) fn set_synced_buffer(
@@ -1450,6 +1474,7 @@ pub struct WprsServerState {
     pub data_device_state: WprsDataDeviceState,
     pub viewporter_state: ViewporterState,
     pub content_type_state: ContentTypeState,
+    pub tearing_control_manager_state: TearingControlManagerState,
     pub alpha_modifier_state: AlphaModifierState,
     pub background_effect_state: BackgroundEffectState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
@@ -1628,6 +1653,7 @@ impl WprsServerState {
             data_device_state: WprsDataDeviceState::new(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             content_type_state: ContentTypeState::new::<Self>(&dh),
+            tearing_control_manager_state: TearingControlManagerState::new(&dh),
             alpha_modifier_state: AlphaModifierState::new::<Self>(&dh),
             background_effect_state: BackgroundEffectState::new::<Self>(&dh),
             cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
@@ -2115,6 +2141,19 @@ impl WprsServerState {
             ) {
                 session.link_estimator.record_delivery(sample);
             }
+            #[cfg(feature = "av1")]
+            if let EncodeJobOutcome::Video {
+                outside_result: Some(outside),
+                ..
+            } = &done.outcome
+                && let Some(sample) = session.frame_backpressure.record_wire_bytes(
+                    outside.frame_seq,
+                    outside.wire_bytes,
+                    done.encode_done_at,
+                )
+            {
+                session.link_estimator.record_delivery(sample);
+            }
         }
         self.sync_link_limits();
 
@@ -2158,7 +2197,17 @@ impl WprsServerState {
                     had_copy_rects,
                     has_translucent_alpha,
                     content_type,
+                    motion_summary,
+                    next_motion_probe,
                 } => {
+                    if let Some(surface_state) = session.surfaces.get_mut(&done.surface_id) {
+                        surface_state.motion_probe = if is_hybrid_frame && !in_flight.discard_shadow
+                        {
+                            next_motion_probe
+                        } else {
+                            None
+                        };
+                    }
                     if is_hybrid_frame
                         && !in_flight.discard_shadow
                         && matches!(session.compression_mode, CompressionMode::Hybrid { .. })
@@ -2169,6 +2218,10 @@ impl WprsServerState {
                             .link_estimator
                             .video_link_snapshot(session.frame_backpressure.in_flight_count());
                         if let Some(surface_state) = session.surfaces.get_mut(&done.surface_id) {
+                            let scroll_inertia_active =
+                                surface_state.last_scroll_input_at.is_some_and(|t| {
+                                    now.saturating_duration_since(t) <= SCROLL_INERTIA_WINDOW
+                                });
                             surface_state.video_tracker.observe_speshka_frame(
                                 &self.video_mode,
                                 SpeshkaFrameObservation {
@@ -2176,8 +2229,11 @@ impl WprsServerState {
                                     height: display_h,
                                     dirty_pixels,
                                     photo_pixels,
+                                    wire_bytes: done.wire_bytes,
                                     had_copy_rects,
                                     has_translucent_alpha,
+                                    scroll_inertia_active,
+                                    motion: motion_summary,
                                     content_type,
                                     dirty_photo_tiles: &dirty_photo_tiles,
                                     now,
@@ -2192,6 +2248,7 @@ impl WprsServerState {
                     encoder,
                     encode_duration,
                     failed,
+                    outside_result: _,
                 } => {
                     if failed {
                         if let Some(surface_state) = session.surfaces.get_mut(&done.surface_id) {
@@ -2240,7 +2297,20 @@ impl WprsServerState {
         }
     }
 
-    pub(crate) fn frame_callback_ready_at(&self, now: Instant) -> Instant {
+    pub(crate) fn frame_callback_ready_at(
+        &self,
+        now: Instant,
+        content_type: ContentType,
+    ) -> Instant {
+        if content_type == ContentType::Game
+            && self.active_session().is_none_or(|session| {
+                session
+                    .link_estimator
+                    .allows_immediate_game_frame_wake(session.frame_backpressure.in_flight_count())
+            })
+        {
+            return now;
+        }
         // "The server should give some time for the client to draw and commit
         // after sending the frame callback events to let it hit the next output
         // refresh."

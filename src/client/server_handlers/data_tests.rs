@@ -6596,6 +6596,7 @@ fn make_client_surface_state(
         output_ids: Vec::new(),
         viewport_state: None,
         content_type: wayland::ContentType::None,
+        presentation_hint: wayland::PresentationHint::Vsync,
         alpha_multiplier: None,
         blur_region: None,
         xdg_surface_state: None,
@@ -16450,6 +16451,7 @@ fn test_wprsc_without_av1_rejects_unexpected_video_frame_and_requests_resync() {
         encoded_width: 128,
         encoded_height: 128,
         is_keyframe: true,
+        capture_ts_us: 0,
         payload: vec![0x12, 0x00, 0x0A, 0x0A],
     };
 
@@ -16599,6 +16601,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         encoded_width: 64,
         encoded_height: 64,
         is_keyframe: true,
+        capture_ts_us: 0,
         payload: TEST_AV1_64X64_SOLID_GREEN_OBU.to_vec(),
     };
 

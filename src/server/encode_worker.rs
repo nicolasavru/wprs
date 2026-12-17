@@ -59,6 +59,12 @@ use crate::sharding_compression::ShardingCompressor;
 #[cfg(feature = "av1")]
 use crate::video::box_downscale_2x_bgra;
 #[cfg(feature = "av1")]
+use crate::video::motion::MotionProbeSnapshot;
+#[cfg(feature = "av1")]
+use crate::video::motion::MotionSummary;
+#[cfg(feature = "av1")]
+use crate::video::motion::estimate_coherent_translation;
+#[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1Encoder;
 #[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1EncoderConfig;
@@ -84,6 +90,26 @@ fn collect_dirty_grid_tiles(rects: &[TileRect]) -> Vec<(u16, u16)> {
     coords
 }
 
+/// Disjoint `speshka` tile batch piggybacked behind a sub-rect `VideoFrame`
+/// inside the same Phase-B encode job (`Item 6`).
+#[cfg(feature = "av1")]
+pub(crate) struct VideoOutsideTilesJob {
+    pub(crate) frame_seq: u64,
+    pub(crate) header_wire_bytes: u64,
+    pub(crate) tier0_mode: Option<CompressionMode>,
+    pub(crate) track_lossy: bool,
+    pub(crate) clear_rects: Vec<TileRect>,
+    pub(crate) prepared: PreparedFrame,
+    pub(crate) tiles_tx: Sender<CompressedTile>,
+}
+
+/// Completed wire accounting for a piggybacked [`VideoOutsideTilesJob`].
+#[cfg(feature = "av1")]
+pub(crate) struct VideoOutsideTilesDone {
+    pub(crate) frame_seq: u64,
+    pub(crate) wire_bytes: u64,
+}
+
 /// Codec-specific Phase-B payload for an [`EncodeJob`].
 pub(crate) enum EncodeJobKind {
     Tiles {
@@ -94,6 +120,16 @@ pub(crate) enum EncodeJobKind {
         had_copy_rects: bool,
         #[cfg(feature = "av1")]
         content_type: ContentType,
+        #[cfg(feature = "av1")]
+        compute_motion_probe: bool,
+        #[cfg(feature = "av1")]
+        motion_probe_prev: Option<MotionProbeSnapshot>,
+        #[cfg(feature = "av1")]
+        motion_hint: Option<(i32, i32)>,
+        #[cfg(feature = "av1")]
+        min_dirty_pct: u8,
+        #[cfg(feature = "av1")]
+        min_photo_pct: u8,
         copy_rects: Vec<CopyRect>,
         clear_rects: Vec<TileRect>,
         prepared: PreparedFrame,
@@ -109,10 +145,12 @@ pub(crate) enum EncodeJobKind {
         fps_num: u32,
         target_bitrate_kbps: u32,
         force_keyframe: bool,
+        capture_ts_us: u64,
         preset: i8,
         max_encoder_threads: usize,
         encoder: Option<Av1Encoder>,
         video_tx: Sender<Option<VideoFrame>>,
+        outside_tiles: Option<VideoOutsideTilesJob>,
     },
 }
 
@@ -142,12 +180,15 @@ pub(crate) enum EncodeJobOutcome {
         had_copy_rects: bool,
         has_translucent_alpha: bool,
         content_type: ContentType,
+        motion_summary: Option<MotionSummary>,
+        next_motion_probe: Option<MotionProbeSnapshot>,
     },
     Video {
         dst_rect: VideoRect,
         encoder: Option<Av1Encoder>,
         encode_duration: Duration,
         failed: bool,
+        outside_result: Option<VideoOutsideTilesDone>,
     },
 }
 
@@ -197,6 +238,16 @@ fn run_encode_job(
             had_copy_rects,
             #[cfg(feature = "av1")]
             content_type,
+            #[cfg(feature = "av1")]
+            compute_motion_probe,
+            #[cfg(feature = "av1")]
+            motion_probe_prev,
+            #[cfg(feature = "av1")]
+            motion_hint,
+            #[cfg(feature = "av1")]
+            min_dirty_pct,
+            #[cfg(feature = "av1")]
+            min_photo_pct,
             copy_rects,
             clear_rects,
             mut prepared,
@@ -207,8 +258,10 @@ fn run_encode_job(
             #[cfg(feature = "av1")]
             let is_hybrid_frame = tier0_mode.is_some();
             #[cfg(feature = "av1")]
-            let video_content_dirty_tiles = if is_hybrid_frame && content_type == ContentType::Video
-            {
+            let is_tagged_video_or_game =
+                matches!(content_type, ContentType::Video | ContentType::Game);
+            #[cfg(feature = "av1")]
+            let video_content_dirty_tiles = if is_hybrid_frame && is_tagged_video_or_game {
                 collect_dirty_grid_tiles(prepared.tile_rects())
             } else {
                 Vec::new()
@@ -226,10 +279,42 @@ fn run_encode_job(
             #[cfg(feature = "av1")]
             let dirty_photo_tiles = if !is_hybrid_frame || stats.disconnected {
                 Vec::new()
-            } else if content_type == ContentType::Video && !stats.has_translucent_alpha {
+            } else if is_tagged_video_or_game && !stats.has_translucent_alpha {
                 video_content_dirty_tiles
             } else {
                 stats.dirty_photo_tiles
+            };
+            #[cfg(feature = "av1")]
+            let (motion_summary, next_motion_probe) = if compute_motion_probe
+                && is_hybrid_frame
+                && !had_copy_rects
+                && !is_tagged_video_or_game
+                && !stats.disconnected
+                && !job.synced.shadow.is_compressed()
+            {
+                let total_px = u64::from(width).saturating_mul(u64::from(height));
+                let dirty_pct = stats.dirty_pixels.saturating_mul(100) / total_px.max(1);
+                let photo_pct = stats
+                    .photo_pixels
+                    .saturating_mul(100)
+                    .checked_div(stats.dirty_pixels)
+                    .unwrap_or(0);
+                let is_candidate = (dirty_pct >= u64::from(min_dirty_pct)
+                    && photo_pct >= u64::from(min_photo_pct))
+                    || !dirty_photo_tiles.is_empty();
+                if is_candidate {
+                    let raw = job.synced.shadow.pixels();
+                    let stride = job.synced.metadata.stride as usize;
+                    let summary = motion_probe_prev.as_ref().map(|prev| {
+                        estimate_coherent_translation(prev, raw, stride, width, height, motion_hint)
+                    });
+                    let next = MotionProbeSnapshot::capture(raw, stride, width, height);
+                    (summary, Some(next))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
             };
 
             if !is_incremental {
@@ -290,6 +375,8 @@ fn run_encode_job(
                     had_copy_rects,
                     has_translucent_alpha: stats.has_translucent_alpha,
                     content_type,
+                    motion_summary,
+                    next_motion_probe,
                 },
             }
         },
@@ -303,10 +390,12 @@ fn run_encode_job(
             fps_num,
             target_bitrate_kbps,
             mut force_keyframe,
+            capture_ts_us,
             preset,
             max_encoder_threads,
             mut encoder,
             video_tx,
+            outside_tiles,
         } => {
             let encode_started_at = Instant::now();
             let cfg = Av1EncoderConfig {
@@ -385,6 +474,7 @@ fn run_encode_job(
                                 encoded_width,
                                 encoded_height,
                                 is_keyframe: pkt.is_keyframe,
+                                capture_ts_us,
                                 payload: pkt.data,
                             };
                             let wire_bytes = frame.wire_bytes();
@@ -437,6 +527,45 @@ fn run_encode_job(
                 }
             }
 
+            let outside_result = outside_tiles.map(|outside| {
+                let out_stats = filtering::encode_prepared_frame_with_stats(
+                    outside.prepared,
+                    &mut job.synced.shadow,
+                    Some(&mut job.tile_cache),
+                    &mut job.compressor,
+                    outside.tiles_tx,
+                    outside.tier0_mode,
+                    outside.track_lossy,
+                );
+                if outside.track_lossy {
+                    for (rect, mask) in out_stats.tile_lossy_masks {
+                        job.synced.degraded_quads.apply_tile_mask(
+                            width,
+                            height,
+                            rect,
+                            mask,
+                            job.degraded_tick,
+                        );
+                    }
+                } else if !outside.clear_rects.is_empty() {
+                    for rect in outside.clear_rects {
+                        job.synced.degraded_quads.apply_tile_mask(
+                            width,
+                            height,
+                            rect,
+                            0,
+                            job.degraded_tick,
+                        );
+                    }
+                }
+                VideoOutsideTilesDone {
+                    frame_seq: outside.frame_seq,
+                    wire_bytes: outside
+                        .header_wire_bytes
+                        .saturating_add(out_stats.tiles_wire_bytes),
+                }
+            });
+
             EncodeJobDone {
                 surface_id: job.surface_id,
                 generation: job.generation,
@@ -452,6 +581,7 @@ fn run_encode_job(
                     encoder: returned_encoder,
                     encode_duration,
                     failed,
+                    outside_result,
                 },
             }
         },
