@@ -152,6 +152,7 @@ use crate::server::smithay_handlers::committed_subsurface_location;
 use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::touch::ServerTouchState;
+use crate::systemd;
 #[cfg(feature = "av1")]
 use crate::video::tracker::PendingVideoRefresh;
 
@@ -1544,7 +1545,7 @@ impl WprsServerState {
         Ok(())
     }
 
-    pub(crate) fn end_session(&mut self) {
+    fn end_session_inner(&mut self, notify_detached: bool) {
         self.idle_refresh_timer_deadline = None;
         self.idle_refresh_timer_gen = self.idle_refresh_timer_gen.wrapping_add(1);
         self.toplevel_icon_manager_state.clear_host_icon_sizes();
@@ -1569,6 +1570,9 @@ impl WprsServerState {
         let Some(mut session) = self.session.take() else {
             return;
         };
+        if notify_detached {
+            self.notify_systemd_status(systemd::STATUS_DETACHED);
+        }
         self.sync_link_limits();
         let pressed_keys: Vec<u32> = mem::take(&mut session.pressed_keys).into_iter().collect();
         let pressed_buttons: Vec<u32> = mem::take(&mut session.pressed_buttons)
@@ -1598,6 +1602,10 @@ impl WprsServerState {
         // Dropping `session` closes any pending transfer pipes and discards all
         // remaining per-session state (`surfaces`, `frame_backpressure`,
         // `heartbeat`, `sync_tree`, `serial_map`).
+    }
+
+    pub(crate) fn end_session(&mut self) {
+        self.end_session_inner(true);
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -2755,7 +2763,7 @@ impl WprsServerState {
         }
         self.refresh_target_framerate();
         if self.session.is_some() {
-            self.end_session();
+            self.end_session_inner(false);
         } else {
             self.reset_input_state(Vec::new(), Vec::new(), None, ServerTouchState::default());
         }
@@ -2769,6 +2777,7 @@ impl WprsServerState {
             self.resolve_base_framerate_hz(),
             false,
         ));
+        self.notify_systemd_status(systemd::STATUS_ATTACHED);
         self.invalidate_all_shadows();
         self.reconfigure_tile_cache(TileCacheConfig::DISABLED);
         self.sync_link_limits();
