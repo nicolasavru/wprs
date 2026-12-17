@@ -59,6 +59,7 @@ use crate::corpus::WIDTH_1080P;
 use crate::corpus::alloc_aligned_bgra;
 use crate::corpus::crop_viewport;
 use crate::corpus::paint_editor_cursor_and_highlight;
+use crate::corpus::paint_midline_typing_step;
 use crate::corpus::paint_overlay_scrollbar;
 use crate::corpus::paint_popup;
 use crate::corpus::paint_top_chrome;
@@ -587,10 +588,11 @@ pub enum IncrementalKind {
     PopupClose,
     EditorCursorHighlight,
     Typing,
+    MidlineTyping,
 }
 
 impl IncrementalKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ScrollVerticalDy128,
         Self::ScrollSmoothDy48,
         Self::ScrollOverlayScrollbar,
@@ -600,6 +602,7 @@ impl IncrementalKind {
         Self::PopupClose,
         Self::EditorCursorHighlight,
         Self::Typing,
+        Self::MidlineTyping,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -613,6 +616,7 @@ impl IncrementalKind {
             Self::PopupClose => "popup_close",
             Self::EditorCursorHighlight => "editor_cursor_highlight_6f",
             Self::Typing => "typing_8f",
+            Self::MidlineTyping => "midline_typing_8f",
         }
     }
 
@@ -995,6 +999,44 @@ impl PreparedIncremental {
                 let mut measured = Vec::with_capacity(8);
                 for step in 0..8usize {
                     paint_typed_glyph_step(&mut cur, WIDTH_4K, HEIGHT_4K, 140, 320, step);
+                    measured.push(cur.clone());
+                }
+                Self::build(
+                    format!("incremental/{}", kind.name()),
+                    meta,
+                    CompressionMode::Lossless,
+                    ResetStrategy::ReplayInit,
+                    vec![base],
+                    measured,
+                    false,
+                    compressor,
+                    decompressor,
+                )
+            },
+            IncrementalKind::MidlineTyping => {
+                let base = corpus.editor_4k();
+                let mut cur = to_aligned_bgra(&base);
+                let line_y = 462usize;
+                let line_h = 18usize;
+                let stride = WIDTH_4K * 4;
+                let mut line_buf = cur[line_y * stride..(line_y + line_h) * stride].to_vec();
+                let mut cursor_x = 280usize;
+                let mut measured = Vec::with_capacity(8);
+                for step in 0..8usize {
+                    let dx = if step < 4 { 11isize } else { -11isize };
+                    paint_midline_typing_step(
+                        &mut cur,
+                        &mut line_buf,
+                        WIDTH_4K,
+                        HEIGHT_4K,
+                        cursor_x,
+                        1120,
+                        line_y,
+                        line_h,
+                        dx,
+                        step,
+                    );
+                    cursor_x = (cursor_x as isize + dx) as usize;
                     measured.push(cur.clone());
                 }
                 Self::build(

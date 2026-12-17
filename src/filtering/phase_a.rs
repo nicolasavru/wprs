@@ -55,6 +55,7 @@ use crate::serialization::ClientId;
 use crate::serialization::framing::BandDictOp;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
+use crate::serialization::framing::MAX_COPY_RECTS;
 use crate::serialization::framing::RawBufferHeader;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::SUBTILE_H;
@@ -63,6 +64,7 @@ use crate::serialization::framing::TILE_H;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TILE_W;
 use crate::serialization::framing::TileRect;
+use crate::serialization::framing::validate_copy_rects;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
@@ -292,6 +294,68 @@ impl SyncQuadHashes<'_> {
     }
 }
 
+/// Thread-safe bounded collector for thin 1D horizontal intra-line
+/// [`CopyRect`]s discovered inside parallel Phase-A screened row bands.
+pub(crate) struct ThinHShiftCollector {
+    remaining: AtomicUsize,
+    rects: Mutex<Vec<CopyRect>>,
+}
+
+impl ThinHShiftCollector {
+    #[inline]
+    pub(crate) fn new(max_rects: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(max_rects),
+            rects: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn try_claim(&self) -> bool {
+        let mut rem = self.remaining.load(Ordering::Relaxed);
+        while let Some(next) = rem.checked_sub(1) {
+            match self.remaining.compare_exchange_weak(
+                rem,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(cur) => rem = cur,
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn push_claimed(&self, cr: CopyRect) {
+        self.rects.lock().unwrap().push(cr);
+    }
+
+    pub(crate) fn into_coalesced(self) -> Vec<CopyRect> {
+        let mut rects = self.rects.into_inner().unwrap();
+        if rects.len() <= 1 {
+            return rects;
+        }
+        rects.sort_unstable_by_key(|cr| (cr.dst_y, cr.dst_x));
+        let mut out: Vec<CopyRect> = Vec::with_capacity(rects.len());
+        for cr in rects {
+            if let Some(prev) = out.last_mut()
+                && prev.src_x == cr.src_x
+                && prev.dst_x == cr.dst_x
+                && prev.w == cr.w
+                && prev.src_y + prev.h == cr.src_y
+                && prev.dst_y + prev.h == cr.dst_y
+            {
+                prev.h += cr.h;
+            } else {
+                out.push(cr);
+            }
+        }
+        out
+    }
+}
+
 /// Borrowed Phase-A quadrant-hash screening context passed to non-fused
 /// workers.
 #[derive(Copy, Clone)]
@@ -300,6 +364,7 @@ pub(crate) struct PhaseAQuadHashes<'a> {
     pub(crate) height: usize,
     pub(crate) dense_dirty_bands: u64,
     pub(crate) full_cand_bands: u64,
+    pub(crate) thin_hshift: Option<&'a ThinHShiftCollector>,
 }
 
 /// Minimum shadow buffer size (bytes) eligible for dormant Zstd compression.
@@ -1936,6 +2001,7 @@ pub(crate) struct ActiveRowBandCtx<'a> {
     pub(crate) dirty_slots: &'a [AtomicU32],
     pub(crate) slot_scans: Option<&'a SlotScans>,
     pub(crate) cache_non_empty: bool,
+    pub(crate) thin_hshift: Option<&'a ThinHShiftCollector>,
 }
 
 /// Portable fallback for [`RowDiffKernel::finish_active_row_band_2d`], streaming
@@ -2660,6 +2726,118 @@ unsafe fn try_overwrite_full_band<const HAS_ALPHA: bool>(
     true
 }
 
+/// Cold helper invoked at most once per screened `RowBand2D` on the first
+/// hash-mismatching quadrant `qx` (when `qx + 1 < n_qx` and `ctx.thin_hshift`
+/// is active).
+///
+/// Pre-hashes quadrant `qx + 1` into `(*prefetched_qx, *prefetched_hash)` so
+/// single-quadrant edits (`qx + 1` clean) bail with zero extra hashes and zero
+/// shadow reads. When both `qx` and `qx + 1` mismatch, probes for a thin 1D
+/// horizontal intra-line [`CopyRect`] (`h <= 48, w >= 128, dx in [-32, +32]`),
+/// applies it in-place to `ctx.shadow` within `[ctx.y0, ctx.y1)`, and refreshes
+/// `prev_hashes` strictly from finalized `ctx.shadow` (TOCTOU-safe).
+///
+/// # Safety
+/// Rows `[ctx.y0, ctx.y1)` in `ctx.shadow` and `prev_hashes` must be strictly
+/// in-bounds and exclusively owned by this worker, with `qx + 1 < prev_hashes.len()`.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn probe_thin_hshift_on_first_mismatch<const HAS_ALPHA: bool>(
+    ctx: &ActiveRowBandCtx<'_>,
+    scans: &SlotScans,
+    qx: usize,
+    prev_hashes: &mut [tile_hash::TileHash],
+    prefetched_qx: &mut usize,
+    prefetched_hash: &mut tile_hash::TileHash,
+) -> bool {
+    let Some(collector) = ctx.thin_hshift else {
+        return false;
+    };
+    let width = ctx.src.width();
+    let stride = ctx.stride;
+    let y0 = ctx.y0;
+    let y1 = ctx.y1;
+    let ch = y1 - y0;
+    let n_qx = prev_hashes.len();
+    let next_qx = qx + 1;
+    if next_qx >= n_qx || width < scroll::THIN_HSHIFT_MIN_W || ch == 0 {
+        return false;
+    }
+
+    let next_x0 = next_qx * SUBTILE_W;
+    let next_cw = (width - next_x0).min(SUBTILE_W);
+    let next_rect = TileRect {
+        x: next_x0 as u32,
+        y: y0 as u32,
+        w: next_cw as u32,
+        h: ch as u32,
+    };
+    let key = scans.key();
+    let h_next = tile_hash::hash_rect_only_from_ptr::<HAS_ALPHA>(key, ctx.data, stride, next_rect);
+    *prefetched_qx = next_qx;
+    *prefetched_hash = h_next;
+    if h_next == prev_hashes[next_qx] {
+        return false;
+    }
+
+    let stride_px = stride / 4;
+    let cr_opt = {
+        // SAFETY: Rows `[y0, y1)` are strictly in-bounds and exclusively owned
+        // by this worker; `Vec4u8` has alignment 1 and size 4.
+        let prev_band = unsafe {
+            slice::from_raw_parts(ctx.shadow.row_ptr(y0, 0).cast::<Vec4u8>(), ch * stride_px)
+        };
+        scroll::detect_thin_hshift_in_row_band(ctx.src, prev_band, y0, y1, HAS_ALPHA, qx)
+    };
+    let Some(cr) = cr_opt else {
+        return false;
+    };
+    if !collector.try_claim() {
+        return false;
+    }
+
+    let local_cr = CopyRect {
+        src_x: cr.src_x,
+        src_y: cr.src_y - y0 as u32,
+        dst_x: cr.dst_x,
+        dst_y: cr.dst_y - y0 as u32,
+        w: cr.w,
+        h: cr.h,
+    };
+    {
+        // SAFETY: `prev_band` above has ended; rows `[y0, y1)` are exclusively
+        // writable by this worker.
+        let shadow_band =
+            unsafe { slice::from_raw_parts_mut(ctx.shadow.row_ptr(y0, 0), ch * stride) };
+        scroll::apply_copy_rect_in_place(shadow_band, stride, local_cr);
+    }
+    collector.push_claimed(cr);
+
+    let k0 = (cr.dst_x as usize) / SUBTILE_W;
+    let k1 = ((cr.dst_x + cr.w) as usize).div_ceil(SUBTILE_W).min(n_qx);
+    for (k, prev_hash) in prev_hashes.iter_mut().enumerate().take(k1).skip(k0) {
+        let kx0 = k * SUBTILE_W;
+        let kcw = (width - kx0).min(SUBTILE_W);
+        let qrect = TileRect {
+            x: kx0 as u32,
+            y: y0 as u32,
+            w: kcw as u32,
+            h: ch as u32,
+        };
+        // SAFETY: Quadrant `k` over `[y0, y1)` is finalized in `shadow` after
+        // `apply_copy_rect_in_place` and exclusively owned by this worker.
+        *prev_hash = unsafe {
+            tile_hash::hash_rect_only_from_shadow::<HAS_ALPHA>(
+                key,
+                ctx.shadow.as_ptr(),
+                stride,
+                qrect,
+            )
+        };
+    }
+    true
+}
+
 /// Portable implementation of [`RowDiffKernel::screen_and_diff_row_band_2d`] (also
 /// used on AArch64 with hardware ARMv8 AES and under Miri tests).
 ///
@@ -2686,6 +2864,9 @@ pub(crate) unsafe fn screen_and_diff_row_band_2d_with<K: RowDiffKernel, const HA
     }
     let key = scans.key();
     let mut mismatches = 0usize;
+    let mut thin_probed = false;
+    let mut prefetched_qx = usize::MAX;
+    let mut prefetched_hash = [0u8; 16];
 
     for qx in 0..n_qx {
         let x0 = qx * SUBTILE_W;
@@ -2696,9 +2877,30 @@ pub(crate) unsafe fn screen_and_diff_row_band_2d_with<K: RowDiffKernel, const HA
             w: cw as u32,
             h: ch,
         };
-        let q_hash =
-            tile_hash::hash_rect_only_from_ptr::<HAS_ALPHA>(key, ctx.data, ctx.stride, qrect);
+        let q_hash = if qx == prefetched_qx {
+            prefetched_hash
+        } else {
+            tile_hash::hash_rect_only_from_ptr::<HAS_ALPHA>(key, ctx.data, ctx.stride, qrect)
+        };
         if q_hash != prev_hashes[qx] {
+            if !thin_probed && ctx.thin_hshift.is_some() && qx + 1 < n_qx {
+                thin_probed = true;
+                // SAFETY: Rows `[y0, y1)` and `prev_hashes` are exclusively owned,
+                // and `qx + 1 < n_qx`.
+                if unsafe {
+                    probe_thin_hshift_on_first_mismatch::<HAS_ALPHA>(
+                        ctx,
+                        scans,
+                        qx,
+                        prev_hashes,
+                        &mut prefetched_qx,
+                        &mut prefetched_hash,
+                    )
+                } && q_hash == prev_hashes[qx]
+                {
+                    continue;
+                }
+            }
             // SAFETY: Quadrant `qx` over `[y0, y1)` is exclusively owned.
             let dirty = unsafe {
                 diff_and_update_single_quad_with::<K, HAS_ALPHA>(
@@ -2729,6 +2931,7 @@ pub(crate) unsafe fn screen_and_diff_row_band_2d_with<K: RowDiffKernel, const HA
                         dirty_slots: &ctx.dirty_slots[start_qx..],
                         slot_scans: ctx.slot_scans,
                         cache_non_empty: ctx.cache_non_empty,
+                        thin_hshift: None,
                     };
                     // SAFETY: Shifted `rem_ctx` covers `[x_start, width) x [y0, y1)`
                     // exclusively owned by this worker.
@@ -3073,6 +3276,7 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
                     dirty_slots: &dirty_slots[slot_base..slot_base + n_qx],
                     slot_scans,
                     cache_non_empty,
+                    thin_hshift: quad_hashes.and_then(|qh| qh.thin_hshift),
                 };
                 if let Some(qh) = quad_hashes
                     && let Some(scans) = slot_scans
@@ -3563,6 +3767,7 @@ unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const HAS_ALPHA: 
                         dirty_slots: &dirty_slots[slot_base..slot_base + n_qx],
                         slot_scans,
                         cache_non_empty,
+                        thin_hshift: None,
                     };
                     // SAFETY: Non-scroll sub-bands are disjoint from `scroll_bands` and each other.
                     unsafe {
@@ -3795,6 +4000,7 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with_tier<const HAS_ALPHA: bool
                 dirty_slots: self.dirty_slots,
                 slot_scans: None,
                 cache_non_empty: false,
+                thin_hshift: None,
             };
             // SAFETY: Caller upholds `diff_and_update_row_band_2d` invariants.
             unsafe {
@@ -4154,7 +4360,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
         last_copy_rects.as_deref(),
         hints,
     );
-    let copy_rects = copy_outcome.copy_rects;
+    let mut copy_rects = copy_outcome.copy_rects;
 
     let width = metadata.width as usize;
     let height = metadata.height as usize;
@@ -4271,6 +4477,9 @@ pub(crate) fn snapshot_incremental_frame_impl(
                 false,
             );
         }
+        let thin_collector = (copy_rects.is_empty()
+            && copy_outcome.dense_dirty_bands.count_ones() <= 2)
+            .then(|| ThinHShiftCollector::new(MAX_COPY_RECTS));
         let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
         let phase_a_qh = if enable_screening
             && let Some(cache) = active_tile_cache
@@ -4302,6 +4511,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
                 } else {
                     0
                 },
+                thin_hshift: thin_collector.as_ref(),
             })
         } else {
             quad_hashes.invalidate_all();
@@ -4337,6 +4547,17 @@ pub(crate) fn snapshot_incremental_frame_impl(
             let schedule = PhaseASchedule::single(&single_bucket, None);
             run_non_scroll(&schedule);
         }
+        if let Some(collector) = thin_collector {
+            let thin_rects = collector.into_coalesced();
+            if !thin_rects.is_empty() {
+                assert!(
+                    validate_copy_rects(&thin_rects, metadata.width as u32, metadata.height as u32)
+                        .is_ok(),
+                    "Phase-A thin hshift emitted invalid CopyRects: {thin_rects:?}."
+                );
+                copy_rects = thin_rects;
+            }
+        }
     }
 
     let any_dirty = dirty_slots
@@ -4344,9 +4565,12 @@ pub(crate) fn snapshot_incremental_frame_impl(
         .any(|f| f.load(Ordering::Relaxed) != SlotDirty::CLEAN_RAW);
 
     if let Some(last) = last_copy_rects {
-        if !copy_rects.is_empty() {
+        let remember_copy_rects = copy_rects
+            .iter()
+            .any(|cr| cr.h as usize > scroll::THIN_HSHIFT_MAX_H);
+        if remember_copy_rects {
             last.set(&copy_rects, metadata.width as u32, metadata.height as u32);
-        } else if any_dirty {
+        } else if any_dirty || !copy_rects.is_empty() {
             last.clear();
         }
     }
