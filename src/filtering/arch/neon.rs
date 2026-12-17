@@ -667,24 +667,38 @@ unsafe fn subgreen_bgr3_to_bgra_impl<
             x += 8;
         }
     }
-    for (off, out) in dst[x..].iter_mut().enumerate() {
-        let i = x + off;
-        let s = i * 3;
-        let (db, g, dr) = if ADD_BG {
-            (
-                src_bgr[s].wrapping_add(add_sg[0]),
-                src_bgr[s + 1].wrapping_add(add_sg[1]),
-                src_bgr[s + 2].wrapping_add(add_sg[2]),
-            )
-        } else {
-            (src_bgr[s], src_bgr[s + 1], src_bgr[s + 2])
-        };
-        let a = if CONST_ALPHA {
-            const_alpha
-        } else {
-            alpha_row[i]
-        };
-        out.write(Vec4u8(db.wrapping_add(g), g, dr.wrapping_add(g), a));
+    let bgr_tail = src_bgr[x * 3..].as_chunks::<3>().0;
+    if CONST_ALPHA {
+        for (out, &[b_g, g, r_g]) in dst[x..].iter_mut().zip(bgr_tail) {
+            let (db, g, dr) = if ADD_BG {
+                (
+                    b_g.wrapping_add(add_sg[0]),
+                    g.wrapping_add(add_sg[1]),
+                    r_g.wrapping_add(add_sg[2]),
+                )
+            } else {
+                (b_g, g, r_g)
+            };
+            out.write(Vec4u8(
+                db.wrapping_add(g),
+                g,
+                dr.wrapping_add(g),
+                const_alpha,
+            ));
+        }
+    } else {
+        for ((out, &[b_g, g, r_g]), &a) in dst[x..].iter_mut().zip(bgr_tail).zip(&alpha_row[x..]) {
+            let (db, g, dr) = if ADD_BG {
+                (
+                    b_g.wrapping_add(add_sg[0]),
+                    g.wrapping_add(add_sg[1]),
+                    r_g.wrapping_add(add_sg[2]),
+                )
+            } else {
+                (b_g, g, r_g)
+            };
+            out.write(Vec4u8(db.wrapping_add(g), g, dr.wrapping_add(g), a));
+        }
     }
 }
 
@@ -861,24 +875,46 @@ impl AosKernel for Kernel {
     fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]) {
         let len = src.len();
         assert_eq!(dst.len(), len);
-        let lim = if len >= 16 { ((len - 4) / 12) * 12 } else { 0 };
-        // SAFETY: NEON is mandatory on AArch64; for `i < lim`, `i + 16 <= lim + 4 <= len`.
+        // Two parallel 12-byte lanes (24 B = 8 px) compute intra-lane prefix sums
+        // off the carry critical path, reducing the loop-carried recurrence to a
+        // single 16-byte add per 24 B (breaking the serial `add -> add -> tbl`
+        // chain) while keeping overlapping 16 B loads/stores in bounds (`i + 28 <= len`).
+        let lim24 = if len >= 28 { ((len - 4) / 24) * 24 } else { 0 };
+        let mut i = 0usize;
+        // SAFETY: NEON is mandatory on AArch64; `i + 28 <= len` in the 24 B loop
+        // and `i + 16 <= len` in the single 12 B tail step.
         unsafe {
             let zero = vdupq_n_u8(0);
             let tbl = vld1q_u8(LAST3_TBL.as_ptr());
-            let mut prev_px = zero;
-            let mut i = 0usize;
-            while i < lim {
-                let mut v = vld1q_u8(src.as_ptr().add(i));
+            let src_p = src.as_ptr();
+            let dst_p = dst.as_mut_ptr();
+            let mut carry = zero;
+            while i < lim24 {
+                let mut p0 = vld1q_u8(src_p.add(i));
+                let mut p1 = vld1q_u8(src_p.add(i + 12));
+                p0 = vaddq_u8(p0, vextq_u8::<13>(zero, p0));
+                p1 = vaddq_u8(p1, vextq_u8::<13>(zero, p1));
+                p0 = vaddq_u8(p0, vextq_u8::<10>(zero, p0));
+                p1 = vaddq_u8(p1, vextq_u8::<10>(zero, p1));
+                let b0 = vqtbl1q_u8(p0, tbl);
+                let b01 = vqtbl1q_u8(vaddq_u8(p0, p1), tbl);
+                let c0 = carry;
+                let c1 = vaddq_u8(carry, b0);
+                carry = vaddq_u8(carry, b01);
+                vst1q_u8(dst_p.add(i), vaddq_u8(p0, c0));
+                vst1q_u8(dst_p.add(i + 12), vaddq_u8(p1, c1));
+                i += 24;
+            }
+            if i + 16 <= len {
+                let mut v = vld1q_u8(src_p.add(i));
                 v = vaddq_u8(v, vextq_u8::<13>(zero, v));
                 v = vaddq_u8(v, vextq_u8::<10>(zero, v));
-                v = vaddq_u8(v, prev_px);
-                prev_px = vqtbl1q_u8(v, tbl);
-                vst1q_u8(dst.as_mut_ptr().add(i), v);
+                v = vaddq_u8(v, carry);
+                vst1q_u8(dst_p.add(i), v);
                 i += 12;
             }
         }
-        for j in lim..len {
+        for j in i..len {
             let p = if j >= 3 { dst[j - 3] } else { 0 };
             dst[j] = src[j].wrapping_add(p);
         }
@@ -897,28 +933,49 @@ impl AosKernel for Kernel {
         assert_eq!(prev.len(), len);
         assert_eq!(dst.len(), len);
         assert!(len.is_multiple_of(3));
-        let lim = if len >= 16 { ((len - 4) / 12) * 12 } else { 0 };
-        // SAFETY: NEON is mandatory on AArch64; for `i < lim`, `i + 16 <= lim + 4 <= len`.
+        let lim24 = if len >= 28 { ((len - 4) / 24) * 24 } else { 0 };
+        let mut i = 0usize;
+        // SAFETY: NEON is mandatory on AArch64; `i + 28 <= len` in the 24 B loop
+        // and `i + 16 <= len` in the single 12 B tail step.
         unsafe {
             let zero = vdupq_n_u8(0);
             let tbl = vld1q_u8(LAST3_TBL.as_ptr());
-            let mut prev_px = zero;
-            let mut i = 0usize;
-            while i < lim {
-                let mut v = vld1q_u8(src.as_ptr().add(i));
+            let src_p = src.as_ptr();
+            let prev_p = prev.as_ptr();
+            let dst_p = dst.as_mut_ptr();
+            let mut carry = zero;
+            while i < lim24 {
+                let mut p0 = vld1q_u8(src_p.add(i));
+                let mut p1 = vld1q_u8(src_p.add(i + 12));
+                p0 = vaddq_u8(p0, vextq_u8::<13>(zero, p0));
+                p1 = vaddq_u8(p1, vextq_u8::<13>(zero, p1));
+                p0 = vaddq_u8(p0, vextq_u8::<10>(zero, p0));
+                p1 = vaddq_u8(p1, vextq_u8::<10>(zero, p1));
+                let b0 = vqtbl1q_u8(p0, tbl);
+                let b01 = vqtbl1q_u8(vaddq_u8(p0, p1), tbl);
+                let c0 = carry;
+                let c1 = vaddq_u8(carry, b0);
+                carry = vaddq_u8(carry, b01);
+                let u0 = vld1q_u8(prev_p.add(i));
+                let u1 = vld1q_u8(prev_p.add(i + 12));
+                vst1q_u8(dst_p.add(i), vaddq_u8(vaddq_u8(p0, u0), c0));
+                vst1q_u8(dst_p.add(i + 12), vaddq_u8(vaddq_u8(p1, u1), c1));
+                i += 24;
+            }
+            if i + 16 <= len {
+                let mut v = vld1q_u8(src_p.add(i));
                 v = vaddq_u8(v, vextq_u8::<13>(zero, v));
                 v = vaddq_u8(v, vextq_u8::<10>(zero, v));
-                v = vaddq_u8(v, prev_px);
-                prev_px = vqtbl1q_u8(v, tbl);
-                let u = vld1q_u8(prev.as_ptr().add(i));
-                vst1q_u8(dst.as_mut_ptr().add(i), vaddq_u8(v, u));
+                v = vaddq_u8(v, carry);
+                let u = vld1q_u8(prev_p.add(i));
+                vst1q_u8(dst_p.add(i), vaddq_u8(v, u));
                 i += 12;
             }
         }
         let src = &src[..len];
         let prev = &prev[..len];
         let dst = &mut dst[..len];
-        for j in lim..len {
+        for j in i..len {
             let prev_up = if j >= 3 {
                 dst[j - 3].wrapping_sub(prev[j - 3])
             } else {
@@ -1019,23 +1076,56 @@ impl AosKernel for Kernel {
                 x += 8;
             }
         }
-        for (off, out) in dst[x..].iter_mut().enumerate() {
-            let i = x + off;
-            let s = i * 3;
-            let db = filt_bgr[s].wrapping_add(prev_bgr[s]);
-            let dg = filt_bgr[s + 1].wrapping_add(prev_bgr[s + 1]);
-            let dr = filt_bgr[s + 2].wrapping_add(prev_bgr[s + 2]);
-            if WRITE_DEC {
-                cur_dec[s] = db;
-                cur_dec[s + 1] = dg;
-                cur_dec[s + 2] = dr;
+        let filt_tail = filt_bgr[x * 3..].as_chunks::<3>().0;
+        let prev_tail = prev_bgr[x * 3..].as_chunks::<3>().0;
+        let write_px = |out: &mut MaybeUninit<Vec4u8>,
+                        f: [u8; 3],
+                        p: [u8; 3],
+                        dec: Option<&mut [u8; 3]>,
+                        a: u8| {
+            let db = f[0].wrapping_add(p[0]);
+            let dg = f[1].wrapping_add(p[1]);
+            let dr = f[2].wrapping_add(p[2]);
+            if let Some(d) = dec {
+                *d = [db, dg, dr];
             }
-            let a = if CONST_ALPHA {
-                const_alpha
-            } else {
-                alpha_row[i]
-            };
             out.write(Vec4u8(db.wrapping_add(dg), dg, dr.wrapping_add(dg), a));
+        };
+        if WRITE_DEC {
+            let dec_tail = cur_dec[x * 3..].as_chunks_mut::<3>().0;
+            if CONST_ALPHA {
+                for (((out, &f), &p), dec) in dst[x..]
+                    .iter_mut()
+                    .zip(filt_tail)
+                    .zip(prev_tail)
+                    .zip(dec_tail)
+                {
+                    write_px(out, f, p, Some(dec), const_alpha);
+                }
+            } else {
+                for ((((out, &f), &p), dec), &a) in dst[x..]
+                    .iter_mut()
+                    .zip(filt_tail)
+                    .zip(prev_tail)
+                    .zip(dec_tail)
+                    .zip(&alpha_row[x..])
+                {
+                    write_px(out, f, p, Some(dec), a);
+                }
+            }
+        } else if CONST_ALPHA {
+            for ((out, &f), &p) in dst[x..].iter_mut().zip(filt_tail).zip(prev_tail) {
+                write_px(out, f, p, None, const_alpha);
+            }
+        } else {
+            for (((out, &f), &p), &a) in dst[x..]
+                .iter_mut()
+                .zip(filt_tail)
+                .zip(prev_tail)
+                .zip(&alpha_row[x..])
+            {
+                write_px(out, f, p, None, a);
+            }
         }
     }
 
@@ -2339,45 +2429,89 @@ unsafe fn merge_bgrx_alpha_row_ptr<const CONST_ALPHA: bool>(
     dst: *mut MaybeUninit<Vec4u8>,
     tw: usize,
 ) {
-    let lim16 = (tw / 16) * 16;
-    let lim8 = (tw / 8) * 8;
     // SAFETY: NEON is mandatory on AArch64; caller guarantees `src` readable and
     // `dst` writable for `tw` pixels (identical pointers allowed) and `alpha_p`
     // readable for `tw` bytes when `!CONST_ALPHA`.
     unsafe {
         let src_b = src.cast::<u8>();
         let dst_b = dst.cast::<u8>();
-        let const_a16 = vdupq_n_u8(const_alpha);
         let mut x = 0usize;
-        while x < lim16 {
-            let mut px = vld4q_u8(src_b.add(x * 4));
-            px.3 = if CONST_ALPHA {
-                const_a16
-            } else {
-                vld1q_u8(alpha_p.add(x))
-            };
-            vst4q_u8(dst_b.add(x * 4), px);
-            x += 16;
+        if CONST_ALPHA {
+            // Contiguous `ldp/ldp + 4x (bic + orr) + stp/stp` avoids both 4-way
+            // `ld4`/`st4` deinterleave/reinterleave uOps and LLVM's 2-register
+            // `tbl` lowering of constant-mask `vbslq_u8`.
+            let alpha_mask = vdupq_n_u32(0xFF00_0000);
+            let const_a4 = vdupq_n_u32(u32::from(const_alpha) << 24);
+            let lim16 = tw & !15;
+            while x < lim16 {
+                let off = x * 4;
+                let v0 = vorrq_u32(
+                    vbicq_u32(vreinterpretq_u32_u8(vld1q_u8(src_b.add(off))), alpha_mask),
+                    const_a4,
+                );
+                let v1 = vorrq_u32(
+                    vbicq_u32(
+                        vreinterpretq_u32_u8(vld1q_u8(src_b.add(off + 16))),
+                        alpha_mask,
+                    ),
+                    const_a4,
+                );
+                let v2 = vorrq_u32(
+                    vbicq_u32(
+                        vreinterpretq_u32_u8(vld1q_u8(src_b.add(off + 32))),
+                        alpha_mask,
+                    ),
+                    const_a4,
+                );
+                let v3 = vorrq_u32(
+                    vbicq_u32(
+                        vreinterpretq_u32_u8(vld1q_u8(src_b.add(off + 48))),
+                        alpha_mask,
+                    ),
+                    const_a4,
+                );
+                vst1q_u8(dst_b.add(off), vreinterpretq_u8_u32(v0));
+                vst1q_u8(dst_b.add(off + 16), vreinterpretq_u8_u32(v1));
+                vst1q_u8(dst_b.add(off + 32), vreinterpretq_u8_u32(v2));
+                vst1q_u8(dst_b.add(off + 48), vreinterpretq_u8_u32(v3));
+                x += 16;
+            }
+            while x + 4 <= tw {
+                let off = x * 4;
+                let v = vorrq_u32(
+                    vbicq_u32(vreinterpretq_u32_u8(vld1q_u8(src_b.add(off))), alpha_mask),
+                    const_a4,
+                );
+                vst1q_u8(dst_b.add(off), vreinterpretq_u8_u32(v));
+                x += 4;
+            }
+        } else {
+            let lim16 = tw & !15;
+            let lim8 = tw & !7;
+            while x < lim16 {
+                let mut px = vld4q_u8(src_b.add(x * 4));
+                px.3 = vld1q_u8(alpha_p.add(x));
+                vst4q_u8(dst_b.add(x * 4), px);
+                x += 16;
+            }
+            if x < lim8 {
+                let mut px = vld4_u8(src_b.add(x * 4));
+                px.3 = vld1_u8(alpha_p.add(x));
+                vst4_u8(dst_b.add(x * 4), px);
+                x += 8;
+            }
         }
-        if x < lim8 {
-            let mut px = vld4_u8(src_b.add(x * 4));
-            px.3 = if CONST_ALPHA {
-                vdup_n_u8(const_alpha)
-            } else {
-                vld1_u8(alpha_p.add(x))
-            };
-            vst4_u8(dst_b.add(x * 4), px);
-            x += 8;
-        }
+        let const_a_hi = u32::from(const_alpha) << 24;
         while x < tw {
-            let px = src.add(x).read();
-            let a = if CONST_ALPHA {
-                const_alpha
+            let w = u32::from_le(src.add(x).cast::<u32>().read_unaligned());
+            let a_hi = if CONST_ALPHA {
+                const_a_hi
             } else {
-                *alpha_p.add(x)
+                u32::from(*alpha_p.add(x)) << 24
             };
             dst.add(x)
-                .write(MaybeUninit::new(Vec4u8(px.0, px.1, px.2, a)));
+                .cast::<u32>()
+                .write_unaligned(((w & 0x00FF_FFFF) | a_hi).to_le());
             x += 1;
         }
     }

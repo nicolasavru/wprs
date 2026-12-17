@@ -192,18 +192,25 @@ pub(crate) fn fast_log2_f32(x: f32) -> f32 {
 }
 
 #[inline(always)]
-fn fast_match_len_7(buf: &[u8], a: usize, b: usize, limit: usize) -> usize {
+fn fast_match_len_7(buf: &[u8], a: usize, b: usize) -> usize {
     let mut ml = 7usize;
-    while b + ml + 8 <= limit {
-        let va = u64::from_le_bytes(buf[a + ml..a + ml + 8].try_into().unwrap());
-        let vb = u64::from_le_bytes(buf[b + ml..b + ml + 8].try_into().unwrap());
-        let diff = va ^ vb;
+    let Some(tail_b) = buf.get(b + 7..) else {
+        return ml;
+    };
+    let tail_a = &buf[a + 7..a + 7 + tail_b.len()];
+    let (chunks_a, rem_a) = tail_a.as_chunks::<8>();
+    let (chunks_b, rem_b) = tail_b.as_chunks::<8>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
+        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
         if diff != 0 {
             return ml + (diff.trailing_zeros() / 8) as usize;
         }
         ml += 8;
     }
-    while b + ml < limit && buf[a + ml] == buf[b + ml] {
+    for (&ba, &bb) in rem_a.iter().zip(rem_b) {
+        if ba != bb {
+            break;
+        }
         ml += 1;
     }
     ml
@@ -335,18 +342,19 @@ fn probe_aos_residual_class(filt_bgr: &[u8], row_b: usize, th: usize) -> Option<
         let ry0 = strip_ry0(s);
         let strip_start = ry0 * row_b;
         let strip_end = strip_start + STRIP_ROWS * row_b;
+        let sbuf = &filt_bgr[..strip_end];
         let limit = strip_end.saturating_sub(8);
         let mut p = strip_start;
         while p < limit {
-            let v = u64::from_le_bytes(filt_bgr[p..p + 8].try_into().unwrap());
+            let v = u64::from_le_bytes(sbuf[p..p + 8].try_into().unwrap());
             let k = v & 0x00FF_FFFF_FFFF_FFFF;
             let h = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as usize;
             let prev = htab[h] as usize;
             htab[h] = p as u32;
-            if prev < p && prev + 8 <= filt_bgr.len() {
-                let pv = u64::from_le_bytes(filt_bgr[prev..prev + 8].try_into().unwrap());
+            if prev < p {
+                let pv = u64::from_le_bytes(sbuf[prev..prev + 8].try_into().unwrap());
                 if (pv & 0x00FF_FFFF_FFFF_FFFF) == k {
-                    let ml = fast_match_len_7(filt_bgr, prev, p, strip_end);
+                    let ml = fast_match_len_7(sbuf, prev, p);
                     let off = p - prev;
                     let off_bits = if off == last_off {
                         SEQ_FIXED_BITS + 2.0

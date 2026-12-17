@@ -16,8 +16,8 @@
 
 use std::borrow::Cow;
 use std::cell::UnsafeCell;
-use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
@@ -36,7 +36,7 @@ use crate::filtering::band_dict::ClientBandDictTable;
 use crate::filtering::band_dict::ZstdDDict;
 use crate::filtering::band_reprow::unfilter_band_reprow_leaf_with_dict;
 use crate::filtering::ensure_len;
-use crate::filtering::palette::decode_palette_tile;
+use crate::filtering::palette::decode_palette_tile_with_tier;
 use crate::filtering::palette::parse_palette_header;
 use crate::filtering::predictor_at;
 use crate::filtering::strip_rans::unfilter_strip_rans_leaf;
@@ -250,6 +250,12 @@ unsafe fn decode_jpeg_alpha_rows_with<K: AosKernel, const STREAM: bool, const CO
 ) {
     let tw = dst.width();
     let th = dst.height();
+    let n_px = tw * th;
+    assert_eq!(jpeg_rows.len(), n_px);
+    assert!(CONST_ALPHA || a_filt.len() == n_px);
+    if tw == 0 || th == 0 {
+        return;
+    }
     if !CONST_ALPHA {
         ensure_len(alpha_row_a, tw);
         if th > 1 {
@@ -257,10 +263,12 @@ unsafe fn decode_jpeg_alpha_rows_with<K: AosKernel, const STREAM: bool, const CO
         }
     }
     let mut use_a = true;
-    for ry in 0..th {
+    let mut a_rows = a_filt.chunks_exact(tw);
+    for (ry, src_row) in jpeg_rows.chunks_exact(tw).enumerate() {
         let alpha_row: &[u8] = if CONST_ALPHA {
             &[]
         } else {
+            let a_in = a_rows.next().unwrap();
             let (a_cur, a_prev): (&mut [u8], &[u8]) = if use_a {
                 (
                     &mut alpha_row_a[..tw],
@@ -270,13 +278,12 @@ unsafe fn decode_jpeg_alpha_rows_with<K: AosKernel, const STREAM: bool, const CO
                 (&mut alpha_row_b[..tw], &alpha_row_a[..tw])
             };
             if ry == 0 {
-                kernel.row_sub1_inverse(&a_filt[..tw], a_cur);
+                kernel.row_sub1_inverse(a_in, a_cur);
             } else {
-                kernel.row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
+                kernel.row_up_inverse(a_in, a_prev, a_cur);
             }
             a_cur
         };
-        let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
         let dst_row = dst.row_mut(ry);
         // SAFETY: Caller guarantees `dst_row` is aligned to `K::STREAM_ALIGN`
         // when `STREAM` is `true`.
@@ -303,6 +310,10 @@ fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CONST_ALPHA: bool>(
 ) {
     let tw = dst.width();
     let th = dst.height();
+    assert!(CONST_ALPHA || a_filt.len() == tw * th);
+    if tw == 0 || th == 0 {
+        return;
+    }
     if !CONST_ALPHA {
         ensure_len(alpha_row_a, tw);
         if th > 1 {
@@ -310,10 +321,12 @@ fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CONST_ALPHA: bool>(
         }
     }
     let mut use_a = true;
+    let mut a_rows = a_filt.chunks_exact(tw);
     for ry in 0..th {
         let alpha_row: &[u8] = if CONST_ALPHA {
             &[]
         } else {
+            let a_in = a_rows.next().unwrap();
             let (a_cur, a_prev): (&mut [u8], &[u8]) = if use_a {
                 (
                     &mut alpha_row_a[..tw],
@@ -323,9 +336,9 @@ fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CONST_ALPHA: bool>(
                 (&mut alpha_row_b[..tw], &alpha_row_a[..tw])
             };
             if ry == 0 {
-                kernel.row_sub1_inverse(&a_filt[..tw], a_cur);
+                kernel.row_sub1_inverse(a_in, a_cur);
             } else {
-                kernel.row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
+                kernel.row_up_inverse(a_in, a_prev, a_cur);
             }
             a_cur
         };
@@ -910,48 +923,21 @@ impl<'a> BandDictLookup<'a> {
     }
 }
 
-#[inline(always)]
-fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
-    kernel: K,
+#[inline(never)]
+fn unfilter_non_solid_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     allow_stream: bool,
     payload: &LeafPayload,
     band_dicts: BandDictLookup<'_>,
-    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     let tw = dst.width();
     let th = dst.height();
     let n_px = tw * th;
-    assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
     match payload {
-        LeafPayload::Solid(px) => {
-            if !HAS_ALPHA && px[3] != 0xFF {
-                bail!("translucent Solid tile on Xrgb8888 buffer");
-            }
-            let pixel = Vec4u8(px[0], px[1], px[2], px[3]);
-            let stream_rows = allow_stream
-                && K::STREAM_ALIGN > 1
-                && tw.is_multiple_of(16)
-                && (dst.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN)
-                && (dst.stride() * 4).is_multiple_of(K::STREAM_ALIGN);
-            if stream_rows {
-                for ry in 0..th {
-                    let dst_row = dst.row_mut(ry);
-                    // SAFETY: `stream_rows` verified `dst` base and row byte stride
-                    // are both multiples of `K::STREAM_ALIGN`.
-                    unsafe { kernel.splat_row::<true>(dst_row, pixel) };
-                }
-            } else {
-                for ry in 0..th {
-                    let dst_row = dst.row_mut(ry);
-                    // SAFETY: `STREAM = false` imposes no extra alignment requirement.
-                    unsafe { kernel.splat_row::<false>(dst_row, pixel) };
-                }
-            }
-            Ok(stream_rows)
-        },
+        LeafPayload::Solid(_) => unreachable!("Solid handled inline by unfilter_leaf"),
         LeafPayload::Palette {
             has_alpha: pal_alpha,
             palette,
@@ -969,8 +955,8 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                 &mut state.decompressor,
             )
             .location(loc!())?;
-            decode_palette_tile(
-                kernel,
+            decode_palette_tile_with_tier(
+                tier,
                 *pal_alpha,
                 palette,
                 n_colors,
@@ -1021,6 +1007,51 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
         LeafPayload::StripRans { data, alpha } => {
             unfilter_strip_rans_leaf::<HAS_ALPHA>(tier, allow_stream, data, alpha, dst, state)
         },
+    }
+}
+
+#[inline(always)]
+fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    tier: arch::Tier,
+    allow_stream: bool,
+    payload: &LeafPayload,
+    band_dicts: BandDictLookup<'_>,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    state: &mut DecompressorWorkerState,
+) -> Result<bool> {
+    let tw = dst.width();
+    let th = dst.height();
+    let n_px = tw * th;
+    assert!(n_px > 0 && n_px <= TILE_PIXELS);
+
+    if let LeafPayload::Solid(px) = payload {
+        if !HAS_ALPHA && px[3] != 0xFF {
+            bail!("translucent Solid tile on Xrgb8888 buffer");
+        }
+        let pixel = Vec4u8(px[0], px[1], px[2], px[3]);
+        let stream_rows = allow_stream
+            && K::STREAM_ALIGN > 1
+            && tw.is_multiple_of(16)
+            && (dst.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN)
+            && (dst.stride() * 4).is_multiple_of(K::STREAM_ALIGN);
+        if stream_rows {
+            for ry in 0..th {
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `stream_rows` verified `dst` base and row byte stride
+                // are both multiples of `K::STREAM_ALIGN`.
+                unsafe { kernel.splat_row::<true>(dst_row, pixel) };
+            }
+        } else {
+            for ry in 0..th {
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `STREAM = false` imposes no extra alignment requirement.
+                unsafe { kernel.splat_row::<false>(dst_row, pixel) };
+            }
+        }
+        Ok(stream_rows)
+    } else {
+        unfilter_non_solid_leaf::<HAS_ALPHA>(tier, allow_stream, payload, band_dicts, dst, state)
     }
 }
 
@@ -1078,8 +1109,10 @@ fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
 
 /// Copies `dst.width() x dst.height()` pixels from `src` (row stride
 /// `src_stride_px`) into `dst`, using non-temporal streaming stores on aligned
-/// rows (`K::STREAM_ALIGN > 1 && tw % 16 == 0`). Returns `true` if any
-/// non-temporal store was issued (caller must execute `kernel.fence_stream()`).
+/// rows (`K::STREAM_ALIGN > 1 && tw % 16 == 0`) and SIMD streaming/temporal
+/// byte copies on unaligned or odd-width rows (avoiding per-row `memcpy` calls
+/// and bounds checks). Returns `true` if any non-temporal store may have been
+/// issued (caller must execute `kernel.fence_stream()`).
 #[inline(always)]
 fn copy_pixels_to_frame_with<K: RowDiffKernel>(
     kernel: K,
@@ -1100,27 +1133,43 @@ fn copy_pixels_to_frame_with<K: RowDiffKernel>(
                 .is_some_and(|end| end <= src.len()),
         "copy_pixels_to_frame_with src out of bounds."
     );
-    let can_stream_width = K::STREAM_ALIGN > 1 && tw.is_multiple_of(16);
-    let mut streamed = false;
-    for ry in 0..th {
-        let src_start = ry * src_stride_px;
-        // SAFETY: Verified `(th - 1) * src_stride_px + tw <= src.len()` above.
-        unsafe {
-            std::hint::assert_unchecked(src_start <= src.len());
-            std::hint::assert_unchecked(tw <= src.len() - src_start);
+    let dst_stride_px = dst.stride();
+    let mut src_p = src.as_ptr();
+    let mut dst_p = dst.as_mut_ptr();
+    let row_bytes = tw * 4;
+    let all_rows_aligned_stream = K::STREAM_ALIGN > 1
+        && tw.is_multiple_of(16)
+        && (dst_p as usize).is_multiple_of(K::STREAM_ALIGN)
+        && (dst_stride_px * 4).is_multiple_of(K::STREAM_ALIGN);
+    if all_rows_aligned_stream {
+        for _ in 0..th {
+            // SAFETY: Upfront assert verified every `ry in 0..th` has `tw`
+            // readable `Vec4u8` at `src_p`, `TileViewMut` guarantees `tw`
+            // writable pixels at `dst_p`, and `all_rows_aligned_stream`
+            // verified `K::STREAM_ALIGN` and `tw % 16 == 0`.
+            unsafe {
+                kernel.copy_row_stream(
+                    slice::from_raw_parts(src_p, tw),
+                    slice::from_raw_parts_mut(dst_p, tw),
+                );
+                src_p = src_p.wrapping_add(src_stride_px);
+                dst_p = dst_p.wrapping_add(dst_stride_px);
+            }
         }
-        let src_row = &src[src_start..src_start + tw];
-        let dst_row = dst.row_mut(ry);
-        if can_stream_width && (dst_row.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN) {
-            // SAFETY: Verified `dst_row` alignment matches `K::STREAM_ALIGN`,
-            // `src_row.len() == dst_row.len()`, and `tw % 16 == 0`.
-            unsafe { kernel.copy_row_stream(src_row, dst_row) };
-            streamed = true;
-        } else {
-            dst_row.write_copy_of_slice(src_row);
+        true
+    } else {
+        for _ in 0..th {
+            // SAFETY: Upfront assert verified `src_p` is readable for `row_bytes`
+            // and `TileViewMut` guarantees `dst_p` is exclusively writable for
+            // `row_bytes` and non-overlapping with `src`.
+            unsafe {
+                kernel.copy_bytes_stream(src_p.cast::<u8>(), dst_p.cast::<u8>(), row_bytes);
+                src_p = src_p.wrapping_add(src_stride_px);
+                dst_p = dst_p.wrapping_add(dst_stride_px);
+            }
         }
+        K::STREAM_ALIGN > 1 && row_bytes >= 128
     }
-    streamed
 }
 
 /// Worker loop for Step-2 parallel warm L1 `CacheHit` blits from immutable
@@ -1593,16 +1642,103 @@ impl SyncFramePuts {
 struct DecodeCacheCtx {
     slot_id_limit: usize,
     max_frame_puts: usize,
-    puts_only: bool,
     put_count: AtomicUsize,
     frame_puts: SyncFramePuts,
     hit_refs: Vec<AtomicU32>,
     hit_count: AtomicUsize,
 }
 
+type TileSource<'a, 's> = dyn Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync + 's;
+
+fn validate_and_record_puts_only_tile<'a>(
+    item: Result<Cow<'a, CompressedTile>>,
+    tile_rects: &[TileRect],
+    claimed: &[AtomicBool],
+    ctx: &DecodeCacheCtx,
+    band_dicts: BandDictLookup<'_>,
+    has_alpha: bool,
+) -> Result<()> {
+    let tile = item?;
+    let idx = tile.tile_idx as usize;
+    let Some(slot) = claimed.get(idx) else {
+        bail!("tile_idx {idx} out of range (n_tiles={})", tile_rects.len());
+    };
+    if slot.swap(true, Ordering::AcqRel) {
+        bail!("duplicate tile_idx {idx}");
+    }
+    let rect = tile_rects[idx];
+
+    match &tile.payload {
+        TilePayload::CacheHit(hit_ref) => {
+            if tile.cache_put.is_some() {
+                bail!("CacheHit tile {idx} cannot also set cache_put.");
+            }
+            if ctx.slot_id_limit == 0 {
+                bail!("Received CacheHit tile {idx} while tile cache is disabled.");
+            }
+            hit_ref.validate_for_rect(rect).location(loc!())?;
+            if hit_ref.slot_id as usize >= ctx.slot_id_limit {
+                bail!(
+                    "CacheHit slot_id {} out of range (limit {}).",
+                    hit_ref.slot_id,
+                    ctx.slot_id_limit
+                );
+            }
+            let raw = hit_ref.to_u24().location(loc!())?;
+            ctx.hit_refs[idx].store(raw + 1, Ordering::Relaxed);
+            ctx.hit_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+        TilePayload::Leaf(_) | TilePayload::Split(_) => {
+            let Some(put) = tile.cache_put else {
+                return Ok(());
+            };
+            if ctx.slot_id_limit == 0 {
+                bail!("Received cache_put tile {idx} while tile cache is disabled.");
+            }
+            if put.slot_id as usize >= ctx.slot_id_limit {
+                bail!(
+                    "cache_put slot_id {} out of range (limit {}).",
+                    put.slot_id,
+                    ctx.slot_id_limit
+                );
+            }
+            let count = ctx.put_count.fetch_add(1, Ordering::Relaxed) + 1;
+            if count > ctx.max_frame_puts {
+                bail!(
+                    "Frame cache_put count {count} exceeds max_frame_puts ({}).",
+                    ctx.max_frame_puts
+                );
+            }
+            tile.payload
+                .validate_put(rect, has_alpha)
+                .location(loc!())?;
+            let (dict_ids, n_dicts) = tile.payload.referenced_dict_ids();
+            for &did in &dict_ids[..n_dicts] {
+                band_dicts.resolve(did).location(loc!())?;
+            }
+            let mut owned_payload = tile.into_owned().payload;
+            owned_payload.normalize_origin(rect.x, rect.y);
+            owned_payload.shrink_excess_capacity();
+            // SAFETY: `claimed[idx]` grants exclusive ownership of `idx`.
+            unsafe {
+                ctx.frame_puts.write(
+                    idx,
+                    FramePut {
+                        put,
+                        rect,
+                        payload: owned_payload,
+                    },
+                );
+            }
+            Ok(())
+        },
+    }
+}
+
 /// # Safety
-/// Caller must have validated `tile_rects` in-bounds within `frame` (unless
-/// `cache_ctx.puts_only` is `true`) and pairwise disjoint.
+/// Caller must have validated `tile_rects` in-bounds within `frame` and
+/// pairwise disjoint.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
@@ -1645,8 +1781,6 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
                     ctx.slot_id_limit
                 );
             }
-            // Record hits in both normal and `puts_only` modes so S3-FIFO
-            // frequency counters stay in strict lockstep with `wprsd`.
             let raw = hit_ref.to_u24().location(loc!())?;
             ctx.hit_refs[idx].store(raw + 1, Ordering::Relaxed);
             ctx.hit_count.fetch_add(1, Ordering::Relaxed);
@@ -1674,43 +1808,34 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
                         ctx.max_frame_puts
                     );
                 }
+            }
 
-                let streamed = if ctx.puts_only {
-                    tile.payload
-                        .validate_put(rect, HAS_ALPHA)
-                        .location(loc!())?;
-                    let (dict_ids, n_dicts) = tile.payload.referenced_dict_ids();
-                    for &did in &dict_ids[..n_dicts] {
-                        band_dicts.resolve(did).location(loc!())?;
-                    }
-                    false
-                } else {
-                    // Decode cold `CachePut` directly into `wl_shm` with
-                    // non-temporal stores (zero L1 raw allocation or re-read).
-                    // SAFETY: Caller validated `tile_rects` in-bounds and
-                    // pairwise disjoint, and `claimed[idx]` grants exclusive
-                    // ownership of `rect`.
-                    let dst = unsafe {
-                        frame.tile_mut(
-                            rect.x as usize,
-                            rect.y as usize,
-                            rect.w as usize,
-                            rect.h as usize,
-                        )
-                    };
-                    unfilter_tile::<K, HAS_ALPHA>(
-                        kernel,
-                        tier,
-                        rect,
-                        true,
-                        &tile.payload,
-                        band_dicts,
-                        dst,
-                        state,
-                    )
-                    .location(loc!())?
-                };
+            // Decode directly into `wl_shm` with non-temporal stores (zero L1
+            // raw allocation or re-read for cold `CachePut` tiles).
+            // SAFETY: Caller validated `tile_rects` in-bounds and pairwise
+            // disjoint, and `claimed[idx]` guarantees exclusive ownership of `rect`.
+            let dst = unsafe {
+                frame.tile_mut(
+                    rect.x as usize,
+                    rect.y as usize,
+                    rect.w as usize,
+                    rect.h as usize,
+                )
+            };
+            let streamed = unfilter_tile::<K, HAS_ALPHA>(
+                kernel,
+                tier,
+                rect,
+                true,
+                &tile.payload,
+                band_dicts,
+                dst,
+                state,
+            )
+            .location(loc!())?;
 
+            if let Some(put) = tile.cache_put {
+                let ctx = cache_ctx.expect("validated cache_ctx for cache_put above");
                 let mut owned_payload = tile.into_owned().payload;
                 owned_payload.normalize_origin(rect.x, rect.y);
                 owned_payload.shrink_excess_capacity();
@@ -1725,42 +1850,18 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
                         },
                     );
                 }
-                return Ok(streamed);
             }
-
-            if cache_ctx.is_some_and(|ctx| ctx.puts_only) {
-                return Ok(false);
-            }
-            // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint,
-            // and `claimed[idx]` guarantees exclusive ownership of `rect` for this worker.
-            let dst = unsafe {
-                frame.tile_mut(
-                    rect.x as usize,
-                    rect.y as usize,
-                    rect.w as usize,
-                    rect.h as usize,
-                )
-            };
-            unfilter_tile::<K, HAS_ALPHA>(
-                kernel,
-                tier,
-                rect,
-                true,
-                &tile.payload,
-                band_dicts,
-                dst,
-                state,
-            )
+            Ok(streamed)
         },
     }
 }
 
 /// # Safety
-/// Caller must have validated `tile_rects` in-bounds within `frame` (unless
-/// `cache_ctx.puts_only` is `true`) and pairwise disjoint.
+/// Caller must have validated `tile_rects` in-bounds within `frame` and
+/// pairwise disjoint.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPHA: bool, F>(
+unsafe fn unfilter_tiles_worker_with<'a, 's, K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     tier: arch::Tier,
     tile_rects: &[TileRect],
@@ -1770,11 +1871,9 @@ unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPHA: bool, F>
     first_err: &Mutex<Option<anyhow::Error>>,
     cache_ctx: Option<&DecodeCacheCtx>,
     band_dicts: BandDictLookup<'_>,
-    next_tile: &F,
+    next_tile: &'s TileSource<'a, 's>,
     state: &mut DecompressorWorkerState,
-) where
-    F: Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
-{
+) {
     let mut streamed_any = false;
     while let Some(item) = next_tile() {
         // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
@@ -1802,7 +1901,7 @@ unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPHA: bool, F>
     }
 }
 
-struct UnfilterTilesWorker<'a, 'b, 'f, const HAS_ALPHA: bool, F> {
+struct UnfilterTilesWorker<'a, 'b, 'f, const HAS_ALPHA: bool> {
     tier: arch::Tier,
     tile_rects: &'b [TileRect],
     frame: DisjointImageMut<'f, MaybeUninit<Vec4u8>>,
@@ -1811,16 +1910,11 @@ struct UnfilterTilesWorker<'a, 'b, 'f, const HAS_ALPHA: bool, F> {
     first_err: &'b Mutex<Option<anyhow::Error>>,
     cache_ctx: Option<&'b DecodeCacheCtx>,
     band_dicts: BandDictLookup<'b>,
-    next_tile: &'b F,
+    next_tile: &'b TileSource<'a, 'b>,
     state: &'b mut DecompressorWorkerState,
-    _marker: PhantomData<&'a ()>,
 }
 
-impl<'a, const HAS_ALPHA: bool, F> UnsafeWithRowKernel
-    for UnfilterTilesWorker<'a, '_, '_, HAS_ALPHA, F>
-where
-    F: Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
-{
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for UnfilterTilesWorker<'_, '_, '_, HAS_ALPHA> {
     type Output = ();
 
     #[inline(always)]
@@ -1828,7 +1922,7 @@ where
         // SAFETY: Caller of `dispatch_unsafe_out_of_line` validated
         // `tile_rects` in-bounds within `frame` and pairwise disjoint.
         unsafe {
-            unfilter_tiles_worker_with::<K, HAS_ALPHA, F>(
+            unfilter_tiles_worker_with::<K, HAS_ALPHA>(
                 kernel,
                 self.tier,
                 self.tile_rects,
@@ -2091,7 +2185,6 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
             DecodeCacheCtx {
                 slot_id_limit: active.slot_id_limit(),
                 max_frame_puts: active.max_frame_puts(),
-                puts_only,
                 put_count: AtomicUsize::new(0),
                 frame_puts: if active.is_enabled() {
                     SyncFramePuts::new(n_tiles)
@@ -2110,41 +2203,64 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
         let band_dicts = tile_cache.as_deref().map_or(BandDictLookup::None, |cache| {
             BandDictLookup::ActiveOnly(cache.band_dicts())
         });
+        let next_tile_dyn: &TileSource<'a, '_> = &next_tile;
 
-        decompressor.pool.execute(n_tiles, |state| {
-            // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
-            unsafe {
-                if has_alpha {
-                    tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<true, _> {
-                        tier,
-                        tile_rects,
-                        frame,
-                        claimed: &claimed,
-                        completed: &completed,
-                        first_err: &first_err,
-                        cache_ctx: cache_ctx.as_ref(),
-                        band_dicts,
-                        next_tile: &next_tile,
-                        state,
-                        _marker: PhantomData,
-                    });
-                } else {
-                    tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<false, _> {
-                        tier,
-                        tile_rects,
-                        frame,
-                        claimed: &claimed,
-                        completed: &completed,
-                        first_err: &first_err,
-                        cache_ctx: cache_ctx.as_ref(),
-                        band_dicts,
-                        next_tile: &next_tile,
-                        state,
-                        _marker: PhantomData,
-                    });
+        if puts_only {
+            let ctx = cache_ctx
+                .as_ref()
+                .expect("validated ClientTileCache for puts_only above");
+            decompressor.pool.execute(n_tiles, |_| {
+                while let Some(item) = next_tile_dyn() {
+                    match validate_and_record_puts_only_tile(
+                        item, tile_rects, &claimed, ctx, band_dicts, has_alpha,
+                    ) {
+                        Ok(()) => {
+                            completed.fetch_add(1, Ordering::Relaxed);
+                        },
+                        Err(err) => {
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        },
+                    }
                 }
-            }
-        });
+            });
+        } else {
+            decompressor.pool.execute(n_tiles, |state| {
+                // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
+                unsafe {
+                    if has_alpha {
+                        tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<true> {
+                            tier,
+                            tile_rects,
+                            frame,
+                            claimed: &claimed,
+                            completed: &completed,
+                            first_err: &first_err,
+                            cache_ctx: cache_ctx.as_ref(),
+                            band_dicts,
+                            next_tile: next_tile_dyn,
+                            state,
+                        });
+                    } else {
+                        tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<false> {
+                            tier,
+                            tile_rects,
+                            frame,
+                            claimed: &claimed,
+                            completed: &completed,
+                            first_err: &first_err,
+                            cache_ctx: cache_ctx.as_ref(),
+                            band_dicts,
+                            next_tile: next_tile_dyn,
+                            state,
+                        });
+                    }
+                }
+            });
+        }
 
         cache_ctx.map(|ctx| {
             (
