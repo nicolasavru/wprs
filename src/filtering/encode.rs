@@ -180,13 +180,15 @@ pub(crate) fn select_and_filter_row<K: AosKernel>(
     select_and_filter_row_with_cost(kernel, ry, cur_raw, prev_raw, filt_row).0
 }
 
+/// Fast `log2(x)` approximation for positive normal finite `f32` inputs (`x >= 1.0`).
 #[inline(always)]
 pub(crate) fn fast_log2_f32(x: f32) -> f32 {
     let bits = x.to_bits();
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
-    let frac = (bits & 0x007F_FFFF) as f32 * (1.0 / 8_388_608.0);
-    // Quadratic mantissa correction keeps approximation error < 0.008 bits.
-    exp as f32 + frac * (1.333_333_4 - 0.333_333_34 * frac)
+    // Splat the exponent to `1.0` (`0x3F80_0000`) to read `m = 1.0 + frac`
+    // directly as an `f32` without integer-to-float mantissa conversion.
+    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    // Quadratic mantissa correction keeps approximation error < 0.01 bits.
+    (bits >> 23) as f32 + m * (2.0 - 0.333_333_34 * m) - 128.666_67
 }
 
 #[inline(always)]

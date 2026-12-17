@@ -686,10 +686,13 @@ pub(super) unsafe fn validate_palette_indices<V: SimdBytes>(
             while i < lim {
                 let v = V::loadu(packed.as_ptr().add(i));
                 max_lo = max_lo.max_u8(v.and(mask_0f));
-                max_hi = max_hi.max_u8(mask_0f.andnot(v));
+                // Unsigned byte max is lexicographic in `(hi_nibble, lo_nibble)`,
+                // so `max(a, b) >> 4 == max(a >> 4, b >> 4)`; mask low nibbles
+                // once after the loop before `shr_u16_4_hi_nibbles`.
+                max_hi = max_hi.max_u8(v);
                 i += V::BYTES;
             }
-            let combined = max_lo.max_u8(max_hi.shr_u16_4_hi_nibbles());
+            let combined = max_lo.max_u8(mask_0f.andnot(max_hi).shr_u16_4_hi_nibbles());
             if combined.any_gt_u8((n_colors - 1) as u8) {
                 return false;
             }

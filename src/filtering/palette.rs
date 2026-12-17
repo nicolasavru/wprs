@@ -1476,24 +1476,34 @@ pub(crate) fn pack_palette_indices_scalar(
 ) -> usize {
     let n = indices.len();
     let out_len = packed_palette_indices_len(n, n_colors);
-    debug_assert!(packed.len() >= out_len);
+    assert!(packed.len() >= out_len);
     if n_colors <= 1 {
         return 0;
     } else if n_colors <= 2 {
-        for (oi, chunk) in indices.chunks(8).enumerate() {
+        let (chunks, tail) = indices.as_chunks::<8>();
+        for (dst, chunk) in packed.iter_mut().zip(chunks) {
+            let w = u64::from_le_bytes(*chunk) & 0x0101_0101_0101_0101;
+            *dst = (w.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
+        }
+        if !tail.is_empty() {
             let mut b = 0u8;
-            for (bit, &v) in chunk.iter().enumerate() {
+            for (bit, &v) in tail.iter().enumerate() {
                 b |= (v & 1) << bit;
             }
-            packed[oi] = b;
+            packed[chunks.len()] = b;
         }
     } else if n_colors <= 4 {
-        for (oi, chunk) in indices.chunks(4).enumerate() {
+        let (chunks, tail) = indices.as_chunks::<4>();
+        for (dst, chunk) in packed.iter_mut().zip(chunks) {
+            let w = u32::from_le_bytes(*chunk) & 0x0303_0303;
+            *dst = (w.wrapping_mul(0x0104_1040) >> 24) as u8;
+        }
+        if !tail.is_empty() {
             let mut b = 0u8;
-            for (s, &v) in chunk.iter().enumerate() {
+            for (s, &v) in tail.iter().enumerate() {
                 b |= (v & 3) << (s * 2);
             }
-            packed[oi] = b;
+            packed[chunks.len()] = b;
         }
     } else if n_colors <= 16 {
         let pairs = n / 2;
@@ -1528,12 +1538,39 @@ pub(crate) fn validate_palette_indices_scalar(n_colors: usize, packed: &[u8]) ->
         (tail_acc & 0x55) == 0
     } else if (5..16).contains(&n_colors) {
         let max_n = n_colors as u8;
-        packed
-            .iter()
-            .all(|&b| (b & 0x0F) < max_n && (b >> 4) < max_n)
+        let add = u64::from(16 - max_n) * 0x0101_0101_0101_0101;
+        let (chunks, tail) = packed.as_chunks::<8>();
+        let mut acc = 0u64;
+        for chunk in chunks {
+            let w = u64::from_ne_bytes(*chunk);
+            acc |= (w & 0x0F0F_0F0F_0F0F_0F0F).wrapping_add(add)
+                | ((w >> 4) & 0x0F0F_0F0F_0F0F_0F0F).wrapping_add(add);
+        }
+        if (acc & 0x1010_1010_1010_1010) != 0 {
+            return false;
+        }
+        tail.iter().all(|&b| (b & 0x0F) < max_n && (b >> 4) < max_n)
     } else if (17..MAX_PALETTE_COLORS).contains(&n_colors) {
         let max_n = n_colors as u8;
-        packed.iter().all(|&v| v < max_n)
+        let (chunks, tail) = packed.as_chunks::<8>();
+        let mut acc = 0u64;
+        if max_n <= 128 {
+            let add = u64::from(128 - max_n) * 0x0101_0101_0101_0101;
+            for chunk in chunks {
+                let w = u64::from_ne_bytes(*chunk);
+                acc |= (w & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(add) | w;
+            }
+        } else {
+            let add = u64::from(0u8.wrapping_sub(max_n)) * 0x0101_0101_0101_0101;
+            for chunk in chunks {
+                let w = u64::from_ne_bytes(*chunk);
+                acc |= (w & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(add) & w;
+            }
+        }
+        if (acc & 0x8080_8080_8080_8080) != 0 {
+            return false;
+        }
+        tail.iter().all(|&v| v < max_n)
     } else {
         true
     }
