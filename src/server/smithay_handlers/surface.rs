@@ -891,16 +891,56 @@ impl WprsServerState {
         let compression_mode = encode_params.mode;
 
         #[cfg(feature = "av1")]
+        let prev_dims = prev_synced
+            .as_ref()
+            .map(|s| (s.metadata.width as u32, s.metadata.height as u32));
+        #[cfg(feature = "av1")]
         let video_active_region = {
-            let has_scroll_hint =
-                pending_hint.is_some_and(|h| h.delta_logical.0 != 0.0 || h.delta_logical.1 != 0.0);
-            let session = self.session_ref();
-            let is_hybrid = matches!(session.compression_mode, CompressionMode::Hybrid { .. });
-            let peer_supports_av1 = session.peer_supports_av1;
-            let active_region = session
+            let active_region = self
+                .session_ref()
                 .surfaces
                 .get(&surface_id)
                 .and_then(|s| s.video_tracker.active_region());
+            let has_scroll_hint = match pending_hint {
+                Some(h)
+                    if h.has_axis_scroll
+                        && (h.delta_logical.0 != 0.0 || h.delta_logical.1 != 0.0)
+                        && !matches!(
+                            surface_state.content_type,
+                            ContentType::Game | ContentType::Video
+                        )
+                        && !self
+                            .pointer_constraints_state
+                            .has_active_constraint(surface_id) =>
+                {
+                    match (active_region, prev_dims, h.axis_focus_logical) {
+                        (Some(ActiveVideoRegion::SubRect(rect)), Some((pw, ph)), Some(focus)) => {
+                            let inside_subrect = compositor_utils::surface_point_to_buffer(
+                                focus,
+                                surface_state.buffer_scale,
+                                surface_state
+                                    .buffer_transform
+                                    .unwrap_or(Transform::Normal)
+                                    .into_smithay(),
+                                surface_state.viewport_state.as_ref(),
+                                (pw as i32, ph as i32),
+                            )
+                            .is_some_and(|(fx, fy)| {
+                                fx >= rect.x
+                                    && fy >= rect.y
+                                    && fx < rect.x.saturating_add(rect.width)
+                                    && fy < rect.y.saturating_add(rect.height)
+                            });
+                            !inside_subrect
+                        },
+                        _ => true,
+                    }
+                },
+                _ => false,
+            };
+            let session = self.session_ref();
+            let is_hybrid = matches!(session.compression_mode, CompressionMode::Hybrid { .. });
+            let peer_supports_av1 = session.peer_supports_av1;
             if active_region.is_some()
                 && (!is_hybrid || !self.video_mode.enabled || !peer_supports_av1 || has_scroll_hint)
             {
@@ -1243,8 +1283,15 @@ impl WprsServerState {
             })) => {
                 #[cfg(feature = "av1")]
                 if video_active_region.is_some() {
-                    self.session_mut()
-                        .drop_surface_video_encoder(surface_state.id);
+                    let resized =
+                        prev_dims != Some((metadata.width as u32, metadata.height as u32));
+                    let session = self.session_mut();
+                    session.drop_surface_video_encoder(surface_state.id);
+                    if resized
+                        && let Some(surface_entry) = session.surfaces.get_mut(&surface_state.id)
+                    {
+                        surface_entry.video_tracker.note_resize(Instant::now());
+                    }
                 }
                 surface_state.buffer = Some(BufferAssignment::New(metadata));
                 let tile_cache = self
@@ -1301,6 +1348,9 @@ impl WprsServerState {
                             link_snapshot,
                         )
                     {
+                        if prev_dims != Some((width_u32, height_u32)) {
+                            surface_entry.video_tracker.note_resize(now);
+                        }
                         ActiveVideoDecision::ExitToSpeshka
                     } else {
                         surface_entry.video_tracker.evaluate_active_snapshot(

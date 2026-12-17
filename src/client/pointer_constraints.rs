@@ -131,6 +131,12 @@ impl<P> ClientPointerConstraintState<P> {
         self.by_surface.get(&surface).copied()
     }
 
+    pub(crate) fn has_active_constraint(&self, surface: ClientSurface) -> bool {
+        self.id_for_surface(surface)
+            .and_then(|id| self.get(id))
+            .is_some_and(|constraint| constraint.active_pointer.is_some())
+    }
+
     pub(crate) fn live_ids_sorted(&self) -> Vec<PointerConstraintId> {
         let mut ids: Vec<PointerConstraintId> = self.by_id.keys().copied().collect();
         ids.sort_unstable();

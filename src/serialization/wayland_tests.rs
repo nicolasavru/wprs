@@ -1960,4 +1960,11 @@ fn test_surface_event_paused_wire_roundtrip() {
         let decoded = rkyv::from_bytes::<SurfaceEvent, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(decoded, event);
     }
+    let pli = SurfaceEvent {
+        surface_id: WlSurfaceId(100),
+        payload: SurfaceEventPayload::VideoKeyframeRequested,
+    };
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&pli).unwrap();
+    let decoded = rkyv::from_bytes::<SurfaceEvent, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, pli);
 }

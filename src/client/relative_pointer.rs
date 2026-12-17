@@ -16,6 +16,7 @@
 //! state, and Wayland dispatch handlers for `wprsc`.
 
 use std::mem;
+use std::time::Duration;
 use std::time::Instant;
 
 use smithay_client_toolkit::reexports::client::Connection;
@@ -41,6 +42,11 @@ use crate::serialization::wayland::WlSurfaceId;
 /// while waiting for an in-progress `wl_pointer` enter/button frame to close.
 pub(crate) const MAX_PENDING_RELATIVE_MOTION: usize = 64;
 
+/// Zero-delay-leading-edge batching window (`1 ms`) collapsing high-rate
+/// `> 1 kHz` standalone `zwp_relative_pointer_v1.relative_motion` events while
+/// transmitting the first event immediately.
+pub(crate) const RELATIVE_MOTION_BATCH_INTERVAL: Duration = Duration::from_millis(1);
+
 /// Per-host-`wl_pointer` ordering state aligning `zwp_relative_pointer_v1`
 /// events with SCTK's `wl_pointer.frame` dispatch boundary.
 ///
@@ -60,6 +66,8 @@ pub(crate) struct RelativePointerFrameState {
     last_dispatched_enter_serial: Option<u32>,
     last_dispatched_button_serial: Option<u32>,
     pending_frame_events: Vec<PointerRelativeMotionEvent>,
+    last_rel_send: Option<Instant>,
+    pending_rel: Option<PointerRelativeMotionEvent>,
 }
 
 impl RelativePointerFrameState {
@@ -83,10 +91,13 @@ impl RelativePointerFrameState {
         latest_enter_serial: Option<u32>,
         latest_button_serial: Option<u32>,
         suppressed: bool,
-    ) -> Option<PointerRelativeMotionEvent> {
+        now: Instant,
+    ) -> (Option<PointerRelativeMotionEvent>, Option<Instant>) {
         if suppressed {
             self.pending_frame_events.clear();
-            return None;
+            self.pending_rel = None;
+            self.last_rel_send = None;
+            return (None, None);
         }
         if !event.has_finite_floats() {
             warn!(
@@ -96,12 +107,15 @@ impl RelativePointerFrameState {
                 dy_unaccel = event.dy_unaccel,
                 "Ignoring host relative pointer motion with non-finite delta.",
             );
-            return None;
+            return (None, self.pending_batch_deadline());
         }
 
         let frame_barrier_open = latest_enter_serial != self.last_dispatched_enter_serial
             || latest_button_serial != self.last_dispatched_button_serial;
         if frame_barrier_open {
+            // Flush any pre-barrier coalesced standalone delta before buffering
+            // the post-barrier delta behind `wl_pointer.frame`.
+            let pre_barrier = self.pending_rel.take();
             if self.pending_frame_events.len() < MAX_PENDING_RELATIVE_MOTION {
                 self.pending_frame_events.push(event);
             } else if let Some(last) = self.pending_frame_events.last_mut()
@@ -114,10 +128,67 @@ impl RelativePointerFrameState {
                     "Dropping excess buffered relative pointer motion awaiting wl_pointer.frame.",
                 );
             }
-            return None;
+            return (pre_barrier, None);
         }
 
-        self.entered_surface.map(|_| event)
+        if self.entered_surface.is_none() {
+            return (None, None);
+        }
+
+        let interval_elapsed = self
+            .last_rel_send
+            .is_none_or(|t| now.saturating_duration_since(t) >= RELATIVE_MOTION_BATCH_INTERVAL);
+        if let Some(prev) = self.pending_rel.take() {
+            if let Some(merged) = prev.try_merge(event) {
+                if interval_elapsed {
+                    self.last_rel_send = Some(now);
+                    return (Some(merged), None);
+                }
+                self.pending_rel = Some(merged);
+                return (None, self.pending_batch_deadline());
+            }
+            self.last_rel_send = Some(now);
+            self.pending_rel = Some(event);
+            return (Some(prev), self.pending_batch_deadline());
+        }
+
+        if interval_elapsed {
+            self.last_rel_send = Some(now);
+            (Some(event), None)
+        } else {
+            self.pending_rel = Some(event);
+            (None, self.pending_batch_deadline())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pending_batch_deadline(&self) -> Option<Instant> {
+        if self.pending_rel.is_some() {
+            self.last_rel_send
+                .map(|t| t + RELATIVE_MOTION_BATCH_INTERVAL)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn flush_pending_batch(
+        &mut self,
+        now: Instant,
+    ) -> Option<PointerRelativeMotionEvent> {
+        let pending = self.pending_rel.take()?;
+        self.last_rel_send = Some(now);
+        Some(pending)
+    }
+
+    pub(crate) fn flush_pending_batch_if_due(
+        &mut self,
+        now: Instant,
+    ) -> Option<PointerRelativeMotionEvent> {
+        let deadline = self.pending_batch_deadline()?;
+        if now < deadline {
+            return None;
+        }
+        self.flush_pending_batch(now)
     }
 
     pub(crate) fn on_pointer_frame(
@@ -127,13 +198,20 @@ impl RelativePointerFrameState {
         latest_button_serial: Option<u32>,
         suppressed: bool,
     ) -> Vec<PointerRelativeMotionEvent> {
+        let barrier = focus_update.is_some()
+            || latest_enter_serial != self.last_dispatched_enter_serial
+            || latest_button_serial != self.last_dispatched_button_serial;
         self.last_dispatched_enter_serial = latest_enter_serial;
         self.last_dispatched_button_serial = latest_button_serial;
         if let Some(new_focus) = focus_update {
             self.entered_surface = new_focus;
         }
+        if barrier || suppressed {
+            self.last_rel_send = None;
+        }
         let pending = mem::take(&mut self.pending_frame_events);
         if suppressed || self.entered_surface.is_none() {
+            self.pending_rel = None;
             Vec::new()
         } else {
             pending
@@ -142,12 +220,16 @@ impl RelativePointerFrameState {
 
     pub(crate) fn clear_pending(&mut self) {
         self.pending_frame_events.clear();
+        self.pending_rel = None;
+        self.last_rel_send = None;
     }
 
     pub(crate) fn clear_for_surface(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
         if self.entered_surface == Some((client_id, surface_id)) {
             self.entered_surface = None;
             self.pending_frame_events.clear();
+            self.pending_rel = None;
+            self.last_rel_send = None;
         }
     }
 
@@ -158,6 +240,8 @@ impl RelativePointerFrameState {
         {
             self.entered_surface = None;
             self.pending_frame_events.clear();
+            self.pending_rel = None;
+            self.last_rel_send = None;
         }
     }
 }
@@ -314,7 +398,11 @@ impl Dispatch<ZwpRelativePointerV1, RelativePointerProxyData> for WprsClientStat
             return;
         };
 
-        let suppressed = state.is_input_suppressed(Instant::now());
+        let now = Instant::now();
+        let suppressed = state.is_input_suppressed(now);
+        if suppressed {
+            state.clear_pending_pointer_events();
+        }
         let Some(host_pointer) = state
             .input
             .host_pointer_for_mut(&data.pointer_id)
@@ -325,8 +413,12 @@ impl Dispatch<ZwpRelativePointerV1, RelativePointerProxyData> for WprsClientStat
         let rel_event = PointerRelativeMotionEvent::from_parts(
             utime_hi, utime_lo, dx, dy, dx_unaccel, dy_unaccel,
         );
-        if let Some(to_send) = host_pointer.on_relative_motion(rel_event, suppressed) {
+        let (to_send, flush_at) = host_pointer.on_relative_motion(rel_event, suppressed, now);
+        if let Some(to_send) = to_send {
             state.send_pointer_relative_motion(to_send);
+        }
+        if let Some(deadline) = flush_at {
+            state.arm_pointer_flush_timer(deadline, now);
         }
     }
 }

@@ -1777,6 +1777,218 @@ fn test_is_immediate_request_bypasses_decode_hol_safely() {
     assert!(!h.client.is_immediate_request(&ti_commit));
     assert!(h.client.is_immediate_request(&ti_deactivate));
 
+    // `PointerConstraint` and `PointerWarp` on a live non-pending-destroyed
+    // surface bypass decode HoL, and stay queued once a matching constraint ID
+    // or surface destroy is pending ahead of them.
+    let _other = h.create_remote_surface(10, 102);
+    let other_cs = ClientSurface {
+        client: client_id,
+        surface: WlSurfaceId(102),
+    };
+    let pc_id = crate::serialization::wayland::PointerConstraintId(42);
+    let pc_create = RecvType::Object(Request::PointerConstraint(
+        crate::serialization::wayland::PointerConstraintRequest::Create {
+            id: pc_id,
+            surface: other_cs,
+            kind: crate::serialization::wayland::PointerConstraintKind::Locked,
+            lifetime: crate::serialization::wayland::PointerConstraintLifetime::Oneshot,
+            region: None,
+        },
+    ));
+    let warp_other = RecvType::Object(Request::PointerWarp(
+        crate::serialization::wayland::PointerWarpRequest {
+            surface: other_cs,
+            position: (4.0, 5.0).into(),
+            serial: 9,
+        },
+    ));
+    let warp_win = RecvType::Object(Request::PointerWarp(
+        crate::serialization::wayland::PointerWarpRequest {
+            surface: win_cs,
+            position: (1.0, 2.0).into(),
+            serial: 9,
+        },
+    ));
+    assert!(h.client.is_immediate_request(&pc_create));
+    assert!(h.client.is_immediate_request(&warp_other));
+    assert!(!h.client.is_immediate_request(&warp_win));
+
     drop(tx1);
     drop(h.client);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_f1_commit_decoupled_from_frame_callback_and_single_frame_in_flight() {
+    let mut h = ClientDndHarness::new();
+    let cid = ClientId(11);
+    let sid = WlSurfaceId(110);
+    let cs = ClientSurface {
+        client: cid,
+        surface: sid,
+    };
+    let _host_surf = h.create_remote_surface(11, 110);
+
+    let send_spb = |h: &mut ClientDndHarness, r: u32| {
+        let mut st = make_client_surface_state(cid, sid, None);
+        st.buffer = Some(
+            crate::serialization::wayland::BufferAssignment::SinglePixel(
+                crate::serialization::wayland::SinglePixelBuffer {
+                    r,
+                    g: 0,
+                    b: 0,
+                    a: u32::MAX,
+                },
+            ),
+        );
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                surface: cs,
+                payload: SurfaceRequestPayload::Commit(st),
+            })));
+        h.sync();
+    };
+
+    send_spb(&mut h, 1);
+    let commits_after_1 = h.host.xdg_reqs.len();
+    let surf = h
+        .client
+        .remote_display
+        .clients
+        .get(&cid)
+        .unwrap()
+        .surfaces
+        .get(&sid)
+        .unwrap();
+    assert!(!surf.frame_callback_completed);
+
+    // Second commit while `frame_callback_completed == false` MUST still publish
+    // immediately instead of stalling behind the pending `wl_surface.frame`.
+    send_spb(&mut h, 2);
+    assert!(
+        h.host.xdg_reqs.len() > commits_after_1,
+        "Expected second commit to publish while frame_callback_completed == false"
+    );
+}
+
+#[cfg(feature = "av1")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_f7_corrupt_av1_emits_pli_without_clearing_buffer_or_tile_cache() {
+    use crate::serialization::VideoCodec;
+    use crate::serialization::VideoColorSpace;
+    use crate::serialization::VideoFrame;
+    use crate::serialization::framing::CachePut;
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::LeafPayload;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::framing::TileRect;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+
+    let mut h = ClientDndHarness::new();
+    let cid = ClientId(12);
+    let sid = WlSurfaceId(120);
+    let _host_surf = h.create_remote_surface(12, 120);
+    let meta = BufferMetadata {
+        width: 128,
+        height: 128,
+        stride: 128 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    tx.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::small(7)),
+        payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0xFF])),
+    }))
+    .unwrap();
+    drop(tx);
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: RawBufferHeader {
+                frame_seq: 1,
+                client: cid,
+                surface: sid,
+                metadata: meta,
+                incremental: false,
+                copy_rects: Vec::new(),
+                reset_tile_cache: None,
+                dict_ops: Vec::new(),
+                tile_rects: vec![TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 128,
+                    h: 128,
+                }],
+            },
+            tiles: rx,
+        }));
+    h.client.drain_pending_decode();
+    let _ = h.drain_events();
+    let occupied_before = h.client.with_tile_cache_for_test(|tc| tc.occupied_slots());
+    assert!(occupied_before > 0);
+    assert!(
+        h.client
+            .remote_display
+            .clients
+            .get(&cid)
+            .unwrap()
+            .surfaces
+            .get(&sid)
+            .unwrap()
+            .buffer
+            .is_some()
+    );
+
+    // Send corrupt AV1 payload: must emit `VideoKeyframeRequested` (PLI) before
+    // `FrameAck`, preserve the existing `RemoteBuffer`, and keep `ClientTileCache`.
+    h.client.handle_request(RecvType::VideoFrame(VideoFrame {
+        frame_seq: 2,
+        client: cid,
+        surface: sid,
+        metadata: meta,
+        codec: VideoCodec::Av1,
+        color_space: VideoColorSpace::Bt709Full,
+        dst_x: 0,
+        dst_y: 0,
+        dst_width: 128,
+        dst_height: 128,
+        encoded_width: 128,
+        encoded_height: 128,
+        is_keyframe: true,
+        payload: vec![0xFF, 0xFF, 0x00, 0xDE, 0xAD],
+    }));
+    h.client.drain_pending_decode();
+    let events = h.drain_events();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::Surface(SurfaceEvent {
+                    surface_id,
+                    payload: SurfaceEventPayload::VideoKeyframeRequested,
+                }),
+                Event::FrameAck { seq: 2, .. },
+            ] if *surface_id == sid
+        ),
+        "Expected VideoKeyframeRequested before FrameAck, got {events:?}"
+    );
+    assert_eq!(
+        h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+        occupied_before
+    );
+    assert!(
+        h.client
+            .remote_display
+            .clients
+            .get(&cid)
+            .unwrap()
+            .surfaces
+            .get(&sid)
+            .unwrap()
+            .buffer
+            .is_some()
+    );
 }

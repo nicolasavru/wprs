@@ -7051,8 +7051,9 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
         ]
     );
 
-    // Commits arriving while throttled accumulate relative deltas and apply
-    // them once on the next frame callback commit.
+    // Commits arriving while a frame callback is pending publish immediately
+    // on v5 without waiting for `wl_surface.frame`, and firing the callback
+    // afterwards emits no spurious bare commit.
     h5.host.xdg_reqs.clear();
     for delta in [(-3, 2), (-5, 4)] {
         let mut throttled = make_client_surface_state(client_id, sid, None);
@@ -7067,22 +7068,30 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
             })));
     }
     h5.sync();
-    assert!(h5.host.xdg_reqs.is_empty());
-
-    h5.fire_frame_callbacks();
     assert_eq!(
         h5.host.xdg_reqs,
         vec![
             HostXdgReq::SurfaceOffset {
                 surface_id: proto_v5,
-                x: -8,
-                y: 6,
+                x: -3,
+                y: 2,
+            },
+            HostXdgReq::SurfaceCommit {
+                surface_id: proto_v5,
+            },
+            HostXdgReq::SurfaceOffset {
+                surface_id: proto_v5,
+                x: -5,
+                y: 4,
             },
             HostXdgReq::SurfaceCommit {
                 surface_id: proto_v5,
             },
         ]
     );
+    h5.host.xdg_reqs.clear();
+    h5.fire_frame_callbacks();
+    assert!(h5.host.xdg_reqs.is_empty());
 
     // Bufferless offset-only commit on v5 still emits `wl_surface.offset`.
     h5.host.xdg_reqs.clear();
@@ -7457,6 +7466,32 @@ fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
         assert_eq!(
             h.host.cursor_shape_set_shapes.last(),
             Some(&(202, CursorShape::Wait))
+        );
+
+        // Moving from a resize-edge cursor onto another uncached surface resets
+        // to `Default` immediately, and returning to `host_surf` restores `Wait`.
+        let host_surf2 = h.create_remote_surface(1, 52);
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                serial: Some(202),
+                seq: 8,
+                status: CursorImageStatus::Named(CursorShape::SeResize),
+            })));
+        host_ptr.leave(203, &host_surf);
+        host_ptr.enter(204, &host_surf2, 1.0, 1.0);
+        host_ptr.frame();
+        h.sync();
+        assert_eq!(
+            h.host.cursor_shape_set_shapes.last(),
+            Some(&(204, CursorShape::Default))
+        );
+        host_ptr.leave(205, &host_surf2);
+        host_ptr.enter(206, &host_surf, 2.0, 2.0);
+        host_ptr.frame();
+        h.sync();
+        assert_eq!(
+            h.host.cursor_shape_set_shapes.last(),
+            Some(&(206, CursorShape::Wait))
         );
 
         // Removing pointer capability destroys wp_cursor_shape_device_v1 and
@@ -16259,9 +16294,10 @@ fn test_wprsc_tight_decoded_damage_full_app_damage_scroll_dedup_and_coalescing()
         "scroll must deduplicate tiles contained inside copy_dst"
     );
 
-    // 5. Multi-frame coalescing while host frame callback is still pending:
-    //    two incremental commits with full-surface app damage coalesce cleanly
-    //    and emit ONLY `[r1, r2]` once the frame callback fires.
+    // 5. Incremental commits arriving while a host frame callback is still
+    //    pending publish immediately with exact tight decoded damage `[r1, r2]`
+    //    instead of waiting behind `wl_surface.frame`, and firing the callback
+    //    afterwards emits no extra damage.
     let r1 = TileRect {
         x: 60,
         y: 60,
@@ -16290,18 +16326,18 @@ fn test_wprsc_tight_decoded_damage_full_app_damage_scroll_dedup_and_coalescing()
             false,
         );
     }
-    assert!(
-        take_damage(&mut h).is_empty(),
-        "no damage may be emitted before held frame callback fires"
-    );
-    h.fire_frame_callbacks();
     assert_eq!(
         take_damage(&mut h),
         vec![
             Rectangle::new(60, 60, 20, 20),
             Rectangle::new(320, 320, 24, 18),
         ],
-        "coalesced incremental frames must emit exact union of decoded rects"
+        "decoupled incremental commits must emit exact tight decoded rects immediately"
+    );
+    h.fire_frame_callbacks();
+    assert!(
+        take_damage(&mut h).is_empty(),
+        "frame callback with no dirty buffer must not emit duplicate damage"
     );
 
     // 6. Empty incremental frame (`copy_rects = []`, `tile_rects = []`) with

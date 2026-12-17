@@ -1795,6 +1795,7 @@ impl LinkEstimator {
             estimated_bps: self.estimated_bps,
             queue_delay: self.last_queue_delay,
             in_flight_frames,
+            max_in_flight_frames: self.max_in_flight_frames(),
             tier_idx: self.tier_idx,
             target_framerate_hz: self.target_framerate_hz(),
         }

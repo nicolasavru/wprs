@@ -25,6 +25,27 @@ use crate::prelude::*;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::CursorShape;
+
+pub(crate) fn is_resize_edge_cursor(shape: CursorShape) -> bool {
+    matches!(
+        shape,
+        CursorShape::EResize
+            | CursorShape::NResize
+            | CursorShape::NeResize
+            | CursorShape::NwResize
+            | CursorShape::SResize
+            | CursorShape::SeResize
+            | CursorShape::SwResize
+            | CursorShape::WResize
+            | CursorShape::EwResize
+            | CursorShape::NsResize
+            | CursorShape::NeswResize
+            | CursorShape::NwseResize
+            | CursorShape::ColResize
+            | CursorShape::RowResize
+    )
+}
 
 impl WprsClientState {
     pub(super) fn ensure_cursor_surface(&mut self, client_surface: ClientSurface) -> Result<()> {
@@ -123,6 +144,26 @@ impl WprsClientState {
                 .location(loc!())?;
         }
         self.input.current_cursor_image = Some(cursor_image);
+        let entered = self
+            .input
+            .seat_objects
+            .iter()
+            .filter_map(|seat| seat.pointer.as_ref()?.entered_surface())
+            .next_back()
+            .map(|(client, surface)| ClientSurface { client, surface });
+        if let Some(cs) = entered {
+            self.input.current_cursor_surface = Some(cs);
+            let cacheable = match cursor_image.status {
+                CursorImageStatus::Hidden => false,
+                CursorImageStatus::Named(shape) => !is_resize_edge_cursor(shape),
+                CursorImageStatus::Surface { .. } => true,
+            };
+            if cacheable {
+                self.input
+                    .last_cursor_by_surface
+                    .insert(cs, cursor_image.status);
+            }
+        }
         self.apply_current_cursor_image(None)
     }
 }

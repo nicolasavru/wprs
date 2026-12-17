@@ -1151,7 +1151,7 @@ impl Default for VideoModeConfig {
             max_encoder_threads: 6,
             preset: DEFAULT_SVT_AV1_RTC_PRESET,
             min_bitrate_kbps: 500,
-            max_bitrate_kbps: 20_000,
+            max_bitrate_kbps: 60_000,
         }
     }
 }

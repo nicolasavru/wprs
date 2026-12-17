@@ -2952,6 +2952,22 @@ fn test_frame_backpressure_per_surface_in_flight_tracking() {
 }
 
 #[test]
+fn test_pending_pointer_hint_distinguishes_drag_and_axis() {
+    let mut hint = PendingPointerHint::default();
+    assert!(!hint.has_axis_scroll);
+    assert_eq!(hint.axis_focus_logical, None);
+    hint.record_drag((10.0, 20.0), 4.0, -2.0);
+    assert!(!hint.has_axis_scroll);
+    assert_eq!(hint.axis_focus_logical, None);
+    assert_eq!(hint.focus_logical, Some((10.0, 20.0)));
+    assert_eq!(hint.delta_logical, (4.0, -2.0));
+    hint.record_axis((50.0, 60.0), 0.0, -15.0);
+    assert!(hint.has_axis_scroll);
+    assert_eq!(hint.axis_focus_logical, Some((50.0, 60.0)));
+    assert_eq!(hint.delta_logical, (4.0, -17.0));
+}
+
+#[test]
 fn test_pending_damage_merge_cap_and_full() {
     let mut damage = PendingDamage::default();
     assert_eq!(damage.take_rects(), None);

@@ -212,6 +212,9 @@ pub struct LinkSnapshot {
     pub estimated_bps: Option<u64>,
     pub queue_delay: Duration,
     pub in_flight_frames: usize,
+    /// Active in-flight frame credit cap (`0` falls back to
+    /// [`crate::constants::MAX_IN_FLIGHT_FRAMES`]).
+    pub max_in_flight_frames: usize,
     pub tier_idx: usize,
     pub target_framerate_hz: u32,
 }
@@ -294,8 +297,17 @@ pub fn compute_target_bitrate_kbps(
     // from overspending bits on unconstrained links while allowing high-motion
     // 1080p/4K streams to use available bandwidth cleanly.
     let pixels = u64::from(encoded_w).saturating_mul(u64::from(encoded_h));
-    let res_cap_kbps = ((pixels.saturating_mul(3) / 1_000).max(u64::from(config.min_bitrate_kbps)))
-        .min(u64::from(config.max_bitrate_kbps)) as u32;
+    let fps = if link.target_framerate_hz == 0 {
+        30
+    } else {
+        link.target_framerate_hz
+    };
+    let fps_scale = (f64::from(fps) / 30.0).powf(0.75);
+    let base_res_kbps = (pixels as f64) * 3.0 / 1_000.0;
+    let res_cap_kbps = (base_res_kbps * fps_scale).round().clamp(
+        f64::from(config.min_bitrate_kbps),
+        f64::from(config.max_bitrate_kbps),
+    ) as u32;
 
     let Some(est_bps) = link.estimated_bps else {
         // Cold link estimate: pick a conservative mid-point bounded by
@@ -308,13 +320,19 @@ pub fn compute_target_bitrate_kbps(
     // backing off more aggressively when queue delay or in-flight depth rises.
     let queue_high =
         link.queue_delay >= Duration::from_millis(u64::from(config.min_queue_delay_ms));
-    let share_pct: u64 = if queue_high || link.in_flight_frames >= 2 {
-        45
-    } else if link.tier_idx > 0 {
-        55
+    let max_in_flight = if link.max_in_flight_frames == 0 {
+        crate::constants::MAX_IN_FLIGHT_FRAMES
     } else {
-        65
+        link.max_in_flight_frames
     };
+    let share_pct: u64 =
+        if queue_high || link.in_flight_frames >= max_in_flight.saturating_sub(1).max(2) {
+            45
+        } else if link.tier_idx > 0 {
+            55
+        } else {
+            65
+        };
     let link_budget_kbps = (est_bps.saturating_mul(share_pct) / 100 / 1_000) as u32;
     link_budget_kbps
         .min(res_cap_kbps)
@@ -520,6 +538,10 @@ impl SubrectMotionTracker {
     }
 }
 
+/// Hold-off duration after a video surface resizes before re-entering AV1 mode,
+/// preventing repeated SVT-AV1 encoder re-creation mid-drag.
+pub const VIDEO_RESIZE_SETTLE: Duration = Duration::from_millis(150);
+
 /// Per-surface AV1 video-mode state machine (one per `WlSurfaceId`, enabling
 /// independent classification of `wl_surface` toplevels, child `wl_subsurface`
 /// video elements, and embedded video sub-rectangles inside flattened desktops).
@@ -544,6 +566,8 @@ pub struct VideoModeTracker {
     last_dst_rect: Option<VideoRect>,
     last_encoded_dims: Option<(u32, u32)>,
     active_bitrate_kbps: Option<u32>,
+    resize_settle_until: Option<Instant>,
+    last_observed_dims: Option<(u32, u32)>,
 }
 
 impl VideoModeTracker {
@@ -629,6 +653,25 @@ impl VideoModeTracker {
             && self.recent_enter_timestamps.is_empty()
             && self.subrect_tracker.is_empty()
             && self.last_video_frame_at.is_none()
+            && self.resize_settle_until.is_none()
+    }
+
+    /// Requests that the next encoded AV1 frame (while active) be forced to a
+    /// keyframe in response to a client Picture Loss Indication (PLI).
+    #[inline]
+    pub fn request_keyframe(&mut self) {
+        if self.active_region.is_some() {
+            self.force_next_keyframe = true;
+        }
+    }
+
+    /// Arms or extends the post-resize settle hold-off window and clears any
+    /// in-progress AV1 entry streak.
+    #[inline]
+    pub fn note_resize(&mut self, now: Instant) {
+        self.resize_settle_until = Some(now + VIDEO_RESIZE_SETTLE);
+        self.recent_enter_timestamps.clear();
+        self.subrect_tracker.reset();
     }
 
     /// Resets entry streak without clearing `dirty_video_region`.
@@ -665,6 +708,8 @@ impl VideoModeTracker {
         self.exit_to_speshka();
         self.dirty_video_region = None;
         self.last_video_frame_at = None;
+        self.resize_settle_until = None;
+        self.last_observed_dims = None;
     }
 
     /// Feeds one completed `speshka` frame into the entry classifier. First
@@ -680,8 +725,22 @@ impl VideoModeTracker {
         obs: SpeshkaFrameObservation<'_>,
         link: LinkSnapshot,
     ) -> bool {
+        let dims = (obs.width, obs.height);
+        let dims_changed = self.last_observed_dims.is_some_and(|prev| prev != dims);
+        self.last_observed_dims = Some(dims);
         if self.active_region.is_some() {
             return false;
+        }
+        if dims_changed && self.resize_settle_until.is_some() {
+            self.note_resize(obs.now);
+        }
+        if let Some(until) = self.resize_settle_until {
+            if obs.now < until {
+                self.recent_enter_timestamps.clear();
+                self.subrect_tracker.reset();
+                return false;
+            }
+            self.resize_settle_until = None;
         }
         if !config.enabled
             || obs.had_copy_rects
@@ -869,10 +928,16 @@ impl VideoModeTracker {
         };
         let dst_rect = region.resolve(display_w, display_h);
         self.outside_subrect_streak = 0;
-        if !config.enabled
-            || stats.has_translucent_alpha
-            || !dst_rect.fits_within(display_w, display_h)
-        {
+        let resized_out = !dst_rect.fits_within(display_w, display_h)
+            || (matches!(region, ActiveVideoRegion::FullSurface)
+                && self.last_dst_rect.is_some_and(|prev| prev != dst_rect));
+        if resized_out {
+            self.exit_to_speshka();
+            self.note_resize(now);
+            self.last_observed_dims = Some((display_w, display_h));
+            return ActiveVideoDecision::ExitToSpeshka;
+        }
+        if !config.enabled || stats.has_translucent_alpha {
             self.exit_to_speshka();
             return ActiveVideoDecision::ExitToSpeshka;
         }
@@ -922,6 +987,7 @@ impl VideoModeTracker {
         self.force_next_keyframe = false;
         self.last_dst_rect = Some(dst_rect);
         self.last_encoded_dims = Some((encoded_width, encoded_height));
+        self.last_observed_dims = Some((display_w, display_h));
         self.last_video_frame_at = Some(now);
         self.dirty_video_region = match (self.dirty_video_region, region) {
             (_, ActiveVideoRegion::FullSurface) | (Some(PendingVideoRefresh::FullSurface), _) => {

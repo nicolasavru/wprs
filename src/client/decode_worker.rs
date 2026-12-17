@@ -69,6 +69,23 @@ fn modular_diff_us(later: u32, earlier: u32) -> u32 {
     if diff >= 0x8000_0000 { 0 } else { diff }
 }
 
+/// Failure category returned by `"wprsc-decode"`.
+#[derive(Debug)]
+pub(crate) enum DecodeError {
+    /// Fatal frame validation, missing base buffer, pool, or `speshka` decode
+    /// error requiring a full `BufferResyncRequested` and tile-cache reset.
+    Resync(anyhow::Error),
+    /// Video codec decode failure: the per-surface decoder has already been
+    /// dropped, the untouched previous `RemoteBuffer` (if any) is returned, and
+    /// `wprsc` emits `VideoKeyframeRequested` (PLI) without resetting
+    /// `ClientTileCache`.
+    #[cfg(feature = "av1")]
+    VideoKeyframe {
+        err: anyhow::Error,
+        restored_buffer: Option<Box<RemoteBuffer>>,
+    },
+}
+
 /// Completed frame-decode outcome returned from the `"wprsc-decode"` worker to
 /// `wprsc`'s main `calloop` thread.
 pub struct DecodeResult {
@@ -77,7 +94,7 @@ pub struct DecodeResult {
     pub(crate) frame_seq: u64,
     pub(crate) decode_us: u32,
     pub(crate) client_recv_us: u32,
-    pub(crate) outcome: Result<DecodedFrame>,
+    pub(crate) outcome: std::result::Result<DecodedFrame, DecodeError>,
 }
 
 enum DecodeCommand {
@@ -265,12 +282,15 @@ impl VideoDecoderMap {
 )]
 fn decode_video_frame(
     video_frame: VideoFrame,
-    prev_buffer: Option<RemoteBuffer>,
+    mut prev_buffer: Option<RemoteBuffer>,
     pool: &mut ShmSlotPool,
     decompressor: &mut ShardingDecompressor,
     video_decoders: &mut VideoDecoderMap,
-) -> Result<DecodedFrame> {
-    video_frame.validate().location(loc!())?;
+) -> std::result::Result<DecodedFrame, DecodeError> {
+    video_frame
+        .validate()
+        .location(loc!())
+        .map_err(DecodeError::Resync)?;
     let key = ClientSurface {
         client: video_frame.client,
         surface: video_frame.surface,
@@ -279,78 +299,102 @@ fn decode_video_frame(
     let dst_rect = video_frame.dst_rect();
     let is_full = video_frame.is_full_surface();
 
-    let mut buffer = match prev_buffer {
-        Some(mut buffer) if buffer.metadata == metadata => {
-            buffer.state = RemoteBufferState::Prepared;
-            buffer
-        },
-        other => {
-            if !is_full {
-                let prev_meta = other.as_ref().map(|b| b.metadata);
-                drop(other);
-                bail!(
-                    "received sub-rect video update without a matching buffer ({prev_meta:?} -> {metadata:?})",
+    let has_matching_prev = prev_buffer
+        .as_ref()
+        .is_some_and(|buffer| buffer.metadata == metadata);
+    if !is_full && !has_matching_prev {
+        let prev_meta = prev_buffer.as_ref().map(|b| b.metadata);
+        return Err(DecodeError::Resync(anyhow!(
+            "Received sub-rect video update without a matching buffer ({prev_meta:?} -> {metadata:?}).",
+        )));
+    }
+
+    // Decode and validate the AV1 picture before mutating `prev_buffer` or
+    // acquiring a swapchain slot so codec errors preserve the prior surface
+    // pixels cleanly for PLI recovery.
+    let decoded_pic = match video_frame.codec {
+        VideoCodec::Av1 => {
+            let needs_new = video_decoders
+                .decoders
+                .get(&key)
+                .is_none_or(|&(ew, eh, _)| {
+                    ew != video_frame.encoded_width || eh != video_frame.encoded_height
+                });
+            if needs_new {
+                let n_threads = default_worker_count().get().min(8) as u32;
+                let decoder = match Av1Decoder::new(n_threads).location(loc!()) {
+                    Ok(decoder) => decoder,
+                    Err(err) => {
+                        return Err(DecodeError::VideoKeyframe {
+                            err,
+                            restored_buffer: has_matching_prev
+                                .then(|| prev_buffer.take().map(Box::new))
+                                .flatten(),
+                        });
+                    },
+                };
+                video_decoders.decoders.insert(
+                    key,
+                    (
+                        video_frame.encoded_width,
+                        video_frame.encoded_height,
+                        decoder,
+                    ),
                 );
             }
-            drop(other);
-            RemoteBuffer::new(metadata, pool).location(loc!())?
+            let (_, _, decoder) = video_decoders
+                .decoders
+                .get_mut(&key)
+                .expect("video decoder inserted above");
+            match decoder.decode_picture_checked(
+                video_frame.payload,
+                video_frame.encoded_width,
+                video_frame.encoded_height,
+                video_frame.color_space,
+            ) {
+                Ok(pic) => pic,
+                Err(err) => {
+                    video_decoders.decoders.remove(&key);
+                    return Err(DecodeError::VideoKeyframe {
+                        err,
+                        restored_buffer: has_matching_prev
+                            .then(|| prev_buffer.take().map(Box::new))
+                            .flatten(),
+                    });
+                },
+            }
         },
     };
 
-    let decode_into = |payload: Vec<u8>,
-                       dst_full: &mut [u8],
-                       dst_stride: usize,
-                       video_decoders: &mut VideoDecoderMap|
-     -> Result<()> {
-        let offset = (dst_rect.y as usize) * dst_stride + (dst_rect.x as usize) * 4;
-        let decode_res = match video_frame.codec {
-            VideoCodec::Av1 => {
-                let needs_new = video_decoders
-                    .decoders
-                    .get(&key)
-                    .is_none_or(|&(ew, eh, _)| {
-                        ew != video_frame.encoded_width || eh != video_frame.encoded_height
-                    });
-                if needs_new {
-                    let n_threads = default_worker_count().get().min(4) as u32;
-                    let decoder = Av1Decoder::new(n_threads).location(loc!())?;
-                    video_decoders.decoders.insert(
-                        key,
-                        (
-                            video_frame.encoded_width,
-                            video_frame.encoded_height,
-                            decoder,
-                        ),
-                    );
-                }
-                let (_, _, decoder) = video_decoders
-                    .decoders
-                    .get_mut(&key)
-                    .expect("video decoder inserted above");
-                decoder.decode_to_bgra(
-                    payload,
-                    video_frame.encoded_width,
-                    video_frame.encoded_height,
-                    video_frame.color_space,
-                    &mut dst_full[offset..],
-                    dst_stride,
-                    dst_rect.w,
-                    dst_rect.h,
-                )
-            },
-        };
-        if let Err(err) = decode_res {
-            video_decoders.decoders.remove(&key);
-            return Err(err).location(loc!());
-        }
-        Ok(())
+    let mut buffer = if has_matching_prev {
+        let mut buffer = prev_buffer.take().expect("checked matching prev_buffer");
+        buffer.state = RemoteBufferState::Prepared;
+        buffer
+    } else {
+        drop(prev_buffer);
+        RemoteBuffer::new(metadata, pool)
+            .location(loc!())
+            .map_err(DecodeError::Resync)?
     };
 
+    let (_, _, decoder) = video_decoders
+        .decoders
+        .get_mut(&key)
+        .expect("video decoder present after decode_picture_checked");
     if is_full {
         let (canvas, canvas_stride) = buffer
             .canvas(None, &[], pool, decompressor)
-            .location(loc!())?;
-        decode_into(video_frame.payload, canvas, canvas_stride, video_decoders)?;
+            .location(loc!())
+            .map_err(DecodeError::Resync)?;
+        if let Err(err) =
+            decoder.write_bgra(decoded_pic, canvas, canvas_stride, dst_rect.w, dst_rect.h)
+        {
+            video_decoders.decoders.remove(&key);
+            return Err(DecodeError::VideoKeyframe {
+                err,
+                restored_buffer: None,
+            });
+        }
         Ok(DecodedFrame {
             buffer,
             damage: DecodedDamage::full(),
@@ -359,8 +403,22 @@ fn decode_video_frame(
         let rects = [dst_rect];
         let (canvas, canvas_stride) = buffer
             .canvas(Some(&rects), &[], pool, decompressor)
-            .location(loc!())?;
-        decode_into(video_frame.payload, canvas, canvas_stride, video_decoders)?;
+            .location(loc!())
+            .map_err(DecodeError::Resync)?;
+        let offset = (dst_rect.y as usize) * canvas_stride + (dst_rect.x as usize) * 4;
+        if let Err(err) = decoder.write_bgra(
+            decoded_pic,
+            &mut canvas[offset..],
+            canvas_stride,
+            dst_rect.w,
+            dst_rect.h,
+        ) {
+            video_decoders.decoders.remove(&key);
+            return Err(DecodeError::VideoKeyframe {
+                err,
+                restored_buffer: None,
+            });
+        }
         Ok(DecodedFrame {
             buffer,
             damage: DecodedDamage::from_incremental(&[], &rects),
@@ -387,12 +445,15 @@ fn decode_video_frame(
     _pool: &mut ShmSlotPool,
     _decompressor: &mut ShardingDecompressor,
     _video_decoders: &mut VideoDecoderMap,
-) -> Result<DecodedFrame> {
-    video_frame.validate().location(loc!())?;
+) -> std::result::Result<DecodedFrame, DecodeError> {
+    video_frame
+        .validate()
+        .location(loc!())
+        .map_err(DecodeError::Resync)?;
     match video_frame.codec {
-        VideoCodec::Av1 => bail!(
+        VideoCodec::Av1 => Err(DecodeError::Resync(anyhow!(
             "Received unexpected AV1 VideoFrame, but this wprsc build does not include the `av1` feature."
-        ),
+        ))),
     }
 }
 
@@ -451,7 +512,8 @@ fn decode_worker_loop(
                     &mut pool,
                     &mut decompressor,
                     &mut tile_cache,
-                );
+                )
+                .map_err(DecodeError::Resync);
                 let decode_done_us = monotonic_clock_us();
                 let client_recv_us = recv_done_us
                     .as_deref()

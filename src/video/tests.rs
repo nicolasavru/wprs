@@ -283,6 +283,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
         estimated_bps: Some(25_000_000),
         queue_delay: Duration::from_millis(5),
         in_flight_frames: 1,
+        max_in_flight_frames: 0,
         tier_idx: 0,
         target_framerate_hz: 60,
     };
@@ -290,6 +291,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
         estimated_bps: Some(2_000_000_000),
         queue_delay: Duration::from_millis(0),
         in_flight_frames: 0,
+        max_in_flight_frames: 0,
         tier_idx: 0,
         target_framerate_hz: 60,
     };
@@ -443,6 +445,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
         estimated_bps: Some(6_000_000),
         queue_delay: Duration::from_millis(20),
         in_flight_frames: 2,
+        max_in_flight_frames: 0,
         tier_idx: 1,
         target_framerate_hz: 30,
     };
@@ -450,6 +453,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
         estimated_bps: Some(50_000_000),
         queue_delay: Duration::from_millis(2),
         in_flight_frames: 1,
+        max_in_flight_frames: 0,
         tier_idx: 0,
         target_framerate_hz: 60,
     };
@@ -575,6 +579,7 @@ fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downs
         estimated_bps: Some(25_000_000),
         queue_delay: Duration::from_millis(5),
         in_flight_frames: 1,
+        max_in_flight_frames: 0,
         tier_idx: 0,
         target_framerate_hz: 60,
     };
@@ -1585,4 +1590,179 @@ fn test_svt_av1_rav1d_subrect_compositing_and_forced_keyframe() {
             );
         }
     }
+}
+
+#[test]
+fn test_video_abr_fps_scaling_max_in_flight_pli_and_resize_settle() {
+    use crate::video::tracker::VIDEO_RESIZE_SETTLE;
+
+    let cfg = VideoModeConfig::default();
+    assert_eq!(cfg.max_bitrate_kbps, 60_000);
+
+    // 1. FPS scaling (`(fps / 30)^0.75`) raises the 1080p resolution cap above 30 fps.
+    let link_30 = LinkSnapshot {
+        estimated_bps: Some(100_000_000),
+        queue_delay: Duration::ZERO,
+        in_flight_frames: 0,
+        max_in_flight_frames: 3,
+        tier_idx: 0,
+        target_framerate_hz: 30,
+    };
+    let link_120 = LinkSnapshot {
+        target_framerate_hz: 120,
+        ..link_30
+    };
+    let br_30 = compute_target_bitrate_kbps(&cfg, 1920, 1080, link_30);
+    let br_120 = compute_target_bitrate_kbps(&cfg, 1920, 1080, link_120);
+    assert!(
+        br_120 > br_30 * 2,
+        "expected 120 fps cap ({br_120}) > 2 * 30 fps ({br_30})"
+    );
+    // `target_framerate_hz == 0` falls back to 30 fps.
+    assert_eq!(
+        compute_target_bitrate_kbps(
+            &cfg,
+            1920,
+            1080,
+            LinkSnapshot {
+                target_framerate_hz: 0,
+                ..link_30
+            }
+        ),
+        br_30
+    );
+
+    // 2. High-BDP `max_in_flight_frames = 8` keeps 65% share at `in_flight = 4`
+    //    and drops to 45% only at `in_flight >= 7`.
+    let link_mid = LinkSnapshot {
+        estimated_bps: Some(10_000_000),
+        queue_delay: Duration::ZERO,
+        in_flight_frames: 4,
+        max_in_flight_frames: 8,
+        tier_idx: 0,
+        target_framerate_hz: 60,
+    };
+    let link_full = LinkSnapshot {
+        in_flight_frames: 7,
+        ..link_mid
+    };
+    assert_eq!(
+        compute_target_bitrate_kbps(&cfg, 1920, 1080, link_mid),
+        6_500
+    );
+    assert_eq!(
+        compute_target_bitrate_kbps(&cfg, 1920, 1080, link_full),
+        4_500
+    );
+
+    // 3. PLI (`request_keyframe`) forces keyframe on active video without
+    //    touching inactive trackers.
+    let mut tracker = VideoModeTracker::default();
+    tracker.request_keyframe();
+    assert!(tracker.is_empty());
+
+    let fast_cfg = VideoModeConfig {
+        enter_frames: 1,
+        max_bandwidth_bps: 0,
+        ..VideoModeConfig::default()
+    };
+    let t0 = Instant::now();
+    let make_obs = |w: u32, h: u32, now: Instant| SpeshkaFrameObservation {
+        width: w,
+        height: h,
+        dirty_pixels: u64::from(w) * u64::from(h),
+        photo_pixels: u64::from(w) * u64::from(h),
+        had_copy_rects: false,
+        has_translucent_alpha: false,
+        content_type: ContentType::Video,
+        dirty_photo_tiles: &[],
+        now,
+    };
+    assert!(tracker.observe_speshka_frame(&fast_cfg, make_obs(640, 360, t0), link_mid));
+    assert!(matches!(
+        tracker.evaluate_active_snapshot(
+            &fast_cfg,
+            640,
+            360,
+            VideoSnapshotStats {
+                dirty_pixels: 640 * 360,
+                has_translucent_alpha: false,
+            },
+            link_mid,
+            t0,
+        ),
+        ActiveVideoDecision::Encode {
+            force_keyframe: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        tracker.evaluate_active_snapshot(
+            &fast_cfg,
+            640,
+            360,
+            VideoSnapshotStats {
+                dirty_pixels: 640 * 360,
+                has_translucent_alpha: false,
+            },
+            link_mid,
+            t0 + Duration::from_millis(16),
+        ),
+        ActiveVideoDecision::Encode {
+            force_keyframe: false,
+            ..
+        }
+    ));
+    tracker.request_keyframe();
+    assert!(matches!(
+        tracker.evaluate_active_snapshot(
+            &fast_cfg,
+            640,
+            360,
+            VideoSnapshotStats {
+                dirty_pixels: 640 * 360,
+                has_translucent_alpha: false,
+            },
+            link_mid,
+            t0 + Duration::from_millis(32),
+        ),
+        ActiveVideoDecision::Encode {
+            force_keyframe: true,
+            ..
+        }
+    ));
+
+    // 4. Resizing an active FullSurface exits to speshka and blocks re-entry
+    //    for `VIDEO_RESIZE_SETTLE` (extending on subsequent dimension changes).
+    let t_resize = t0 + Duration::from_millis(48);
+    assert_eq!(
+        tracker.evaluate_active_snapshot(
+            &fast_cfg,
+            800,
+            600,
+            VideoSnapshotStats {
+                dirty_pixels: 800 * 600,
+                has_translucent_alpha: false,
+            },
+            link_mid,
+            t_resize,
+        ),
+        ActiveVideoDecision::ExitToSpeshka
+    );
+    assert!(!tracker.is_active());
+    assert!(!tracker.is_empty());
+    let t_drag = t_resize + Duration::from_millis(100);
+    assert!(!tracker.observe_speshka_frame(&fast_cfg, make_obs(900, 700, t_drag), link_mid));
+    // Still blocked 100 ms after the second resize (extended window).
+    assert!(!tracker.observe_speshka_frame(
+        &fast_cfg,
+        make_obs(900, 700, t_drag + Duration::from_millis(100)),
+        link_mid,
+    ));
+    // Re-enters once `VIDEO_RESIZE_SETTLE` passes after `t_drag`.
+    assert!(tracker.observe_speshka_frame(
+        &fast_cfg,
+        make_obs(900, 700, t_drag + VIDEO_RESIZE_SETTLE),
+        link_mid,
+    ));
 }

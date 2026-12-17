@@ -80,6 +80,7 @@ pub(crate) const RESIZE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(250)
 pub(crate) struct DragResizePacer {
     in_flight_since: Option<Instant>,
     pending: Option<ToplevelConfigure>,
+    generation: u64,
 }
 
 impl DragResizePacer {
@@ -97,9 +98,14 @@ impl DragResizePacer {
             });
         if send_now {
             self.in_flight_since = is_resizing.then_some(now);
-            self.pending = None;
+            if self.pending.take().is_some() {
+                self.generation = self.generation.wrapping_add(1);
+            }
             Some(configure)
         } else {
+            if self.pending.is_none() {
+                self.generation = self.generation.wrapping_add(1);
+            }
             self.pending = Some(configure);
             None
         }
@@ -115,6 +121,7 @@ impl DragResizePacer {
                 match self.pending.take() {
                     Some(next) => {
                         self.in_flight_since = Some(now);
+                        self.generation = self.generation.wrapping_add(1);
                         Some(next)
                     },
                     None => {
@@ -125,11 +132,40 @@ impl DragResizePacer {
             },
             Some(BufferAssignment::Removed) => {
                 self.in_flight_since = None;
-                self.pending = None;
+                if self.pending.take().is_some() {
+                    self.generation = self.generation.wrapping_add(1);
+                }
                 None
             },
             None => None,
         }
+    }
+
+    pub(crate) fn pending_deadline(&self) -> Option<(u64, Instant)> {
+        if self.pending.is_some() {
+            self.in_flight_since
+                .map(|sent_at| (self.generation, sent_at + RESIZE_IN_FLIGHT_TIMEOUT))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn flush_if_timed_out(
+        &mut self,
+        generation: u64,
+        now: Instant,
+    ) -> Option<ToplevelConfigure> {
+        if self.generation != generation {
+            return None;
+        }
+        let sent_at = self.in_flight_since?;
+        if now.saturating_duration_since(sent_at) < RESIZE_IN_FLIGHT_TIMEOUT {
+            return None;
+        }
+        let next = self.pending.take()?;
+        self.in_flight_since = Some(now);
+        self.generation = self.generation.wrapping_add(1);
+        Some(next)
     }
 }
 
