@@ -1601,8 +1601,24 @@ fn test_copy_rect_validation_and_footprint_disjointness() {
         assert!(bad.validate_in_bounds(1920, 1080).is_err());
     }
 
-    let mut five_panes = four_panes.to_vec();
-    five_panes.push(CopyRect {
+    let max_panes: Vec<CopyRect> = (0..MAX_COPY_RECTS)
+        .map(|i| {
+            let col = (i % 4) as u32;
+            let row = (i / 4) as u32;
+            CopyRect {
+                src_x: col * 480 + 16,
+                src_y: row * 500 + 32,
+                dst_x: col * 480 + 16,
+                dst_y: row * 500,
+                w: 400,
+                h: 420,
+            }
+        })
+        .collect();
+    validate_copy_rects(&max_panes, 1920, 1080).unwrap();
+
+    let mut too_many_panes = max_panes.clone();
+    too_many_panes.push(CopyRect {
         src_x: 0,
         src_y: 1010,
         dst_x: 0,
@@ -1610,7 +1626,7 @@ fn test_copy_rect_validation_and_footprint_disjointness() {
         w: 100,
         h: 50,
     });
-    assert!(validate_copy_rects(&five_panes, 1920, 1080).is_err());
+    assert!(validate_copy_rects(&too_many_panes, 1920, 1080).is_err());
 
     let overlapping = [
         CopyRect {
@@ -1651,6 +1667,7 @@ fn test_copy_rect_validation_and_footprint_disjointness() {
             }],
         ),
         (four_panes.to_vec(), vec![]),
+        (max_panes, vec![]),
     ] {
         let hdr = RawBufferHeader {
             frame_seq: 77,

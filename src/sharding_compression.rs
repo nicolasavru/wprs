@@ -2310,6 +2310,7 @@ pub fn default_worker_count() -> NonZeroUsize {
 
 pub struct ShardingCompressor {
     pub(crate) pool: WorkerPool<CompressorWorkerState>,
+    pub(crate) diag_seam_buf: Vec<u8>,
 }
 
 impl ShardingCompressor {
@@ -2321,7 +2322,10 @@ impl ShardingCompressor {
             CompressorWorkerState::new(worker_idx, compression_level)
         })
         .location(loc!())?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            diag_seam_buf: Vec::new(),
+        })
     }
 
     #[inline]
@@ -2332,6 +2336,7 @@ impl ShardingCompressor {
 
 pub struct ShardingDecompressor {
     pub(crate) pool: WorkerPool<DecompressorWorkerState>,
+    pub(crate) diag_seam_buf: Vec<u8>,
 }
 
 impl ShardingDecompressor {
@@ -2343,7 +2348,10 @@ impl ShardingDecompressor {
             DecompressorWorkerState::new(idx)
         })
         .location(loc!())?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            diag_seam_buf: Vec::new(),
+        })
     }
 
     #[inline]

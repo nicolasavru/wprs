@@ -56,17 +56,35 @@ use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::WorkerPool;
 use crate::vec4u8::Vec4u8;
 
-const MIN_COPY_DIM: u32 = 256;
+const MIN_NARROW_COPY_DIM: u32 = 128;
+const MIN_LONG_COPY_DIM: u32 = 256;
 const MIN_COPY_EXTENT: u32 = 64;
-const MIN_COPY_AREA: u64 = 256 * 256;
+const MIN_COPY_AREA: u64 = 128 * 256;
+
+/// Maximum per-channel RGB LSB difference suppressed inside verified tolerant
+/// [`CopyRect`]s in `CompressionMode::Hybrid` (never used in `Lossless`).
+pub(crate) const HYBRID_DITHER_TOL: u8 = 2;
 
 /// Width in pixels of each cache-line-aligned horizontal probe strip (`64 B`).
 pub(crate) const STRIP_W: usize = 16;
-pub(crate) const STRIP_START_X: usize = 112;
-pub(crate) const STRIP_STEP_X: usize = 240;
+pub(crate) const STRIP_START_X: usize = 64;
+const STRIP_STEP_X_NARROW: usize = 128;
+const STRIP_STEP_X_WIDE: usize = 240;
 
 /// Maximum number of horizontal probe strips across a frame (covers up to 8K).
 const MAX_STRIPS: usize = 32;
+
+/// Horizontal spacing between Tier-0 probe strips: `128` px up to `4048` px
+/// width (guaranteeing a hit on every `>= 128`-px-wide narrow pane at any `x`)
+/// and `240` px above `4048` px (covering up to 8K within `MAX_STRIPS = 32`).
+#[inline(always)]
+pub(crate) const fn strip_step_x(width: usize) -> usize {
+    if width > STRIP_START_X + (MAX_STRIPS - 1) * STRIP_STEP_X_NARROW + STRIP_W {
+        STRIP_STEP_X_WIDE
+    } else {
+        STRIP_STEP_X_NARROW
+    }
+}
 
 /// Prime vertical stride in Tier 0 (`256 > 2 * 97` hits every `>= 256`px pane twice).
 const TIER0_MAX_STEP_Y: usize = 97;
@@ -162,11 +180,12 @@ impl LastCopyRects {
     }
 }
 
-/// Compact `272 B` Tier-0 activity summary passed from the stack-probe-free
+/// Compact `276 B` Tier-0 activity summary passed from the stack-probe-free
 /// Tier-0 SIMD loop into the out-of-line multi-stage detector.
 pub(crate) struct Tier0Grid {
     n_strips: u32,
     n_rows: u32,
+    step_x: u32,
     step_y: u32,
     band_y0: u32,
     row_changed_mask: [u32; MAX_TIER0_ROWS],
@@ -174,6 +193,11 @@ pub(crate) struct Tier0Grid {
 }
 
 impl Tier0Grid {
+    #[inline(always)]
+    const fn strip_x(&self, si: usize) -> usize {
+        STRIP_START_X + si * (self.step_x as usize)
+    }
+
     #[inline(always)]
     const fn row_y(&self, ri: usize) -> usize {
         self.band_y0 as usize + (self.step_y as usize) / 2 + ri * (self.step_y as usize)
@@ -200,7 +224,7 @@ impl Tier0Grid {
                 let si = bits.trailing_zeros() as usize;
                 let bit = 1u32 << si;
                 bits ^= bit;
-                if !excluded.contains_pt(strip_x(si), ry) {
+                if !excluded.contains_pt(self.strip_x(si), ry) {
                     f(ri, ry, si, (nm & bit) != 0);
                 }
             }
@@ -208,10 +232,28 @@ impl Tier0Grid {
     }
 }
 
+/// Returns `true` when packed `BGRA` pixels `a` and `b` match within per-channel
+/// RGB tolerance `TOL` (with exact alpha when `has_alpha` is `true`).
+#[inline(always)]
+fn px_eq_tol<const TOL: u8>(a: u32, b: u32, has_alpha: bool) -> bool {
+    if TOL == 0 {
+        return a == b;
+    }
+    if a == b {
+        return true;
+    }
+    if has_alpha && (a >> 24) != (b >> 24) {
+        return false;
+    }
+    ((a & 0xFF) as u8).abs_diff((b & 0xFF) as u8) <= TOL
+        && (((a >> 8) & 0xFF) as u8).abs_diff(((b >> 8) & 0xFF) as u8) <= TOL
+        && (((a >> 16) & 0xFF) as u8).abs_diff(((b >> 16) & 0xFF) as u8) <= TOL
+}
+
 /// Immutable frame geometry and runtime alpha mask shared by all detection
 /// helpers without `const HAS_ALPHA: bool` monomorphization.
 #[derive(Copy, Clone)]
-struct FrameView<'a> {
+pub(super) struct FrameView<'a> {
     curr: ImagePointer<'a, Vec4u8>,
     prev: &'a [Vec4u8],
     alpha_mask: u32,
@@ -219,7 +261,7 @@ struct FrameView<'a> {
 
 impl<'a> FrameView<'a> {
     #[inline(always)]
-    fn new(curr: ImagePointer<'a, Vec4u8>, prev: &'a [Vec4u8], has_alpha: bool) -> Self {
+    pub(super) fn new(curr: ImagePointer<'a, Vec4u8>, prev: &'a [Vec4u8], has_alpha: bool) -> Self {
         if curr.height() > 0 {
             let required = (curr.height() - 1) * curr.stride() + curr.width();
             assert!(
@@ -288,10 +330,20 @@ impl<'a> FrameView<'a> {
         self.key(self.prev_row(y)[x])
     }
 
+    #[inline(always)]
+    fn has_alpha(&self) -> bool {
+        self.alpha_mask == u32::MAX
+    }
+
+    #[inline(always)]
+    fn curr_green(&self, y: usize, x: usize) -> u8 {
+        self.curr.read(y, x).1
+    }
+
     /// Compares `curr[(dst_y, dst_x)]` against `prow_s[src_x]` and
     /// `prow_d[dst_x]`, updating `(moved, bad)` counters in place.
     #[inline(always)]
-    fn tally_row_px(
+    fn tally_row_px<const TOL: u8>(
         &self,
         dst_y: usize,
         prow_s: &[Vec4u8],
@@ -301,9 +353,10 @@ impl<'a> FrameView<'a> {
         moved: &mut usize,
         bad: &mut usize,
     ) {
+        let has_alpha = self.has_alpha();
         let c = self.curr_px(dst_y, dst_x);
-        if c == self.key(prow_s[src_x]) {
-            if c != self.key(prow_d[dst_x]) {
+        if px_eq_tol::<TOL>(c, self.key(prow_s[src_x]), has_alpha) {
+            if !px_eq_tol::<TOL>(c, self.key(prow_d[dst_x]), has_alpha) {
                 *moved += 1;
             }
         } else {
@@ -314,7 +367,7 @@ impl<'a> FrameView<'a> {
     /// Scores a slice of destination `x` coordinates on row `dst_y` against
     /// `(dst_y - dy, x - dx)`. Returns `(-5, false)` if any pair is excluded.
     #[inline(always)]
-    fn score_row_xs(
+    fn score_row_xs<const TOL: u8>(
         &self,
         dst_y: usize,
         xs: &[usize],
@@ -332,7 +385,7 @@ impl<'a> FrameView<'a> {
             if excluded.contains_pair(has_excl, dst_x, dst_y, src_x, src_y) {
                 return (-5, false);
             }
-            self.tally_row_px(dst_y, prow_s, prow_d, dst_x, src_x, &mut m, &mut b);
+            self.tally_row_px::<TOL>(dst_y, prow_s, prow_d, dst_x, src_x, &mut m, &mut b);
         }
         (shift_score(m, b, xs.len(), 4), m > 0 && b * 8 <= xs.len())
     }
@@ -899,13 +952,20 @@ fn run_blit_worker(spec: &BlitSpec<'_>, work: &BlitWork<'_>, next: &AtomicUsize)
     }
 }
 
-/// Applies a validated [`CopyRect`] in place using `pool`, `tier`, and optional
-/// non-temporal streaming stores via a single shared non-generic worker body.
+/// Maximum scratch bytes reserved for parallel diagonal `CopyRect` seams
+/// (`6 MiB` allows all 16 threads on 4K pans up to `dy = 24` without
+/// reallocating or exceeding L3 capacity).
+pub(super) const MAX_DIAG_SEAM_BYTES: usize = 6 * 1024 * 1024;
+
+/// Applies a validated [`CopyRect`] in place using `pool`, `diag_seam_buf`,
+/// `tier`, and optional non-temporal streaming stores via a single shared
+/// non-generic worker body.
 pub(super) fn apply_copy_rect_in_place_pool_with<S: Send + 'static>(
     buf: &mut [u8],
     stride: usize,
     cr: CopyRect,
     pool: &mut WorkerPool<S>,
+    diag_seam_buf: &mut Vec<u8>,
     tier: arch::Tier,
     stream: bool,
 ) {
@@ -982,7 +1042,6 @@ pub(super) fn apply_copy_rect_in_place_pool_with<S: Send + 'static>(
 
     let move_up = dst_y0 < src_y0;
     if !disjoint && src_x != dst_x && parallel_ok {
-        const MAX_DIAG_SEAM_BYTES: usize = 4 * 1024 * 1024;
         let shift_y = src_y0.abs_diff(dst_y0);
         let seam_bytes = shift_y.saturating_mul(row_bytes);
         let max_by_mem = MAX_DIAG_SEAM_BYTES
@@ -990,8 +1049,7 @@ pub(super) fn apply_copy_rect_in_place_pool_with<S: Send + 'static>(
             .map_or(1, |n| n + 1);
         let n_bands = n_threads
             .min(copy_h.checked_div(2 * shift_y).unwrap_or(1))
-            .min(max_by_mem)
-            .min(8);
+            .min(max_by_mem);
         if n_bands >= 2 {
             let plan = DiagPlan {
                 shift_y,
@@ -1001,25 +1059,26 @@ pub(super) fn apply_copy_rect_in_place_pool_with<S: Send + 'static>(
             };
             let n_seams = n_bands - 1;
             let total_seam_bytes = n_seams * seam_bytes;
-            let mut seam_buf: Vec<u8> = Vec::with_capacity(total_seam_bytes);
+            diag_seam_buf.clear();
+            diag_seam_buf.reserve(total_seam_bytes);
             run(
                 pool,
                 n_seams,
                 BlitWork::DiagSaveSeams(
                     src_buf,
                     DisjointImageMut::from_uninit_slice(
-                        &mut seam_buf.spare_capacity_mut()[..total_seam_bytes],
+                        &mut diag_seam_buf.spare_capacity_mut()[..total_seam_bytes],
                         1,
                     ),
                     plan,
                 ),
             );
             // SAFETY: Step A initialized every byte in `0..total_seam_bytes` before joining.
-            unsafe { seam_buf.set_len(total_seam_bytes) };
+            unsafe { diag_seam_buf.set_len(total_seam_bytes) };
             run(
                 pool,
                 n_bands,
-                BlitWork::DiagReplayBands(SyncConstBuf::from_slice(&seam_buf), plan),
+                BlitWork::DiagReplayBands(SyncConstBuf::from_slice(diag_seam_buf), plan),
             );
             return;
         }
@@ -1419,13 +1478,14 @@ pub(super) fn apply_copy_rects_in_place_pool<S: Send + 'static>(
     stride: usize,
     copy_rects: &[CopyRect],
     pool: &mut WorkerPool<S>,
+    diag_seam_buf: &mut Vec<u8>,
     tier: arch::Tier,
     allow_stream: bool,
 ) {
     let n_threads = pool.parallelism();
     for &cr in copy_rects {
         let stream = allow_stream && should_stream_copy_rect(cr, n_threads);
-        apply_copy_rect_in_place_pool_with(buf, stride, cr, pool, tier, stream);
+        apply_copy_rect_in_place_pool_with(buf, stride, cr, pool, diag_seam_buf, tier, stream);
     }
 }
 
@@ -1438,7 +1498,15 @@ pub(super) fn apply_copy_rect_in_place_parallel_with(
     tier: arch::Tier,
     use_stream: bool,
 ) {
-    apply_copy_rect_in_place_pool_with(buf, stride, cr, &mut decompressor.pool, tier, use_stream);
+    apply_copy_rect_in_place_pool_with(
+        buf,
+        stride,
+        cr,
+        &mut decompressor.pool,
+        &mut decompressor.diag_seam_buf,
+        tier,
+        use_stream,
+    );
 }
 
 /// Applies a single validated [`CopyRect`] in place using `decompressor`'s
@@ -1467,6 +1535,7 @@ pub fn apply_copy_rects_in_place_parallel(
         stride,
         copy_rects,
         &mut decompressor.pool,
+        &mut decompressor.diag_seam_buf,
         arch::Tier::detect(),
         true,
     );
@@ -1753,19 +1822,15 @@ fn refine_span_edges(
 ///
 /// # Safety-usable invariant
 /// For every `si < strip_count(width)`,
-/// `STRIP_START_X + si * STRIP_STEP_X + STRIP_W <= width`.
+/// `STRIP_START_X + si * strip_step_x(width) + STRIP_W <= width`.
 #[inline(always)]
 pub(crate) fn strip_count(width: usize) -> usize {
-    if width < MIN_COPY_DIM as usize {
+    if width < MIN_NARROW_COPY_DIM as usize {
         0
     } else {
-        (((width - STRIP_START_X - STRIP_W) / STRIP_STEP_X) + 1).min(MAX_STRIPS)
+        let step = strip_step_x(width);
+        (((width - STRIP_START_X - STRIP_W) / step) + 1).min(MAX_STRIPS)
     }
-}
-
-#[inline(always)]
-const fn strip_x(si: usize) -> usize {
-    STRIP_START_X + si * STRIP_STEP_X
 }
 
 /// Returns `true` when `fp` already covers `>= 65%` of the band so no second
@@ -1790,14 +1855,16 @@ fn scratch_slice<'a, T: Copy>(
     }
 }
 
-/// Evaluates an `n x n` 2D verification grid over `cr`, returning
+/// Evaluates an `n x n` 2D verification grid over `cr` under per-channel RGB
+/// tolerance `TOL`, returning
 /// `(n_match, n_changed, n_strict_win, n_regression, has_two_colors)`.
 #[inline(never)]
-fn eval_verify_grid(
+fn eval_verify_grid<const TOL: u8>(
     view: FrameView<'_>,
     cr: CopyRect,
     n: usize,
 ) -> (usize, usize, usize, usize, bool) {
+    let has_alpha = view.has_alpha();
     let (mut matched, mut ch, mut win, mut reg) = (0, 0, 0, 0);
     let (mut first, mut two) = (None, false);
     let (cw, ch_h) = (cr.w as usize, cr.h as usize);
@@ -1812,9 +1879,9 @@ fn eval_verify_grid(
             let c = view.curr_px(dst_y, dst_x);
             let ps = view.key(prow_s[src_x]);
             let p0 = view.key(prow_d[dst_x]);
-            let is_ch = c != p0;
+            let is_ch = !px_eq_tol::<TOL>(c, p0, has_alpha);
             ch += usize::from(is_ch);
-            if c == ps {
+            if px_eq_tol::<TOL>(c, ps, has_alpha) {
                 matched += 1;
                 two |= *first.get_or_insert(c) != c;
                 win += usize::from(is_ch);
@@ -1829,17 +1896,18 @@ fn eval_verify_grid(
 /// Evaluates a 16x16 2D verification grid over `cr`, returning `Some(n_match)`
 /// when profitability and match thresholds pass.
 #[inline]
-fn score_copy_rect_16x16(
+fn score_copy_rect_16x16<const TOL: u8>(
     view: FrameView<'_>,
     cr: CopyRect,
     min_match_pct: usize,
     min_changed_match_pct: usize,
 ) -> Option<usize> {
     let (n_match, n_changed, n_strict_win, n_regression, has_two_colors) =
-        eval_verify_grid(view, cr, 16);
+        eval_verify_grid::<TOL>(view, cr, 16);
+    let min_win = if TOL == 0 { 2 } else { 16 };
     (n_match * 100 >= 256 * min_match_pct
         && has_two_colors
-        && n_strict_win >= 2
+        && n_strict_win >= min_win
         && n_strict_win > n_regression * 2
         && n_strict_win * 100 >= n_changed * min_changed_match_pct)
         .then_some(n_match)
@@ -1847,14 +1915,15 @@ fn score_copy_rect_16x16(
 
 /// Fast sub-microsecond verification of a remembered [`CopyRect`]: 4x4 pre-check
 /// (`~50 ns`) followed by strict 16x16 scoring (`>= 80%` match, `>= 85%`
-/// changed-pixel match).
+/// changed-pixel match for `TOL == 0`; `>= 85% / >= 85%` for tolerant `TOL > 0`).
 #[inline]
-fn score_remembered_copy_rect(view: FrameView<'_>, cr: CopyRect) -> Option<usize> {
-    let (match4, changed4, win4, _, _) = eval_verify_grid(view, cr, 4);
+fn score_remembered_copy_rect<const TOL: u8>(view: FrameView<'_>, cr: CopyRect) -> Option<usize> {
+    let (match4, changed4, win4, _, _) = eval_verify_grid::<TOL>(view, cr, 4);
     if match4 < 13 || (changed4 > 0 && win4 * 4 < changed4 * 3) {
         return None;
     }
-    score_copy_rect_16x16(view, cr, 80, 85)
+    let min_match = if TOL == 0 { 80 } else { 85 };
+    score_copy_rect_16x16::<TOL>(view, cr, min_match, 85)
 }
 
 /// Wide spatial confirmation around `(xc, yc)` within `[0, width) x [band_y0, band_y1)`,
@@ -1970,7 +2039,7 @@ fn expand_seed_scores(scores: &[i32], seed_i: usize, min_steps: usize) -> Option
 /// enforcement, and 16x16 verification for arbitrary `(dx, dy) != (0, 0)`
 /// within `[0, view.width()) x [band_y0, band_y1)`.
 #[inline(never)]
-fn expand_and_verify_copy_rect(
+fn expand_and_verify_copy_rect<const TOL: u8>(
     view: FrameView<'_>,
     band_y0: usize,
     band_y1: usize,
@@ -2021,7 +2090,7 @@ fn expand_and_verify_copy_rect(
         let probe_xs = &probe_xs[..probe_w];
         for (i, slot) in y_scores.iter_mut().enumerate() {
             *slot = view
-                .score_row_xs(valid_y0 + i * y_step, probe_xs, dx, dy, excluded, has_excl)
+                .score_row_xs::<TOL>(valid_y0 + i * y_step, probe_xs, dx, dy, excluded, has_excl)
                 .0;
         }
         let seed_i = seed_dst_y.saturating_sub(valid_y0) / y_step;
@@ -2073,7 +2142,7 @@ fn expand_and_verify_copy_rect(
                     excl = true;
                     break;
                 }
-                view.tally_row_px(dst_y, prow_s, prow_d, dst_x, src_x, &mut m, &mut b);
+                view.tally_row_px::<TOL>(dst_y, prow_s, prow_d, dst_x, src_x, &mut m, &mut b);
             }
             if excl {
                 mb.1 = u16::MAX;
@@ -2093,7 +2162,7 @@ fn expand_and_verify_copy_rect(
     }
 
     let (bx0, bx1) = kadane_best_range(block_scores)?;
-    let (dst_x0, dst_x1) = refine_span_edges(
+    let (mut dst_x0, mut dst_x1) = refine_span_edges(
         valid_x0 + bx0 * X_BLOCK_W,
         (valid_x0 + bx1 * X_BLOCK_W).min(valid_x1),
         valid_x0,
@@ -2110,11 +2179,86 @@ fn expand_and_verify_copy_rect(
                 }
                 let prow_s = view.prev_row(src_y);
                 let prow_d = view.prev_row(dst_y);
-                view.tally_row_px(dst_y, prow_s, prow_d, dst_x, src_x, &mut m, &mut b);
+                view.tally_row_px::<TOL>(dst_y, prow_s, prow_d, dst_x, src_x, &mut m, &mut b);
             }
             (b * 4 > n_rows, m > 0 && b * 8 <= n_rows)
         },
     );
+    if TOL > 0 && dst_x1 > dst_x0 {
+        // Under tolerant dither suppression, flat background margins still carry
+        // `±1..2` LSB noise even though `moved == 0`. Extend outward across
+        // strictly zero-mismatch columns so those margins stay inside `tol_rects`
+        // instead of emitting uncompressed noise tiles. Scan in 64-px row-major
+        // chunks (`sample_rows` outer, contiguous horizontal span inner) so flat
+        // 4K margins stream L1d-hot instead of striding 16 pages per pixel.
+        const CHUNK: usize = 64;
+        let has_alpha = view.has_alpha();
+        let mut curr_chunk = [Vec4u8(0, 0, 0, 0); CHUNK];
+
+        while dst_x0 > valid_x0 {
+            let cx0 = dst_x0.saturating_sub(CHUNK).max(valid_x0);
+            let mut max_fail: Option<usize> = None;
+            for &dst_y in sample_rows {
+                let src_y = (dst_y as isize - dy as isize) as usize;
+                let prow_s = view.prev_row(src_y);
+                let stop_x = max_fail.map_or(cx0, |f| f + 1);
+                if stop_x >= dst_x0 {
+                    break;
+                }
+                let span_len = dst_x0 - stop_x;
+                view.curr
+                    .sub_row(dst_y, stop_x, span_len)
+                    .copy_to_nonoverlapping(&mut curr_chunk[..span_len]);
+                for (i, &cpx) in curr_chunk[..span_len].iter().enumerate().rev() {
+                    let dst_x = stop_x + i;
+                    let src_x = (dst_x as isize - dx as isize) as usize;
+                    if excluded.contains_pair(has_excl, dst_x, dst_y, src_x, src_y)
+                        || !px_eq_tol::<TOL>(view.key(cpx), view.key(prow_s[src_x]), has_alpha)
+                    {
+                        max_fail = Some(dst_x);
+                        break;
+                    }
+                }
+            }
+            if let Some(f) = max_fail {
+                dst_x0 = f + 1;
+                break;
+            }
+            dst_x0 = cx0;
+        }
+
+        while dst_x1 < valid_x1 {
+            let cx1 = (dst_x1 + CHUNK).min(valid_x1);
+            let mut min_fail: Option<usize> = None;
+            for &dst_y in sample_rows {
+                let src_y = (dst_y as isize - dy as isize) as usize;
+                let prow_s = view.prev_row(src_y);
+                let limit_x = min_fail.unwrap_or(cx1);
+                if dst_x1 >= limit_x {
+                    break;
+                }
+                let span_len = limit_x - dst_x1;
+                view.curr
+                    .sub_row(dst_y, dst_x1, span_len)
+                    .copy_to_nonoverlapping(&mut curr_chunk[..span_len]);
+                for (i, &cpx) in curr_chunk[..span_len].iter().enumerate() {
+                    let dst_x = dst_x1 + i;
+                    let src_x = (dst_x as isize - dx as isize) as usize;
+                    if excluded.contains_pair(has_excl, dst_x, dst_y, src_x, src_y)
+                        || !px_eq_tol::<TOL>(view.key(cpx), view.key(prow_s[src_x]), has_alpha)
+                    {
+                        min_fail = Some(dst_x);
+                        break;
+                    }
+                }
+            }
+            if let Some(f) = min_fail {
+                dst_x1 = f;
+                break;
+            }
+            dst_x1 = cx1;
+        }
+    }
     if dst_x1 <= dst_x0 || (dst_x1 - dst_x0) < MIN_COPY_EXTENT as usize {
         return None;
     }
@@ -2126,7 +2270,7 @@ fn expand_and_verify_copy_rect(
     let y_scores = scratch_slice(&mut stack_scores, &mut heap_scores, n_y, 0);
     for (i, slot) in y_scores.iter_mut().enumerate() {
         *slot = view
-            .score_row_xs(
+            .score_row_xs::<TOL>(
                 valid_y0 + i * y_step,
                 &sample_cols,
                 dx,
@@ -2137,7 +2281,7 @@ fn expand_and_verify_copy_rect(
             .0;
     }
     let (yi0, yi1) = kadane_best_range(y_scores)?;
-    let (dst_y0, dst_y1) = refine_span_edges(
+    let (mut dst_y0, mut dst_y1) = refine_span_edges(
         valid_y0 + yi0 * y_step,
         (valid_y0 + yi1 * y_step).min(valid_y1),
         valid_y0,
@@ -2145,20 +2289,50 @@ fn expand_and_verify_copy_rect(
         y_step,
         MAX_EDGE_GAP,
         |cy| {
-            let (s, strong) = view.score_row_xs(cy, &sample_cols, dx, dy, excluded, has_excl);
+            let (s, strong) =
+                view.score_row_xs::<TOL>(cy, &sample_cols, dx, dy, excluded, has_excl);
             (s < 0, strong)
         },
     );
+    if TOL > 0 && dst_y1 > dst_y0 {
+        let mut ext_cols = [0usize; 16];
+        fill_even(dst_x0, dst_x1 - dst_x0, &mut ext_cols);
+        let row_clean = |dst_y: usize| {
+            let src_y = (dst_y as isize - dy as isize) as usize;
+            let prow_s = view.prev_row(src_y);
+            let prow_d = view.prev_row(dst_y);
+            let (mut m, mut b) = (0usize, 0usize);
+            for &dst_x in &ext_cols {
+                let src_x = (dst_x as isize - dx as isize) as usize;
+                if excluded.contains_pair(has_excl, dst_x, dst_y, src_x, src_y) {
+                    return false;
+                }
+                view.tally_row_px::<TOL>(dst_y, prow_s, prow_d, dst_x, src_x, &mut m, &mut b);
+                if b > 0 {
+                    return false;
+                }
+            }
+            true
+        };
+        while dst_y0 > valid_y0 && row_clean(dst_y0 - 1) {
+            dst_y0 -= 1;
+        }
+        while dst_y1 < valid_y1 && row_clean(dst_y1) {
+            dst_y1 += 1;
+        }
+    }
     if dst_y1 <= dst_y0 {
         return None;
     }
 
     let (cw, ch) = (dst_x1 - dst_x0, dst_y1 - dst_y0);
+    let (fp_w, fp_h) = (cw + sx_abs, ch + sy_abs);
     if cw < MIN_COPY_EXTENT as usize
         || ch < MIN_COPY_EXTENT as usize
         || (cw as u64 * ch as u64) < MIN_COPY_AREA
-        || cw + sx_abs < MIN_COPY_DIM as usize
-        || ch + sy_abs < MIN_COPY_DIM as usize
+        || fp_w < MIN_NARROW_COPY_DIM as usize
+        || fp_h < MIN_NARROW_COPY_DIM as usize
+        || fp_w.max(fp_h) < MIN_LONG_COPY_DIM as usize
     {
         return None;
     }
@@ -2173,7 +2347,8 @@ fn expand_and_verify_copy_rect(
     if excluded.overlaps(cr.footprint()) {
         return None;
     }
-    score_copy_rect_16x16(view, cr, 75, 70).map(|_| cr)
+    let (min_m, min_ch) = if TOL == 0 { (75, 70) } else { (85, 85) };
+    score_copy_rect_16x16::<TOL>(view, cr, min_m, min_ch).map(|_| cr)
 }
 
 /// Expands up to two top-voted `(dx, dy)` candidates (with optional wide
@@ -2201,9 +2376,9 @@ fn expand_best_votes(
                 continue;
             }
         }
-        if let Some(cr) =
-            expand_and_verify_copy_rect(view, band_y0, band_y1, sx, sy, c.dx, c.dy, excluded, None)
-            && best.is_none_or(|b| cr.area() > b.area())
+        if let Some(cr) = expand_and_verify_copy_rect::<0>(
+            view, band_y0, band_y1, sx, sy, c.dx, c.dy, excluded, None,
+        ) && best.is_none_or(|b| cr.area() > b.area())
         {
             best = Some(cr);
         }
@@ -2231,7 +2406,10 @@ fn pick_two_strips(
             .max_by_key(|&si| (s_nu[si], s_rows[si]))
     };
     let first = best(&|_| true)?;
-    let second = best(&|si| si.abs_diff(first) >= 2).or_else(|| best(&|si| si != first));
+    let far_gap = (n_strips / 2).max(2);
+    let second = best(&|si| si.abs_diff(first) >= far_gap)
+        .or_else(|| best(&|si| si.abs_diff(first) >= 2))
+        .or_else(|| best(&|si| si != first));
     Some((first, second))
 }
 
@@ -2325,14 +2503,16 @@ fn stage1_vertical<K: RowDiffKernel, const HAS_ALPHA: bool>(
             let Some(si) = si_opt else {
                 break;
             };
-            let sx = strip_x(si);
+            let sx = grid.strip_x(si);
             let mut win_y0 = s_min_y[si].saturating_sub(step_y).max(band_y0);
             let mut win_y1 = (s_max_y[si] + step_y + 1).min(band_y1);
-            if win_y1 - win_y0 < MIN_COPY_DIM as usize {
-                let def = MIN_COPY_DIM as usize - (win_y1 - win_y0);
+            if win_y1 - win_y0 < MIN_LONG_COPY_DIM as usize {
+                let def = MIN_LONG_COPY_DIM as usize - (win_y1 - win_y0);
                 win_y0 = win_y0.saturating_sub(def / 2).max(band_y0);
-                win_y1 = (win_y0 + MIN_COPY_DIM as usize).min(band_y1);
-                win_y0 = win_y1.saturating_sub(MIN_COPY_DIM as usize).max(band_y0);
+                win_y1 = (win_y0 + MIN_LONG_COPY_DIM as usize).min(band_y1);
+                win_y0 = win_y1
+                    .saturating_sub(MIN_LONG_COPY_DIM as usize)
+                    .max(band_y0);
             }
 
             let anchor_step = ((win_y1 - win_y0) / MAX_ANCHORS).max(PREV_STEP);
@@ -2395,7 +2575,7 @@ fn stage1_vertical<K: RowDiffKernel, const HAS_ALPHA: bool>(
                 for cand in &top[..n_top] {
                     if let Some(seed) = simd_vertical_seed::<K, HAS_ALPHA>(
                         kernel, view, band_y0, band_y1, sx, cand.dy,
-                    ) && let Some(cr) = expand_and_verify_copy_rect(
+                    ) && let Some(cr) = expand_and_verify_copy_rect::<0>(
                         view,
                         band_y0,
                         band_y1,
@@ -2467,13 +2647,14 @@ fn stage2_horizontal(
         if counts.iter().filter(|&&c| c > 0).count() < 2 {
             break;
         }
-        let act_x0 = strip_x(min_si).saturating_sub(STRIP_STEP_X);
-        let act_x1 = (strip_x(max_si) + STRIP_W + STRIP_STEP_X).min(width);
+        let step_x = grid.step_x as usize;
+        let act_x0 = grid.strip_x(min_si).saturating_sub(step_x);
+        let act_x1 = (grid.strip_x(max_si) + STRIP_W + step_x).min(width);
         let span_x = act_x1.saturating_sub(act_x0);
         // `h_step = 23` (coprime to 16) keeps `<= 92` anchor inserts at 4K (`<= 192` at 8K) in 256 slots.
         let h_step = 23usize.max(span_x / 180).min(48);
         let aspan = h_step + H_W - 1;
-        if span_x < (MIN_COPY_DIM as usize).max(aspan) {
+        if span_x < (MIN_NARROW_COPY_DIM as usize).max(aspan) {
             break;
         }
 
@@ -2588,7 +2769,7 @@ fn stage3_2d(
         min_ri = min_ri.min(ri);
         max_ri = max_ri.max(ri);
         if is_nu && n_nu < nu_cells.len() {
-            nu_cells[n_nu] = (strip_x(si) as u32, ry as u32);
+            nu_cells[n_nu] = (grid.strip_x(si) as u32, ry as u32);
             n_nu += 1;
         }
     });
@@ -2596,8 +2777,9 @@ fn stage3_2d(
         return;
     }
 
-    let bbox_x0 = strip_x(min_si).saturating_sub(STRIP_STEP_X);
-    let bbox_x1 = (strip_x(max_si) + STRIP_W + STRIP_STEP_X).min(width);
+    let step_x = grid.step_x as usize;
+    let bbox_x0 = grid.strip_x(min_si).saturating_sub(step_x);
+    let bbox_x1 = (grid.strip_x(max_si) + STRIP_W + step_x).min(width);
     let bbox_y0 = grid
         .row_y(min_ri)
         .saturating_sub(grid.step_y as usize)
@@ -2607,7 +2789,10 @@ fn stage3_2d(
         bbox_x1.saturating_sub(bbox_x0),
         bbox_y1.saturating_sub(bbox_y0),
     );
-    if bbox_w < MIN_COPY_DIM as usize || bbox_h < MIN_COPY_DIM as usize {
+    if bbox_w < MIN_NARROW_COPY_DIM as usize
+        || bbox_h < MIN_NARROW_COPY_DIM as usize
+        || bbox_w.max(bbox_h) < MIN_LONG_COPY_DIM as usize
+    {
         return;
     }
 
@@ -3401,7 +3586,7 @@ fn detect_thin_hshift_after_tier0(
         let ry = grid.row_y(ri);
         let row_cm = grid.row_changed_mask[ri];
         let first_si = row_cm.trailing_zeros() as usize;
-        let sx_center = strip_x(first_si);
+        let sx_center = grid.strip_x(first_si);
         let win_y0 = ry.saturating_sub(THIN_HSHIFT_MAX_H).max(band_y0);
         let win_y1 = (ry + THIN_HSHIFT_MAX_H + 1).min(band_y1);
         let seed_x0 = sx_center.saturating_sub(64);
@@ -3540,6 +3725,18 @@ pub(super) fn detect_copy_rects_after_tier0_with<K: RowDiffKernel, const HAS_ALP
     }
 }
 
+/// Coarse dense-dirty bounding box from Tier 0, populated only when exact
+/// Stages 1–3 emitted no [`CopyRect`]s and the band is dense-dirty enough to
+/// justify the Stage-4 tolerance-assisted fallback.
+#[derive(Debug, Copy, Clone)]
+struct Stage4Cand {
+    act_x0: u32,
+    act_x1: u32,
+    act_y0: u32,
+    act_y1: u32,
+    changed_nu: u16,
+}
+
 /// Coarse per-band (`128`-row) Tier-0 activity bitmasks (`bit qy` for
 /// `qy in 0..64`) collected during scroll probing with zero extra reads.
 #[derive(Debug, Copy, Clone, Default)]
@@ -3564,10 +3761,58 @@ pub(super) struct CopyRectDetectOutcome {
     /// Bit `qy` (`0..64`) is set when band `qy` is a near-full-band overwrite
     /// candidate to verify inside the parallel Phase-A worker.
     pub(super) full_cand_bands: u64,
+    /// Bit `i` (`0..MAX_COPY_RECTS`) is set when `copy_rects[i]` was verified
+    /// under Hybrid-only `±HYBRID_DITHER_TOL` LSB dither tolerance rather than
+    /// exact equality (always `0` in `CompressionMode::Lossless`).
+    pub(super) dither_tol_mask: u8,
+}
+
+#[cold]
+#[inline(never)]
+fn build_stage4_cand(
+    grid: &Tier0Grid,
+    width: usize,
+    band_y0: usize,
+    band_y1: usize,
+) -> Option<Stage4Cand> {
+    let n_rows = grid.n_rows as usize;
+    let n_strips = grid.n_strips as usize;
+    let (mut active_rows, mut changed_nu) = (0u16, 0u16);
+    let (mut min_si, mut max_si, mut min_ri, mut max_ri) = (n_strips, 0usize, n_rows, 0usize);
+    for ri in 0..n_rows {
+        let cm = grid.row_changed_mask[ri];
+        if cm == 0 {
+            continue;
+        }
+        active_rows += 1;
+        changed_nu = changed_nu.saturating_add(grid.row_nu_mask[ri].count_ones() as u16);
+        let lo = cm.trailing_zeros() as usize;
+        let hi = (31 - cm.leading_zeros()) as usize;
+        min_si = min_si.min(lo);
+        max_si = max_si.max(hi);
+        min_ri = min_ri.min(ri);
+        max_ri = max_ri.max(ri);
+    }
+    if active_rows < 3 || changed_nu < 6 {
+        return None;
+    }
+    let step_x = grid.step_x as usize;
+    let step_y = grid.step_y as usize;
+    let act_x0 = grid.strip_x(min_si).saturating_sub(step_x);
+    let act_x1 = (grid.strip_x(max_si) + STRIP_W + step_x).min(width);
+    let act_y0 = grid.row_y(min_ri).saturating_sub(step_y).max(band_y0);
+    let act_y1 = (grid.row_y(max_ri) + step_y).min(band_y1);
+    Some(Stage4Cand {
+        act_x0: act_x0 as u32,
+        act_x1: act_x1 as u32,
+        act_y0: act_y0 as u32,
+        act_y1: act_y1 as u32,
+        changed_nu,
+    })
 }
 
 /// Detects profitable 2D [`CopyRect`]s within `[band_y0, band_y1)`, keeping the
-/// Tier-0 clean-frame fast path compact (`272 B` grid, zero stack probes) before
+/// Tier-0 clean-frame fast path compact (`276 B` grid, zero stack probes) before
 /// handing off to [`RowDiffKernel::detect_copy_rects_after_tier0`].
 ///
 /// Returns per-band Tier-0 activity bitmasks (`dense_dirty` and `full_cand`).
@@ -3579,22 +3824,28 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     band_y0: usize,
     band_y1: usize,
     hints: &FrameHints,
+    allow_dither_tol: bool,
     out: &mut Vec<CopyRect>,
+    dither_tol_mask: &mut u8,
 ) -> BandActivityMasks {
     let width = curr.width();
     let stride_px = curr.stride();
     assert!(band_y1 <= curr.height());
     let band_h = band_y1.saturating_sub(band_y0);
     let n_strips = strip_count(width);
-    if band_h < MIN_COPY_DIM as usize || n_strips == 0 {
+    if band_h < MIN_NARROW_COPY_DIM as usize
+        || band_h.max(width) < MIN_LONG_COPY_DIM as usize
+        || n_strips == 0
+    {
         return BandActivityMasks::default();
     }
+    let step_x = strip_step_x(width);
     assert!(
         prev.len() >= (band_y1 - 1) * stride_px + width,
         "prev buffer len ({}) smaller than band extent",
         prev.len()
     );
-    assert!(strip_x(n_strips - 1) + STRIP_W <= width);
+    assert!(STRIP_START_X + (n_strips - 1) * step_x + STRIP_W <= width);
 
     let tier0_step_y = (band_h / 4)
         .clamp(32, TIER0_MAX_STEP_Y)
@@ -3603,6 +3854,7 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     let mut grid = Tier0Grid {
         n_strips: n_strips as u32,
         n_rows: 0,
+        step_x: step_x as u32,
         step_y: tier0_step_y as u32,
         band_y0: band_y0 as u32,
         row_changed_mask: [0; MAX_TIER0_ROWS],
@@ -3615,11 +3867,11 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     while ry < band_y1 {
         let row_start = ry * stride_px + STRIP_START_X;
         // SAFETY: Asserted `band_y1 <= curr.height()`, `prev` extent, and
-        // `strip_x(n_strips - 1) + STRIP_W <= width <= stride_px` above.
+        // `STRIP_START_X + (n_strips - 1) * step_x + STRIP_W <= width <= stride_px` above.
         let (row_curr, row_prev) = unsafe { (curr_base.add(row_start), prev_base.add(row_start)) };
         let (mut row_cm, mut row_nm) = (0u32, 0u32);
         for si in 0..n_strips {
-            let off_x = si * STRIP_STEP_X;
+            let off_x = si * step_x;
             // SAFETY: `STRIP_START_X + off_x + STRIP_W <= width <= stride_px`.
             if let Some(non_uniform) = unsafe {
                 kernel.probe_strip_activity::<HAS_ALPHA>(row_curr.add(off_x), row_prev.add(off_x))
@@ -3666,12 +3918,1478 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
         full_cand_bands |= 1u64 << last_qy;
     }
 
+    let before_len = out.len();
     kernel.detect_copy_rects_after_tier0::<HAS_ALPHA>(
         curr, prev, band_y0, band_y1, &grid, hints, out,
     );
+    if out.len() == before_len {
+        detect_stage4_tolerant_fallback(
+            FrameView::new(curr, prev, HAS_ALPHA),
+            band_y0,
+            band_y1,
+            &grid,
+            allow_dither_tol,
+            out,
+            dither_tol_mask,
+        );
+    }
     BandActivityMasks {
         dense_dirty: dense_dirty_bands,
         full_cand: full_cand_bands,
+    }
+}
+
+/// Inserts `val` into ascending sorted slice `arr[..len]`.
+#[inline(always)]
+fn sort_small_u32(arr: &mut [u32]) {
+    for i in 1..arr.len() {
+        let key = arr[i];
+        let mut j = i;
+        while j > 0 && arr[j - 1] > key {
+            arr[j] = arr[j - 1];
+            j -= 1;
+        }
+        arr[j] = key;
+    }
+}
+
+/// Average green value of 4 contiguous pixels starting at `(y, x)`.
+#[inline(always)]
+fn curr_strip4_green(view: FrameView<'_>, y: usize, x: usize) -> u8 {
+    let sum = u16::from(view.curr_green(y, x))
+        + u16::from(view.curr_green(y, x + 1))
+        + u16::from(view.curr_green(y, x + 2))
+        + u16::from(view.curr_green(y, x + 3));
+    ((sum + 2) >> 2) as u8
+}
+
+#[inline(always)]
+fn prev_strip4_green(prow: &[Vec4u8], x: usize) -> u8 {
+    let sum = u16::from(prow[x].1)
+        + u16::from(prow[x + 1].1)
+        + u16::from(prow[x + 2].1)
+        + u16::from(prow[x + 3].1);
+    ((sum + 2) >> 2) as u8
+}
+
+/// Verifies a Stage-4 candidate `(dx, dy)` at seed `(sx, sy)`: tries exact
+/// `TOL = 0` first (so translucent HUD scrolls and hint-less 2D diagonal pans
+/// stay 100% bit-exact in both Lossless and Hybrid modes), escalating to
+/// `TOL = HYBRID_DITHER_TOL` only when `allow_dither_tol` is `true` (Hybrid).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn verify_stage4_candidate(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    sx: usize,
+    sy: usize,
+    dx: i32,
+    dy: i32,
+    excluded: &ExcludedRects,
+    allow_dither_tol: bool,
+) -> Option<(CopyRect, bool)> {
+    if let Some(cr) =
+        expand_and_verify_copy_rect::<0>(view, band_y0, band_y1, sx, sy, dx, dy, excluded, None)
+    {
+        return Some((cr, false));
+    }
+    if allow_dither_tol
+        && let Some(cr) = expand_and_verify_copy_rect::<HYBRID_DITHER_TOL>(
+            view, band_y0, band_y1, sx, sy, dx, dy, excluded, None,
+        )
+    {
+        return Some((cr, true));
+    }
+    None
+}
+
+/// Fast luminance/chroma conservation pre-screen before Stage 4.
+///
+/// Samples up to `16 x 16 = 256` evenly spaced pixels across the active
+/// `Stage4Cand` bounding box on active Tier-0 rows and compares shifted 32-bin
+/// histograms (`v >> 3` and `(v + 4) >> 3`, eliminating bin-boundary jitter
+/// from `±1..2` LSB dither) across `B`, `G`, and `R`. Bypasses regions with
+/// fewer than 96 samples to avoid coarse sampling variance. A rigid translation
+/// preserves the color distribution up to the exposed strip/HUD area, whereas
+/// tab switches and popup open/close dialogs shift `> 40%` of at least one
+/// channel's mass.
+#[inline(never)]
+fn stage4_hist_plausible(view: FrameView<'_>, grid: &Tier0Grid, cand: Stage4Cand) -> bool {
+    let act_x0 = cand.act_x0 as usize;
+    let act_w = (cand.act_x1 - cand.act_x0) as usize;
+    let n_rows = grid.n_rows as usize;
+    if act_w < 16 || n_rows == 0 {
+        return true;
+    }
+    let mut act_ys = [0usize; MAX_TIER0_ROWS];
+    let mut n_ay = 0usize;
+    for ri in 0..n_rows {
+        if grid.row_changed_mask[ri] != 0 {
+            act_ys[n_ay] = grid.row_y(ri);
+            n_ay += 1;
+        }
+    }
+    if n_ay < 2 {
+        return true;
+    }
+    let y_take = n_ay.min(16);
+    let x_take = act_w.min(16);
+    let mut xs = [0usize; 16];
+    for (i, slot) in xs[..x_take].iter_mut().enumerate() {
+        *slot = act_x0 + ((i * 2 + 1) * act_w) / (x_take * 2);
+    }
+    let mut hc_a = [[0u16; 32]; 3];
+    let mut hp_a = [[0u16; 32]; 3];
+    let mut hc_b = [[0u16; 32]; 3];
+    let mut hp_b = [[0u16; 32]; 3];
+    let mut total = 0u32;
+    for yi in 0..y_take {
+        let idx = if y_take == n_ay {
+            yi
+        } else {
+            (yi * (n_ay - 1)) / (y_take - 1)
+        };
+        let y = act_ys[idx];
+        let prow = view.prev_row(y);
+        for &x in &xs[..x_take] {
+            let c = view.curr.read(y, x);
+            let p = prow[x];
+            let cv = [c.0, c.1, c.2];
+            let pv = [p.0, p.1, p.2];
+            for ch in 0..3usize {
+                hc_a[ch][(cv[ch] >> 3) as usize] += 1;
+                hp_a[ch][(pv[ch] >> 3) as usize] += 1;
+                hc_b[ch][(cv[ch].saturating_add(4) >> 3) as usize] += 1;
+                hp_b[ch][(pv[ch].saturating_add(4) >> 3) as usize] += 1;
+            }
+            total += 1;
+        }
+    }
+    if total < 96 {
+        return true;
+    }
+    for ch in 0..3usize {
+        let mut l1_a = 0u32;
+        let mut l1_b = 0u32;
+        for b in 0..32usize {
+            l1_a += u32::from(hc_a[ch][b].abs_diff(hp_a[ch][b]));
+            l1_b += u32::from(hc_b[ch][b].abs_diff(hp_b[ch][b]));
+        }
+        if l1_a.min(l1_b) * 5 > total * 4 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Selects up to `MAX_S` spatially diverse, textured, changed `4-px` columns
+/// inside `[inner_x0, inner_x1)` for `win_y0..win_y0 + wh`, returning the count
+/// written into `out_xs`.
+#[inline]
+fn select_stage4a_strips(
+    view: FrameView<'_>,
+    inner_x0: usize,
+    inner_x1: usize,
+    win_y0: usize,
+    wh: usize,
+    out_xs: &mut [usize; 8],
+) -> usize {
+    const MAX_CAND: usize = 16;
+    let span_x = inner_x1 - inner_x0;
+    let n_cand = if span_x < 192 { 8 } else { MAX_CAND };
+    let mut cand_xs = [0usize; MAX_CAND];
+    for (i, slot) in cand_xs[..n_cand].iter_mut().enumerate() {
+        *slot = inner_x0 + ((i * 2 + 1) * span_x) / (n_cand * 2);
+    }
+    let mut min_c = [255u8; MAX_CAND];
+    let mut max_c = [0u8; MAX_CAND];
+    let mut zs_sub = [0u32; MAX_CAND];
+    let mut r = 0usize;
+    let mut n_sub = 0u32;
+    while r < wh {
+        let y = win_y0 + r;
+        let prow = view.prev_row(y);
+        for c in 0..n_cand {
+            let x = cand_xs[c];
+            let cg = curr_strip4_green(view, y, x);
+            let pg = prev_strip4_green(prow, x);
+            min_c[c] = min_c[c].min(cg);
+            max_c[c] = max_c[c].max(cg);
+            zs_sub[c] += u32::from(cg.abs_diff(pg));
+        }
+        r += 4;
+        n_sub += 1;
+    }
+    let mut passing = [0usize; MAX_CAND];
+    let mut n_pass = 0usize;
+    for c in 0..n_cand {
+        if max_c[c].saturating_sub(min_c[c]) >= 16 && zs_sub[c] >= n_sub {
+            passing[n_pass] = cand_xs[c];
+            n_pass += 1;
+        }
+    }
+    let out_len = out_xs.len();
+    if n_pass <= out_len {
+        out_xs[..n_pass].copy_from_slice(&passing[..n_pass]);
+        n_pass
+    } else {
+        for (i, slot) in out_xs.iter_mut().enumerate() {
+            let idx = (i * (n_pass - 1)) / (out_len - 1);
+            *slot = passing[idx];
+        }
+        out_len
+    }
+}
+
+/// Evaluates one `<= 64`-row vertical window for Stage-4a 1D projection SAD
+/// across up to 8 spatially spread textured interior strips, returning
+/// `Ok(Some((best_dy, second_dy, seed_x, seed_y)))` when a trimmed subset beats
+/// `dy == 0` by `>= 2x`, `Ok(None)` when the window was active but rejected,
+/// and `Err(())` when fewer than 2 textured changed strips were found.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn stage4a_eval_window(
+    view: FrameView<'_>,
+    inner_x0: usize,
+    inner_x1: usize,
+    win_y0: usize,
+    win_h: usize,
+    max_dy: usize,
+) -> Result<Option<(i32, Option<i32>, usize, usize)>, ()> {
+    const MAX_S: usize = 8;
+    const MAX_WIN_H: usize = 64;
+    const MAX_DY: usize = 128;
+    const MAX_PREV: usize = MAX_WIN_H + 2 * MAX_DY;
+    let wh = win_h.min(MAX_WIN_H);
+    let mdy = max_dy.min(MAX_DY);
+    if wh < 16 || mdy == 0 {
+        return Err(());
+    }
+
+    let mut xs = [0usize; MAX_S];
+    let n_act = select_stage4a_strips(view, inner_x0, inner_x1, win_y0, wh, &mut xs);
+    if n_act < 2 {
+        return Err(());
+    }
+
+    // Store signals column-major so each `dy` SAD scans contiguous rows.
+    let mut curr_sig = [[0u8; MAX_WIN_H]; MAX_S];
+    let mut prev_sig = [[0u8; MAX_PREV]; MAX_S];
+    #[allow(clippy::needless_range_loop)]
+    for r in 0..wh {
+        let y = win_y0 + r;
+        for s in 0..n_act {
+            curr_sig[s][r] = curr_strip4_green(view, y, xs[s]);
+        }
+    }
+    let prev_rows = wh + 2 * mdy;
+    let prev_y0 = win_y0 - mdy;
+    #[allow(clippy::needless_range_loop)]
+    for pr in 0..prev_rows {
+        let prow = view.prev_row(prev_y0 + pr);
+        for s in 0..n_act {
+            prev_sig[s][pr] = prev_strip4_green(prow, xs[s]);
+        }
+    }
+
+    let mut zero_sads = [0u32; MAX_S];
+    for s in 0..n_act {
+        zero_sads[s] = sad_slice_u8(&curr_sig[s][..wh], &prev_sig[s][mdy..mdy + wh]);
+    }
+    let keep_k = (n_act / 2).max(2).min(n_act);
+    let mut z_sorted = zero_sads;
+    sort_small_u32(&mut z_sorted[..n_act]);
+    let zero_trimmed: u32 = z_sorted[..keep_k].iter().sum();
+    if zero_trimmed < (keep_k as u32) * (wh as u32) {
+        return Ok(None);
+    }
+
+    let (mut best_dy, mut best_sad, mut best_strip) = (0i32, u32::MAX, 0usize);
+    let (mut second_dy, mut second_sad) = (0i32, u32::MAX);
+    let mut sorted = [0u32; MAX_S];
+
+    for dy in -(mdy as i32)..=(mdy as i32) {
+        if dy == 0 {
+            continue;
+        }
+        let p_off = (mdy as isize - dy as isize) as usize;
+        let mut min_s_val = u32::MAX;
+        let mut min_s_idx = 0usize;
+        let mut min_s_zero = 0u32;
+        for s in 0..n_act {
+            let acc = sad_slice_u8(&curr_sig[s][..wh], &prev_sig[s][p_off..p_off + wh]);
+            sorted[s] = acc;
+            if acc < min_s_val || (acc == min_s_val && zero_sads[s] > min_s_zero) {
+                min_s_val = acc;
+                min_s_idx = s;
+                min_s_zero = zero_sads[s];
+            }
+        }
+        sort_small_u32(&mut sorted[..n_act]);
+        let trimmed: u32 = sorted[..keep_k].iter().sum();
+        if trimmed < best_sad {
+            if best_dy != 0 && best_dy.abs_diff(dy) > 2 {
+                second_dy = best_dy;
+                second_sad = best_sad;
+            }
+            best_sad = trimmed;
+            best_dy = dy;
+            best_strip = min_s_idx;
+        } else if trimmed < second_sad && best_dy.abs_diff(dy) > 2 {
+            second_sad = trimmed;
+            second_dy = dy;
+        }
+    }
+
+    let max_trimmed = (keep_k as u32) * (wh as u32) * 7;
+    // Reject strictly periodic patterns (e.g. flipped checkerboards or stripes)
+    // where multiple distinct offsets achieve the same near-zero SAD, without
+    // discarding crisp minima on smooth gradients where `dy ± 3` is already small.
+    let distinct_margin = (keep_k as u32 * wh as u32) / 4;
+    if best_dy == 0
+        || best_sad >= max_trimmed
+        || best_sad * 2 >= zero_trimmed
+        || second_sad <= best_sad.saturating_add(distinct_margin)
+        || second_sad * 2 <= best_sad * 3
+    {
+        return Ok(None);
+    }
+    let sx = xs[best_strip];
+    let mut sy = win_y0 + wh / 2;
+    for r in 0..wh {
+        let y = win_y0 + ((wh / 2 + r) % wh);
+        if view.curr_px(y, sx) != view.prev_px(y, sx) {
+            sy = y;
+            break;
+        }
+    }
+    let sec = (second_dy != 0 && second_sad < max_trimmed && second_sad * 2 < zero_trimmed)
+        .then_some(second_dy);
+    Ok(Some((best_dy, sec, sx, sy)))
+}
+
+/// Stage 4a: sparse 1D vertical projection SAD (`dy in [-128, +128] \ {0}`)
+/// across up to 8 spatially spread textured strips with trimmed-mean robustness
+/// against stationary translucent HUDs, sidebars, and `±1..2` LSB GPU dither.
+#[inline(never)]
+fn detect_stage4a_1d_proj_sad(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    cand: Stage4Cand,
+    excluded: &ExcludedRects,
+    allow_dither_tol: bool,
+) -> Option<(CopyRect, bool)> {
+    const WIN_H: usize = 48;
+    let act_x0 = cand.act_x0 as usize;
+    let act_x1 = cand.act_x1 as usize;
+    let act_y0 = cand.act_y0 as usize;
+    let act_y1 = cand.act_y1 as usize;
+    let act_w = act_x1.saturating_sub(act_x0);
+    let act_h = act_y1.saturating_sub(act_y0);
+    if act_w < MIN_NARROW_COPY_DIM as usize || act_h < MIN_COPY_EXTENT as usize + 48 {
+        return None;
+    }
+    let margin_x = (act_w / 16).min(32);
+    let inner_x0 = act_x0 + margin_x;
+    let inner_x1 = act_x1.saturating_sub(margin_x + 4);
+    if inner_x1 <= inner_x0 + 8 {
+        return None;
+    }
+
+    let band_h = band_y1 - band_y0;
+    let max_dy = 128usize.min(band_h / 3).min(act_h / 2);
+    if max_dy == 0 || band_h < 2 * max_dy + 24 {
+        return None;
+    }
+    let win_h = WIN_H.min(band_h - 2 * max_dy);
+    let lo_y = band_y0 + max_dy;
+    let hi_y = band_y1 - max_dy - win_h;
+    if lo_y > hi_y {
+        return None;
+    }
+    let frac_y = |num: usize, den: usize| {
+        (act_y0 + (act_h * num) / den)
+            .saturating_sub(win_h / 2)
+            .clamp(lo_y, hi_y)
+    };
+    let candidates = [
+        frac_y(1, 3),
+        frac_y(2, 3),
+        frac_y(1, 2),
+        frac_y(1, 6),
+        frac_y(5, 6),
+    ];
+    let mut evaluated = 0usize;
+    let mut tried = [usize::MAX; 5];
+    let mut n_tried = 0usize;
+
+    for wy0 in candidates {
+        if tried[..n_tried]
+            .iter()
+            .any(|&p| p.abs_diff(wy0) < win_h / 2)
+        {
+            continue;
+        }
+        tried[n_tried] = wy0;
+        n_tried += 1;
+        let Ok(res) = stage4a_eval_window(view, inner_x0, inner_x1, wy0, win_h, max_dy) else {
+            continue;
+        };
+        evaluated += 1;
+        if let Some((dy0, dy1, sx, sy)) = res {
+            if let Some(hit) = verify_stage4_candidate(
+                view,
+                band_y0,
+                band_y1,
+                sx,
+                sy,
+                0,
+                dy0,
+                excluded,
+                allow_dither_tol,
+            ) {
+                return Some(hit);
+            }
+            if let Some(d2) = dy1
+                && let Some(hit) = verify_stage4_candidate(
+                    view,
+                    band_y0,
+                    band_y1,
+                    sx,
+                    sy,
+                    0,
+                    d2,
+                    excluded,
+                    allow_dither_tol,
+                )
+            {
+                return Some(hit);
+            }
+        }
+        if evaluated >= 2 {
+            break;
+        }
+    }
+    None
+}
+
+/// Sum of absolute differences of two equal-length byte slices (`len <= 256`),
+/// accelerated with baseline SSE2 `psadbw` on `x86_64` and NEON `vabdq_u8` on
+/// `aarch64` (bit-exact with scalar).
+#[inline(always)]
+pub(super) fn sad_slice_u8(a: &[u8], b: &[u8]) -> u32 {
+    assert_eq!(a.len(), b.len());
+    let len = a.len();
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    {
+        use std::arch::x86_64::_mm_add_epi64;
+        use std::arch::x86_64::_mm_cvtsi128_si32;
+        use std::arch::x86_64::_mm_loadu_si128;
+        use std::arch::x86_64::_mm_sad_epu8;
+        use std::arch::x86_64::_mm_setzero_si128;
+        use std::arch::x86_64::_mm_unpackhi_epi64;
+
+        let mut i = 0usize;
+        // SAFETY: `i + 16 <= len <= a.len().min(b.len())` and SSE2 is baseline on x86_64.
+        let mut out = unsafe {
+            let mut acc = _mm_setzero_si128();
+            while i + 16 <= len {
+                let va = _mm_loadu_si128(a.as_ptr().add(i).cast());
+                let vb = _mm_loadu_si128(b.as_ptr().add(i).cast());
+                acc = _mm_add_epi64(acc, _mm_sad_epu8(va, vb));
+                i += 16;
+            }
+            let sum = _mm_add_epi64(acc, _mm_unpackhi_epi64(acc, acc));
+            _mm_cvtsi128_si32(sum) as u32
+        };
+        while i < len {
+            out += u32::from(a[i].abs_diff(b[i]));
+            i += 1;
+        }
+        out
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        use std::arch::aarch64::vabdq_u8;
+        use std::arch::aarch64::vaddvq_u32;
+        use std::arch::aarch64::vdupq_n_u32;
+        use std::arch::aarch64::vld1q_u8;
+        use std::arch::aarch64::vpadalq_u16;
+        use std::arch::aarch64::vpaddlq_u8;
+
+        // SAFETY: `cfg(target_feature = "neon")` guarantees NEON is enabled.
+        let mut acc = unsafe { vdupq_n_u32(0) };
+        let mut i = 0usize;
+        while i + 16 <= len {
+            // SAFETY: `i + 16 <= len <= a.len().min(b.len())` and NEON is enabled.
+            unsafe {
+                let va = vld1q_u8(a.as_ptr().add(i));
+                let vb = vld1q_u8(b.as_ptr().add(i));
+                acc = vpadalq_u16(acc, vpaddlq_u8(vabdq_u8(va, vb)));
+            }
+            i += 16;
+        }
+        // SAFETY: `cfg(target_feature = "neon")` guarantees NEON is enabled.
+        let mut out = unsafe { vaddvq_u32(acc) };
+        while i < len {
+            out += u32::from(a[i].abs_diff(b[i]));
+            i += 1;
+        }
+        out
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2", not(miri)),
+        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+    )))]
+    {
+        let mut out = 0u32;
+        for i in 0..len {
+            out += u32::from(a[i].abs_diff(b[i]));
+        }
+        out
+    }
+}
+
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`, `gw <= 16`, `out.len() >= gw * gh`,
+/// and `[x0, x0 + gw * 8) x [y0, y0 + gh * 8)` lies in bounds of `view.curr`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+unsafe fn downsample_curr_8x_avx2(
+    view: FrameView<'_>,
+    x0: usize,
+    y0: usize,
+    gw: usize,
+    gh: usize,
+    out: &mut [u8],
+) -> (u8, u8) {
+    use std::arch::x86_64::_mm_add_epi64;
+    use std::arch::x86_64::_mm_cvtsi128_si32;
+    use std::arch::x86_64::_mm_unpackhi_epi64;
+    use std::arch::x86_64::_mm256_add_epi64;
+    use std::arch::x86_64::_mm256_and_si256;
+    use std::arch::x86_64::_mm256_castsi256_si128;
+    use std::arch::x86_64::_mm256_extracti128_si256;
+    use std::arch::x86_64::_mm256_loadu_si256;
+    use std::arch::x86_64::_mm256_sad_epu8;
+    use std::arch::x86_64::_mm256_set1_epi32;
+    use std::arch::x86_64::_mm256_setzero_si256;
+
+    let row_px = gw * 8;
+    let mut rbuf = [Vec4u8(0, 0, 0, 0); 128];
+    let g_mask = _mm256_set1_epi32(0x0000_FF00u32 as i32);
+    let zero = _mm256_setzero_si256();
+    let (mut min_v, mut max_v) = (255u8, 0u8);
+    for cy in 0..gh {
+        let base_y = y0 + cy * 8;
+        let mut accs = [zero; 16];
+        for dy in 0..8usize {
+            let row = &mut rbuf[..row_px];
+            view.curr
+                .sub_row(base_y + dy, x0, row_px)
+                .copy_to_nonoverlapping(row);
+            let rptr = row.as_ptr().cast::<u8>();
+            for (cx, acc) in accs[..gw].iter_mut().enumerate() {
+                // SAFETY: `cx < gw <= 16` implies `(cx + 1) * 32 <= row_px * 4`.
+                let v = unsafe { _mm256_loadu_si256(rptr.add(cx * 32).cast()) };
+                *acc = _mm256_add_epi64(*acc, _mm256_sad_epu8(_mm256_and_si256(v, g_mask), zero));
+            }
+        }
+        let dst = &mut out[cy * gw..(cy + 1) * gw];
+        for (slot, &acc) in dst.iter_mut().zip(accs[..gw].iter()) {
+            let lo = _mm256_castsi256_si128(acc);
+            let hi = _mm256_extracti128_si256::<1>(acc);
+            let s2 = _mm_add_epi64(lo, hi);
+            let s1 = _mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2));
+            let v = ((_mm_cvtsi128_si32(s1) as u32 + 32) >> 6) as u8;
+            *slot = v;
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    }
+    (min_v, max_v)
+}
+
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`, `gw <= 40`, `gh >= 1`,
+/// `out_stride >= gw`, `out.len() >= (gh - 1) * out_stride + gw`,
+/// `x0 + gw * 8 <= stride_px`, and
+/// `(y0 + gh * 8 - 1) * stride_px + x0 + gw * 8 <= prev.len()`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+unsafe fn downsample_prev_8x_strided_avx2(
+    prev: &[Vec4u8],
+    stride_px: usize,
+    x0: usize,
+    y0: usize,
+    gw: usize,
+    gh: usize,
+    out: &mut [u8],
+    out_stride: usize,
+) {
+    use std::arch::x86_64::_mm_add_epi64;
+    use std::arch::x86_64::_mm_cvtsi128_si32;
+    use std::arch::x86_64::_mm_unpackhi_epi64;
+    use std::arch::x86_64::_mm256_add_epi64;
+    use std::arch::x86_64::_mm256_and_si256;
+    use std::arch::x86_64::_mm256_castsi256_si128;
+    use std::arch::x86_64::_mm256_extracti128_si256;
+    use std::arch::x86_64::_mm256_loadu_si256;
+    use std::arch::x86_64::_mm256_sad_epu8;
+    use std::arch::x86_64::_mm256_set1_epi32;
+    use std::arch::x86_64::_mm256_setzero_si256;
+
+    let g_mask = _mm256_set1_epi32(0x0000_FF00u32 as i32);
+    let zero = _mm256_setzero_si256();
+    let prev_base = prev.as_ptr().cast::<u8>();
+    let stride_bytes = stride_px * 4;
+    let x0_bytes = x0 * 4;
+
+    /// # Safety
+    /// Caller must ensure the CPU supports `avx2`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn finish_cell(acc: std::arch::x86_64::__m256i) -> u8 {
+        let lo = _mm256_castsi256_si128(acc);
+        let hi = _mm256_extracti128_si256::<1>(acc);
+        let s2 = _mm_add_epi64(lo, hi);
+        let s1 = _mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2));
+        ((_mm_cvtsi128_si32(s1) as u32 + 32) >> 6) as u8
+    }
+
+    for cy in 0..gh {
+        let base_y = y0 + cy * 8;
+        let dst = &mut out[cy * out_stride..cy * out_stride + gw];
+        // SAFETY: Caller asserted `(y0 + gh * 8 - 1) * stride_px + x0 + gw * 8 <= prev.len()`.
+        let row0 = unsafe { prev_base.add(base_y * stride_bytes + x0_bytes) };
+        let mut cx = 0usize;
+        while cx + 4 <= gw {
+            let mut a0 = zero;
+            let mut a1 = zero;
+            let mut a2 = zero;
+            let mut a3 = zero;
+            let col_off = cx * 32;
+            for dy in 0..8usize {
+                // SAFETY: `cx + 4 <= gw` and `dy < 8` lie strictly within `prev`.
+                unsafe {
+                    let p = row0.add(dy * stride_bytes + col_off);
+                    let v0 = _mm256_loadu_si256(p.cast());
+                    let v1 = _mm256_loadu_si256(p.add(32).cast());
+                    let v2 = _mm256_loadu_si256(p.add(64).cast());
+                    let v3 = _mm256_loadu_si256(p.add(96).cast());
+                    a0 = _mm256_add_epi64(a0, _mm256_sad_epu8(_mm256_and_si256(v0, g_mask), zero));
+                    a1 = _mm256_add_epi64(a1, _mm256_sad_epu8(_mm256_and_si256(v1, g_mask), zero));
+                    a2 = _mm256_add_epi64(a2, _mm256_sad_epu8(_mm256_and_si256(v2, g_mask), zero));
+                    a3 = _mm256_add_epi64(a3, _mm256_sad_epu8(_mm256_and_si256(v3, g_mask), zero));
+                }
+            }
+            dst[cx] = finish_cell(a0);
+            dst[cx + 1] = finish_cell(a1);
+            dst[cx + 2] = finish_cell(a2);
+            dst[cx + 3] = finish_cell(a3);
+            cx += 4;
+        }
+        while cx < gw {
+            let mut a0 = zero;
+            let col_off = cx * 32;
+            for dy in 0..8usize {
+                // SAFETY: `cx < gw` and `dy < 8` lie strictly within `prev`.
+                unsafe {
+                    let v0 = _mm256_loadu_si256(row0.add(dy * stride_bytes + col_off).cast());
+                    a0 = _mm256_add_epi64(a0, _mm256_sad_epu8(_mm256_and_si256(v0, g_mask), zero));
+                }
+            }
+            dst[cx] = finish_cell(a0);
+            cx += 1;
+        }
+    }
+}
+
+/// Downsamples a `gw x gh` (`gw <= 16`) grid of `8x8` pixel cells into 1-byte
+/// green luma values using a full 64-pixel (`8x8`) box average per cell so odd
+/// vertical shifts and non-multiple-of-8 2D shifts correlate without row-parity
+/// or phase aliasing.
+#[inline]
+pub(super) fn downsample_curr_8x(
+    view: FrameView<'_>,
+    x0: usize,
+    y0: usize,
+    gw: usize,
+    gh: usize,
+    out: &mut [u8],
+) -> (u8, u8) {
+    assert!(gw <= 16 && out.len() >= gw * gh);
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: `is_x86_feature_detected!("avx2")` verified CPU support; bounds asserted above.
+        return unsafe { downsample_curr_8x_avx2(view, x0, y0, gw, gh, out) };
+    }
+    let row_px = gw * 8;
+    let mut rbuf = [Vec4u8(0, 0, 0, 0); 128];
+    let (mut min_v, mut max_v) = (255u8, 0u8);
+    for cy in 0..gh {
+        let base_y = y0 + cy * 8;
+        let mut sums = [0u16; 16];
+        for dy in 0..8usize {
+            let row = &mut rbuf[..row_px];
+            view.curr
+                .sub_row(base_y + dy, x0, row_px)
+                .copy_to_nonoverlapping(row);
+            for (sum, chunk) in sums[..gw].iter_mut().zip(row.as_chunks::<8>().0) {
+                let mut acc = 0u32;
+                for px in chunk {
+                    acc += u32::from(px.1);
+                }
+                *sum += acc as u16;
+            }
+        }
+        let dst = &mut out[cy * gw..(cy + 1) * gw];
+        for (slot, &sum) in dst.iter_mut().zip(sums[..gw].iter()) {
+            let v = ((sum + 32) >> 6) as u8;
+            *slot = v;
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    }
+    (min_v, max_v)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn downsample_prev_8x_strided(
+    view: FrameView<'_>,
+    x0: usize,
+    y0: usize,
+    gw: usize,
+    gh: usize,
+    out: &mut [u8],
+    out_stride: usize,
+) {
+    if gw == 0 || gh == 0 {
+        return;
+    }
+    assert!(gw <= 40 && out_stride >= gw && out.len() >= (gh - 1) * out_stride + gw);
+    let stride_px = view.curr.stride();
+    let row_px = gw * 8;
+    assert!(x0 + row_px <= stride_px);
+    assert!((y0 + gh * 8 - 1) * stride_px + x0 + row_px <= view.prev.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: `is_x86_feature_detected!("avx2")` verified CPU support; bounds asserted above.
+        unsafe {
+            downsample_prev_8x_strided_avx2(view.prev, stride_px, x0, y0, gw, gh, out, out_stride);
+        }
+        return;
+    }
+    for cy in 0..gh {
+        let base_y = y0 + cy * 8;
+        let mut sums = [0u16; 40];
+        for dy in 0..8usize {
+            let span = &view.prev_row(base_y + dy)[x0..x0 + row_px];
+            for (sum, chunk) in sums[..gw].iter_mut().zip(span.as_chunks::<8>().0) {
+                let mut acc = 0u32;
+                for px in chunk {
+                    acc += u32::from(px.1);
+                }
+                *sum += acc as u16;
+            }
+        }
+        let dst = &mut out[cy * out_stride..cy * out_stride + gw];
+        for (slot, &sum) in dst.iter_mut().zip(sums[..gw].iter()) {
+            *slot = ((sum + 32) >> 6) as u8;
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn sad_16x16_u8(
+    curr: &[u8; 256],
+    prev: &[u8],
+    prev_w: usize,
+    px: usize,
+    py: usize,
+) -> u32 {
+    assert!((py + 15) * prev_w + px + 16 <= prev.len());
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    {
+        use std::arch::x86_64::_mm_add_epi64;
+        use std::arch::x86_64::_mm_cvtsi128_si32;
+        use std::arch::x86_64::_mm_loadu_si128;
+        use std::arch::x86_64::_mm_sad_epu8;
+        use std::arch::x86_64::_mm_setzero_si128;
+        use std::arch::x86_64::_mm_unpackhi_epi64;
+
+        let c_ptr = curr.as_ptr();
+        // SAFETY: Asserted `(py + 15) * prev_w + px + 16 <= prev.len()`, `curr.len() == 256`,
+        // and SSE2 is baseline on x86_64.
+        unsafe {
+            let mut acc = _mm_setzero_si128();
+            let p_ptr = prev.as_ptr().add(py * prev_w + px);
+            for y in 0..16usize {
+                let cv = _mm_loadu_si128(c_ptr.add(y * 16).cast());
+                let pv = _mm_loadu_si128(p_ptr.add(y * prev_w).cast());
+                acc = _mm_add_epi64(acc, _mm_sad_epu8(cv, pv));
+            }
+            let sum = _mm_add_epi64(acc, _mm_unpackhi_epi64(acc, acc));
+            _mm_cvtsi128_si32(sum) as u32
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        use std::arch::aarch64::vabdq_u8;
+        use std::arch::aarch64::vaddvq_u32;
+        use std::arch::aarch64::vdupq_n_u32;
+        use std::arch::aarch64::vld1q_u8;
+        use std::arch::aarch64::vpadalq_u16;
+        use std::arch::aarch64::vpaddlq_u8;
+
+        let c_ptr = curr.as_ptr();
+        // SAFETY: Asserted `(py + 15) * prev_w + px + 16 <= prev.len()`,
+        // `curr.len() == 256`, and `cfg(target_feature = "neon")` guarantees NEON.
+        unsafe {
+            let mut acc = vdupq_n_u32(0);
+            let p_ptr = prev.as_ptr().add(py * prev_w + px);
+            for y in 0..16usize {
+                let cv = vld1q_u8(c_ptr.add(y * 16));
+                let pv = vld1q_u8(p_ptr.add(y * prev_w));
+                acc = vpadalq_u16(acc, vpaddlq_u8(vabdq_u8(cv, pv)));
+            }
+            vaddvq_u32(acc)
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2", not(miri)),
+        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+    )))]
+    {
+        let mut acc = 0u32;
+        for y in 0..16usize {
+            let c_row = &curr[y * 16..y * 16 + 16];
+            let p_off = (py + y) * prev_w + px;
+            let p_row = &prev[p_off..p_off + 16];
+            for x in 0..16usize {
+                acc += u32::from(c_row[x].abs_diff(p_row[x]));
+            }
+        }
+        acc
+    }
+}
+
+enum Stage4bProbeOutcome {
+    /// Block was flat or static and exited before touching the search halo.
+    Skipped,
+    /// Full halo search completed with no distinct minimum (e.g. tab switch or
+    /// strictly periodic checkerboard); counts against the 2-probe fast-reject.
+    Ambiguous,
+    /// Full halo search found a distinct minimum at `(cdx, cdy)`.
+    Hit {
+        cdx: i32,
+        cdy: i32,
+        sad: u32,
+        zero_sad: u32,
+    },
+}
+
+/// Evaluates one `128x128` (`16x16` at 8x scale) 2D coarse ME probe at `(bx, by)`
+/// over `[-r_cells, +r_cells]^2`.
+#[inline(never)]
+fn eval_stage4b_probe(
+    view: FrameView<'_>,
+    bx: usize,
+    by: usize,
+    r_cells: usize,
+) -> Stage4bProbeOutcome {
+    const MAX_R: usize = 12;
+    const MAX_HALO: usize = 16 + 2 * MAX_R;
+    // Fast 16-pixel `4x4` flat/static skip (~50 ns) before reading 64 KB.
+    let (mut fmin_c, mut fmax_c) = (255u8, 0u8);
+    let (mut fmin_p, mut fmax_p) = (255u8, 0u8);
+    for gy in 0..4usize {
+        let y = by + 16 + gy * 32;
+        let prow = view.prev_row(y);
+        for gx in 0..4usize {
+            let x = bx + 16 + gx * 32;
+            let cg = view.curr_green(y, x);
+            let pg = prow[x].1;
+            fmin_c = fmin_c.min(cg);
+            fmax_c = fmax_c.max(cg);
+            fmin_p = fmin_p.min(pg);
+            fmax_p = fmax_p.max(pg);
+        }
+    }
+    let mid_prow = view.prev_row(by + 64);
+    for k in 0..4usize {
+        let x = bx + 64 + k * 4;
+        let cg = view.curr_green(by + 64, x);
+        let pg = mid_prow[x].1;
+        fmin_c = fmin_c.min(cg);
+        fmax_c = fmax_c.max(cg);
+        fmin_p = fmin_p.min(pg);
+        fmax_p = fmax_p.max(pg);
+    }
+    if fmax_c - fmin_c <= 4 && fmax_p - fmin_p <= 4 && fmax_c.abs_diff(fmin_p) <= 4 {
+        return Stage4bProbeOutcome::Skipped;
+    }
+
+    let r = r_cells.min(MAX_R);
+    let halo_w = 16 + 2 * r;
+    let mut curr_blk = [0u8; 256];
+    let (min_v, max_v) = downsample_curr_8x(view, bx, by, 16, 16, &mut curr_blk);
+    if max_v.saturating_sub(min_v) < 12 {
+        return Stage4bProbeOutcome::Skipped;
+    }
+    // Skip 1D-only edges (e.g. horizontal dividers or vertical indent bars)
+    // before reading the `320x320` halo: they slide ambiguously along their
+    // flat axis.
+    let (mut gx_sum, mut gy_sum) = (0u32, 0u32);
+    for y in 0..16usize {
+        let row = &curr_blk[y * 16..y * 16 + 16];
+        for x in 0..15usize {
+            gx_sum += u32::from(row[x].abs_diff(row[x + 1]));
+        }
+        if y < 15 {
+            let next = &curr_blk[(y + 1) * 16..(y + 1) * 16 + 16];
+            for x in 0..16usize {
+                gy_sum += u32::from(row[x].abs_diff(next[x]));
+            }
+        }
+    }
+    if gx_sum < 60 || gy_sum < 60 {
+        return Stage4bProbeOutcome::Skipped;
+    }
+
+    // Quick `dy == 0, dx == 0` static check before downsampling the halo border.
+    let mut prev_blk = [0u8; 256];
+    downsample_prev_8x_strided(view, bx, by, 16, 16, &mut prev_blk, 16);
+    let zero_sad = sad_slice_u8(&curr_blk, &prev_blk);
+    if zero_sad < 256 {
+        return Stage4bProbeOutcome::Skipped;
+    }
+
+    let mut prev_halo = [0u8; MAX_HALO * MAX_HALO];
+    let hx0 = bx - r * 8;
+    let hy0 = by - r * 8;
+    // Reuse the already-downsampled center `16x16` block instead of reading it twice.
+    downsample_prev_8x_strided(view, hx0, hy0, halo_w, r, &mut prev_halo, halo_w);
+    downsample_prev_8x_strided(view, hx0, by, r, 16, &mut prev_halo[r * halo_w..], halo_w);
+    for cy in 0..16usize {
+        let dst_off = (r + cy) * halo_w + r;
+        prev_halo[dst_off..dst_off + 16].copy_from_slice(&prev_blk[cy * 16..cy * 16 + 16]);
+    }
+    downsample_prev_8x_strided(
+        view,
+        bx + 128,
+        by,
+        r,
+        16,
+        &mut prev_halo[r * halo_w + r + 16..],
+        halo_w,
+    );
+    downsample_prev_8x_strided(
+        view,
+        hx0,
+        by + 128,
+        halo_w,
+        r,
+        &mut prev_halo[(r + 16) * halo_w..],
+        halo_w,
+    );
+
+    let (mut best_sad, mut best_cdx, mut best_cdy) = (u32::MAX, 0i32, 0i32);
+    let mut second_sad = u32::MAX;
+    let r_i = r as i32;
+    for cdy in -r_i..=r_i {
+        let py = (r_i - cdy) as usize;
+        for cdx in -r_i..=r_i {
+            if cdx == 0 && cdy == 0 {
+                continue;
+            }
+            let px = (r_i - cdx) as usize;
+            let s = sad_16x16_u8(&curr_blk, &prev_halo, halo_w, px, py);
+            if s < best_sad {
+                if (best_cdx != 0 || best_cdy != 0)
+                    && ((best_cdx - cdx).abs() > 1 || (best_cdy - cdy).abs() > 1)
+                {
+                    second_sad = second_sad.min(best_sad);
+                }
+                best_sad = s;
+                best_cdx = cdx;
+                best_cdy = cdy;
+            } else if s < second_sad && ((best_cdx - cdx).abs() > 1 || (best_cdy - cdy).abs() > 1) {
+                second_sad = s;
+            }
+        }
+    }
+    // Reject strictly periodic textures (e.g. flipped checkerboards) where
+    // multiple distant coarse offsets tie at the same SAD, without discarding
+    // smooth photographic gradients where `±2` cells differ by ~1-2 levels.
+    if second_sad <= best_sad.saturating_add(64) {
+        return Stage4bProbeOutcome::Ambiguous;
+    }
+    Stage4bProbeOutcome::Hit {
+        cdx: best_cdx,
+        cdy: best_cdy,
+        sad: best_sad,
+        zero_sad,
+    }
+}
+
+/// Appends up to `limit` interior sample points from `[seed_bx, seed_bx + 128)
+/// x [seed_by, seed_by + 128)` into `pts[..*n_pts]`, prioritizing 2D corners
+/// (`dx_grad >= 8 && dy_grad >= 8`) so 1D horizontal/vertical edges cannot create
+/// aperture ambiguity during `±8 px` 1x refinement.
+#[inline]
+fn append_stage4b_refine_pts(
+    view: FrameView<'_>,
+    seed_bx: usize,
+    seed_by: usize,
+    pts: &mut [(usize, usize, u8); 48],
+    n_pts: &mut usize,
+    limit: usize,
+) {
+    let target = (*n_pts + limit).min(pts.len());
+    for pass in 0..2u8 {
+        for gy in 0..15usize {
+            let y = seed_by + 8 + gy * 8;
+            for gx in 0..15usize {
+                if *n_pts >= target {
+                    return;
+                }
+                let x = seed_bx + 8 + gx * 8;
+                let g = view.curr_green(y, x);
+                let dx_g = g.abs_diff(view.curr_green(y, x + 2));
+                let dy_g = g.abs_diff(view.curr_green(y + 2, x));
+                let ok = if pass == 0 {
+                    dx_g >= 8 && dy_g >= 8
+                } else {
+                    u16::from(dx_g) + u16::from(dy_g) >= 16
+                        && pts[..*n_pts].iter().all(|&(px, py, _)| px != x || py != y)
+                };
+                if ok {
+                    pts[*n_pts] = (x, y, g);
+                    *n_pts += 1;
+                }
+            }
+        }
+    }
+    for gy in 0..4usize {
+        let y = seed_by + 16 + gy * 32;
+        for gx in 0..8usize {
+            if *n_pts >= target {
+                return;
+            }
+            let x = seed_bx + 8 + gx * 16;
+            if pts[..*n_pts].iter().all(|&(px, py, _)| px != x || py != y) {
+                pts[*n_pts] = (x, y, view.curr_green(y, x));
+                *n_pts += 1;
+            }
+        }
+    }
+}
+
+/// Stage 4b: pre-screened multi-probe 2D coarse ME (`8x` luma blocks,
+/// exhaustive `±96 px` search, `±8 px` 1x integer refinement) for hint-less
+/// 2D diagonal pans and kinetic/keyboard panning. Rejects unrelated full-screen
+/// changes after 3 ambiguous probes, 2 weak/disagreeing hits, or 3 pairwise
+/// disagreeing hits, and stops early once 2 strong hits agree within `±1` cell.
+#[inline(never)]
+fn detect_stage4b_2d_coarse_me(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    grid: &Tier0Grid,
+    cand: Stage4Cand,
+    excluded: &ExcludedRects,
+    allow_dither_tol: bool,
+) -> Option<(CopyRect, bool)> {
+    const BLK_PX: usize = 128;
+    const MAX_R: usize = 12;
+    let width = view.width();
+    let act_x0 = cand.act_x0 as usize;
+    let act_x1 = cand.act_x1 as usize;
+    let act_y0 = cand.act_y0 as usize;
+    let act_y1 = cand.act_y1 as usize;
+    let act_w = act_x1.saturating_sub(act_x0);
+    let act_h = act_y1.saturating_sub(act_y0);
+    if act_w < 320 || act_h < 320 || cand.changed_nu < 8 {
+        return None;
+    }
+
+    let r_cells = MAX_R
+        .min((width.saturating_sub(BLK_PX)) / 16)
+        .min(((band_y1 - band_y0).saturating_sub(BLK_PX)) / 16);
+    if r_cells < 2 {
+        return None;
+    }
+    let halo_pad = r_cells * 8;
+    let min_bx = halo_pad;
+    let max_bx = width.saturating_sub(BLK_PX + halo_pad);
+    let min_by = band_y0 + halo_pad;
+    let max_by = band_y1.saturating_sub(BLK_PX + halo_pad);
+    if min_bx > max_bx || min_by > max_by {
+        return None;
+    }
+    let rx0 = act_x0.clamp(min_bx, max_bx);
+    let rx1 = act_x1.saturating_sub(BLK_PX).clamp(min_bx, max_bx);
+    let ry0 = act_y0.clamp(min_by, max_by);
+    let ry1 = act_y1.saturating_sub(BLK_PX).clamp(min_by, max_by);
+    let span_x = rx1.saturating_sub(rx0);
+    let span_y = ry1.saturating_sub(ry0);
+
+    // Build up to 18 probe origins: 12 evenly distributed grid points plus up
+    // to 6 spaced non-uniform Tier-0 cells when `changed_nu <= 256`. On sparse
+    // frames (`changed_nu <= 128`, e.g. dark editors with wide blank margins),
+    // try the non-uniform cells first so textured blocks are searched before
+    // empty margins.
+    const GRID_PCTS: [(usize, usize); 12] = [
+        (20, 33),
+        (75, 67),
+        (20, 67),
+        (75, 33),
+        (45, 33),
+        (45, 67),
+        (8, 50),
+        (33, 18),
+        (60, 18),
+        (33, 82),
+        (60, 82),
+        (88, 50),
+    ];
+    let mut probe_origins = [(0usize, 0usize); 18];
+    let mut n_origins = 0usize;
+    let push_origin = |origins: &mut [(usize, usize); 18], n: &mut usize, bx: usize, by: usize| {
+        if *n < origins.len()
+            && origins[..*n]
+                .iter()
+                .all(|&(px, py)| px.abs_diff(bx) >= 64 || py.abs_diff(by) >= 64)
+        {
+            origins[*n] = (bx, by);
+            *n += 1;
+        }
+    };
+    let push_nu_origins = |origins: &mut [(usize, usize); 18], n: &mut usize| {
+        let limit = (*n + 6).min(origins.len());
+        let step = (cand.changed_nu as usize / 6).max(1);
+        let mut seen = 0usize;
+        let mut next_pick = step / 2;
+        for ri in 0..grid.n_rows as usize {
+            let mut nm = grid.row_nu_mask[ri];
+            let ry = grid.row_y(ri);
+            while nm != 0 && *n < limit {
+                let si = nm.trailing_zeros() as usize;
+                nm ^= 1u32 << si;
+                if seen == next_pick {
+                    let bx = grid
+                        .strip_x(si)
+                        .saturating_sub(BLK_PX / 2)
+                        .clamp(min_bx, max_bx);
+                    let by = ry.saturating_sub(BLK_PX / 2).clamp(min_by, max_by);
+                    push_origin(origins, n, bx, by);
+                    next_pick += step;
+                }
+                seen += 1;
+            }
+        }
+    };
+    if cand.changed_nu <= 128 {
+        push_nu_origins(&mut probe_origins, &mut n_origins);
+    }
+    for &(px_pct, py_pct) in &GRID_PCTS {
+        let bx = (rx0 + (span_x * px_pct) / 100).clamp(min_bx, max_bx);
+        let by = (ry0 + (span_y * py_pct) / 100).clamp(min_by, max_by);
+        push_origin(&mut probe_origins, &mut n_origins, bx, by);
+    }
+    if cand.changed_nu > 128 && cand.changed_nu <= 256 {
+        push_nu_origins(&mut probe_origins, &mut n_origins);
+    }
+    #[derive(Copy, Clone)]
+    struct ProbeHit {
+        cdx: i32,
+        cdy: i32,
+        sad: u32,
+        zero_sad: u32,
+        bx: usize,
+        by: usize,
+        strong: bool,
+    }
+    let mut results = [ProbeHit {
+        cdx: 0,
+        cdy: 0,
+        sad: 0,
+        zero_sad: 0,
+        bx: 0,
+        by: 0,
+        strong: false,
+    }; 6];
+    let mut n_res = 0usize;
+    let mut searched_probes = 0usize;
+    let mut strong_hits = 0usize;
+
+    for &(bx, by) in &probe_origins[..n_origins] {
+        match eval_stage4b_probe(view, bx, by, r_cells) {
+            Stage4bProbeOutcome::Skipped => continue,
+            Stage4bProbeOutcome::Ambiguous => {
+                searched_probes += 1;
+            },
+            Stage4bProbeOutcome::Hit {
+                cdx,
+                cdy,
+                sad,
+                zero_sad,
+            } => {
+                searched_probes += 1;
+                // Allow higher absolute SAD on high-contrast content shifted by a
+                // half-cell phase (`dx % 8 == 4`) when the ratio against `zero_sad` is crisp.
+                let is_strong = (sad < 256 * 12 && sad * 5 < zero_sad * 3)
+                    || (sad < 256 * 28 && sad * 3 < zero_sad);
+                if is_strong {
+                    strong_hits += 1;
+                }
+                let hit = ProbeHit {
+                    cdx,
+                    cdy,
+                    sad,
+                    zero_sad,
+                    bx,
+                    by,
+                    strong: is_strong,
+                };
+                // Early accept once either 2 strong hits or 3 moderate hits
+                // (`sad / zero_sad < 0.8`, matching post-loop `mod_votes >= 3`
+                // on half-cell-phase shifts) agree within `±1` cell.
+                let is_moderate = sad * 5 < zero_sad * 4;
+                let early_accept = (is_strong
+                    && strong_hits >= 2
+                    && results[..n_res]
+                        .iter()
+                        .any(|p| p.strong && (p.cdx - cdx).abs() <= 1 && (p.cdy - cdy).abs() <= 1))
+                    || (is_moderate
+                        && results[..n_res]
+                            .iter()
+                            .filter(|p| {
+                                p.sad * 5 < p.zero_sad * 4
+                                    && (p.cdx - cdx).abs() <= 1
+                                    && (p.cdy - cdy).abs() <= 1
+                            })
+                            .count()
+                            >= 2);
+                results[n_res] = hit;
+                n_res += 1;
+                if early_accept {
+                    break;
+                }
+            },
+        }
+        // Fast reject unrelated dense redraws (`tab_switch`, `popup_open`):
+        // - 3 searched probes with zero distinct hits (`Ambiguous` only),
+        // - 2 hits with no strong anchor that disagree or are too weak,
+        // - 3 hits with zero agreeing pairs within `±1` cell.
+        if searched_probes == 3 && n_res == 0 {
+            return None;
+        }
+        if n_res == 2 && strong_hits == 0 {
+            let two_agree_moderate = (results[0].cdx - results[1].cdx).abs() <= 1
+                && (results[0].cdy - results[1].cdy).abs() <= 1
+                && results[0].sad * 5 < results[0].zero_sad * 4
+                && results[1].sad * 5 < results[1].zero_sad * 4;
+            if !two_agree_moderate {
+                return None;
+            }
+        }
+        if n_res == 3 {
+            let mut any_pair = false;
+            for i in 0..3usize {
+                for j in (i + 1)..3usize {
+                    if results[i].sad < results[i].zero_sad
+                        && results[j].sad < results[j].zero_sad
+                        && (results[i].cdx - results[j].cdx).abs() <= 1
+                        && (results[i].cdy - results[j].cdy).abs() <= 1
+                    {
+                        any_pair = true;
+                    }
+                }
+            }
+            if !any_pair {
+                return None;
+            }
+        }
+        if searched_probes == results.len() || n_res == results.len() {
+            break;
+        }
+    }
+    if n_res == 0 || (strong_hits == 0 && n_res < 3) {
+        return None;
+    }
+
+    // Consensus vote across probes with `sad < zero_sad` within `±1` coarse cell
+    // (`±8 px`). Accepts either `>= 1` strong anchor with `>= 2` agreeing probes
+    // (or 1 very strong solo probe) or `>= 3` agreeing moderate probes
+    // (`sad / zero_sad < 0.8`) for high-frequency half-cell-phase shifts.
+    let (mut best_votes, mut best_strong_votes, mut cons_dx, mut cons_dy) =
+        (0usize, 0usize, 0i32, 0i32);
+    let (mut seed_bx, mut seed_by, mut seed_zero) = (0usize, 0usize, 0u32);
+    for i in 0..n_res {
+        let anchor_ok =
+            results[i].strong || (strong_hits == 0 && results[i].sad * 5 < results[i].zero_sad * 4);
+        if !anchor_ok {
+            continue;
+        }
+        let (dx_i, dy_i) = (results[i].cdx, results[i].cdy);
+        let mut votes = 0usize;
+        let mut s_votes = 0usize;
+        let mut mod_votes = 0usize;
+        let mut max_z = 0u32;
+        let (mut sbx, mut sby) = (results[i].bx, results[i].by);
+        for p in &results[..n_res] {
+            if p.sad < p.zero_sad && (dx_i - p.cdx).abs() <= 1 && (dy_i - p.cdy).abs() <= 1 {
+                votes += 1;
+                s_votes += usize::from(p.strong);
+                mod_votes += usize::from(p.sad * 5 < p.zero_sad * 4);
+                if p.zero_sad > max_z {
+                    max_z = p.zero_sad;
+                    sbx = p.bx;
+                    sby = p.by;
+                }
+            }
+        }
+        let eligible = s_votes >= 1 || mod_votes >= 3;
+        if eligible && (s_votes, votes, max_z) > (best_strong_votes, best_votes, seed_zero) {
+            best_strong_votes = s_votes;
+            best_votes = votes;
+            cons_dx = dx_i;
+            cons_dy = dy_i;
+            seed_zero = max_z;
+            seed_bx = sbx;
+            seed_by = sby;
+        }
+    }
+    let solo_ok = n_res == 1 && results[0].strong && results[0].sad * 4 < results[0].zero_sad;
+    let need_votes = if best_strong_votes >= 1 { 2 } else { 3 };
+    if best_votes < need_votes && !solo_ok {
+        return None;
+    }
+
+    // Exhaustive `±8 px` 1x integer refinement across up to 48 high-contrast 2D
+    // corner pixels drawn evenly from ALL agreeing probes so a single 1D-striped
+    // probe cannot trigger an aperture-problem false minimum.
+    let (fx0, fy0) = (cons_dx * 8, cons_dy * 8);
+    let mut pts = [(0usize, 0usize, 0u8); 48];
+    let mut n_pts = 0usize;
+    let per_probe = (pts.len() / best_votes.max(1)).max(8);
+    append_stage4b_refine_pts(view, seed_bx, seed_by, &mut pts, &mut n_pts, per_probe);
+    for p in &results[..n_res] {
+        if n_pts >= pts.len() {
+            break;
+        }
+        if (p.bx != seed_bx || p.by != seed_by)
+            && p.sad < p.zero_sad
+            && (cons_dx - p.cdx).abs() <= 1
+            && (cons_dy - p.cdy).abs() <= 1
+        {
+            append_stage4b_refine_pts(view, p.bx, p.by, &mut pts, &mut n_pts, per_probe);
+        }
+    }
+    let (mut best_f, mut fdx, mut fdy) = (u32::MAX, fx0, fy0);
+    let min_valid = (n_pts * 3) / 4;
+    for dy in (fy0 - 8)..=(fy0 + 8) {
+        for dx in (fx0 - 8)..=(fx0 + 8) {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let (mut s, mut valid) = (0u32, 0usize);
+            for &(x, y, cg) in &pts[..n_pts] {
+                let sx = x as isize - dx as isize;
+                let sy = y as isize - dy as isize;
+                if sx >= 0
+                    && (sx as usize) < width
+                    && sy >= band_y0 as isize
+                    && (sy as usize) < band_y1
+                {
+                    let pg = view.prev_row(sy as usize)[sx as usize].1;
+                    s += u32::from(cg.abs_diff(pg));
+                    valid += 1;
+                }
+            }
+            if valid >= min_valid && s < best_f {
+                best_f = s;
+                fdx = dx;
+                fdy = dy;
+            }
+        }
+    }
+    if best_f == u32::MAX {
+        return None;
+    }
+
+    let (sx, sy) = (pts[0].0, pts[0].1);
+    verify_stage4_candidate(
+        view,
+        band_y0,
+        band_y1,
+        sx,
+        sy,
+        fdx,
+        fdy,
+        excluded,
+        allow_dither_tol,
+    )
+}
+
+/// Cold Stage-4 tolerance-assisted fallback invoked ONLY when exact Stages 1–3
+/// return empty on a dense-dirty band. Runs Stage 4a (1D vertical projection
+/// SAD) first and Stage 4b (2D coarse ME) second (also trying Stage 4b when
+/// Stage 4a covers `< 50%` of the dirty bbox so a small vertical banner match
+/// cannot shadow a full-frame diagonal pan).
+#[cold]
+#[inline(never)]
+fn detect_stage4_tolerant_fallback(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    grid: &Tier0Grid,
+    allow_dither_tol: bool,
+    out: &mut Vec<CopyRect>,
+    dither_tol_mask: &mut u8,
+) {
+    if out.len() >= MAX_COPY_RECTS {
+        return;
+    }
+    let Some(cand) = build_stage4_cand(grid, view.width(), band_y0, band_y1) else {
+        return;
+    };
+    if !stage4_hist_plausible(view, grid, cand) {
+        return;
+    }
+    let excluded = ExcludedRects::from_copy_rects(out);
+    let cand_area = u64::from(cand.act_x1 - cand.act_x0) * u64::from(cand.act_y1 - cand.act_y0);
+    let mut hit =
+        detect_stage4a_1d_proj_sad(view, band_y0, band_y1, cand, &excluded, allow_dither_tol);
+    if hit.is_none_or(|(cr, _)| cr.area().saturating_mul(2) < cand_area)
+        && let Some(hit2) = detect_stage4b_2d_coarse_me(
+            view,
+            band_y0,
+            band_y1,
+            grid,
+            cand,
+            &excluded,
+            allow_dither_tol,
+        )
+        && hit.is_none_or(|(cr1, _)| hit2.0.area() > cr1.area())
+    {
+        hit = Some(hit2);
+    }
+    if let Some((cr, used_tol)) = hit {
+        let idx = out.len();
+        out.push(cr);
+        if used_tol {
+            assert!(
+                allow_dither_tol,
+                "tolerant CopyRect emitted with allow_dither_tol == false."
+            );
+            *dither_tol_mask |= 1u8 << idx;
+        }
     }
 }
 
@@ -3681,7 +5399,9 @@ struct DetectCopyRectsInBand<'a, const HAS_ALPHA: bool> {
     band_y0: usize,
     band_y1: usize,
     hints: &'a FrameHints,
+    allow_dither_tol: bool,
     out: &'a mut Vec<CopyRect>,
+    dither_tol_mask: &'a mut u8,
 }
 
 impl<const HAS_ALPHA: bool> WithRowKernel for DetectCopyRectsInBand<'_, HAS_ALPHA> {
@@ -3696,7 +5416,9 @@ impl<const HAS_ALPHA: bool> WithRowKernel for DetectCopyRectsInBand<'_, HAS_ALPH
             self.band_y0,
             self.band_y1,
             self.hints,
+            self.allow_dither_tol,
             self.out,
+            self.dither_tol_mask,
         )
     }
 }
@@ -3713,13 +5435,14 @@ fn containing_band(active_bands: &[RowBand], y0: u32, y1: u32) -> Option<(usize,
 /// `>= 65%` of frame area or leaving `< 2` changed points on a sparse 4x4 grid
 /// outside `footprints`), allowing Fast-path 0 to skip general search.
 #[inline]
-fn footprints_explain_frame(
+fn footprints_explain_frame<const TOL: u8>(
     view: FrameView<'_>,
     active_bands: &[RowBand],
     footprints: &ExcludedRects,
 ) -> bool {
     let width = view.width();
     let height = view.height();
+    let has_alpha = view.has_alpha();
     let covered: u64 = footprints
         .as_slice()
         .iter()
@@ -3738,7 +5461,9 @@ fn footprints_explain_frame(
             let y = b.y0 as usize + ((gy * 2 + 1) * bh) / 8;
             for gx in 0..4usize {
                 let x = ((gx * 2 + 1) * width) / 8;
-                if !footprints.contains_pt(x, y) && view.curr_px(y, x) != view.prev_px(y, x) {
+                if !footprints.contains_pt(x, y)
+                    && !px_eq_tol::<TOL>(view.curr_px(y, x), view.prev_px(y, x), has_alpha)
+                {
                     changed += 1;
                     if changed >= 2 {
                         return false;
@@ -3849,7 +5574,7 @@ fn probe_nearby_1d_copy_rect(
             };
             if cand_cr.area() >= MIN_COPY_AREA
                 && (0..4).all(|k| view.prev_px(sy, sx + k) == cpx[k])
-                && score_remembered_copy_rect(view, cand_cr).is_some()
+                && score_remembered_copy_rect::<0>(view, cand_cr).is_some()
             {
                 return Some(cand_cr);
             }
@@ -3859,13 +5584,16 @@ fn probe_nearby_1d_copy_rect(
 }
 
 /// Fast-path 0a: verifies remembered `last_copy_rects` (exact, drag continuation,
-/// and nearby ±32 px 1D smooth-scroll deltas) in ~300-800 ns.
+/// nearby ±32 px 1D smooth-scroll deltas, and Hybrid-only `±HYBRID_DITHER_TOL`
+/// continuation) in ~300-800 ns.
 #[inline(never)]
 fn try_last_copy_rects(
     view: FrameView<'_>,
     active_bands: &[RowBand],
     last_rects: &[CopyRect],
+    allow_dither_tol: bool,
     out: &mut Vec<CopyRect>,
+    dither_tol_mask: &mut u8,
 ) -> bool {
     let width = view.width();
     let height = view.height();
@@ -3878,7 +5606,8 @@ fn try_last_copy_rects(
         if footprints.overlaps(fp) {
             continue;
         }
-        let exact = score_remembered_copy_rect(view, cr);
+        let exact = score_remembered_copy_rect::<0>(view, cr);
+        let mut used_tol = false;
         let chosen = if exact.is_some_and(|s| s >= 248 || last_rects.len() > 1) {
             Some(cr)
         } else if last_rects.len() == 1 {
@@ -3906,26 +5635,56 @@ fn try_last_copy_rects(
                         && !footprints.overlaps(dfp)
                 });
             if let Some(d) = dragged
-                && let Some(ds) = score_remembered_copy_rect(view, d)
+                && let Some(ds) = score_remembered_copy_rect::<0>(view, d)
                 && ds > exact.unwrap_or(0)
             {
                 Some(d)
             } else if exact.is_some() {
                 Some(cr)
             } else if cr.is_pure_vertical() || cr.is_pure_horizontal() {
-                probe_nearby_1d_copy_rect(view, by0, by1, cr, fp)
+                probe_nearby_1d_copy_rect(view, by0, by1, cr, fp).or_else(|| {
+                    if allow_dither_tol
+                        && score_remembered_copy_rect::<HYBRID_DITHER_TOL>(view, cr).is_some()
+                    {
+                        used_tol = true;
+                        Some(cr)
+                    } else {
+                        None
+                    }
+                })
+            } else if allow_dither_tol
+                && score_remembered_copy_rect::<HYBRID_DITHER_TOL>(view, cr).is_some()
+            {
+                used_tol = true;
+                Some(cr)
             } else {
                 None
             }
+        } else if allow_dither_tol
+            && score_remembered_copy_rect::<HYBRID_DITHER_TOL>(view, cr).is_some()
+        {
+            used_tol = true;
+            Some(cr)
         } else {
             None
         };
         if let Some(c) = chosen {
+            let idx = out.len();
             footprints.push(c.footprint());
             out.push(c);
+            if used_tol {
+                *dither_tol_mask |= 1u8 << idx;
+            }
         }
     }
-    !out.is_empty() && footprints_explain_frame(view, active_bands, &footprints)
+    if out.is_empty() {
+        return false;
+    }
+    if *dither_tol_mask != 0 {
+        footprints_explain_frame::<HYBRID_DITHER_TOL>(view, active_bands, &footprints)
+    } else {
+        footprints_explain_frame::<0>(view, active_bands, &footprints)
+    }
 }
 
 /// Fast-path 0b: verifies an advisory pixel-space [`TranslationHint`] against
@@ -3950,7 +5709,10 @@ fn try_translation_hint(
         .iter()
         .find(|b| fy >= b.y0 as usize && fy < b.y1 as usize)
         .map(|b| (b.y0 as usize, b.y1 as usize))
-        .filter(|&(y0, y1)| y1.saturating_sub(y0) >= MIN_COPY_DIM as usize)
+        .filter(|&(y0, y1)| {
+            let bh = y1.saturating_sub(y0);
+            bh >= MIN_NARROW_COPY_DIM as usize && bh.max(width) >= MIN_LONG_COPY_DIM as usize
+        })
     else {
         return false;
     };
@@ -3970,11 +5732,11 @@ fn try_translation_hint(
         }
         if wide_confirm_2d(view, by0, by1, cx, cy, px as usize, py as usize)
             && let Some(cr) =
-                expand_and_verify_copy_rect(view, by0, by1, cx, cy, dx, dy, &excluded, None)
+                expand_and_verify_copy_rect::<0>(view, by0, by1, cx, cy, dx, dy, &excluded, None)
         {
             excluded.push(cr.footprint());
             out.push(cr);
-            return footprints_explain_frame(view, active_bands, &excluded);
+            return footprints_explain_frame::<0>(view, active_bands, &excluded);
         }
     }
     false
@@ -3982,8 +5744,9 @@ fn try_translation_hint(
 
 /// Detects profitable 2D copy-rect blits and coarse Tier-0 dirty-band masks
 /// using an explicit SIMD `tier`, optional per-surface `last_copy_rects`
-/// memory, and advisory `hints`.
+/// memory, advisory `hints`, and Hybrid-only `allow_dither_tol` flag.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
     curr: BufferPointer<u8>,
     prev_shadow: &[u8],
@@ -3991,6 +5754,7 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
     bands: Option<&[RowBand]>,
     last_copy_rects: Option<&LastCopyRects>,
     hints: FrameHints,
+    allow_dither_tol: bool,
     tier: arch::Tier,
 ) -> CopyRectDetectOutcome {
     let Some(byte_len) = metadata.validate().ok().and_then(|p| p.checked_mul(4)) else {
@@ -4019,13 +5783,21 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
     let mut copy_rects = Vec::new();
     let mut dense_dirty_bands = 0u64;
     let mut full_cand_bands = 0u64;
+    let mut dither_tol_mask = 0u8;
 
     // Fast-path 0: zero cost on non-scroll sessions (single predictable branch).
     let remembered = last_copy_rects
         .map(|l| l.as_slice_for(metadata.width as u32, metadata.height as u32))
         .unwrap_or(&[]);
     let fast_done = (!remembered.is_empty()
-        && try_last_copy_rects(view, active_bands, remembered, &mut copy_rects))
+        && try_last_copy_rects(
+            view,
+            active_bands,
+            remembered,
+            allow_dither_tol,
+            &mut copy_rects,
+            &mut dither_tol_mask,
+        ))
         || hints.translation.is_some_and(|h| {
             copy_rects.len() < MAX_COPY_RECTS
                 && try_translation_hint(view, active_bands, h, &mut copy_rects)
@@ -4038,7 +5810,10 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
                 continue;
             }
             let band_h = y1 - y0;
-            if band_h < MIN_COPY_DIM as usize || width < MIN_COPY_DIM as usize {
+            if band_h < MIN_NARROW_COPY_DIM as usize
+                || width < MIN_NARROW_COPY_DIM as usize
+                || band_h.max(width) < MIN_LONG_COPY_DIM as usize
+            {
                 if band_h <= THIN_HSHIFT_MAX_H && width >= THIN_HSHIFT_MIN_W {
                     detect_thin_hshift_in_thin_band(view, y0, y1, &mut copy_rects);
                 }
@@ -4054,7 +5829,9 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
                     band_y0: y0,
                     band_y1: y1,
                     hints: &hints,
+                    allow_dither_tol,
                     out: &mut copy_rects,
+                    dither_tol_mask: &mut dither_tol_mask,
                 })
             } else {
                 tier.dispatch_out_of_line(DetectCopyRectsInBand::<false> {
@@ -4063,7 +5840,9 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
                     band_y0: y0,
                     band_y1: y1,
                     hints: &hints,
+                    allow_dither_tol,
                     out: &mut copy_rects,
+                    dither_tol_mask: &mut dither_tol_mask,
                 })
             };
             dense_dirty_bands |= masks.dense_dirty;
@@ -4082,6 +5861,7 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
         copy_rects,
         dense_dirty_bands,
         full_cand_bands,
+        dither_tol_mask,
     }
 }
 
@@ -4101,13 +5881,15 @@ pub(super) fn detect_copy_rects_with_tier(
         bands,
         None,
         hints,
+        false,
         tier,
     )
     .copy_rects
 }
 
 /// Detects profitable 2D copy-rect blits and coarse Tier-0 dirty-band masks
-/// using optional per-surface `last_copy_rects` memory and advisory `hints`.
+/// using optional per-surface `last_copy_rects` memory, advisory `hints`, and
+/// Hybrid-only `allow_dither_tol` flag.
 #[inline(never)]
 pub(super) fn detect_copy_rects_outcome_with_last_and_hints(
     curr: BufferPointer<u8>,
@@ -4116,6 +5898,7 @@ pub(super) fn detect_copy_rects_outcome_with_last_and_hints(
     bands: Option<&[RowBand]>,
     last_copy_rects: Option<&LastCopyRects>,
     hints: FrameHints,
+    allow_dither_tol: bool,
 ) -> CopyRectDetectOutcome {
     detect_copy_rects_outcome_with_last_hints_and_tier(
         curr,
@@ -4124,6 +5907,7 @@ pub(super) fn detect_copy_rects_outcome_with_last_and_hints(
         bands,
         last_copy_rects,
         hints,
+        allow_dither_tol,
         arch::Tier::detect(),
     )
 }
@@ -4146,6 +5930,7 @@ pub(super) fn detect_copy_rects_with_last_and_hints(
         bands,
         last_copy_rects,
         hints,
+        false,
     )
     .copy_rects
 }

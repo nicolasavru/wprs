@@ -51,6 +51,7 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
@@ -80,6 +81,7 @@ use crate::serialization::VideoCodec;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle as WprsRectangle;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
@@ -135,6 +137,7 @@ use crate::server::fallback_fractional_scale;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
+use crate::server::proto_conv::TryFromSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::server::smithay_handlers::EncodeBufferOutcome;
 use crate::server::smithay_handlers::ScanDamage;
@@ -1779,7 +1782,7 @@ impl WprsServerState {
         let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
 
         enum RefreshSurfaceCheck {
-            Ready(SurfaceState),
+            Ready(SurfaceState, Option<WlBuffer>),
             ClearStale,
             DeferToPendingCommit,
         }
@@ -1811,11 +1814,13 @@ impl WprsServerState {
                 popup_state.grab_serial = None;
             }
             surface_state.z_ordered_children = surface_order;
-            RefreshSurfaceCheck::Ready(surface_state)
+            RefreshSurfaceCheck::Ready(surface_state, tracked.committed_wl_buffer.clone())
         });
 
-        let mut surface_state_to_send = match check {
-            RefreshSurfaceCheck::Ready(surface_state) => surface_state,
+        let (mut surface_state_to_send, committed_wl_buffer) = match check {
+            RefreshSurfaceCheck::Ready(surface_state, committed_wl_buffer) => {
+                (surface_state, committed_wl_buffer)
+            },
             RefreshSurfaceCheck::ClearStale => {
                 self.clear_surface_degraded_quads(surface_id);
                 return;
@@ -1839,12 +1844,46 @@ impl WprsServerState {
             .tile_cache
             .as_mut()
             .expect("tile_cache must be owned before shadow refresh");
+        // When `degraded_quads` holds Hybrid `±1..2` LSB dither-suppressed
+        // quadrants, `synced.shadow` intentionally retained `prev_shifted` to
+        // stay bit-aligned with the client; sync exact pixels from the live
+        // committed `wl_shm` buffer and encode the idle settle losslessly.
+        let mut dither_synced_from_buf = false;
+        if synced.degraded_quads.has_dither_suppressed()
+            && let Some(wl_buf) = committed_wl_buffer.as_ref().filter(|b| b.is_alive())
+        {
+            match compositor_utils::with_buffer_contents(wl_buf, |data, spec| {
+                if BufferMetadata::try_from_smithay(&spec).ok() == Some(synced.metadata) {
+                    filtering::sync_shadow_rects_from_buffer(
+                        &mut synced.shadow,
+                        synced.metadata,
+                        data,
+                        &refresh_rects,
+                        compressor,
+                    );
+                    dither_synced_from_buf = true;
+                }
+            }) {
+                Ok(()) => {},
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        "Failed to read committed wl_shm buffer for idle dither refresh."
+                    );
+                },
+            }
+        }
+        let refresh_mode = if dither_synced_from_buf {
+            CompressionMode::Lossless
+        } else {
+            tier0_mode
+        };
         let (header, prepared) = filtering::prepare_shadow_refresh_frame(
             &mut synced.shadow,
             surface_state_to_send.client,
             surface_id,
             synced.metadata,
-            tier0_mode,
+            refresh_mode,
             refresh_rects,
             Some(tile_cache),
             compressor,
@@ -1862,9 +1901,9 @@ impl WprsServerState {
             header,
             prepared,
             synced,
-            tier0_mode,
+            refresh_mode,
             0,
-            optimize_coding,
+            optimize_coding && !dither_synced_from_buf,
             surface_state_to_send.content_type,
         );
 

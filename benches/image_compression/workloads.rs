@@ -57,12 +57,14 @@ use crate::corpus::ImageBuf;
 use crate::corpus::WIDTH_4K;
 use crate::corpus::WIDTH_1080P;
 use crate::corpus::alloc_aligned_bgra;
+use crate::corpus::apply_lsb_dither;
 use crate::corpus::crop_viewport;
 use crate::corpus::paint_editor_cursor_and_highlight;
 use crate::corpus::paint_midline_typing_step;
 use crate::corpus::paint_overlay_scrollbar;
 use crate::corpus::paint_popup;
 use crate::corpus::paint_top_chrome;
+use crate::corpus::paint_translucent_rect;
 use crate::corpus::paint_typed_glyph_step;
 use crate::corpus::to_aligned_bgra;
 use crate::metrics::SummaryRow;
@@ -589,10 +591,14 @@ pub enum IncrementalKind {
     EditorCursorHighlight,
     Typing,
     MidlineTyping,
+    ScrollTranslucentHud,
+    ScrollNarrowPane,
+    PanDiagonalHintless,
+    ScrollDitheredHybrid,
 }
 
 impl IncrementalKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 14] = [
         Self::ScrollVerticalDy128,
         Self::ScrollSmoothDy48,
         Self::ScrollOverlayScrollbar,
@@ -603,6 +609,10 @@ impl IncrementalKind {
         Self::EditorCursorHighlight,
         Self::Typing,
         Self::MidlineTyping,
+        Self::ScrollTranslucentHud,
+        Self::ScrollNarrowPane,
+        Self::PanDiagonalHintless,
+        Self::ScrollDitheredHybrid,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -617,6 +627,10 @@ impl IncrementalKind {
             Self::EditorCursorHighlight => "editor_cursor_highlight_6f",
             Self::Typing => "typing_8f",
             Self::MidlineTyping => "midline_typing_8f",
+            Self::ScrollTranslucentHud => "scroll_translucent_hud_6f",
+            Self::ScrollNarrowPane => "scroll_narrow_pane_6f",
+            Self::PanDiagonalHintless => "pan_diagonal_hintless_6f",
+            Self::ScrollDitheredHybrid => "scroll_dithered_hybrid_6f",
         }
     }
 
@@ -1045,6 +1059,136 @@ impl PreparedIncremental {
                     CompressionMode::Lossless,
                     ResetStrategy::ReplayInit,
                     vec![base],
+                    measured,
+                    false,
+                    compressor,
+                    decompressor,
+                )
+            },
+            IncrementalKind::ScrollTranslucentHud => {
+                let tall = corpus.tall_desktop_4k(320, 0, 0x685A_0001);
+                let make_frame = |step: usize| {
+                    let mut frame =
+                        crop_viewport(&tall, WIDTH_4K, 0, step * 36, WIDTH_4K, HEIGHT_4K);
+                    // Sticky frosted-glass top bar + centered translucent floating HUD
+                    // (~16% of frame area, leaving ~84% exact) + overlay scrollbar.
+                    paint_translucent_rect(
+                        &mut frame,
+                        WIDTH_4K,
+                        HEIGHT_4K,
+                        0,
+                        0,
+                        WIDTH_4K,
+                        120,
+                        [0x18, 0x1A, 0x22],
+                        72,
+                    );
+                    paint_translucent_rect(
+                        &mut frame,
+                        WIDTH_4K,
+                        HEIGHT_4K,
+                        1280,
+                        480,
+                        2560,
+                        1240,
+                        [0x14, 0x16, 0x20],
+                        72,
+                    );
+                    paint_overlay_scrollbar(&mut frame, WIDTH_4K, HEIGHT_4K, 140 + step * 36, 180);
+                    frame
+                };
+                let f0 = make_frame(0);
+                let measured = (1..=6usize).map(make_frame).collect();
+                Self::build(
+                    format!("incremental/{}", kind.name()),
+                    meta,
+                    CompressionMode::Lossless,
+                    ResetStrategy::ReplayInit,
+                    vec![f0],
+                    measured,
+                    false,
+                    compressor,
+                    decompressor,
+                )
+            },
+            IncrementalKind::ScrollNarrowPane => {
+                let base = corpus.editor_4k();
+                let tall_pane = corpus.tall_desktop_4k(320, 1, 0x685A_0002);
+                let (px0, py0, pw, ph) = (16usize, 120usize, 220usize, 1600usize);
+                let stride = WIDTH_4K * 4;
+                let make_frame = |step: usize| {
+                    let mut frame = to_aligned_bgra(&base);
+                    let src_y0 = step * 36;
+                    for ry in 0..ph {
+                        let dst_off = (py0 + ry) * stride + px0 * 4;
+                        let src_off = (src_y0 + ry) * stride + px0 * 4;
+                        frame[dst_off..dst_off + pw * 4]
+                            .copy_from_slice(&tall_pane[src_off..src_off + pw * 4]);
+                    }
+                    frame
+                };
+                let f0 = make_frame(0);
+                let measured = (1..=6usize).map(make_frame).collect();
+                Self::build(
+                    format!("incremental/{}", kind.name()),
+                    meta,
+                    CompressionMode::Lossless,
+                    ResetStrategy::ReplayInit,
+                    vec![f0],
+                    measured,
+                    false,
+                    compressor,
+                    decompressor,
+                )
+            },
+            IncrementalKind::PanDiagonalHintless => {
+                let canvas_w = WIDTH_4K + 256;
+                let canvas_h = HEIGHT_4K + 256;
+                let canvas = corpus.panning_canvas(canvas_w, canvas_h, 0x685A_0003);
+                let f0 = crop_viewport(&canvas, canvas_w, 0, 0, WIDTH_4K, HEIGHT_4K);
+                let measured = (1..=6usize)
+                    .map(|step| {
+                        crop_viewport(&canvas, canvas_w, step * 28, step * 20, WIDTH_4K, HEIGHT_4K)
+                    })
+                    .collect();
+                Self::build(
+                    format!("incremental/{}", kind.name()),
+                    meta,
+                    CompressionMode::Lossless,
+                    ResetStrategy::ReplayInit,
+                    vec![f0],
+                    measured,
+                    false,
+                    compressor,
+                    decompressor,
+                )
+            },
+            IncrementalKind::ScrollDitheredHybrid => {
+                let tall = corpus.tall_desktop_4k(320, 0, 0x685A_0004);
+                let make_frame = |step: usize| {
+                    let mut frame =
+                        crop_viewport(&tall, WIDTH_4K, 0, step * 36, WIDTH_4K, HEIGHT_4K);
+                    if step > 0 {
+                        apply_lsb_dither(
+                            &mut frame,
+                            WIDTH_4K,
+                            HEIGHT_4K,
+                            0x685A_D17E + step as u64,
+                        );
+                    }
+                    frame
+                };
+                let f0 = make_frame(0);
+                let measured = (1..=6usize).map(make_frame).collect();
+                Self::build(
+                    format!("incremental_hybrid/{}", kind.name()),
+                    meta,
+                    CompressionMode::Hybrid {
+                        quality: 90,
+                        subsamp: JpegSubsamp::Sub444,
+                    },
+                    ResetStrategy::ReplayInit,
+                    vec![f0],
                     measured,
                     false,
                     compressor,

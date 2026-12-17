@@ -197,6 +197,7 @@ pub use phase_a::prepare_shadow_refresh_frame;
 pub use phase_a::prepare_shadow_region_frame;
 pub use phase_a::snapshot_full_frame;
 pub use phase_a::snapshot_incremental_frame;
+pub use phase_a::sync_shadow_rects_from_buffer;
 pub(crate) use phase_a::validate_tile_rects;
 pub use scroll::FrameHints;
 pub use scroll::LastCopyRects;
