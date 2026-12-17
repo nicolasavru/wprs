@@ -616,6 +616,14 @@ static void wprs_fill_coef_arrays_scalar(
 #endif
 
 #if WPRS_HAS_X86_AVX2_TARGET
+static int wprs_has_avx2(void) {
+#if defined(__AVX2__)
+  return 1;
+#else
+  return __builtin_cpu_supports("avx2");
+#endif
+}
+
 static int wprs_has_avx2_fma(void) {
 #if defined(__AVX2__) && defined(__FMA__)
   return 1;
@@ -1026,6 +1034,262 @@ __attribute__((target("avx2,fma"))) static void wprs_fill_coef_arrays_avx2(
     }
   }
 }
+/* Converts 16 YCbCr pixels held as 16-bit lanes in `y`, `cb_u16`, `cr_u16`
+ * (each in `0..=255`) into two 32-byte BGRA (alpha = 0xFF) vectors using
+ * libjpeg-turbo's exact `jdcolor-avx2.asm` / `jdcolext-avx2.asm` fixed-point
+ * arithmetic. */
+__attribute__((target("avx2"), always_inline)) static inline void
+wprs_ycbcr16_to_bgra_avx2(__m256i y, __m256i cb_u16, __m256i cr_u16,
+                          __m256i *out0, __m256i *out1) {
+  const __m256i v_c128 = _mm256_set1_epi16(128);
+  const __m256i v_one = _mm256_set1_epi16(1);
+  const __m256i v_f0402 = _mm256_set1_epi16(26345);   /* FIX(1.40200) - 65536 */
+  const __m256i v_mf0228 = _mm256_set1_epi16(-14942); /* FIX(1.77200) - 131072 */
+  /* Interleaved `(-FIX(0.34414), 65536 - FIX(0.71414))` pairs for maddwd. */
+  const __m256i v_mf0344_f0285 = _mm256_set1_epi32(
+      (int)(((uint32_t)(uint16_t)18734u << 16) | (uint16_t)(-22554)));
+  const __m256i v_half = _mm256_set1_epi32(1 << 15);
+  const __m256i v_zero = _mm256_setzero_si256();
+  const __m256i v_ff = _mm256_set1_epi8((char)0xFF);
+
+  __m256i cb = _mm256_sub_epi16(cb_u16, v_c128);
+  __m256i cr = _mm256_sub_epi16(cr_u16, v_c128);
+  __m256i cb2 = _mm256_add_epi16(cb, cb);
+  __m256i cr2 = _mm256_add_epi16(cr, cr);
+
+  __m256i b_diff = _mm256_add_epi16(
+      _mm256_srai_epi16(
+          _mm256_add_epi16(_mm256_mulhi_epi16(cb2, v_mf0228), v_one), 1),
+      cb2);
+  __m256i r_diff = _mm256_add_epi16(
+      _mm256_srai_epi16(
+          _mm256_add_epi16(_mm256_mulhi_epi16(cr2, v_f0402), v_one), 1),
+      cr);
+  __m256i g_lo = _mm256_srai_epi32(
+      _mm256_add_epi32(_mm256_madd_epi16(_mm256_unpacklo_epi16(cb, cr),
+                                         v_mf0344_f0285),
+                       v_half),
+      16);
+  __m256i g_hi = _mm256_srai_epi32(
+      _mm256_add_epi32(_mm256_madd_epi16(_mm256_unpackhi_epi16(cb, cr),
+                                         v_mf0344_f0285),
+                       v_half),
+      16);
+  __m256i g_diff = _mm256_sub_epi16(_mm256_packs_epi32(g_lo, g_hi), cr);
+
+  __m256i b8 = _mm256_packus_epi16(_mm256_add_epi16(y, b_diff), v_zero);
+  __m256i g8 = _mm256_packus_epi16(_mm256_add_epi16(y, g_diff), v_zero);
+  __m256i r8 = _mm256_packus_epi16(_mm256_add_epi16(y, r_diff), v_zero);
+
+  __m256i bg = _mm256_unpacklo_epi8(b8, g8);
+  __m256i ra = _mm256_unpacklo_epi8(r8, v_ff);
+  __m256i bgra_lo = _mm256_unpacklo_epi16(bg, ra);
+  __m256i bgra_hi = _mm256_unpackhi_epi16(bg, ra);
+  *out0 = _mm256_permute2x128_si256(bgra_lo, bgra_hi, 0x20);
+  *out1 = _mm256_permute2x128_si256(bgra_lo, bgra_hi, 0x31);
+}
+
+/* Stores `min(rem, 16)` BGRA pixels into `dst`, writing strictly
+ * `[0 .. min(rem, 16) * 4)` bytes so sibling threads decoding disjoint columns
+ * on the same row never race. When `stream != 0`, the caller must guarantee
+ * `dst` is 64-byte aligned (so full 16-pixel stores cover one complete aligned
+ * cache line without mixing WC/WB halves) and issue `_mm_sfence()` before
+ * returning. */
+__attribute__((target("avx2"), always_inline)) static inline void
+wprs_emit_bgra16_avx2(uint8_t *dst, uint32_t rem, __m256i out0, __m256i out1,
+                      int stream) {
+  if (rem >= 16u) {
+    if (stream) {
+      _mm256_stream_si256((__m256i *)dst, out0);
+      _mm256_stream_si256((__m256i *)(dst + 32u), out1);
+    } else {
+      _mm256_storeu_si256((__m256i *)dst, out0);
+      _mm256_storeu_si256((__m256i *)(dst + 32u), out1);
+    }
+  } else {
+    uint8_t tmp[64];
+    _mm256_storeu_si256((__m256i *)tmp, out0);
+    _mm256_storeu_si256((__m256i *)(tmp + 32u), out1);
+    memcpy(dst, tmp, (size_t)rem * 4u);
+  }
+}
+
+__attribute__((target("avx2"), always_inline)) static inline void
+wprs_ycbcr444_to_bgra_avx2_mode(const uint8_t y_buf[8][WPRS_JPEG_STRIP_MAX_W],
+                                const uint8_t cb_buf[8][WPRS_JPEG_STRIP_MAX_W],
+                                const uint8_t cr_buf[8][WPRS_JPEG_STRIP_MAX_W],
+                                uint32_t w, uint32_t n_rows, uint8_t *dst_bgrx,
+                                size_t dst_pitch, int stream) {
+  for (uint32_t r = 0; r < n_rows; ++r) {
+    const uint8_t *yp = y_buf[r];
+    const uint8_t *cbp = cb_buf[r];
+    const uint8_t *crp = cr_buf[r];
+    uint8_t *out = dst_bgrx + (size_t)r * dst_pitch;
+    for (uint32_t x = 0; x < w; x += 16u) {
+      __m256i y =
+          _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(yp + x)));
+      __m256i cb =
+          _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(cbp + x)));
+      __m256i cr =
+          _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(crp + x)));
+      __m256i out0;
+      __m256i out1;
+      wprs_ycbcr16_to_bgra_avx2(y, cb, cr, &out0, &out1);
+      wprs_emit_bgra16_avx2(out + (size_t)x * 4u, w - x, out0, out1, stream);
+    }
+  }
+}
+
+/* Batched 8-row AVX2 YCbCr 4:4:4 -> BGRA conversion bypassing libjpeg's
+ * per-row `sep_upsample` + `fullsize_upsample` + TLS-checked
+ * `jsimd_ycc_rgb_convert` dispatch. Each plane must be readable for
+ * `((w + 15) & ~15)` bytes per row; uses non-temporal `vmovntdq` stores when
+ * `stream != 0` to match `jsimd_ycc_extbgrx_convert_avx2` without per-row
+ * `sfence` overhead. */
+__attribute__((target("avx2"))) static void wprs_ycbcr444_to_bgra_avx2(
+    const uint8_t y_buf[8][WPRS_JPEG_STRIP_MAX_W],
+    const uint8_t cb_buf[8][WPRS_JPEG_STRIP_MAX_W],
+    const uint8_t cr_buf[8][WPRS_JPEG_STRIP_MAX_W], uint32_t w, uint32_t n_rows,
+    uint8_t *dst_bgrx, size_t dst_pitch, int stream) {
+  if (stream) {
+    wprs_ycbcr444_to_bgra_avx2_mode(y_buf, cb_buf, cr_buf, w, n_rows, dst_bgrx,
+                                    dst_pitch, 1);
+  } else {
+    wprs_ycbcr444_to_bgra_avx2_mode(y_buf, cb_buf, cr_buf, w, n_rows, dst_bgrx,
+                                    dst_pitch, 0);
+  }
+}
+
+__attribute__((target("avx2"), always_inline)) static inline __m256i
+wprs_vert3_avx2(const uint8_t *cur, const uint8_t *adj) {
+  __m256i c = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)cur));
+  __m256i a = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)adj));
+  return _mm256_add_epi16(_mm256_add_epi16(_mm256_add_epi16(c, c), c), a);
+}
+
+/* Register-only horizontal triangle (`h2v2_fancy_upsample`) filter matching
+ * libjpeg-turbo's `jdsample.c`: given 16 vertical sums `vc = 3*cur + adj` plus
+ * neighboring vectors `prev` (lane 15 = left neighbor) and `next` (lane 0 =
+ * right neighbor), outputs 32 upsampled chroma values in `0..=255` as two
+ * in-order 16-lane `int16_t` vectors `up_lo16` and `up_hi16` without touching
+ * stack scratch memory (avoiding store-to-load forwarding stalls). */
+__attribute__((target("avx2"), always_inline)) static inline void
+wprs_horiz_fancy_avx2(__m256i prev, __m256i vc, __m256i next, __m256i *up_lo16,
+                      __m256i *up_hi16) {
+  const __m256i v_8 = _mm256_set1_epi16(8);
+  const __m256i v_7 = _mm256_set1_epi16(7);
+  __m256i vl =
+      _mm256_alignr_epi8(vc, _mm256_permute2x128_si256(prev, vc, 0x21), 14);
+  __m256i vr =
+      _mm256_alignr_epi8(_mm256_permute2x128_si256(vc, next, 0x21), vc, 2);
+  __m256i v3 = _mm256_add_epi16(_mm256_add_epi16(vc, vc), vc);
+  __m256i ev =
+      _mm256_srai_epi16(_mm256_add_epi16(_mm256_add_epi16(v3, vl), v_8), 4);
+  __m256i od =
+      _mm256_srai_epi16(_mm256_add_epi16(_mm256_add_epi16(v3, vr), v_7), 4);
+  __m256i lo = _mm256_unpacklo_epi16(ev, od);
+  __m256i hi = _mm256_unpackhi_epi16(ev, od);
+  *up_lo16 = _mm256_permute2x128_si256(lo, hi, 0x20);
+  *up_hi16 = _mm256_permute2x128_si256(lo, hi, 0x31);
+}
+
+__attribute__((target("avx2"), always_inline)) static inline void
+wprs_ycbcr420_strip_to_bgra_avx2_mode(
+    const uint8_t y_buf[16][WPRS_JPEG_STRIP_MAX_W],
+    const uint8_t cb_buf[8][128], const uint8_t cr_buf[8][128],
+    const uint8_t *prev_cb, const uint8_t *prev_cr, const uint8_t *next_cb,
+    const uint8_t *next_cr, uint32_t w, uint32_t cw, uint32_t n_luma_rows,
+    uint32_t valid_chroma_rows, uint8_t *dst_bgrx, size_t dst_pitch,
+    int stream) {
+  for (uint32_t r = 0; r < n_luma_rows; ++r) {
+    const uint32_t cy = r >> 1;
+    const uint8_t *cb_cur = cb_buf[cy];
+    const uint8_t *cr_cur = cr_buf[cy];
+    const uint8_t *cb_adj;
+    const uint8_t *cr_adj;
+    if ((r & 1u) == 0u) {
+      cb_adj = (cy == 0u) ? prev_cb : cb_buf[cy - 1u];
+      cr_adj = (cy == 0u) ? prev_cr : cr_buf[cy - 1u];
+    } else if (cy + 1u < valid_chroma_rows) {
+      cb_adj = cb_buf[cy + 1u];
+      cr_adj = cr_buf[cy + 1u];
+    } else if (next_cb != NULL) {
+      cb_adj = next_cb;
+      cr_adj = next_cr;
+    } else {
+      cb_adj = cb_cur;
+      cr_adj = cr_cur;
+    }
+    const uint8_t *yp = y_buf[r];
+    uint8_t *out = dst_bgrx + (size_t)r * dst_pitch;
+    __m256i cb_prev =
+        _mm256_set1_epi16((short)(3 * (int)cb_cur[0] + (int)cb_adj[0]));
+    __m256i cr_prev =
+        _mm256_set1_epi16((short)(3 * (int)cr_cur[0] + (int)cr_adj[0]));
+    __m256i cb_v = wprs_vert3_avx2(cb_cur, cb_adj);
+    __m256i cr_v = wprs_vert3_avx2(cr_cur, cr_adj);
+    for (uint32_t i = 0; i < cw; i += 16u) {
+      const int has_more = (i + 16u < cw);
+      __m256i cb_next =
+          has_more
+              ? wprs_vert3_avx2(cb_cur + i + 16u, cb_adj + i + 16u)
+              : _mm256_set1_epi16(
+                    (short)(3 * (int)cb_cur[cw - 1u] + (int)cb_adj[cw - 1u]));
+      __m256i cr_next =
+          has_more
+              ? wprs_vert3_avx2(cr_cur + i + 16u, cr_adj + i + 16u)
+              : _mm256_set1_epi16(
+                    (short)(3 * (int)cr_cur[cw - 1u] + (int)cr_adj[cw - 1u]));
+      __m256i cb0;
+      __m256i cb1;
+      __m256i cr0;
+      __m256i cr1;
+      wprs_horiz_fancy_avx2(cb_prev, cb_v, cb_next, &cb0, &cb1);
+      wprs_horiz_fancy_avx2(cr_prev, cr_v, cr_next, &cr0, &cr1);
+      const uint32_t x = i * 2u;
+      __m256i y0 =
+          _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(yp + x)));
+      __m256i b0;
+      __m256i b1;
+      wprs_ycbcr16_to_bgra_avx2(y0, cb0, cr0, &b0, &b1);
+      wprs_emit_bgra16_avx2(out + (size_t)x * 4u, w - x, b0, b1, stream);
+      if (x + 16u < w) {
+        __m256i y1 = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(yp + x + 16u)));
+        wprs_ycbcr16_to_bgra_avx2(y1, cb1, cr1, &b0, &b1);
+        wprs_emit_bgra16_avx2(out + (size_t)(x + 16u) * 4u, w - (x + 16u), b0,
+                              b1, stream);
+      }
+      cb_prev = cb_v;
+      cr_prev = cr_v;
+      cb_v = cb_next;
+      cr_v = cr_next;
+    }
+  }
+}
+
+/* Fused register-only 4:2:0 fancy-upsample + BGRA emit for one luma iMCU strip
+ * (`y_buf[16]`, `cb_buf[8]`, `cr_buf[8]`) with clamped vertical neighbors
+ * `prev_*` and `next_*`. `cw = (w + 1) / 2` must lie in `2..=128`; every
+ * chroma row must be readable and initialized for `((cw + 15) & ~15)` bytes,
+ * and when `(cw & 15) != 0` index `cw` must replicate index `cw - 1`. */
+__attribute__((target("avx2"))) static void wprs_ycbcr420_strip_to_bgra_avx2(
+    const uint8_t y_buf[16][WPRS_JPEG_STRIP_MAX_W],
+    const uint8_t cb_buf[8][128], const uint8_t cr_buf[8][128],
+    const uint8_t *prev_cb, const uint8_t *prev_cr, const uint8_t *next_cb,
+    const uint8_t *next_cr, uint32_t w, uint32_t cw, uint32_t n_luma_rows,
+    uint32_t valid_chroma_rows, uint8_t *dst_bgrx, size_t dst_pitch,
+    int stream) {
+  if (stream) {
+    wprs_ycbcr420_strip_to_bgra_avx2_mode(
+        y_buf, cb_buf, cr_buf, prev_cb, prev_cr, next_cb, next_cr, w, cw,
+        n_luma_rows, valid_chroma_rows, dst_bgrx, dst_pitch, 1);
+  } else {
+    wprs_ycbcr420_strip_to_bgra_avx2_mode(
+        y_buf, cb_buf, cr_buf, prev_cb, prev_cr, next_cb, next_cr, w, cw,
+        n_luma_rows, valid_chroma_rows, dst_bgrx, dst_pitch, 0);
+  }
+}
 #endif
 
 struct wprs_jpeg_compressor *wprs_jpeg_compressor_new(void) {
@@ -1339,6 +1603,9 @@ int wprs_jpeg_decompress_bgrx(struct wprs_jpeg_decompressor *decomp,
     wprs_copy_err(err_buf, err_cap,
                   decomp->jerr.msg[0] != '\0' ? decomp->jerr.msg
                                               : "libjpeg decompression error");
+#if WPRS_HAS_X86_AVX2_TARGET
+    _mm_sfence();
+#endif
     return -1;
   }
 
@@ -1413,18 +1680,186 @@ int wprs_jpeg_decompress_bgrx(struct wprs_jpeg_decompressor *decomp,
     return -1;
   }
 
-  decomp->cinfo.out_color_space = JCS_EXT_BGRA;
+#if WPRS_HAS_X86_AVX2_TARGET
+  const int has_avx2 = wprs_has_avx2();
+  const int use_raw_444 =
+      (y_h == 1 && y_v == 1 && expected_w <= WPRS_JPEG_STRIP_MAX_W && has_avx2);
+  /* libjpeg-turbo enables `h2v2_fancy_upsample` only when chroma
+   * `downsampled_width > 2` (`expected_w >= 5`); narrower tiles use the
+   * scanline fallback for exact parity. */
+  const int use_raw_420 =
+      (y_h == 2 && y_v == 2 && expected_w >= 5u &&
+       expected_w <= WPRS_JPEG_STRIP_MAX_W && has_avx2);
+#else
+  const int use_raw_444 = 0;
+  const int use_raw_420 = 0;
+#endif
+  const int use_raw = use_raw_444 || use_raw_420;
   decomp->cinfo.dct_method = JDCT_ISLOW;
-  decomp->cinfo.do_fancy_upsampling = TRUE;
+  if (use_raw) {
+    decomp->cinfo.raw_data_out = TRUE;
+    decomp->cinfo.out_color_space = JCS_YCbCr;
+    decomp->cinfo.do_fancy_upsampling = FALSE;
+  } else {
+    decomp->cinfo.raw_data_out = FALSE;
+    decomp->cinfo.out_color_space = JCS_EXT_BGRA;
+    decomp->cinfo.do_fancy_upsampling = TRUE;
+  }
 
   jpeg_start_decompress(&decomp->cinfo);
+  const int expected_comps = use_raw ? 3 : 4;
   if (decomp->cinfo.output_width != (JDIMENSION)expected_w ||
       decomp->cinfo.output_height != (JDIMENSION)expected_h ||
-      decomp->cinfo.output_components != 4) {
+      decomp->cinfo.output_components != expected_comps) {
     jpeg_abort_decompress(&decomp->cinfo);
     wprs_copy_err(err_buf, err_cap, "unexpected JPEG output geometry");
     return -1;
   }
+
+#if WPRS_HAS_X86_AVX2_TARGET
+  /* Stream only full aligned 64-byte cache lines so a tile never shares a WC
+   * and WB cache line with a sibling worker decoding an adjacent 8-px split. */
+  const int stream =
+      ((((uintptr_t)dst_bgrx | dst_pitch) & 63u) == 0u) && (expected_w >= 16u);
+  if (use_raw_444) {
+    uint8_t y_buf[8][WPRS_JPEG_STRIP_MAX_W];
+    uint8_t cb_buf[8][WPRS_JPEG_STRIP_MAX_W];
+    uint8_t cr_buf[8][WPRS_JPEG_STRIP_MAX_W];
+    JSAMPROW y_rows[8];
+    JSAMPROW cb_rows[8];
+    JSAMPROW cr_rows[8];
+    const uint32_t pad_w = (expected_w + 7u) & ~7u;
+    const int need_tail_zero = ((pad_w & 15u) != 0u);
+    for (int r = 0; r < 8; ++r) {
+      y_rows[r] = y_buf[r];
+      cb_rows[r] = cb_buf[r];
+      cr_rows[r] = cr_buf[r];
+      if (need_tail_zero) {
+        memset(y_buf[r] + pad_w, 0, 8u);
+        memset(cb_buf[r] + pad_w, 0, 8u);
+        memset(cr_buf[r] + pad_w, 0, 8u);
+      }
+    }
+    JSAMPARRAY planes[3] = {y_rows, cb_rows, cr_rows};
+    while (decomp->cinfo.output_scanline < decomp->cinfo.output_height) {
+      const uint32_t row = (uint32_t)decomp->cinfo.output_scanline;
+      const JDIMENSION got = jpeg_read_raw_data(&decomp->cinfo, planes, 8u);
+      if (got == 0u) {
+        if (stream) {
+          _mm_sfence();
+        }
+        jpeg_abort_decompress(&decomp->cinfo);
+        wprs_copy_err(err_buf, err_cap, "libjpeg stalled reading scanlines");
+        return -1;
+      }
+      const uint32_t remaining = expected_h - row;
+      const uint32_t batch = remaining < (uint32_t)got ? remaining : (uint32_t)got;
+      wprs_ycbcr444_to_bgra_avx2(y_buf, cb_buf, cr_buf, expected_w, batch,
+                                 dst_bgrx + (size_t)row * dst_pitch, dst_pitch,
+                                 stream);
+    }
+    if (stream) {
+      _mm_sfence();
+    }
+    jpeg_finish_decompress(&decomp->cinfo);
+    return 0;
+  }
+  if (use_raw_420) {
+    const uint32_t cw = (expected_w + 1u) >> 1;
+    const uint32_t ch = (expected_h + 1u) >> 1;
+    if (decomp->cinfo.max_v_samp_factor != 2 ||
+        decomp->cinfo.comp_info[1].downsampled_width != (JDIMENSION)cw ||
+        decomp->cinfo.comp_info[1].downsampled_height != (JDIMENSION)ch ||
+        decomp->cinfo.comp_info[2].downsampled_width != (JDIMENSION)cw ||
+        decomp->cinfo.comp_info[2].downsampled_height != (JDIMENSION)ch) {
+      jpeg_abort_decompress(&decomp->cinfo);
+      wprs_copy_err(err_buf, err_cap, "unexpected 4:2:0 JPEG geometry");
+      return -1;
+    }
+    uint8_t y_buf[2][16][WPRS_JPEG_STRIP_MAX_W];
+    uint8_t cb_buf[2][8][128];
+    uint8_t cr_buf[2][8][128];
+    uint8_t prev_cb[128];
+    uint8_t prev_cr[128];
+    JSAMPROW y_rows[2][16];
+    JSAMPROW cb_rows[2][8];
+    JSAMPROW cr_rows[2][8];
+    const uint32_t pad_cw8 = (cw + 7u) & ~7u;
+    const uint32_t pad_cw16 = (cw + 15u) & ~15u;
+    const int need_c_rep = ((cw & 15u) != 0u);
+    const int need_c_tail = (pad_cw8 != pad_cw16);
+    for (int s = 0; s < 2; ++s) {
+      for (int r = 0; r < 16; ++r) {
+        y_rows[s][r] = y_buf[s][r];
+      }
+      for (int r = 0; r < 8; ++r) {
+        cb_rows[s][r] = cb_buf[s][r];
+        cr_rows[s][r] = cr_buf[s][r];
+        if (need_c_tail) {
+          memset(cb_buf[s][r] + pad_cw8, 0, 8u);
+          memset(cr_buf[s][r] + pad_cw8, 0, 8u);
+        }
+      }
+    }
+    JSAMPARRAY planes[2][3] = {
+        {y_rows[0], cb_rows[0], cr_rows[0]},
+        {y_rows[1], cb_rows[1], cr_rows[1]},
+    };
+    int cur_s = 0;
+    if (jpeg_read_raw_data(&decomp->cinfo, planes[cur_s], 16u) != 16u) {
+      jpeg_abort_decompress(&decomp->cinfo);
+      wprs_copy_err(err_buf, err_cap, "libjpeg stalled reading scanlines");
+      return -1;
+    }
+    if (need_c_rep) {
+      for (int r = 0; r < 8; ++r) {
+        cb_buf[cur_s][r][cw] = cb_buf[cur_s][r][cw - 1u];
+        cr_buf[cur_s][r][cw] = cr_buf[cur_s][r][cw - 1u];
+      }
+    }
+    for (uint32_t y0 = 0; y0 < expected_h; y0 += 16u) {
+      const uint32_t remaining = expected_h - y0;
+      const uint32_t n_luma = remaining < 16u ? remaining : 16u;
+      const uint32_t valid_c = (n_luma + 1u) >> 1;
+      const int has_next = (y0 + 16u < expected_h);
+      const int next_s = cur_s ^ 1;
+      if (has_next) {
+        if (jpeg_read_raw_data(&decomp->cinfo, planes[next_s], 16u) != 16u) {
+          if (stream) {
+            _mm_sfence();
+          }
+          jpeg_abort_decompress(&decomp->cinfo);
+          wprs_copy_err(err_buf, err_cap, "libjpeg stalled reading scanlines");
+          return -1;
+        }
+        if (need_c_rep) {
+          for (int r = 0; r < 8; ++r) {
+            cb_buf[next_s][r][cw] = cb_buf[next_s][r][cw - 1u];
+            cr_buf[next_s][r][cw] = cr_buf[next_s][r][cw - 1u];
+          }
+        }
+      }
+      const uint8_t *p_cb = (y0 == 0u) ? cb_buf[cur_s][0] : prev_cb;
+      const uint8_t *p_cr = (y0 == 0u) ? cr_buf[cur_s][0] : prev_cr;
+      const uint8_t *n_cb = has_next ? cb_buf[next_s][0] : NULL;
+      const uint8_t *n_cr = has_next ? cr_buf[next_s][0] : NULL;
+      wprs_ycbcr420_strip_to_bgra_avx2(
+          y_buf[cur_s], cb_buf[cur_s], cr_buf[cur_s], p_cb, p_cr, n_cb, n_cr,
+          expected_w, cw, n_luma, valid_c, dst_bgrx + (size_t)y0 * dst_pitch,
+          dst_pitch, stream);
+      if (has_next) {
+        memcpy(prev_cb, cb_buf[cur_s][7], pad_cw16);
+        memcpy(prev_cr, cr_buf[cur_s][7], pad_cw16);
+        cur_s = next_s;
+      }
+    }
+    if (stream) {
+      _mm_sfence();
+    }
+    jpeg_finish_decompress(&decomp->cinfo);
+    return 0;
+  }
+#endif
 
   JSAMPROW rows[16];
   while (decomp->cinfo.output_scanline < decomp->cinfo.output_height) {

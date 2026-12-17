@@ -121,6 +121,7 @@ use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::has_chroma_bleed_2x2_row_pair_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
+use crate::filtering::palette::scan_guillotine_strip_row_scalar;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::QuadBbox;
 use crate::filtering::strip_rans::BANDS;
@@ -2014,6 +2015,119 @@ unsafe fn has_chroma_bleed_2x2_row_pair_impl(
 
 #[target_feature(enable = "ssse3")]
 #[inline]
+unsafe fn scan_guillotine_strip_row_impl(
+    row_ptr: *const Vec4u8,
+    tw: usize,
+    shift: u32,
+    sx_sm: &mut [u16; 16],
+    sx_mid: &mut [u16; 16],
+    sx_sh: &mut [u16; 16],
+) -> (usize, usize, usize, usize) {
+    assert!((2..=128).contains(&tw) && (shift == 3 || shift == 4));
+    if tw < 5 {
+        // SAFETY: Caller guarantees `row_ptr` valid for `tw` reads.
+        return unsafe {
+            scan_guillotine_strip_row_scalar(row_ptr, tw, shift, sx_sm, sx_mid, sx_sh)
+        };
+    }
+    // SAFETY: Caller guarantees SSSE3 and `row_ptr` valid for `tw >= 5` pixels;
+    // every 4-pixel (`16 B`) load at `x - 1` and `x` (`1 <= x <= tw - 4`) stays
+    // strictly inside `[0..tw)`.
+    unsafe {
+        let mask_rgb = _mm_set1_epi32(0x00FF_FFFF);
+        let v_smooth = _mm_set1_epi8(BIMODAL_SMOOTH_MAX_DELTA.cast_signed());
+        let v_sharp_m1 = _mm_set1_epi8((BIMODAL_SHARP_MIN_DELTA - 1).cast_signed());
+        let zero = _mm_setzero_si128();
+
+        let eval_4px = |a: __m128i, b: __m128i| -> (u32, u32) {
+            let diff = _mm_and_si128(
+                _mm_sub_epi8(_mm_max_epu8(a, b), _mm_min_epu8(a, b)),
+                mask_rgb,
+            );
+            let sm = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                _mm_subs_epu8(diff, v_smooth),
+                zero,
+            )))
+            .cast_unsigned();
+            let nsh = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                _mm_subs_epu8(diff, v_sharp_m1),
+                zero,
+            )))
+            .cast_unsigned();
+            (sm, nsh)
+        };
+
+        // Prefix `x = 1..4` (3 pairs, all in strip 0).
+        let (sm0, nsh0) = eval_4px(
+            _mm_loadu_si128(row_ptr.cast::<__m128i>()),
+            _mm_loadu_si128(row_ptr.add(1).cast::<__m128i>()),
+        );
+        let sm = sm0 & 0x7;
+        let mid = (nsh0 & !sm0) & 0x7;
+        let sh = (nsh0 ^ 0xF) & 0x7;
+        let sm_c = sm.count_ones() as usize;
+        let mid_c = mid.count_ones() as usize;
+        let sh_c = sh.count_ones() as usize;
+        sx_sm[0] += sm_c as u16;
+        sx_mid[0] += mid_c as u16;
+        sx_sh[0] += sh_c as u16;
+        let mut row_sm = sm_c;
+        let mut row_mid = mid_c;
+        let mut row_sh = sh_c;
+        let mut row_runs = (sh & !(sh << 1)).count_ones() as usize;
+        let mut prev_sh = (sh >> 2) & 1;
+
+        let mut x = 4usize;
+        while x + 4 <= tw {
+            let (sm_raw, nsh_raw) = eval_4px(
+                _mm_loadu_si128(row_ptr.add(x - 1).cast::<__m128i>()),
+                _mm_loadu_si128(row_ptr.add(x).cast::<__m128i>()),
+            );
+            let mid_m = nsh_raw & !sm_raw;
+            let sh_m = nsh_raw ^ 0xF;
+            let sm_c = sm_raw.count_ones() as usize;
+            let mid_c = mid_m.count_ones() as usize;
+            let sh_c = sh_m.count_ones() as usize;
+            let bx = x >> shift;
+            sx_sm[bx] += sm_c as u16;
+            sx_mid[bx] += mid_c as u16;
+            sx_sh[bx] += sh_c as u16;
+            row_sm += sm_c;
+            row_mid += mid_c;
+            row_sh += sh_c;
+            row_runs += (sh_m & !((sh_m << 1) | prev_sh)).count_ones() as usize;
+            prev_sh = sh_m >> 3;
+            x += 4;
+        }
+
+        if x < tw {
+            let drop_bits = 4 - (tw - x);
+            let (sm_raw, nsh_raw) = eval_4px(
+                _mm_loadu_si128(row_ptr.add(tw - 5).cast::<__m128i>()),
+                _mm_loadu_si128(row_ptr.add(tw - 4).cast::<__m128i>()),
+            );
+            let sm_m = sm_raw >> drop_bits;
+            let mid_m = (nsh_raw & !sm_raw) >> drop_bits;
+            let sh_m = (nsh_raw ^ 0xF) >> drop_bits;
+            let sm_c = sm_m.count_ones() as usize;
+            let mid_c = mid_m.count_ones() as usize;
+            let sh_c = sh_m.count_ones() as usize;
+            let bx = x >> shift;
+            sx_sm[bx] += sm_c as u16;
+            sx_mid[bx] += mid_c as u16;
+            sx_sh[bx] += sh_c as u16;
+            row_sm += sm_c;
+            row_mid += mid_c;
+            row_sh += sh_c;
+            row_runs += (sh_m & !((sh_m << 1) | prev_sh)).count_ones() as usize;
+        }
+
+        (row_sm, row_mid, row_sh, row_runs)
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
 unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
     lut: &[u32; MAX_PALETTE_COLORS],
     packed_row: &[u8],
@@ -2135,6 +2249,20 @@ impl PaletteKernel for Kernel {
     ) -> bool {
         // SAFETY: `self` witnesses `ssse3` support; caller guarantees `r0` and `r1` are valid for `tw`.
         unsafe { has_chroma_bleed_2x2_row_pair_impl(r0, r1, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_guillotine_strip_row(
+        self,
+        row_ptr: *const Vec4u8,
+        tw: usize,
+        shift: u32,
+        sx_sm: &mut [u16; 16],
+        sx_mid: &mut [u16; 16],
+        sx_sh: &mut [u16; 16],
+    ) -> (usize, usize, usize, usize) {
+        // SAFETY: `self` witnesses `ssse3` support; caller guarantees `row_ptr` valid for `tw` reads.
+        unsafe { scan_guillotine_strip_row_impl(row_ptr, tw, shift, sx_sm, sx_mid, sx_sh) }
     }
 }
 

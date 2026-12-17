@@ -192,6 +192,7 @@ use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::has_chroma_bleed_2x2_row_pair_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
+use crate::filtering::palette::scan_guillotine_strip_row_scalar;
 use crate::filtering::strip_rans::BANDS;
 use crate::filtering::strip_rans::ESC_SYM;
 use crate::filtering::strip_rans::MAX_BH;
@@ -1517,6 +1518,109 @@ impl PaletteKernel for Kernel {
                 return check_8px(r0.add(w2 - 8), r1.add(w2 - 8));
             }
             false
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_guillotine_strip_row(
+        self,
+        row_ptr: *const Vec4u8,
+        tw: usize,
+        shift: u32,
+        sx_sm: &mut [u16; 16],
+        sx_mid: &mut [u16; 16],
+        sx_sh: &mut [u16; 16],
+    ) -> (usize, usize, usize, usize) {
+        assert!((2..=128).contains(&tw) && (shift == 3 || shift == 4));
+        if tw < 5 {
+            // SAFETY: Caller guarantees `row_ptr` valid for `tw` reads.
+            return unsafe {
+                scan_guillotine_strip_row_scalar(row_ptr, tw, shift, sx_sm, sx_mid, sx_sh)
+            };
+        }
+        // SAFETY: NEON is mandatory on AArch64; `tw >= 5` guarantees every
+        // 4-pixel (`16 B`) load at `x - 1` and `x` (`1 <= x <= tw - 4`) stays
+        // strictly inside `[0..tw)`.
+        unsafe {
+            let mask_rgb = vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF));
+            let v_smooth = vdupq_n_u8(BIMODAL_SMOOTH_MAX_DELTA);
+            let v_sharp_m1 = vdupq_n_u8(BIMODAL_SHARP_MIN_DELTA - 1);
+            let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+
+            let eval_4px = |a: uint8x16_t, b: uint8x16_t| -> (u32, u32) {
+                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                let sm_lane = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_smooth)));
+                let nsh_lane = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sharp_m1)));
+                let sm = vaddvq_u32(vandq_u32(sm_lane, lane_bits));
+                let nsh = vaddvq_u32(vandq_u32(nsh_lane, lane_bits));
+                (sm, nsh)
+            };
+
+            let (sm0, nsh0) = eval_4px(
+                vld1q_u8(row_ptr.cast::<u8>()),
+                vld1q_u8(row_ptr.add(1).cast::<u8>()),
+            );
+            let sm = sm0 & 0x7;
+            let mid = (nsh0 & !sm0) & 0x7;
+            let sh = (nsh0 ^ 0xF) & 0x7;
+            let sm_c = sm.count_ones() as usize;
+            let mid_c = mid.count_ones() as usize;
+            let sh_c = sh.count_ones() as usize;
+            sx_sm[0] += sm_c as u16;
+            sx_mid[0] += mid_c as u16;
+            sx_sh[0] += sh_c as u16;
+            let mut row_sm = sm_c;
+            let mut row_mid = mid_c;
+            let mut row_sh = sh_c;
+            let mut row_runs = (sh & !(sh << 1)).count_ones() as usize;
+            let mut prev_sh = (sh >> 2) & 1;
+
+            let mut x = 4usize;
+            while x + 4 <= tw {
+                let (sm_raw, nsh_raw) = eval_4px(
+                    vld1q_u8(row_ptr.add(x - 1).cast::<u8>()),
+                    vld1q_u8(row_ptr.add(x).cast::<u8>()),
+                );
+                let mid_m = nsh_raw & !sm_raw;
+                let sh_m = nsh_raw ^ 0xF;
+                let sm_c = sm_raw.count_ones() as usize;
+                let mid_c = mid_m.count_ones() as usize;
+                let sh_c = sh_m.count_ones() as usize;
+                let bx = x >> shift;
+                sx_sm[bx] += sm_c as u16;
+                sx_mid[bx] += mid_c as u16;
+                sx_sh[bx] += sh_c as u16;
+                row_sm += sm_c;
+                row_mid += mid_c;
+                row_sh += sh_c;
+                row_runs += (sh_m & !((sh_m << 1) | prev_sh)).count_ones() as usize;
+                prev_sh = sh_m >> 3;
+                x += 4;
+            }
+
+            if x < tw {
+                let drop_bits = 4 - (tw - x);
+                let (sm_raw, nsh_raw) = eval_4px(
+                    vld1q_u8(row_ptr.add(tw - 5).cast::<u8>()),
+                    vld1q_u8(row_ptr.add(tw - 4).cast::<u8>()),
+                );
+                let sm_m = sm_raw >> drop_bits;
+                let mid_m = (nsh_raw & !sm_raw) >> drop_bits;
+                let sh_m = (nsh_raw ^ 0xF) >> drop_bits;
+                let sm_c = sm_m.count_ones() as usize;
+                let mid_c = mid_m.count_ones() as usize;
+                let sh_c = sh_m.count_ones() as usize;
+                let bx = x >> shift;
+                sx_sm[bx] += sm_c as u16;
+                sx_mid[bx] += mid_c as u16;
+                sx_sh[bx] += sh_c as u16;
+                row_sm += sm_c;
+                row_mid += mid_c;
+                row_sh += sh_c;
+                row_runs += (sh_m & !((sh_m << 1) | prev_sh)).count_ones() as usize;
+            }
+
+            (row_sm, row_mid, row_sh, row_runs)
         }
     }
 }

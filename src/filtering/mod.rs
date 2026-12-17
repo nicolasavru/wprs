@@ -27,8 +27,8 @@
 //! worker thread inside L1/L2 scratch memory as either a single
 //! [`crate::serialization::framing::TilePayload::Leaf`] or (in
 //! [`crate::serialization::framing::CompressionMode::Hybrid`] when a splittable
-//! tile mixes text and photographic quadrants) a non-recursive
-//! [`crate::serialization::framing::TilePayload::Split`] of `2..=4`
+//! tile mixes text and photographic regions) a non-recursive
+//! [`crate::serialization::framing::TilePayload::Split`] of `2..=8`
 //! [`crate::serialization::framing::SubTile`] leaves:
 //! - [`crate::serialization::framing::LeafPayload::Solid`] for 1-color tiles,
 //! - [`crate::serialization::framing::LeafPayload::Palette`] (1/2/4/8 bpp + Zstd)
@@ -666,6 +666,24 @@ pub(crate) trait PaletteKernel: Copy {
         r1: *const Vec4u8,
         tw: usize,
     ) -> bool;
+
+    /// Accumulates per-strip (`1 << shift` px, `shift` in `{3, 4}`) smooth
+    /// (`<= 3`), mid (`4..=39`), and sharp (`>= 40`) horizontal RGB delta
+    /// counts across `row_ptr[..tw]` (`2 <= tw <= SUBTILE_W`), returning
+    /// `(row_smooth, row_mid, row_sharp, row_runs)`.
+    ///
+    /// # Safety
+    /// `row_ptr` must be valid for `tw` `Vec4u8` reads (`2 <= tw <= SUBTILE_W`),
+    /// and `shift` must be `3` or `4`.
+    unsafe fn scan_guillotine_strip_row(
+        self,
+        row_ptr: *const Vec4u8,
+        tw: usize,
+        shift: u32,
+        sx_sm: &mut [u16; 16],
+        sx_mid: &mut [u16; 16],
+        sx_sh: &mut [u16; 16],
+    ) -> (usize, usize, usize, usize);
 }
 
 /// Architecture-specific row and column-band SIMD kernels for

@@ -73,6 +73,7 @@ use crate::filtering::tile_cache::TileCacheAction;
 use crate::filtering::tile_cache::TileEncodeMeta;
 use crate::filtering::tile_cache::TileQuality;
 use crate::filtering::tile_cache::extract_region_lossy_mask;
+use crate::filtering::tile_cache::overlapping_quadrants_mask;
 use crate::filtering::tile_cache::pack_put_result_with_dict;
 use crate::filtering::tile_cache::payload_lossless_promotion_mask;
 use crate::filtering::tile_cache::payload_lossy_mask;
@@ -93,6 +94,7 @@ use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
+use crate::serialization::framing::MIN_SPLIT_DIM;
 use crate::serialization::framing::RawBufferHeader;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::STRIP_RANS_MAX_DIM;
@@ -1280,6 +1282,263 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     }
 }
 
+/// Outcome of attempting an axis-aligned 1-cut guillotine split on a single
+/// `<= 128x128` `Photo` or `TextSafeNoPalette` quadrant.
+#[derive(Copy, Clone)]
+enum GuillotineResult {
+    /// Keep the quadrant unsplit.
+    None,
+    /// Category 1 rescued both halves as text-safe; the parent quadrant already
+    /// exceeded 256 colors so emit it whole as `TextSafeNoPalette`.
+    RescuedLossless,
+    /// Split into two raster-ordered sub-rects (`first`, `second`), one
+    /// lossless (`text_scan`) and one photographic (`Jpeg`). When `text_scan`
+    /// is [`HybridScan::Palette`], `state.palette` slot `q` holds its palette
+    /// and indices ready to pack without re-scanning.
+    Split {
+        first: TileRect,
+        second: TileRect,
+        text_first: bool,
+        text_scan: HybridScan,
+    },
+}
+
+#[inline]
+fn finalize_guillotine_scan(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    scan: HybridScan,
+) -> HybridScan {
+    if scan == HybridScan::Photo {
+        let min_runs = if rect.w >= 96 {
+            palette::BIMODAL_MIN_ROW_EDGE_RUNS
+        } else {
+            4
+        };
+        if palette::is_bimodal_text_safe_with_runs(tier, img, rect, min_runs) {
+            return HybridScan::TextSafeNoPalette;
+        }
+    }
+    scan
+}
+
+#[inline]
+fn classify_guillotine_subrect<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    slot: usize,
+    rect: TileRect,
+    all_opaque: bool,
+    state: &mut CompressorWorkerState,
+) -> HybridScan {
+    let scan = if HAS_ALPHA && !all_opaque {
+        state.palette.scan_hybrid_subrect::<true>(slot, img, rect)
+    } else {
+        state.palette.scan_hybrid_subrect::<false>(slot, img, rect)
+    };
+    finalize_guillotine_scan(tier, img, rect, scan)
+}
+
+#[inline]
+fn classify_guillotine_subrect_preserve_slot<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    slot: usize,
+    offset_px: usize,
+    rect: TileRect,
+    all_opaque: bool,
+    state: &mut CompressorWorkerState,
+) -> HybridScan {
+    let scan = if HAS_ALPHA && !all_opaque {
+        state
+            .palette
+            .scan_hybrid_subrect_classify::<true>(slot, offset_px, img, rect)
+    } else {
+        state
+            .palette
+            .scan_hybrid_subrect_classify::<false>(slot, offset_px, img, rect)
+    };
+    finalize_guillotine_scan(tier, img, rect, scan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_guillotine_quad<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    slot: usize,
+    rect: TileRect,
+    all_opaque: bool,
+    quad_scan: HybridScan,
+    grid: usize,
+    state: &mut CompressorWorkerState,
+) -> GuillotineResult {
+    match quad_scan {
+        HybridScan::Photo => {
+            if rect.w < MIN_SPLIT_DIM || rect.h < MIN_SPLIT_DIM {
+                return GuillotineResult::None;
+            }
+            let Some(cut) = palette::find_guillotine_cut(tier, img, rect, grid, MIN_JPEG_DIM, true)
+            else {
+                return GuillotineResult::None;
+            };
+            let (ts_rect, ph_rect) = cut.split_rects(rect);
+            // Fast crisp-edge gate first (early-exits immediately on smooth
+            // bokeh/sky) before invoking the hash-table palette/DomBG scan.
+            if !palette::has_crisp_edges(tier, img, ts_rect) {
+                return GuillotineResult::None;
+            }
+            let ts_scan = classify_guillotine_subrect::<HAS_ALPHA>(
+                tier, img, slot, ts_rect, all_opaque, state,
+            );
+            if !ts_scan.is_text_safe() {
+                return GuillotineResult::None;
+            }
+            let ts_px = (ts_rect.w as usize) * (ts_rect.h as usize);
+            let ph_scan = classify_guillotine_subrect_preserve_slot::<HAS_ALPHA>(
+                tier, img, slot, ts_px, ph_rect, all_opaque, state,
+            );
+            if ph_scan != HybridScan::Photo {
+                return GuillotineResult::RescuedLossless;
+            }
+            let (first, second) = if cut.text_first {
+                (ts_rect, ph_rect)
+            } else {
+                (ph_rect, ts_rect)
+            };
+            GuillotineResult::Split {
+                first,
+                second,
+                text_first: cut.text_first,
+                text_scan: ts_scan,
+            }
+        },
+        HybridScan::TextSafeNoPalette => {
+            if rect.w < 64 || rect.h < 64 {
+                return GuillotineResult::None;
+            }
+            let Some(cut) = palette::find_guillotine_cut(tier, img, rect, grid, 24, false) else {
+                return GuillotineResult::None;
+            };
+            let (ts_rect, ph_rect) = cut.split_rects(rect);
+            if (ph_rect.w as usize) * (ph_rect.h as usize) < 2048 {
+                return GuillotineResult::None;
+            }
+            let ph_scan = classify_guillotine_subrect::<HAS_ALPHA>(
+                tier, img, slot, ph_rect, all_opaque, state,
+            );
+            if ph_scan != HybridScan::Photo {
+                return GuillotineResult::None;
+            }
+            let ts_scan = classify_guillotine_subrect::<HAS_ALPHA>(
+                tier, img, slot, ts_rect, all_opaque, state,
+            );
+            if !ts_scan.is_text_safe() {
+                return GuillotineResult::None;
+            }
+            let (first, second) = if cut.text_first {
+                (ts_rect, ph_rect)
+            } else {
+                (ph_rect, ts_rect)
+            };
+            GuillotineResult::Split {
+                first,
+                second,
+                text_first: cut.text_first,
+                text_scan: ts_scan,
+            }
+        },
+        HybridScan::Solid(_) | HybridScan::Palette { .. } | HybridScan::TextSafeHighDomBg => {
+            GuillotineResult::None
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_guillotine_lossless_subtile<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    slot: usize,
+    rect: TileRect,
+    all_opaque: bool,
+    text_scan: HybridScan,
+    band_dict: Option<BandDictEncodeCtx<'_>>,
+    fast_link: bool,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    match text_scan {
+        HybridScan::Solid(px) => LeafPayload::Solid(px),
+        HybridScan::Palette { n_colors } => {
+            let n_px = img.assert_rect_in_bounds(rect);
+            let start = slot * SUBTILE_PIXELS;
+            state
+                .palette
+                .pack_indices_range(tier, start, n_px, n_colors);
+            let packed = state.palette.packed_indices(start, n_px, n_colors);
+            encode_palette_from_parts::<HAS_ALPHA>(
+                &state.palette.quad_palette(slot)[..n_colors],
+                packed,
+                all_opaque,
+                fast_link,
+                &mut state.compressor,
+                &mut state.zstd_scratch,
+            )
+        },
+        HybridScan::TextSafeNoPalette | HybridScan::TextSafeHighDomBg | HybridScan::Photo => {
+            if HAS_ALPHA && !all_opaque {
+                filter_non_palette_lossless_leaf::<true>(
+                    tier, img, rect, band_dict, false, fast_link, state,
+                )
+            } else {
+                filter_non_palette_lossless_leaf::<false>(
+                    tier, img, rect, band_dict, false, fast_link, state,
+                )
+            }
+        },
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn encode_hybrid_photo_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    img_is_owned_shadow: bool,
+    rect: TileRect,
+    all_opaque: bool,
+    quality: u8,
+    subsamp: JpegSubsamp,
+    optimize_coding: bool,
+    fast_link: bool,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    if HAS_ALPHA && !all_opaque {
+        encode_jpeg_leaf::<true>(
+            tier,
+            img,
+            img_is_owned_shadow,
+            rect,
+            quality,
+            subsamp,
+            optimize_coding,
+            fast_link,
+            state,
+        )
+    } else {
+        encode_jpeg_leaf::<false>(
+            tier,
+            img,
+            img_is_owned_shadow,
+            rect,
+            quality,
+            subsamp,
+            optimize_coding,
+            fast_link,
+            state,
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     tier: arch::Tier,
@@ -1309,9 +1568,19 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
         ));
     }
 
-    // Non-splittable (`<= 128x128`): single-pass fused palette + text-safe
+    // Align guillotine cuts to the JPEG MCU grid (`16` px for `4:2:0`, `8` px
+    // for `4:4:4`/`4:2:2`) so the photographic sub-tile never pads extra MCU
+    // columns/rows.
+    let guillotine_grid = if subsamp == JpegSubsamp::Sub420 {
+        16
+    } else {
+        8
+    };
+
+    // Single-quadrant (`<= 128x128`): single-pass fused palette + text-safe
     // classification — never scans pixels twice on overflow. Bimodal gradient
-    // text detection runs out-of-line only on `Photo` rects about to hit JPEG.
+    // text detection and 1-cut edge-gated guillotine splits run out-of-line
+    // only on `Photo` / `TextSafeNoPalette` rects.
     if tw <= SUBTILE_W && th <= SUBTILE_H {
         let mut scan = if HAS_ALPHA && !meta.tile.all_opaque {
             state.palette.scan_hybrid_leaf::<true>(img, rect)
@@ -1320,6 +1589,74 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
         };
         if scan == HybridScan::Photo && palette::is_bimodal_text_safe(tier, img, rect) {
             scan = HybridScan::TextSafeNoPalette;
+        }
+        if matches!(scan, HybridScan::Photo | HybridScan::TextSafeNoPalette) {
+            match try_guillotine_quad::<HAS_ALPHA>(
+                tier,
+                img,
+                0,
+                rect,
+                meta.tile.all_opaque,
+                scan,
+                guillotine_grid,
+                state,
+            ) {
+                GuillotineResult::None => {},
+                GuillotineResult::RescuedLossless => {
+                    scan = HybridScan::TextSafeNoPalette;
+                },
+                GuillotineResult::Split {
+                    first,
+                    second,
+                    text_first,
+                    text_scan,
+                } => {
+                    let split_band_dict = band_dict.map(BandDictEncodeCtx::without_pool);
+                    let (ts_rect, ph_rect) = if text_first {
+                        (first, second)
+                    } else {
+                        (second, first)
+                    };
+                    let ts_payload = encode_guillotine_lossless_subtile::<HAS_ALPHA>(
+                        tier,
+                        img,
+                        0,
+                        ts_rect,
+                        meta.tile.all_opaque,
+                        text_scan,
+                        split_band_dict,
+                        fast_link,
+                        state,
+                    );
+                    let ph_payload = encode_hybrid_photo_leaf::<HAS_ALPHA>(
+                        tier,
+                        img,
+                        img_is_owned_shadow,
+                        ph_rect,
+                        meta.tile.all_opaque,
+                        quality,
+                        subsamp,
+                        optimize_coding,
+                        fast_link,
+                        state,
+                    );
+                    let (first_payload, second_payload) = if text_first {
+                        (ts_payload, ph_payload)
+                    } else {
+                        (ph_payload, ts_payload)
+                    };
+                    return TilePayload::Split(vec![
+                        SubTile {
+                            rect: first,
+                            payload: first_payload,
+                        },
+                        SubTile {
+                            rect: second,
+                            payload: second_payload,
+                        },
+                    ]);
+                },
+            }
         }
         return TilePayload::Leaf(match scan {
             HybridScan::Solid(px) => LeafPayload::Solid(px),
@@ -1336,7 +1673,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                     &mut state.zstd_scratch,
                 )
             },
-            HybridScan::TextSafeNoPalette => {
+            HybridScan::TextSafeNoPalette | HybridScan::TextSafeHighDomBg => {
                 if HAS_ALPHA && !meta.tile.all_opaque {
                     filter_non_palette_lossless_leaf::<true>(
                         tier, img, rect, band_dict, false, fast_link, state,
@@ -1347,33 +1684,18 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                     )
                 }
             },
-            HybridScan::Photo => {
-                if HAS_ALPHA && !meta.tile.all_opaque {
-                    encode_jpeg_leaf::<true>(
-                        tier,
-                        img,
-                        img_is_owned_shadow,
-                        rect,
-                        quality,
-                        subsamp,
-                        optimize_coding,
-                        fast_link,
-                        state,
-                    )
-                } else {
-                    encode_jpeg_leaf::<false>(
-                        tier,
-                        img,
-                        img_is_owned_shadow,
-                        rect,
-                        quality,
-                        subsamp,
-                        optimize_coding,
-                        fast_link,
-                        state,
-                    )
-                }
-            },
+            HybridScan::Photo => encode_hybrid_photo_leaf::<HAS_ALPHA>(
+                tier,
+                img,
+                img_is_owned_shadow,
+                rect,
+                meta.tile.all_opaque,
+                quality,
+                subsamp,
+                optimize_coding,
+                fast_link,
+                state,
+            ),
         });
     }
 
@@ -1415,6 +1737,8 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     let top_row_known_palette = ovf_ry >= SUBTILE_H;
     let mut scans = [HybridScan::Photo; 4];
     let mut top_deferred = [false; 4];
+    let mut guillotine_splits = [GuillotineResult::None; 4];
+    let mut any_guillotine_split = false;
     let mut text_safe_count = 0usize;
     for q in 0..n_quads {
         let qmeta = meta.quads[q];
@@ -1438,11 +1762,32 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
         if scan == HybridScan::Photo && palette::is_bimodal_text_safe(tier, img, quads[q]) {
             scan = HybridScan::TextSafeNoPalette;
         }
+        if matches!(scan, HybridScan::Photo | HybridScan::TextSafeNoPalette) {
+            match try_guillotine_quad::<HAS_ALPHA>(
+                tier,
+                img,
+                q,
+                quads[q],
+                qmeta.all_opaque,
+                scan,
+                guillotine_grid,
+                state,
+            ) {
+                GuillotineResult::None => {},
+                GuillotineResult::RescuedLossless => {
+                    scan = HybridScan::TextSafeNoPalette;
+                },
+                split @ GuillotineResult::Split { .. } => {
+                    guillotine_splits[q] = split;
+                    any_guillotine_split = true;
+                },
+            }
+        }
         scans[q] = scan;
         text_safe_count += usize::from(scan.is_text_safe());
     }
 
-    if text_safe_count == n_quads {
+    if !any_guillotine_split && text_safe_count == n_quads {
         TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
             filter_non_palette_lossless_leaf::<true>(
                 tier, img, rect, band_dict, false, fast_link, state,
@@ -1452,38 +1797,79 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                 tier, img, rect, band_dict, false, fast_link, state,
             )
         })
-    } else if text_safe_count == 0 {
-        TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-            encode_jpeg_leaf::<true>(
-                tier,
-                img,
-                img_is_owned_shadow,
-                rect,
-                quality,
-                subsamp,
-                optimize_coding,
-                fast_link,
-                state,
-            )
-        } else {
-            encode_jpeg_leaf::<false>(
-                tier,
-                img,
-                img_is_owned_shadow,
-                rect,
-                quality,
-                subsamp,
-                optimize_coding,
-                fast_link,
-                state,
-            )
-        })
+    } else if !any_guillotine_split && text_safe_count == 0 {
+        TilePayload::Leaf(encode_hybrid_photo_leaf::<HAS_ALPHA>(
+            tier,
+            img,
+            img_is_owned_shadow,
+            rect,
+            meta.tile.all_opaque,
+            quality,
+            subsamp,
+            optimize_coding,
+            fast_link,
+            state,
+        ))
     } else {
         let split_band_dict = band_dict.map(BandDictEncodeCtx::without_pool);
-        let mut sub_tiles = Vec::with_capacity(n_quads);
+        let extra = guillotine_splits[..n_quads]
+            .iter()
+            .filter(|g| matches!(g, GuillotineResult::Split { .. }))
+            .count();
+        let mut sub_tiles = Vec::with_capacity(n_quads + extra);
         for q in 0..n_quads {
             let qrect = quads[q];
             let qmeta = meta.quads[q];
+            if let GuillotineResult::Split {
+                first,
+                second,
+                text_first,
+                text_scan,
+            } = guillotine_splits[q]
+            {
+                let (ts_rect, ph_rect) = if text_first {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let ts_payload = encode_guillotine_lossless_subtile::<HAS_ALPHA>(
+                    tier,
+                    img,
+                    q,
+                    ts_rect,
+                    qmeta.all_opaque,
+                    text_scan,
+                    split_band_dict,
+                    fast_link,
+                    state,
+                );
+                let ph_payload = encode_hybrid_photo_leaf::<HAS_ALPHA>(
+                    tier,
+                    img,
+                    img_is_owned_shadow,
+                    ph_rect,
+                    qmeta.all_opaque,
+                    quality,
+                    subsamp,
+                    optimize_coding,
+                    fast_link,
+                    state,
+                );
+                let (first_payload, second_payload) = if text_first {
+                    (ts_payload, ph_payload)
+                } else {
+                    (ph_payload, ts_payload)
+                };
+                sub_tiles.push(SubTile {
+                    rect: first,
+                    payload: first_payload,
+                });
+                sub_tiles.push(SubTile {
+                    rect: second,
+                    payload: second_payload,
+                });
+                continue;
+            }
             let payload = if top_deferred[q] {
                 // Top-row quadrants (`q < 2`, `q_px <= SUBTILE_PIXELS`) were
                 // deferred; `try_encode_2d` writes only `indices[..q_px]` and
@@ -1519,7 +1905,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                             &mut state.zstd_scratch,
                         )
                     },
-                    HybridScan::TextSafeNoPalette => {
+                    HybridScan::TextSafeNoPalette | HybridScan::TextSafeHighDomBg => {
                         if HAS_ALPHA && !qmeta.all_opaque {
                             filter_non_palette_lossless_leaf::<true>(
                                 tier,
@@ -1553,24 +1939,13 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                                     tier, img, qrect, false, fast_link, state,
                                 )
                             }
-                        } else if HAS_ALPHA && !qmeta.all_opaque {
-                            encode_jpeg_leaf::<true>(
-                                tier,
-                                img,
-                                img_is_owned_shadow,
-                                qrect,
-                                quality,
-                                subsamp,
-                                optimize_coding,
-                                fast_link,
-                                state,
-                            )
                         } else {
-                            encode_jpeg_leaf::<false>(
+                            encode_hybrid_photo_leaf::<HAS_ALPHA>(
                                 tier,
                                 img,
                                 img_is_owned_shadow,
                                 qrect,
+                                qmeta.all_opaque,
                                 quality,
                                 subsamp,
                                 optimize_coding,
@@ -2976,18 +3351,29 @@ fn tile_opaque_photo_mask(rect: TileRect, payload: &TilePayload, has_alpha: bool
             }
         },
         TilePayload::Split(subs) => {
-            let mut mask = 0u8;
-            for sub in subs {
-                if let LeafPayload::Jpeg { alpha, .. } = &sub.payload
-                    && (!has_alpha || !alpha_channel_is_translucent(alpha))
-                {
-                    mask |= region_promote_bit(quadrant_region(rect, sub.rect));
+            if rect.w <= SUBTILE_W as u32 && rect.h <= SUBTILE_H as u32 {
+                if subs.iter().any(|sub| {
+                    matches!(&sub.payload, LeafPayload::Jpeg { alpha, .. }
+                        if !has_alpha || !alpha_channel_is_translucent(alpha))
+                }) {
+                    LOSSY_MASK_FULL
+                } else {
+                    0
                 }
-            }
-            if mask != 0 {
-                mask | LOSSY_MASK_SPLIT
             } else {
-                0
+                let mut mask = 0u8;
+                for sub in subs {
+                    if let LeafPayload::Jpeg { alpha, .. } = &sub.payload
+                        && (!has_alpha || !alpha_channel_is_translucent(alpha))
+                    {
+                        mask |= overlapping_quadrants_mask(rect, sub.rect);
+                    }
+                }
+                if mask != 0 {
+                    mask | LOSSY_MASK_SPLIT
+                } else {
+                    0
+                }
             }
         },
         TilePayload::Leaf(

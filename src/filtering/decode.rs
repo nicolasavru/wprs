@@ -1215,7 +1215,7 @@ fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
     direct: DirectL2Hit,
     payload: &TilePayload,
     band_dicts: BandDictLookup<'_>,
-    dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     if direct.region == CacheHitRegion::Full {
@@ -1262,6 +1262,58 @@ fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
                 dst,
                 state,
             );
+        }
+        // 3. Quadrant-confined guillotine sub-tiles: when every sub-tile
+        //    overlapping `q_rect` lies strictly inside `q_rect`, decode only
+        //    those sub-tiles directly into `dst` without touching sibling
+        //    quadrants or worker scratch.
+        let q_x1 = q_rect.x + q_rect.w;
+        let q_y1 = q_rect.y + q_rect.h;
+        let mut any_overlap = false;
+        let mut all_contained = true;
+        for sub in subs {
+            let sx1 = sub.rect.x + sub.rect.w;
+            let sy1 = sub.rect.y + sub.rect.h;
+            if sub.rect.x < q_x1 && sx1 > q_rect.x && sub.rect.y < q_y1 && sy1 > q_rect.y {
+                any_overlap = true;
+                if sub.rect.x < q_rect.x || sx1 > q_x1 || sub.rect.y < q_rect.y || sy1 > q_y1 {
+                    all_contained = false;
+                    break;
+                }
+            }
+        }
+        if any_overlap && all_contained {
+            let mut streamed = false;
+            for sub in subs {
+                let sx1 = sub.rect.x + sub.rect.w;
+                let sy1 = sub.rect.y + sub.rect.h;
+                if sub.rect.x < q_x1 && sx1 > q_rect.x && sub.rect.y < q_y1 && sy1 > q_rect.y {
+                    let sub_dst = dst.sub_tile_mut(
+                        (sub.rect.x - q_rect.x) as usize,
+                        (sub.rect.y - q_rect.y) as usize,
+                        sub.rect.w as usize,
+                        sub.rect.h as usize,
+                    );
+                    match unfilter_leaf::<K, HAS_ALPHA>(
+                        kernel,
+                        tier,
+                        true,
+                        &sub.payload,
+                        band_dicts,
+                        sub_dst,
+                        state,
+                    ) {
+                        Ok(sub_streamed) => streamed |= sub_streamed,
+                        Err(err) => {
+                            if streamed {
+                                kernel.fence_stream();
+                            }
+                            return Err(err).location(loc!());
+                        },
+                    }
+                }
+            }
+            return Ok(streamed);
         }
     }
 

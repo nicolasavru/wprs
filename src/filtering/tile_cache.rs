@@ -117,6 +117,40 @@ pub(crate) const LOSSY_MASK_BOTTOM_RIGHT: u8 = 1 << 4;
 pub(crate) const LOSSY_MASK_SPLIT: u8 = 1 << 5;
 const LOSSY_QUAD_BITS: u8 =
     LOSSY_MASK_TOP_LEFT | LOSSY_MASK_TOP_RIGHT | LOSSY_MASK_BOTTOM_LEFT | LOSSY_MASK_BOTTOM_RIGHT;
+const _: () = {
+    assert!(PROMOTE_TOP_LEFT == LOSSY_MASK_TOP_LEFT);
+    assert!(PROMOTE_TOP_RIGHT == LOSSY_MASK_TOP_RIGHT);
+    assert!(PROMOTE_BOTTOM_LEFT == LOSSY_MASK_BOTTOM_LEFT);
+    assert!(PROMOTE_BOTTOM_RIGHT == LOSSY_MASK_BOTTOM_RIGHT);
+};
+
+/// Returns the bitmask of `128x128` quadrants inside `parent` overlapped by
+/// `sub` (using the shared `PROMOTE_*` / `LOSSY_MASK_*` quadrant bits).
+#[inline]
+pub(crate) const fn overlapping_quadrants_mask(parent: TileRect, sub: TileRect) -> u8 {
+    let dx0 = sub.x - parent.x;
+    let dy0 = sub.y - parent.y;
+    let dx1 = dx0 + sub.w;
+    let dy1 = dy0 + sub.h;
+    let left = dx0 < SUBTILE_W as u32;
+    let right = dx1 > SUBTILE_W as u32;
+    let top = dy0 < SUBTILE_H as u32;
+    let bottom = dy1 > SUBTILE_H as u32;
+    let mut mask = 0u8;
+    if top && left {
+        mask |= PROMOTE_TOP_LEFT;
+    }
+    if top && right {
+        mask |= PROMOTE_TOP_RIGHT;
+    }
+    if bottom && left {
+        mask |= PROMOTE_BOTTOM_LEFT;
+    }
+    if bottom && right {
+        mask |= PROMOTE_BOTTOM_RIGHT;
+    }
+    mask
+}
 
 /// Computes the per-tile lossy JPEG bitmask for a freshly encoded `payload` at
 /// a degraded (`tier_idx > 0`) Hybrid tier.
@@ -133,13 +167,24 @@ pub(crate) fn payload_lossy_mask(rect: TileRect, payload: &TilePayload) -> u8 {
         )
         | TilePayload::CacheHit(_) => 0,
         TilePayload::Split(subs) => {
-            let mut mask = LOSSY_MASK_SPLIT;
-            for sub in subs {
-                if matches!(sub.payload, LeafPayload::Jpeg { .. }) {
-                    mask |= region_promote_bit(quadrant_region(rect, sub.rect));
+            if rect.w <= SUBTILE_W as u32 && rect.h <= SUBTILE_H as u32 {
+                if subs
+                    .iter()
+                    .any(|sub| matches!(sub.payload, LeafPayload::Jpeg { .. }))
+                {
+                    LOSSY_MASK_FULL
+                } else {
+                    0
                 }
+            } else {
+                let mut mask = LOSSY_MASK_SPLIT;
+                for sub in subs {
+                    if matches!(sub.payload, LeafPayload::Jpeg { .. }) {
+                        mask |= overlapping_quadrants_mask(rect, sub.rect);
+                    }
+                }
+                mask
             }
-            mask
         },
     }
 }
@@ -243,13 +288,31 @@ pub fn payload_lossless_promotion_mask(rect: TileRect, payload: &TilePayload) ->
             | LeafPayload::StripRans { .. },
         ) => PROMOTE_ALL,
         TilePayload::Split(subs) => {
-            let mut mask = 0u8;
-            for sub in subs {
-                if !matches!(sub.payload, LeafPayload::Jpeg { .. }) {
-                    mask |= region_promote_bit(quadrant_region(rect, sub.rect));
+            if rect.w <= SUBTILE_W as u32 && rect.h <= SUBTILE_H as u32 {
+                if subs
+                    .iter()
+                    .any(|sub| matches!(sub.payload, LeafPayload::Jpeg { .. }))
+                {
+                    0
+                } else {
+                    PROMOTE_ALL
+                }
+            } else {
+                let mut covered_quads = 0u8;
+                let mut lossy_quads = 0u8;
+                for sub in subs {
+                    let qmask = overlapping_quadrants_mask(rect, sub.rect);
+                    covered_quads |= qmask;
+                    if matches!(sub.payload, LeafPayload::Jpeg { .. }) {
+                        lossy_quads |= qmask;
+                    }
+                }
+                if lossy_quads == 0 {
+                    covered_quads | PROMOTE_PRIMARY
+                } else {
+                    covered_quads & !lossy_quads
                 }
             }
-            mask
         },
     }
 }

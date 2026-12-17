@@ -21,6 +21,7 @@ use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_TILE_CACHE_L2_BYTES;
 use crate::serialization::framing::MAX_TILE_CACHE_SLOTS;
 use crate::serialization::framing::MAX_WIRE_TILE_CACHE_SLOTS;
+use crate::serialization::framing::SubTile;
 use crate::serialization::framing::TilePayload;
 
 fn make_hash(id: u64) -> TileHash {
@@ -1741,4 +1742,223 @@ fn test_lossy_slot_hit_lossy_mask_for_degraded_split_tile() {
         Some(LOSSY_MASK_FULL),
         "Degraded JPEG sub-quadrant must report degraded"
     );
+}
+
+#[test]
+fn test_guillotine_split_masks_miri_safe() {
+    let tr = |x, y, w, h| TileRect { x, y, w, h };
+    let solid = |b| LeafPayload::Solid([b, b, b, 0xFF]);
+    let fake_jpeg = || LeafPayload::Jpeg {
+        quality: 85,
+        data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        alpha: AlphaChannel::Omitted,
+    };
+
+    // 1. Single `128x128` guillotine Split (lossless + JPEG vs all-lossless).
+    let r128 = tr(0, 0, 128, 128);
+    let split_128_mixed = TilePayload::Split(vec![
+        SubTile {
+            rect: tr(0, 0, 128, 48),
+            payload: solid(10),
+        },
+        SubTile {
+            rect: tr(0, 48, 128, 80),
+            payload: fake_jpeg(),
+        },
+    ]);
+    assert_eq!(payload_lossy_mask(r128, &split_128_mixed), LOSSY_MASK_FULL);
+    assert_eq!(payload_lossless_promotion_mask(r128, &split_128_mixed), 0);
+
+    let split_128_lossless = TilePayload::Split(vec![
+        SubTile {
+            rect: tr(0, 0, 128, 48),
+            payload: solid(10),
+        },
+        SubTile {
+            rect: tr(0, 48, 128, 80),
+            payload: solid(20),
+        },
+    ]);
+    assert_eq!(payload_lossy_mask(r128, &split_128_lossless), 0);
+    assert_eq!(
+        payload_lossless_promotion_mask(r128, &split_128_lossless),
+        PROMOTE_ALL
+    );
+
+    // 2. Multi-quadrant `256x256` 6-subtile Split:
+    //    - TL: whole lossless
+    //    - TR: guillotine (lossless + JPEG) -> MUST be marked lossy and NOT promoted!
+    //    - BL: whole JPEG -> lossy, NOT promoted
+    //    - BR: guillotine (lossless + lossless) -> NOT lossy, promoted!
+    let r256 = tr(0, 0, 256, 256);
+    let split_256 = TilePayload::Split(vec![
+        SubTile {
+            rect: tr(0, 0, 128, 128),
+            payload: solid(1),
+        },
+        SubTile {
+            rect: tr(128, 0, 48, 128),
+            payload: solid(2),
+        },
+        SubTile {
+            rect: tr(176, 0, 80, 128),
+            payload: fake_jpeg(),
+        },
+        SubTile {
+            rect: tr(0, 128, 128, 128),
+            payload: fake_jpeg(),
+        },
+        SubTile {
+            rect: tr(128, 128, 128, 40),
+            payload: solid(3),
+        },
+        SubTile {
+            rect: tr(128, 168, 128, 88),
+            payload: solid(4),
+        },
+    ]);
+    assert_eq!(
+        payload_lossy_mask(r256, &split_256),
+        LOSSY_MASK_SPLIT | LOSSY_MASK_TOP_RIGHT | LOSSY_MASK_BOTTOM_LEFT
+    );
+    assert_eq!(
+        payload_lossless_promotion_mask(r256, &split_256),
+        PROMOTE_TOP_LEFT | PROMOTE_BOTTOM_RIGHT
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_guillotine_direct_l2_quad_hit() {
+    let tr = |x, y, w, h| TileRect { x, y, w, h };
+    let solid = |b| LeafPayload::Solid([b, b, b, 0xFF]);
+    let r256 = tr(0, 0, 256, 256);
+    let r128 = tr(0, 0, 128, 128);
+
+    // Direct L2 (`L1 = 0`) quadrant hit against a guillotine-split quadrant
+    // inside a cached `256x256` 5-subtile Split decodes pixel-exact directly
+    // into `dst` without touching sibling quadrants.
+    let cfg = TileCacheConfig {
+        l2_budget_bytes: 1024 * 1024,
+        max_slots: 64,
+    };
+    let mut client = ClientTileCache::with_budgets(0, cfg);
+    let mut decomp = crate::sharding_compression::ShardingDecompressor::new(
+        std::num::NonZeroUsize::new(1).unwrap(),
+    )
+    .unwrap();
+
+    let put_payload = TilePayload::Split(vec![
+        SubTile {
+            rect: tr(0, 0, 128, 128),
+            payload: solid(11),
+        },
+        SubTile {
+            rect: tr(128, 0, 48, 128),
+            payload: solid(22),
+        },
+        SubTile {
+            rect: tr(176, 0, 80, 128),
+            payload: solid(33),
+        },
+        SubTile {
+            rect: tr(0, 128, 128, 128),
+            payload: solid(44),
+        },
+        SubTile {
+            rect: tr(128, 128, 128, 128),
+            payload: solid(55),
+        },
+    ]);
+    let decode_stream = |decomp: &mut crate::sharding_compression::ShardingDecompressor,
+                         cli: &mut ClientTileCache,
+                         meta: crate::serialization::wayland::BufferMetadata,
+                         reset: Option<TileCacheConfig>,
+                         tile_rects: Vec<TileRect>,
+                         tiles: Vec<crate::serialization::framing::CompressedTile>,
+                         out: &mut [u8]| {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for t in tiles {
+            tx.send(Ok(t)).unwrap();
+        }
+        drop(tx);
+        let stream = crate::serialization::framing::CompressedTileStream {
+            header: crate::serialization::framing::RawBufferHeader {
+                frame_seq: 0,
+                client: ClientId(1),
+                surface: WlSurfaceId(1),
+                metadata: meta,
+                incremental: false,
+                copy_rects: Vec::new(),
+                reset_tile_cache: reset,
+                dict_ops: Vec::new(),
+                tile_rects,
+            },
+            tiles: rx,
+        };
+        let validated = crate::filtering::ValidatedTileStream::new(stream).unwrap();
+        crate::filtering::decompress_and_unfilter_streaming(validated, decomp, out, Some(cli))
+            .unwrap();
+    };
+
+    let meta_256 = crate::serialization::wayland::BufferMetadata {
+        width: 256,
+        height: 256,
+        stride: 256 * 4,
+        format: crate::serialization::wayland::BufferFormat::Xrgb8888,
+    };
+    let mut out1 = vec![0u8; 256 * 256 * 4];
+    decode_stream(
+        &mut decomp,
+        &mut client,
+        meta_256,
+        Some(cfg),
+        vec![r256],
+        vec![crate::serialization::framing::CompressedTile {
+            tile_idx: 0,
+            cache_put: Some(CachePut {
+                slot_id: 0,
+                admit_main: false,
+            }),
+            payload: put_payload,
+        }],
+        &mut out1,
+    );
+
+    // Frame 2: `128x128` surface hits `TopRight` (guillotine-split `[48px=22 | 80px=33]`)
+    // directly from L2 (`L1 = 0`).
+    let meta_128 = crate::serialization::wayland::BufferMetadata {
+        width: 128,
+        height: 128,
+        stride: 128 * 4,
+        format: crate::serialization::wayland::BufferFormat::Xrgb8888,
+    };
+    let mut out2 = vec![0xAAu8; 128 * 128 * 4];
+    decode_stream(
+        &mut decomp,
+        &mut client,
+        meta_128,
+        None,
+        vec![r128],
+        vec![crate::serialization::framing::CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::CacheHit(CacheHitRef {
+                slot_id: 0,
+                region: CacheHitRegion::TopRight,
+            }),
+        }],
+        &mut out2,
+    );
+    for ry in 0..128usize {
+        for rx in 0..128usize {
+            let off = (ry * 128 + rx) * 4;
+            let exp = if rx < 48 { 22u8 } else { 33u8 };
+            assert_eq!(
+                &out2[off..off + 4],
+                &[exp, exp, exp, 0xFF],
+                "direct L2 guillotine quad hit mismatch at ({rx}, {ry})"
+            );
+        }
+    }
 }

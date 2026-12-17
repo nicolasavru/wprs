@@ -109,6 +109,11 @@ const _: () = assert!(SUBTILE_PIXELS * 4 == TILE_PIXELS);
 /// unique RGB colors on a solid background.
 const TEXT_SAFE_DOMINANT_BG_PCT: usize = 35;
 
+/// Dominant-color pixel share threshold (%) above which a `>= 64x64` text-safe
+/// quadrant skips Category-2 guillotine halo-trimming (pure text/UI on solid
+/// background, keeping `IDE6` and clean UI tiles off the strip scanner).
+const GUILLOTINE_SKIP_DOM_BG_PCT: usize = 85;
+
 /// Maximum per-channel RGB delta `max(|dB|, |dG|, |dR|)` counted as a smooth
 /// adjacent pixel step (flat fill, CSS/desktop gradient, or frosted-glass blur)
 /// in the bimodal text-safe heuristic.
@@ -135,7 +140,7 @@ const BIMODAL_MAX_MID_PCT: usize = 12;
 /// a single row to count as a multi-stroke text row, rejecting single object
 /// silhouettes, horizons, 3D spheres, and glossy specular ribbons (`1..=3`
 /// runs/row).
-const BIMODAL_MIN_ROW_EDGE_RUNS: usize = 6;
+pub(crate) const BIMODAL_MIN_ROW_EDGE_RUNS: usize = 6;
 
 /// Minimum rows reaching [`BIMODAL_MIN_ROW_EDGE_RUNS`] required to classify a
 /// `Photo` quadrant as bimodal gradient-backed text.
@@ -221,6 +226,7 @@ pub(crate) fn is_bimodal_text_safe_with<K: PaletteKernel>(
     kernel: K,
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
+    min_row_runs: usize,
 ) -> bool {
     let x0 = rect.x as usize;
     let y0 = rect.y as usize;
@@ -265,7 +271,7 @@ pub(crate) fn is_bimodal_text_safe_with<K: PaletteKernel>(
         debug_assert!(row_smooth + row_sharp <= row_pairs);
         smooth_cnt += row_smooth;
         sharp_cnt += row_sharp;
-        text_rows += usize::from(row_runs >= BIMODAL_MIN_ROW_EDGE_RUNS);
+        text_rows += usize::from(row_runs >= min_row_runs);
         scanned_pairs += row_pairs;
 
         // Exact monotonic early bailouts: `non_smooth` and `mid = non_smooth - sharp_cnt`
@@ -289,6 +295,7 @@ pub(crate) fn is_bimodal_text_safe_with<K: PaletteKernel>(
 struct IsBimodalTextSafe<'a> {
     img: ImagePointer<'a, Vec4u8>,
     rect: TileRect,
+    min_row_runs: usize,
 }
 
 impl WithRowKernel for IsBimodalTextSafe<'_> {
@@ -296,7 +303,7 @@ impl WithRowKernel for IsBimodalTextSafe<'_> {
 
     #[inline(always)]
     fn call<K: RowKernel>(self, kernel: K) -> bool {
-        is_bimodal_text_safe_with(kernel, self.img, self.rect)
+        is_bimodal_text_safe_with(kernel, self.img, self.rect, self.min_row_runs)
     }
 }
 
@@ -307,7 +314,507 @@ pub(super) fn is_bimodal_text_safe(
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
 ) -> bool {
-    tier.dispatch_out_of_line(IsBimodalTextSafe { img, rect })
+    tier.dispatch_out_of_line(IsBimodalTextSafe {
+        img,
+        rect,
+        min_row_runs: BIMODAL_MIN_ROW_EDGE_RUNS,
+    })
+}
+
+/// Dispatches [`is_bimodal_text_safe_with`] out-of-line on `tier` with an
+/// explicit `min_row_runs` threshold (used for narrower guillotine sub-rects).
+#[inline]
+pub(super) fn is_bimodal_text_safe_with_runs(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    min_row_runs: usize,
+) -> bool {
+    tier.dispatch_out_of_line(IsBimodalTextSafe {
+        img,
+        rect,
+        min_row_runs,
+    })
+}
+
+/// Minimum sharp horizontal edge pairs (`d >= 40`) required by [`has_crisp_edges`]
+/// to rescue a blurred-text guillotine sub-rect out of a `Photo` quadrant.
+const GUILLOTINE_CRISP_MIN_SHARP: usize = 24;
+
+/// Minimum rows with `>= GUILLOTINE_CRISP_MIN_ROW_RUNS` sharp horizontal edge
+/// runs required by [`has_crisp_edges`], rejecting smooth sky/bokeh gradients.
+const GUILLOTINE_CRISP_MIN_TEXT_ROWS: usize = 4;
+
+/// Minimum distinct sharp horizontal edge runs per row for [`has_crisp_edges`].
+const GUILLOTINE_CRISP_MIN_ROW_RUNS: usize = 3;
+
+/// Vertical row sampling stride for [`find_guillotine_cut_with`] (every 4th
+/// row = 2 rows per 8-px strip, 4 rows per 16-px strip).
+const GUILLOTINE_ROW_STEP: usize = 4;
+
+/// Returns `true` iff `rect` contains crisp text/UI edge strokes (`>= 24` sharp
+/// horizontal pairs and `>= 4` rows with `>= 3` sharp edge runs), exiting as
+/// soon as both thresholds are met.
+#[inline(always)]
+fn has_crisp_edges_with<K: PaletteKernel>(
+    kernel: K,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+) -> bool {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    if tw < 4 || th < GUILLOTINE_CRISP_MIN_TEXT_ROWS {
+        return false;
+    }
+    let _ = img.assert_rect_in_bounds(rect);
+    let stride_px = img.stride();
+    let mut sharp = 0usize;
+    let mut text_rows = 0usize;
+    // SAFETY: `img.assert_rect_in_bounds(rect)` verified bounds above.
+    let mut row_ptr = unsafe { img.row_ptr(y0).add(x0) };
+    for ry in 0..th {
+        // SAFETY: `row_ptr` is valid for `tw >= 4` `Vec4u8` reads.
+        let (_, row_sharp, row_runs) = unsafe { kernel.scan_bimodal_row(row_ptr, tw) };
+        sharp += row_sharp;
+        text_rows += usize::from(row_runs >= GUILLOTINE_CRISP_MIN_ROW_RUNS);
+        if sharp >= GUILLOTINE_CRISP_MIN_SHARP && text_rows >= GUILLOTINE_CRISP_MIN_TEXT_ROWS {
+            return true;
+        }
+        if text_rows + (th - 1 - ry) < GUILLOTINE_CRISP_MIN_TEXT_ROWS {
+            return false;
+        }
+        if ry + 1 < th {
+            // SAFETY: `y0 + ry + 1 < y0 + th <= img.height()`.
+            row_ptr = unsafe { row_ptr.add(stride_px) };
+        }
+    }
+    false
+}
+
+struct HasCrispEdges<'a> {
+    img: ImagePointer<'a, Vec4u8>,
+    rect: TileRect,
+}
+
+impl WithRowKernel for HasCrispEdges<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> bool {
+        has_crisp_edges_with(kernel, self.img, self.rect)
+    }
+}
+
+/// Dispatches [`has_crisp_edges_with`] out-of-line on `tier`.
+#[inline]
+pub(super) fn has_crisp_edges(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+) -> bool {
+    tier.dispatch_out_of_line(HasCrispEdges { img, rect })
+}
+
+/// Portable scalar reference for [`PaletteKernel::scan_guillotine_strip_row`].
+///
+/// # Safety
+/// `row_ptr` must be valid for `tw` `Vec4u8` reads (`2 <= tw <= SUBTILE_W`),
+/// and `shift` must be `3` or `4`.
+#[inline(always)]
+pub(crate) unsafe fn scan_guillotine_strip_row_scalar(
+    row_ptr: *const Vec4u8,
+    tw: usize,
+    shift: u32,
+    sx_sm: &mut [u16; 16],
+    sx_mid: &mut [u16; 16],
+    sx_sh: &mut [u16; 16],
+) -> (usize, usize, usize, usize) {
+    assert!((2..=SUBTILE_W).contains(&tw) && (shift == 3 || shift == 4));
+    // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+    let mut prev = unsafe { load_pixel_le(row_ptr, 0) };
+    let mut row_sm = 0usize;
+    let mut row_mid = 0usize;
+    let mut row_sh = 0usize;
+    let mut row_runs = 0usize;
+    let mut prev_sh = false;
+    for x in 1..tw {
+        // SAFETY: `x < tw` and `row_ptr` is valid for `tw` reads.
+        let cur = unsafe { load_pixel_le(row_ptr, x) };
+        let db = (cur as u8).abs_diff(prev as u8);
+        let dg = ((cur >> 8) as u8).abs_diff((prev >> 8) as u8);
+        let dr = ((cur >> 16) as u8).abs_diff((prev >> 16) as u8);
+        let d = db.max(dg).max(dr);
+        let bx = x >> shift;
+        if d <= BIMODAL_SMOOTH_MAX_DELTA {
+            sx_sm[bx] += 1;
+            row_sm += 1;
+            prev_sh = false;
+        } else if d < BIMODAL_SHARP_MIN_DELTA {
+            sx_mid[bx] += 1;
+            row_mid += 1;
+            prev_sh = false;
+        } else {
+            sx_sh[bx] += 1;
+            row_sh += 1;
+            if !prev_sh {
+                row_runs += 1;
+            }
+            prev_sh = true;
+        }
+        prev = cur;
+    }
+    (row_sm, row_mid, row_sh, row_runs)
+}
+
+/// Candidate 1-cut axis-aligned guillotine split inside a `<= 128x128` quadrant.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GuillotineCut {
+    /// `false` = vertical cut (`x = rect.x + pos`), `true` = horizontal cut (`y = rect.y + pos`).
+    pub(crate) axis_y: bool,
+    /// Offset in pixels from `rect.x` (vertical) or `rect.y` (horizontal).
+    pub(crate) pos: u32,
+    /// `true` iff the first half (`left`/`top`) is the cleaner text-like side.
+    pub(crate) text_first: bool,
+}
+
+impl GuillotineCut {
+    /// Partitions `rect` into `(text_side, photo_side)` according to this cut.
+    #[inline]
+    pub(crate) fn split_rects(self, rect: TileRect) -> (TileRect, TileRect) {
+        let (r0, r1) = if self.axis_y {
+            (
+                TileRect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: self.pos,
+                },
+                TileRect {
+                    x: rect.x,
+                    y: rect.y + self.pos,
+                    w: rect.w,
+                    h: rect.h - self.pos,
+                },
+            )
+        } else {
+            (
+                TileRect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: self.pos,
+                    h: rect.h,
+                },
+                TileRect {
+                    x: rect.x + self.pos,
+                    y: rect.y,
+                    w: rect.w - self.pos,
+                    h: rect.h,
+                },
+            )
+        };
+        if self.text_first { (r0, r1) } else { (r1, r0) }
+    }
+}
+
+/// Exact integer check for a guillotine split's text/photo side pair:
+/// `tm/tn <= 0.14`, `ts/tn >= 0.55`, and `pm/pn >= tm/tn + 0.12`.
+#[inline(always)]
+fn guillotine_side_qualifies(tm: usize, ts: usize, tn: usize, pm: usize, pn: usize) -> bool {
+    tm * 50 <= tn * 7
+        && ts * 20 >= tn * 11
+        && (pm as u64) * (tn as u64) * 25 >= ((tm as u64) * 25 + (tn as u64) * 3) * (pn as u64)
+}
+
+/// Squared monotonic guillotine cut score `((pm/pn - tm/tn))^2 * cut*(span-cut)/span^2`,
+/// called only on cuts that pass [`guillotine_side_qualifies`] so rejected cuts
+/// perform zero floating-point divisions or square roots.
+#[inline(always)]
+fn guillotine_score_sq(
+    tm: usize,
+    tn: usize,
+    pm: usize,
+    pn: usize,
+    cut: usize,
+    span_sq: f64,
+    span: usize,
+) -> f64 {
+    let diff = (pm as f64 / pn as f64) - (tm as f64 / tn as f64);
+    diff * diff * ((cut * (span - cut)) as f64 / span_sq)
+}
+
+/// Scans every [`GUILLOTINE_ROW_STEP`]-th row of a `<= 128x128` quadrant to
+/// propose the single highest-contrast 1-cut axis-aligned guillotine split on
+/// `grid` (`8` px for `4:4:4`/`4:2:2`, `16` px for `4:2:0`).
+///
+/// When `need_sharp` is `true` (Category 1 blurred-text rescue inside a `Photo`
+/// quadrant), requires the cleaner side to carry crisp sharp edge strokes
+/// (`>= 4` sampled sharp pairs, and `>= 1` sampled text row on horizontal cuts)
+/// so smooth photo sky/bokeh gradients exit immediately without calling
+/// sub-rect classification.
+#[inline(always)]
+pub(crate) fn find_guillotine_cut_with<K: PaletteKernel>(
+    kernel: K,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    grid: usize,
+    min_side: usize,
+    need_sharp: bool,
+) -> Option<GuillotineCut> {
+    assert!(grid == 8 || grid == 16);
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    if tw < 2 || th < 2 || tw > SUBTILE_W || th > SUBTILE_H {
+        return None;
+    }
+    let nx = tw / grid;
+    let ny = th / grid;
+    if nx < 2 && ny < 2 {
+        return None;
+    }
+    let _ = img.assert_rect_in_bounds(rect);
+    let shift = if grid == 16 { 4u32 } else { 3u32 };
+    let stride_px = img.stride();
+
+    let mut sx_sm = [0u16; 16];
+    let mut sx_mid = [0u16; 16];
+    let mut sx_sh = [0u16; 16];
+    let mut sy_sm = [0u16; 16];
+    let mut sy_mid = [0u16; 16];
+    let mut sy_sh = [0u16; 16];
+    let mut sy_tr = [0u16; 16];
+    let mut sy_tot = [0u16; 16];
+
+    let mut tot_mid_all = 0usize;
+    let mut tot_sh_all = 0usize;
+    let mut tot_tr_all = 0usize;
+    let mut n_sampled_rows = 0usize;
+    let row_pairs = (tw - 1) as u16;
+
+    // SAFETY: `img.assert_rect_in_bounds(rect)` verified bounds above.
+    let base_ptr = unsafe { img.row_ptr(y0).add(x0) };
+    let mut ry = 0usize;
+    while ry < th {
+        // SAFETY: `y0 + ry < y0 + th <= img.height()` and `x0 + tw <= img.width()`.
+        let row_ptr = unsafe { base_ptr.add(ry * stride_px) };
+        // SAFETY: `row_ptr` is valid for `tw` (`2..=SUBTILE_W`) reads; `shift` is 3 or 4.
+        let (r_sm, r_mid, r_sh, r_runs) = unsafe {
+            kernel.scan_guillotine_strip_row(
+                row_ptr,
+                tw,
+                shift,
+                &mut sx_sm,
+                &mut sx_mid,
+                &mut sx_sh,
+            )
+        };
+        let by = ry >> shift;
+        sy_sm[by] += r_sm as u16;
+        sy_mid[by] += r_mid as u16;
+        sy_sh[by] += r_sh as u16;
+        sy_tot[by] += row_pairs;
+        if r_runs >= GUILLOTINE_CRISP_MIN_ROW_RUNS {
+            sy_tr[by] += 1;
+            tot_tr_all += 1;
+        }
+        tot_mid_all += r_mid;
+        tot_sh_all += r_sh;
+        n_sampled_rows += 1;
+        ry += GUILLOTINE_ROW_STEP;
+    }
+
+    const MIN_SIDE_SH: usize = 16 / GUILLOTINE_ROW_STEP; // 4
+    const MIN_TR: usize = 4 / GUILLOTINE_ROW_STEP; // 1
+    if tot_mid_all == 0 || (need_sharp && (tot_sh_all < MIN_SIDE_SH || tot_tr_all < MIN_TR)) {
+        return None;
+    }
+
+    let mut best_score = 0.0f64;
+    let mut best_cut: Option<GuillotineCut> = None;
+
+    if tw >= 2 * min_side {
+        let n_bins = tw.div_ceil(grid);
+        let mut sx_tot = [0usize; 16];
+        let mut tot_mid = 0usize;
+        let mut tot_sm = 0usize;
+        let mut tot_sh = 0usize;
+        let mut tot_n = 0usize;
+        for i in 0..n_bins {
+            let pairs_in_bin = if i == 0 {
+                grid.min(tw) - 1
+            } else {
+                tw.saturating_sub(i * grid).min(grid)
+            };
+            sx_tot[i] = pairs_in_bin * n_sampled_rows;
+            tot_mid += usize::from(sx_mid[i]);
+            tot_sm += usize::from(sx_sm[i]);
+            tot_sh += usize::from(sx_sh[i]);
+            tot_n += sx_tot[i];
+        }
+        let mut pm = 0usize;
+        let mut ps = 0usize;
+        let mut psh = 0usize;
+        let mut pn = 0usize;
+        let tw_sq = (tw * tw) as f64;
+        for k in 1..nx {
+            pm += usize::from(sx_mid[k - 1]);
+            ps += usize::from(sx_sm[k - 1]);
+            psh += usize::from(sx_sh[k - 1]);
+            pn += sx_tot[k - 1];
+            let cut = k * grid;
+            if cut < min_side || tw - cut < min_side {
+                continue;
+            }
+            let rm = tot_mid - pm;
+            let rs = tot_sm - ps;
+            let rsh = tot_sh - psh;
+            let rn = tot_n - pn;
+            if pn == 0 || rn == 0 {
+                continue;
+            }
+            let lm_ok = (!need_sharp || psh >= MIN_SIDE_SH)
+                && guillotine_side_qualifies(pm, ps, pn, rm, rn);
+            if lm_ok {
+                let sc = guillotine_score_sq(pm, pn, rm, rn, cut, tw_sq, tw);
+                if sc > best_score {
+                    best_score = sc;
+                    best_cut = Some(GuillotineCut {
+                        axis_y: false,
+                        pos: cut as u32,
+                        text_first: true,
+                    });
+                }
+            }
+            let rm_ok = (!need_sharp || rsh >= MIN_SIDE_SH)
+                && guillotine_side_qualifies(rm, rs, rn, pm, pn);
+            if rm_ok {
+                let sc = guillotine_score_sq(rm, rn, pm, pn, cut, tw_sq, tw);
+                if sc > best_score {
+                    best_score = sc;
+                    best_cut = Some(GuillotineCut {
+                        axis_y: false,
+                        pos: cut as u32,
+                        text_first: false,
+                    });
+                }
+            }
+        }
+    }
+
+    if th >= 2 * min_side {
+        let n_bins = th.div_ceil(grid);
+        let mut tot_mid = 0usize;
+        let mut tot_sm = 0usize;
+        let mut tot_sh = 0usize;
+        let mut tot_tr = 0usize;
+        let mut tot_n = 0usize;
+        for i in 0..n_bins {
+            tot_mid += usize::from(sy_mid[i]);
+            tot_sm += usize::from(sy_sm[i]);
+            tot_sh += usize::from(sy_sh[i]);
+            tot_tr += usize::from(sy_tr[i]);
+            tot_n += usize::from(sy_tot[i]);
+        }
+        let mut pm = 0usize;
+        let mut ps = 0usize;
+        let mut psh = 0usize;
+        let mut ptr = 0usize;
+        let mut pn = 0usize;
+        let th_sq = (th * th) as f64;
+        for k in 1..ny {
+            pm += usize::from(sy_mid[k - 1]);
+            ps += usize::from(sy_sm[k - 1]);
+            psh += usize::from(sy_sh[k - 1]);
+            ptr += usize::from(sy_tr[k - 1]);
+            pn += usize::from(sy_tot[k - 1]);
+            let cut = k * grid;
+            if cut < min_side || th - cut < min_side {
+                continue;
+            }
+            let rm = tot_mid - pm;
+            let rs = tot_sm - ps;
+            let rsh = tot_sh - psh;
+            let rtr = tot_tr - ptr;
+            let rn = tot_n - pn;
+            if pn == 0 || rn == 0 {
+                continue;
+            }
+            let lm_ok = (!need_sharp || (psh >= MIN_SIDE_SH && ptr >= MIN_TR))
+                && guillotine_side_qualifies(pm, ps, pn, rm, rn);
+            if lm_ok {
+                let sc = guillotine_score_sq(pm, pn, rm, rn, cut, th_sq, th);
+                if sc > best_score {
+                    best_score = sc;
+                    best_cut = Some(GuillotineCut {
+                        axis_y: true,
+                        pos: cut as u32,
+                        text_first: true,
+                    });
+                }
+            }
+            let rm_ok = (!need_sharp || (rsh >= MIN_SIDE_SH && rtr >= MIN_TR))
+                && guillotine_side_qualifies(rm, rs, rn, pm, pn);
+            if rm_ok {
+                let sc = guillotine_score_sq(rm, rn, pm, pn, cut, th_sq, th);
+                if sc > best_score {
+                    best_score = sc;
+                    best_cut = Some(GuillotineCut {
+                        axis_y: true,
+                        pos: cut as u32,
+                        text_first: false,
+                    });
+                }
+            }
+        }
+    }
+
+    best_cut
+}
+
+struct FindGuillotineCut<'a> {
+    img: ImagePointer<'a, Vec4u8>,
+    rect: TileRect,
+    grid: usize,
+    min_side: usize,
+    need_sharp: bool,
+}
+
+impl WithRowKernel for FindGuillotineCut<'_> {
+    type Output = Option<GuillotineCut>;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> Option<GuillotineCut> {
+        find_guillotine_cut_with(
+            kernel,
+            self.img,
+            self.rect,
+            self.grid,
+            self.min_side,
+            self.need_sharp,
+        )
+    }
+}
+
+/// Dispatches [`find_guillotine_cut_with`] out-of-line on `tier`.
+#[inline]
+pub(super) fn find_guillotine_cut(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    grid: usize,
+    min_side: usize,
+    need_sharp: bool,
+) -> Option<GuillotineCut> {
+    tier.dispatch_out_of_line(FindGuillotineCut {
+        img,
+        rect,
+        grid,
+        min_side,
+        need_sharp,
+    })
 }
 
 /// Portable scalar reference for [`PaletteKernel::has_chroma_bleed_2x2_row_pair`]:
@@ -601,7 +1108,7 @@ unsafe fn mg_pass1_scalar(suffix: MgSuffix<'_>, threshold: usize, state: &mut Mg
 ///
 /// # Safety
 /// Same `# Safety` preconditions on `suffix` as [`mg_pass1_scalar`].
-#[inline]
+#[inline(always)]
 unsafe fn mg_count_suffix(suffix: MgSuffix<'_>, c0: u32, c1: u32, check1: bool) -> (u32, u32) {
     let x0 = suffix.rect.x as usize;
     let y0 = suffix.rect.y as usize;
@@ -644,6 +1151,97 @@ unsafe fn mg_count_suffix(suffix: MgSuffix<'_>, c0: u32, c1: u32, check1: bool) 
         }
     }
     (exact0, exact1)
+}
+
+/// Returns `true` iff `color` (`0xFFRRGGBB`) covers at least
+/// [`GUILLOTINE_SKIP_DOM_BG_PCT`] of every [`GUILLOTINE_ROW_STEP`]-th row of
+/// `rect` (matching `find_guillotine_cut_with`'s 4-row stride so the gate
+/// costs 4x less than a full-tile suffix recount on `IDE6`), exiting on the
+/// first sampled row where either outcome is decided.
+///
+/// # Safety
+/// `rect` must lie within `img` (`rect.w > 0`, `rect.h > 0`).
+#[inline(always)]
+unsafe fn sampled_has_high_dom_bg(
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    color: u32,
+) -> bool {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    let stride_px = img.stride();
+    let n_rows = th.div_ceil(GUILLOTINE_ROW_STEP);
+    let total = n_rows * tw;
+    let need = (total * GUILLOTINE_SKIP_DOM_BG_PCT).div_ceil(100);
+    let max_mis = total - need;
+    let mut mismatches = 0usize;
+    let mut scanned = 0usize;
+    let mut ry = 0usize;
+    while ry < th {
+        // SAFETY: Caller guarantees `rect` lies within `img` at stride `stride_px`.
+        let row_ptr = unsafe { img.as_ptr().add((y0 + ry) * stride_px + x0) };
+        let mut row_mis = 0u32;
+        for x in 0..tw {
+            // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
+            let c = unsafe { load_pixel_le(row_ptr, x) } | 0xFF00_0000;
+            row_mis += u32::from(c != color);
+        }
+        mismatches += row_mis as usize;
+        scanned += tw;
+        if mismatches > max_mis {
+            return false;
+        }
+        if scanned - mismatches >= need {
+            return true;
+        }
+        ry += GUILLOTINE_ROW_STEP;
+    }
+    true
+}
+
+/// Resolves a confirmed `>= 35%` dominant-background color into
+/// [`HybridScan::TextSafeHighDomBg`] when `check_high_dom_bg` is enabled and
+/// `color` covers at least [`GUILLOTINE_SKIP_DOM_BG_PCT`] of `rect`.
+///
+/// Decides zero-read exact prefix bounds first (`prefix_cnt >= 85%` or
+/// `prefix_mis > 15%`) and falls back to [`sampled_has_high_dom_bg`] on the
+/// remaining band so the Category-2 skip gate never re-reads all 128 rows.
+///
+/// # Safety
+/// `rect` must lie within `img`, `ovf_px = ovf_ry * rect.w + ovf_x <= n_px`,
+/// and `prefix_cnt` must be the exact count of `color` in the prefix
+/// `0..ovf_px`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resolve_dom_bg_scan(
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    n_px: usize,
+    ovf_ry: usize,
+    ovf_x: usize,
+    prefix_cnt: usize,
+    color: u32,
+    check_high_dom_bg: bool,
+) -> HybridScan {
+    if !check_high_dom_bg {
+        return HybridScan::TextSafeNoPalette;
+    }
+    let high_threshold = (n_px * GUILLOTINE_SKIP_DOM_BG_PCT).div_ceil(100);
+    if prefix_cnt >= high_threshold {
+        return HybridScan::TextSafeHighDomBg;
+    }
+    let ovf_px = ovf_ry * rect.w as usize + ovf_x;
+    if ovf_px - prefix_cnt > n_px - high_threshold {
+        return HybridScan::TextSafeNoPalette;
+    }
+    // SAFETY: Caller guarantees non-empty `rect` lies within `img`.
+    if unsafe { sampled_has_high_dom_bg(img, rect, color) } {
+        HybridScan::TextSafeHighDomBg
+    } else {
+        HybridScan::TextSafeNoPalette
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -820,8 +1418,13 @@ mod mg_avx2 {
             // Periodic non-destructive early exit: checks both the prefix/tail
             // leader `local.c0` and lane 8 (`b.c0[0]`, avoiding left-gutter column 0).
             if (ry & 7) == 7 && ry + 1 < th {
-                if local.c0 != 0 && local.n0 + count_cand_16(local.c0, a, b) >= threshold {
-                    return true;
+                if local.c0 != 0 {
+                    let sum = local.n0 + count_cand_16(local.c0, a, b);
+                    if sum >= threshold {
+                        state.c0 = local.c0;
+                        state.n0 = sum;
+                        return true;
+                    }
                 }
                 let cand = _mm_cvtsi128_si32(_mm256_castsi256_si128(b.c0)).cast_unsigned();
                 if cand != 0 && cand != local.c0 {
@@ -830,6 +1433,8 @@ mod mg_avx2 {
                         sum += local.n1;
                     }
                     if sum >= threshold {
+                        state.c0 = cand;
+                        state.n0 = sum;
                         return true;
                     }
                 }
@@ -1067,7 +1672,7 @@ impl ColorTable {
         self.cur_epoch
     }
 
-    #[inline]
+    #[inline(always)]
     fn prefix_count(&self, cur_epoch: u16, color: u32) -> usize {
         let want = ColorEntry::tag(ColorEntry::epoch_tag(cur_epoch), color);
         let mut h = color_hash(color);
@@ -1104,6 +1709,7 @@ impl ColorTable {
         ovf_x: usize,
         rgb_palette: &[u32; MAX_PALETTE_COLORS],
         threshold: usize,
+        check_high_dom_bg: bool,
     ) -> HybridScan {
         let n_px = img.assert_rect_in_bounds(rect);
         let tw = rect.w as usize;
@@ -1114,7 +1720,11 @@ impl ColorTable {
         for (&c, &cnt) in rgb_palette.iter().zip(self.counts.iter()) {
             let cnt = cnt as usize;
             if cnt >= threshold {
-                return HybridScan::TextSafeNoPalette;
+                // SAFETY: `img.assert_rect_in_bounds(rect)` and `ovf_ry < th`,
+                // `ovf_x < tw` were verified above; `cnt` is exact in `0..ovf_px`.
+                return unsafe {
+                    resolve_dom_bg_scan(img, rect, n_px, ovf_ry, ovf_x, cnt, c, check_high_dom_bg)
+                };
             }
             state.merge_weighted(c, cnt);
         }
@@ -1144,16 +1754,41 @@ impl ColorTable {
         // verified `rect` lies within `img` and `(ovf_ry, ovf_x)` is in bounds.
         let early_ts = unsafe { mg_pass1_scalar(suffix, threshold, &mut state) };
         if early_ts {
+            if check_high_dom_bg {
+                let high_threshold = (n_px * GUILLOTINE_SKIP_DOM_BG_PCT).div_ceil(100);
+                if state.n0 >= high_threshold {
+                    return HybridScan::TextSafeHighDomBg;
+                }
+                let prefix0 = self.prefix_count(cur_epoch, state.c0);
+                // SAFETY: `rect` and `(ovf_ry, ovf_x)` verified above; `prefix0`
+                // is the exact count of `state.c0` in `0..ovf_px`.
+                return unsafe {
+                    resolve_dom_bg_scan(img, rect, n_px, ovf_ry, ovf_x, prefix0, state.c0, true)
+                };
+            }
             return HybridScan::TextSafeNoPalette;
         }
 
         state.normalize();
-        if state.n0 >= threshold {
-            return HybridScan::TextSafeNoPalette;
-        }
-
         assert!(state.n0 + state.n1 <= n_px && (n_px - state.n0 - state.n1).is_multiple_of(3));
         let decrements = (n_px - state.n0 - state.n1) / 3;
+        if state.n0 >= threshold {
+            if check_high_dom_bg {
+                let high_threshold = (n_px * GUILLOTINE_SKIP_DOM_BG_PCT).div_ceil(100);
+                if state.n0 >= high_threshold {
+                    return HybridScan::TextSafeHighDomBg;
+                }
+                if state.n0 + decrements >= high_threshold {
+                    let prefix0 = self.prefix_count(cur_epoch, state.c0);
+                    // SAFETY: `rect` and `(ovf_ry, ovf_x)` verified above; `prefix0`
+                    // is the exact count of `state.c0` in `0..ovf_px`.
+                    return unsafe {
+                        resolve_dom_bg_scan(img, rect, n_px, ovf_ry, ovf_x, prefix0, state.c0, true)
+                    };
+                }
+            }
+            return HybridScan::TextSafeNoPalette;
+        }
         let check0 = state.n0 > 0 && state.n0 + decrements >= threshold;
         let check1 = state.n1 > 0 && state.n1 + decrements >= threshold;
         // Since `state.n0 >= state.n1`, `check1` implies `check0`.
@@ -1170,9 +1805,15 @@ impl ColorTable {
         // SAFETY: `img.assert_rect_in_bounds(rect)` and the `assert!` above
         // verified `rect` lies within `img` and `(ovf_ry, ovf_x)` is in bounds.
         let (suf0, suf1) = unsafe { mg_count_suffix(suffix, state.c0, state.c1, check1) };
-        if (prefix0 + suf0) as usize >= threshold
-            || (check1 && (prefix1 + suf1) as usize >= threshold)
-        {
+        let tot0 = (prefix0 + suf0) as usize;
+        let tot1 = if check1 { (prefix1 + suf1) as usize } else { 0 };
+        if tot0 >= threshold || tot1 >= threshold {
+            if check_high_dom_bg {
+                let high_threshold = (n_px * GUILLOTINE_SKIP_DOM_BG_PCT).div_ceil(100);
+                if tot0 >= high_threshold || tot1 >= high_threshold {
+                    return HybridScan::TextSafeHighDomBg;
+                }
+            }
             HybridScan::TextSafeNoPalette
         } else {
             HybridScan::Photo
@@ -1194,9 +1835,11 @@ impl ColorTable {
         ovf_x: usize,
         palette_out: &mut [u32; MAX_PALETTE_COLORS],
         threshold: usize,
+        check_high_dom_bg: bool,
     ) -> HybridScan {
         let epoch_tag = ColorEntry::epoch_tag(self.next_epoch());
         let mut rgb_count = 0usize;
+        let mut prefix_hit: Option<usize> = None;
         for i in 0..MAX_PALETTE_COLORS {
             let rgb = palette_out[i] | 0xFF00_0000;
             let cnt = self.counts[i];
@@ -1209,7 +1852,7 @@ impl ColorTable {
                     let next = self.counts[idx] + cnt;
                     self.counts[idx] = next;
                     if next as usize >= threshold {
-                        return HybridScan::TextSafeNoPalette;
+                        prefix_hit = Some(idx);
                     }
                     break;
                 }
@@ -1220,7 +1863,7 @@ impl ColorTable {
                     palette_out[slot] = rgb;
                     self.counts[slot] = cnt;
                     if cnt as usize >= threshold {
-                        return HybridScan::TextSafeNoPalette;
+                        prefix_hit = Some(slot);
                     }
                     rgb_count += 1;
                     break;
@@ -1233,7 +1876,23 @@ impl ColorTable {
         let y0 = rect.y as usize;
         let tw = rect.w as usize;
         let th = rect.h as usize;
-        let _ = img.assert_rect_in_bounds(rect);
+        let n_px = img.assert_rect_in_bounds(rect);
+        if let Some(idx) = prefix_hit {
+            // SAFETY: `rect` verified in bounds above; `0..256` merge completed
+            // so `self.counts[idx]` is the exact RGB count in `0..ovf_px`.
+            return unsafe {
+                resolve_dom_bg_scan(
+                    img,
+                    rect,
+                    n_px,
+                    ovf_ry,
+                    ovf_x,
+                    self.counts[idx] as usize,
+                    palette_out[idx],
+                    check_high_dom_bg,
+                )
+            };
+        }
         let mut last_color = palette_out[0];
         let mut last_idx = 0u8;
         let mut last_run = 0u32;
@@ -1279,7 +1938,20 @@ impl ColorTable {
                 let next_cnt = self.counts[usize::from(last_idx)] + last_run;
                 self.counts[usize::from(last_idx)] = next_cnt;
                 if next_cnt as usize >= threshold {
-                    return HybridScan::TextSafeNoPalette;
+                    // SAFETY: `rect` verified above; `next_cnt` is the exact
+                    // count of `last_color` in `0..(ry * tw + x)`.
+                    return unsafe {
+                        resolve_dom_bg_scan(
+                            img,
+                            rect,
+                            n_px,
+                            ry,
+                            x,
+                            next_cnt as usize,
+                            last_color,
+                            check_high_dom_bg,
+                        )
+                    };
                 }
                 last_run = 1;
 
@@ -1300,6 +1972,7 @@ impl ColorTable {
                                     x,
                                     palette_out,
                                     threshold,
+                                    check_high_dom_bg,
                                 );
                             }
                             let idx = rgb_count as u8;
@@ -1320,13 +1993,31 @@ impl ColorTable {
                 last_idx = idx;
                 x += 1;
             }
-            if (self.counts[usize::from(last_idx)] + last_run) as usize >= threshold {
-                return HybridScan::TextSafeNoPalette;
+            let row_cnt = (self.counts[usize::from(last_idx)] + last_run) as usize;
+            if row_cnt >= threshold {
+                // SAFETY: `rect` verified above; `row_cnt` is the exact count
+                // of `last_color` in `0..((ry + 1) * tw)`.
+                return unsafe {
+                    resolve_dom_bg_scan(
+                        img,
+                        rect,
+                        n_px,
+                        ry + 1,
+                        0,
+                        row_cnt,
+                        last_color,
+                        check_high_dom_bg,
+                    )
+                };
             }
         }
 
         // Finished entire rect with `<= 256` unique RGB colors (though `> 256` BGRA).
-        HybridScan::TextSafeNoPalette
+        if check_high_dom_bg {
+            HybridScan::TextSafeHighDomBg
+        } else {
+            HybridScan::TextSafeNoPalette
+        }
     }
 
     #[inline]
@@ -1336,6 +2027,7 @@ impl ColorTable {
         rect: TileRect,
         palette_out: &mut [u32; MAX_PALETTE_COLORS],
         indices_out: &mut [u8],
+        check_high_dom_bg: bool,
     ) -> HybridScan {
         let x0 = rect.x as usize;
         let y0 = rect.y as usize;
@@ -1440,6 +2132,7 @@ impl ColorTable {
                                         x,
                                         palette_out,
                                         threshold,
+                                        check_high_dom_bg,
                                     )
                                 } else {
                                     self.finish_misra_gries_from_counts(
@@ -1450,6 +2143,7 @@ impl ColorTable {
                                         x,
                                         palette_out,
                                         threshold,
+                                        check_high_dom_bg,
                                     )
                                 };
                             }
@@ -1509,8 +2203,13 @@ pub(crate) enum HybridScan {
     Palette { n_colors: usize },
     /// Rect exceeds 256 palette colors (cannot use `Palette`), but is `TextSafe`
     /// (`<= 256` unique RGB colors on translucent `Argb8888`, or a single RGB
-    /// color covering `>= 35%` of pixels); encodes via `AosZstd`.
+    /// color covering `>= 35%` of pixels and `< 85%` when checked for
+    /// Category-2 guillotine halo-trimming); encodes via `AosZstd`.
     TextSafeNoPalette,
+    /// Like [`Self::TextSafeNoPalette`], but proven to have `>= 85%` dominant
+    /// RGB background (or `<= 256` unique RGB colors on translucent `Argb8888`)
+    /// so Category-2 guillotine halo-trimming skips it.
+    TextSafeHighDomBg,
     /// Neither `<= 256` unique RGB colors nor `>= 35%` dominant background;
     /// eligible for JPEG encoding.
     Photo,
@@ -1686,6 +2385,7 @@ impl PaletteScratch {
             rect,
             &mut self.palette,
             &mut self.indices[..n_px],
+            rect.w >= 64 && rect.h >= 64,
         )
     }
 
@@ -1713,6 +2413,55 @@ impl PaletteScratch {
             rect,
             &mut quad_pals[q],
             &mut self.indices[start..start + n_px],
+            rect.w >= 64 && rect.h >= 64,
+        )
+    }
+
+    /// Like [`Self::scan_hybrid_quadrant`], for a guillotine sub-rect that will
+    /// not be split again (skips the `>= 85%` dominant-background suffix check).
+    #[inline]
+    pub(crate) fn scan_hybrid_subrect<const TRACK_ALPHA: bool>(
+        &mut self,
+        q: usize,
+        img: ImagePointer<'_, Vec4u8>,
+        rect: TileRect,
+    ) -> HybridScan {
+        let n_px = rect.w as usize * rect.h as usize;
+        assert!(q < 4 && n_px > 0 && n_px <= SUBTILE_PIXELS);
+        let quad_pals = self
+            .quad_palettes
+            .get_or_insert_with(|| Box::new([[0u32; MAX_PALETTE_COLORS]; 4]));
+        let start = q * SUBTILE_PIXELS;
+        self.table.scan_hybrid::<TRACK_ALPHA>(
+            img,
+            rect,
+            &mut quad_pals[q],
+            &mut self.indices[start..start + n_px],
+            false,
+        )
+    }
+
+    /// Classifies the complementary half of a guillotine-split quadrant using
+    /// the unused leaf `self.palette` and the tail of quadrant `q`'s index span
+    /// starting at `offset_px`, preserving `quad_palette(q)` and
+    /// `indices[q * SUBTILE_PIXELS .. q * SUBTILE_PIXELS + offset_px]`.
+    #[inline]
+    pub(crate) fn scan_hybrid_subrect_classify<const TRACK_ALPHA: bool>(
+        &mut self,
+        q: usize,
+        offset_px: usize,
+        img: ImagePointer<'_, Vec4u8>,
+        rect: TileRect,
+    ) -> HybridScan {
+        let n_px = rect.w as usize * rect.h as usize;
+        assert!(q < 4 && n_px > 0 && offset_px + n_px <= SUBTILE_PIXELS);
+        let start = q * SUBTILE_PIXELS + offset_px;
+        self.table.scan_hybrid::<TRACK_ALPHA>(
+            img,
+            rect,
+            &mut self.palette,
+            &mut self.indices[start..start + n_px],
+            false,
         )
     }
 
