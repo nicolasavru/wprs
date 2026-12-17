@@ -122,6 +122,7 @@ mod encode_worker;
 pub mod link_estimator;
 pub(crate) mod presentation;
 pub mod proto_conv;
+pub mod session_management;
 pub mod smithay_handlers;
 mod sync_tree;
 #[cfg(test)]
@@ -141,6 +142,7 @@ use smithay_handlers::IdleInhibitManagerState;
 use smithay_handlers::IdleNotifyManagerState;
 use smithay_handlers::KeyboardShortcutsInhibitManagerState;
 use smithay_handlers::PointerConstraintsManagerState;
+use smithay_handlers::SessionManagementState;
 use smithay_handlers::TabletManagerState;
 use smithay_handlers::TearingControlManagerState;
 use smithay_handlers::TextInputManagerState;
@@ -1478,6 +1480,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     state.on_tablet_surface_destroyed(surface, surface_id);
     state.on_dnd_surface_destroyed(surface);
     state.on_xdg_toplevel_drag_surface_destroyed(surface_id);
+    state.on_session_surface_destroyed(surface_id);
 }
 
 /// Tile-cache mutation requested while [`ServerTileCache`] is checked out to
@@ -1600,6 +1603,7 @@ pub struct WprsServerState {
     pub xdg_foreign_state: XdgForeignManagerState,
     pub xdg_toplevel_drag_state: XdgToplevelDragManagerState,
     pub activation_manager_state: XdgActivationManagerState,
+    pub session_management_state: SessionManagementState,
     pub fixes_state: FixesState,
     pub(crate) pipe_pump: PipePump<Self>,
 
@@ -1800,6 +1804,7 @@ impl WprsServerState {
             xdg_foreign_state: XdgForeignManagerState::new(&dh),
             xdg_toplevel_drag_state: XdgToplevelDragManagerState::new(&dh),
             activation_manager_state: XdgActivationManagerState::new(&dh),
+            session_management_state: SessionManagementState::new(&dh, state_dir),
             fixes_state: FixesState::new::<Self>(&dh),
             pipe_pump,
             seat,
@@ -1861,9 +1866,10 @@ impl WprsServerState {
             .as_mut()
             .is_some_and(ClientSession::try_complete_initial_sync);
         if should_emit {
-            self.serializer
-                .writer()
-                .send(SendType::Object(Request::InitialSyncComplete));
+            let app_keys = self.session_management_state.all_persisted_app_keys();
+            let writer = self.serializer.writer();
+            writer.send(SendType::Object(Request::ActiveAppSessionKeys(app_keys)));
+            writer.send(SendType::Object(Request::InitialSyncComplete));
         }
     }
 

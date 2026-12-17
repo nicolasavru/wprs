@@ -441,7 +441,7 @@ impl WindowHandler for WprsClientState {
         };
         let is_suspended = configure.state.contains(CsdWindowState::SUSPENDED);
         let is_resizing = configure.is_resizing();
-        let wire_configure = ToplevelConfigure::from_sctk_configure(&surface_id, configure);
+        let mut wire_configure = ToplevelConfigure::from_sctk_configure(&surface_id, configure);
         let Some(toplevel) = surface.role.as_mut().and_then(Role::as_xdg_toplevel_mut) else {
             return;
         };
@@ -451,6 +451,7 @@ impl WindowHandler for WprsClientState {
         if is_detached {
             return;
         }
+        wire_configure.session_restored = std::mem::take(&mut toplevel.pending_session_restored);
         let was_configured = std::mem::replace(&mut toplevel.configured, true);
         let was_pending = toplevel.resize_pacer.pending_deadline().is_some();
         let configure_to_send =
