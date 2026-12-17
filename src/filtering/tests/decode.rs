@@ -550,16 +550,16 @@ fn test_jpeg_and_split_decoder_errors() {
         let mut out_256 = vec![0u8; 256 * 256 * 4];
         let solid = LeafPayload::Solid([1, 2, 3, 0xFF]);
         for (parent_rect, bad_subs) in [
-            // Non-splittable `128x128`
+            // Non-splittable `< MIN_SPLIT_DIM` (`24x128`)
             (
-                tr(0, 0, 128, 128),
+                tr(0, 0, 24, 128),
                 vec![
                     SubTile {
-                        rect: tr(0, 0, 64, 128),
+                        rect: tr(0, 0, 12, 128),
                         payload: solid.clone(),
                     },
                     SubTile {
-                        rect: tr(64, 0, 64, 128),
+                        rect: tr(12, 0, 12, 128),
                         payload: solid.clone(),
                     },
                 ],
@@ -572,20 +572,32 @@ fn test_jpeg_and_split_decoder_errors() {
                     payload: solid.clone(),
                 }],
             ),
-            // Count 5 (> 4)
+            // Count 9 (> MAX_SPLIT_SUBTILES = 8)
             (
                 tr(0, 0, 256, 256),
                 vec![
                     SubTile {
-                        rect: tr(0, 0, 128, 128),
+                        rect: tr(0, 0, 128, 64),
                         payload: solid.clone(),
                     },
                     SubTile {
-                        rect: tr(128, 0, 128, 128),
+                        rect: tr(0, 64, 128, 64),
                         payload: solid.clone(),
                     },
                     SubTile {
-                        rect: tr(0, 128, 128, 128),
+                        rect: tr(128, 0, 128, 64),
+                        payload: solid.clone(),
+                    },
+                    SubTile {
+                        rect: tr(128, 64, 128, 64),
+                        payload: solid.clone(),
+                    },
+                    SubTile {
+                        rect: tr(0, 128, 128, 64),
+                        payload: solid.clone(),
+                    },
+                    SubTile {
+                        rect: tr(0, 192, 128, 64),
                         payload: solid.clone(),
                     },
                     SubTile {
@@ -593,7 +605,11 @@ fn test_jpeg_and_split_decoder_errors() {
                         payload: solid.clone(),
                     },
                     SubTile {
-                        rect: tr(192, 128, 64, 128),
+                        rect: tr(192, 128, 64, 64),
+                        payload: solid.clone(),
+                    },
+                    SubTile {
+                        rect: tr(192, 192, 64, 64),
                         payload: solid.clone(),
                     },
                 ],

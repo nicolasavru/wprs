@@ -1262,9 +1262,40 @@ fn test_tight_bbox_crop_odd_shapes_alpha_hybrid_and_cross_tier_parity() {
 #[cfg_attr(miri, ignore)]
 fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
     // Exact oracle for RGB `is_text_safe` matching the reference two-pass
-    // hybrid classifier (`<= 256` unique RGB colors, `>= 35%` dominant RGB,
-    // or bimodal smooth-gradient + multi-stroke sharp edges).
-    fn ref_is_text_safe(frame: &[u8], stride_px: usize, rect: TileRect) -> bool {
+    // Exact reference implementations of the multi-pass hybrid classifier
+    // (`<= 256` unique RGB/BGRA colors, `>= 35%` dominant RGB, bimodal smooth-gradient
+    // + multi-stroke sharp edges, and 1-cut edge-gated guillotine splits).
+    fn ref_unique_colors<const HAS_ALPHA: bool>(
+        frame: &[u8],
+        stride_px: usize,
+        rect: TileRect,
+        all_opaque: bool,
+    ) -> usize {
+        let mut set = std::collections::HashSet::<u32>::new();
+        for ry in 0..rect.h as usize {
+            for rx in 0..rect.w as usize {
+                let off = ((rect.y as usize + ry) * stride_px + rect.x as usize + rx) * 4;
+                let a = if HAS_ALPHA && !all_opaque {
+                    frame[off + 3]
+                } else {
+                    0xFF
+                };
+                let px = u32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], a]);
+                set.insert(px);
+                if set.len() > 256 {
+                    return 257;
+                }
+            }
+        }
+        set.len()
+    }
+
+    fn ref_is_text_safe(
+        frame: &[u8],
+        stride_px: usize,
+        rect: TileRect,
+        min_row_runs: usize,
+    ) -> bool {
         let mut counts = std::collections::HashMap::<u32, usize>::new();
         let tw = rect.w as usize;
         let th = rect.h as usize;
@@ -1312,7 +1343,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     prev_sharp = false;
                 }
             }
-            if runs >= 6 {
+            if runs >= min_row_runs {
                 text_rows += 1;
             }
         }
@@ -1321,6 +1352,142 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
             && sharp * 100 >= n_pairs
             && mid * 100 <= n_pairs * 12
             && text_rows >= 6
+    }
+
+    fn ref_has_crisp_edges(frame: &[u8], stride_px: usize, rect: TileRect) -> bool {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        if tw < 4 || th < 4 {
+            return false;
+        }
+        let mut sharp = 0usize;
+        let mut text_rows = 0usize;
+        for ry in 0..th {
+            let mut prev_sharp = false;
+            let mut runs = 0usize;
+            for rx in 1..tw {
+                let o1 = ((rect.y as usize + ry) * stride_px + rect.x as usize + rx) * 4;
+                let o0 = o1 - 4;
+                let d = frame[o1]
+                    .abs_diff(frame[o0])
+                    .max(frame[o1 + 1].abs_diff(frame[o0 + 1]))
+                    .max(frame[o1 + 2].abs_diff(frame[o0 + 2]));
+                if d >= 40 {
+                    sharp += 1;
+                    if !prev_sharp {
+                        runs += 1;
+                    }
+                    prev_sharp = true;
+                } else {
+                    prev_sharp = false;
+                }
+            }
+            if runs >= 3 {
+                text_rows += 1;
+            }
+            if sharp >= 24 && text_rows >= 4 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[derive(Copy, Clone)]
+    enum RefGuillotine {
+        None,
+        RescuedLossless,
+        Split {
+            first: TileRect,
+            second: TileRect,
+            text_first: bool,
+        },
+    }
+
+    fn ref_try_guillotine<const HAS_ALPHA: bool>(
+        frame: &[u8],
+        img: ImagePointer<'_, Vec4u8>,
+        stride_px: usize,
+        rect: TileRect,
+        all_opaque: bool,
+        is_text_safe: bool,
+        grid: usize,
+    ) -> RefGuillotine {
+        if ref_unique_colors::<HAS_ALPHA>(frame, stride_px, rect, all_opaque) <= 256 {
+            return RefGuillotine::None;
+        }
+        if !is_text_safe {
+            if rect.w < 32 || rect.h < 32 {
+                return RefGuillotine::None;
+            }
+            let Some(cut) = crate::filtering::palette::find_guillotine_cut_with(
+                arch::ScalarKernel,
+                img,
+                rect,
+                grid,
+                MIN_JPEG_DIM,
+                true,
+            ) else {
+                return RefGuillotine::None;
+            };
+            let (ts_rect, ph_rect) = cut.split_rects(rect);
+            if !ref_has_crisp_edges(frame, stride_px, ts_rect) {
+                return RefGuillotine::None;
+            }
+            let ts_runs = if ts_rect.w >= 96 { 6 } else { 4 };
+            if !ref_is_text_safe(frame, stride_px, ts_rect, ts_runs) {
+                return RefGuillotine::None;
+            }
+            let ph_runs = if ph_rect.w >= 96 { 6 } else { 4 };
+            if ref_is_text_safe(frame, stride_px, ph_rect, ph_runs) {
+                return RefGuillotine::RescuedLossless;
+            }
+            let (first, second) = if cut.text_first {
+                (ts_rect, ph_rect)
+            } else {
+                (ph_rect, ts_rect)
+            };
+            RefGuillotine::Split {
+                first,
+                second,
+                text_first: cut.text_first,
+            }
+        } else {
+            if rect.w < 64 || rect.h < 64 {
+                return RefGuillotine::None;
+            }
+            let Some(cut) = crate::filtering::palette::find_guillotine_cut_with(
+                arch::ScalarKernel,
+                img,
+                rect,
+                grid,
+                24,
+                false,
+            ) else {
+                return RefGuillotine::None;
+            };
+            let (ts_rect, ph_rect) = cut.split_rects(rect);
+            if (ph_rect.w as usize) * (ph_rect.h as usize) < 2048 {
+                return RefGuillotine::None;
+            }
+            let ph_runs = if ph_rect.w >= 96 { 6 } else { 4 };
+            if ref_is_text_safe(frame, stride_px, ph_rect, ph_runs) {
+                return RefGuillotine::None;
+            }
+            let ts_runs = if ts_rect.w >= 96 { 6 } else { 4 };
+            if !ref_is_text_safe(frame, stride_px, ts_rect, ts_runs) {
+                return RefGuillotine::None;
+            }
+            let (first, second) = if cut.text_first {
+                (ts_rect, ph_rect)
+            } else {
+                (ph_rect, ts_rect)
+            };
+            RefGuillotine::Split {
+                first,
+                second,
+                text_first: cut.text_first,
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1355,8 +1522,68 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         ) {
             return TilePayload::Leaf(leaf);
         }
+        let grid = if subsamp == JpegSubsamp::Sub420 {
+            16
+        } else {
+            8
+        };
         if tw <= SUBTILE_W && th <= SUBTILE_H {
-            return TilePayload::Leaf(if ref_is_text_safe(frame, stride_px, rect) {
+            let mut is_safe = ref_is_text_safe(frame, stride_px, rect, 6);
+            match ref_try_guillotine::<HAS_ALPHA>(
+                frame,
+                img,
+                stride_px,
+                rect,
+                meta.tile.all_opaque,
+                is_safe,
+                grid,
+            ) {
+                RefGuillotine::None => {},
+                RefGuillotine::RescuedLossless => is_safe = true,
+                RefGuillotine::Split {
+                    first,
+                    second,
+                    text_first,
+                } => {
+                    let (ts_rect, ph_rect) = if text_first {
+                        (first, second)
+                    } else {
+                        (second, first)
+                    };
+                    let ts_meta = RectScanMeta {
+                        solid_px: None,
+                        all_opaque: meta.tile.all_opaque,
+                    };
+                    let ts_payload = filter_lossless_leaf::<HAS_ALPHA>(
+                        tier, img, ts_rect, ts_meta, None, false, false, state,
+                    );
+                    let ph_payload = if HAS_ALPHA && !meta.tile.all_opaque {
+                        encode_jpeg_leaf::<true>(
+                            tier, img, false, ph_rect, quality, subsamp, false, false, state,
+                        )
+                    } else {
+                        encode_jpeg_leaf::<false>(
+                            tier, img, false, ph_rect, quality, subsamp, false, false, state,
+                        )
+                    };
+                    let (p0, p1) = if text_first {
+                        (ts_payload, ph_payload)
+                    } else {
+                        (ph_payload, ts_payload)
+                    };
+                    return TilePayload::Split(vec![
+                        SubTile {
+                            rect: first,
+                            payload: p0,
+                        },
+                        SubTile {
+                            rect: second,
+                            payload: p1,
+                        },
+                    ]);
+                },
+            }
+            return TilePayload::Leaf(if is_safe {
                 if HAS_ALPHA && !meta.tile.all_opaque {
                     filter_non_palette_lossless_leaf::<true>(
                         tier, img, rect, None, false, false, state,
@@ -1378,13 +1605,34 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         }
         let (quads, n_quads) = tile_quadrants(rect);
         let mut safe = [false; 4];
+        let mut g_splits = [RefGuillotine::None; 4];
+        let mut any_g = false;
         let mut text_safe_count = 0usize;
         for q in 0..n_quads {
-            safe[q] =
-                meta.quads[q].solid_px.is_some() || ref_is_text_safe(frame, stride_px, quads[q]);
-            text_safe_count += usize::from(safe[q]);
+            let mut is_safe =
+                meta.quads[q].solid_px.is_some() || ref_is_text_safe(frame, stride_px, quads[q], 6);
+            if meta.quads[q].solid_px.is_none() {
+                match ref_try_guillotine::<HAS_ALPHA>(
+                    frame,
+                    img,
+                    stride_px,
+                    quads[q],
+                    meta.quads[q].all_opaque,
+                    is_safe,
+                    grid,
+                ) {
+                    RefGuillotine::None => {},
+                    RefGuillotine::RescuedLossless => is_safe = true,
+                    split @ RefGuillotine::Split { .. } => {
+                        g_splits[q] = split;
+                        any_g = true;
+                    },
+                }
+            }
+            safe[q] = is_safe;
+            text_safe_count += usize::from(is_safe);
         }
-        if text_safe_count == n_quads {
+        if !any_g && text_safe_count == n_quads {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
                 filter_non_palette_lossless_leaf::<true>(tier, img, rect, None, false, false, state)
             } else {
@@ -1392,7 +1640,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     tier, img, rect, None, false, false, state,
                 )
             })
-        } else if text_safe_count == 0 {
+        } else if !any_g && text_safe_count == 0 {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
                 encode_jpeg_leaf::<true>(
                     tier, img, false, rect, quality, subsamp, false, false, state,
@@ -1403,10 +1651,52 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                 )
             })
         } else {
-            let mut sub_tiles = Vec::with_capacity(n_quads);
+            let mut sub_tiles = Vec::with_capacity(n_quads + 4);
             for q in 0..n_quads {
                 let qrect = quads[q];
                 let qmeta = meta.quads[q];
+                if let RefGuillotine::Split {
+                    first,
+                    second,
+                    text_first,
+                } = g_splits[q]
+                {
+                    let (ts_rect, ph_rect) = if text_first {
+                        (first, second)
+                    } else {
+                        (second, first)
+                    };
+                    let ts_meta = RectScanMeta {
+                        solid_px: None,
+                        all_opaque: qmeta.all_opaque,
+                    };
+                    let ts_payload = filter_lossless_leaf::<HAS_ALPHA>(
+                        tier, img, ts_rect, ts_meta, None, false, false, state,
+                    );
+                    let ph_payload = if HAS_ALPHA && !qmeta.all_opaque {
+                        encode_jpeg_leaf::<true>(
+                            tier, img, false, ph_rect, quality, subsamp, false, false, state,
+                        )
+                    } else {
+                        encode_jpeg_leaf::<false>(
+                            tier, img, false, ph_rect, quality, subsamp, false, false, state,
+                        )
+                    };
+                    let (p0, p1) = if text_first {
+                        (ts_payload, ph_payload)
+                    } else {
+                        (ph_payload, ts_payload)
+                    };
+                    sub_tiles.push(SubTile {
+                        rect: first,
+                        payload: p0,
+                    });
+                    sub_tiles.push(SubTile {
+                        rect: second,
+                        payload: p1,
+                    });
+                    continue;
+                }
                 let payload = if let Some(px) = qmeta.solid_px {
                     LeafPayload::Solid(px)
                 } else if safe[q] {
@@ -4106,6 +4396,261 @@ fn test_hybrid_420_chroma_bleed_promotes_to_444_and_slashes_max_error() {
             assert!(
                 max_err_promoted * 2 < max_err_420,
                 "expected 4:4:4 promotion to slash MaxE: promoted={max_err_promoted} vs 420={max_err_420}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_hybrid_guillotine_cat1_rescue_cat2_halo_trim_and_8subtile_roundtrip() {
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    let mode_444 = CompressionMode::Hybrid {
+        quality: 91,
+        subsamp: JpegSubsamp::Sub444,
+    };
+
+    let tri = |v: usize| -> u8 {
+        let m = v % 420;
+        if m < 210 { m as u8 } else { (420 - m) as u8 }
+    };
+    let fill_photo = |buf: &mut [u8], stride: usize, r: TileRect, seed: u32| {
+        for ry in 0..r.h as usize {
+            for rx in 0..r.w as usize {
+                let off = ((r.y as usize + ry) * stride + r.x as usize + rx) * 4;
+                // Mid-range broadband triangle texture (`d = 7..=19` per pixel, `> 256` colors, no sharp jumps).
+                let v = tri(rx * 13 + ry * 17 + seed as usize);
+                let w = tri(rx * 19 + ry * 11 + (seed * 3) as usize);
+                let u = tri(rx * 7 + ry * 23 + (seed * 5) as usize);
+                buf[off] = v;
+                buf[off + 1] = w;
+                buf[off + 2] = u;
+                buf[off + 3] = 0xFF;
+            }
+        }
+    };
+    let fill_crisp_text = |buf: &mut [u8], stride: usize, r: TileRect| {
+        for ry in 0..r.h as usize {
+            for rx in 0..r.w as usize {
+                let off = ((r.y as usize + ry) * stride + r.x as usize + rx) * 4;
+                let stroke = (rx % 8) < 2 && (ry % 6) < 4;
+                let bg = 240u8.saturating_sub((ry / 3) as u8);
+                let c = if stroke { 20u8 } else { bg };
+                buf[off] = c;
+                buf[off + 1] = c;
+                buf[off + 2] = c;
+                buf[off + 3] = 0xFF;
+            }
+        }
+    };
+
+    // 1. Category 1 (blurred-text rescue inside `Photo` quadrant): 32 px crisp text
+    //    banner over 96 px broadband photo -> must Split with lossless text half
+    //    (`MaxE == 0` after full round-trip!) and JPEG photo half.
+    let tier = arch::Tier::detect();
+    let mut cat1 = vec![0xFFu8; 128 * 128 * 4];
+    fill_crisp_text(
+        &mut cat1,
+        128,
+        TileRect {
+            x: 0,
+            y: 0,
+            w: 128,
+            h: 32,
+        },
+    );
+    fill_photo(
+        &mut cat1,
+        128,
+        TileRect {
+            x: 0,
+            y: 32,
+            w: 128,
+            h: 96,
+        },
+        7,
+    );
+    let meta_128 = BufferMetadata {
+        width: 128,
+        height: 128,
+        stride: 128 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let c1_ptr = cat1.as_ptr();
+    // SAFETY: `cat1` outlives `c1_bp`.
+    let c1_bp = unsafe { BufferPointer::new(&c1_ptr, cat1.len()) };
+    let c1_tiles = super::filter_and_compress_with_tier(tier, c1_bp, meta_128, mode_444, &mut comp);
+    let TilePayload::Split(c1_subs) = &c1_tiles.tiles[0].payload else {
+        panic!(
+            "expected Cat 1 guillotine Split, got {:?}",
+            c1_tiles.tiles[0].payload
+        );
+    };
+    assert_eq!(c1_subs.len(), 2);
+    assert!(!matches!(c1_subs[0].payload, LeafPayload::Jpeg { .. }));
+    assert!(matches!(c1_subs[1].payload, LeafPayload::Jpeg { .. }));
+    let mut c1_dec = vec![0u8; cat1.len()];
+    decompress_and_unfilter(&c1_tiles, &mut decomp, &mut c1_dec).unwrap();
+    assert_eq!(
+        &c1_dec[..128 * 32 * 4],
+        &cat1[..128 * 32 * 4],
+        "Cat 1 rescued text banner must decode bit-exact"
+    );
+
+    // 2. Category 2 (JPEG halo trimming inside `TextSafeNoPalette` quadrant):
+    //    40% white solid header (`52` rows) + `76` rows photo -> whole quad has
+    //    `> 35%` dominant BG (`TextSafeNoPalette`), guillotine must trim the
+    //    photo portion to `Jpeg` while keeping the solid/text header lossless.
+    let mut cat2 = vec![0xFFu8; 128 * 128 * 4];
+    fill_photo(
+        &mut cat2,
+        128,
+        TileRect {
+            x: 0,
+            y: 56,
+            w: 128,
+            h: 72,
+        },
+        19,
+    );
+    let c2_ptr = cat2.as_ptr();
+    // SAFETY: `cat2` outlives `c2_bp`.
+    let c2_bp = unsafe { BufferPointer::new(&c2_ptr, cat2.len()) };
+    let c2_tiles = super::filter_and_compress_with_tier(tier, c2_bp, meta_128, mode_444, &mut comp);
+    let TilePayload::Split(c2_subs) = &c2_tiles.tiles[0].payload else {
+        panic!(
+            "expected Cat 2 guillotine Split, got {:?}",
+            c2_tiles.tiles[0].payload
+        );
+    };
+    assert_eq!(c2_subs.len(), 2);
+    assert!(!matches!(c2_subs[0].payload, LeafPayload::Jpeg { .. }));
+    assert!(matches!(c2_subs[1].payload, LeafPayload::Jpeg { .. }));
+
+    // 3. Smooth sky + photo (zero crisp text edges): must remain single JPEG leaf (0 FP).
+    let mut sky = vec![0xFFu8; 128 * 128 * 4];
+    for ry in 0..48usize {
+        for rx in 0..128usize {
+            let off = (ry * 128 + rx) * 4;
+            sky[off] = 220u8.saturating_sub((ry / 2) as u8);
+            sky[off + 1] = 170u8.saturating_sub((ry / 3) as u8);
+            sky[off + 2] = 110u8;
+        }
+    }
+    fill_photo(
+        &mut sky,
+        128,
+        TileRect {
+            x: 0,
+            y: 48,
+            w: 128,
+            h: 80,
+        },
+        31,
+    );
+    let s_ptr = sky.as_ptr();
+    // SAFETY: `sky` outlives `s_bp`.
+    let s_bp = unsafe { BufferPointer::new(&s_ptr, sky.len()) };
+    let s_tiles = super::filter_and_compress_with_tier(tier, s_bp, meta_128, mode_444, &mut comp);
+    assert!(
+        matches!(
+            s_tiles.tiles[0].payload,
+            TilePayload::Leaf(LeafPayload::Jpeg { .. })
+        ),
+        "smooth sky + photo must not false-positive into Cat 1 Split: {:?}",
+        s_tiles.tiles[0].payload
+    );
+
+    // 4. Full `256x256` tile where ALL 4 quadrants split into 2 (`8` sub-tiles):
+    //    verify wire framing (`framed_write` / `read_from_stream`) and decode round-trip!
+    let mut full256 = vec![0xFFu8; 256 * 256 * 4];
+    for (q_idx, &(qx, qy)) in [(0u32, 0u32), (128, 0), (0, 128), (128, 128)]
+        .iter()
+        .enumerate()
+    {
+        fill_crisp_text(
+            &mut full256,
+            256,
+            TileRect {
+                x: qx,
+                y: qy,
+                w: 128,
+                h: 32,
+            },
+        );
+        fill_photo(
+            &mut full256,
+            256,
+            TileRect {
+                x: qx,
+                y: qy + 32,
+                w: 128,
+                h: 96,
+            },
+            100 + q_idx as u32 * 13,
+        );
+    }
+    let meta_256 = BufferMetadata {
+        width: 256,
+        height: 256,
+        stride: 256 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let f_ptr = full256.as_ptr();
+    // SAFETY: `full256` outlives `f_bp`.
+    let f_bp = unsafe { BufferPointer::new(&f_ptr, full256.len()) };
+    let mut streaming_opt = None;
+    filter_and_compress_full_streaming(
+        f_bp,
+        ClientId(1),
+        WlSurfaceId(2),
+        meta_256,
+        mode_444,
+        None,
+        None,
+        &mut comp,
+        |s| streaming_opt = Some(s),
+    );
+    let mut wire = Vec::new();
+    streaming_opt.unwrap().framed_write(&mut wire).unwrap();
+    let mut rx_stream = None;
+    let mut rdr = wire.as_slice();
+    CompressedTileStream::read_from_stream(&mut rdr, |s| {
+        rx_stream = Some(s);
+        Ok(())
+    })
+    .unwrap();
+    assert!(rdr.is_empty());
+    let stream = rx_stream.unwrap();
+    let wire_tiles: Vec<CompressedTile> = stream
+        .tiles
+        .into_iter()
+        .collect::<crate::prelude::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(wire_tiles.len(), 1);
+    let TilePayload::Split(subs8) = &wire_tiles[0].payload else {
+        panic!("expected 8-subtile Split, got {:?}", wire_tiles[0].payload);
+    };
+    assert_eq!(subs8.len(), 8);
+    let mut dec256 = vec![0u8; full256.len()];
+    decompress_and_unfilter(
+        &CompressedTiles {
+            metadata: meta_256,
+            tile_rects: stream.header.tile_rects,
+            tiles: wire_tiles,
+        },
+        &mut decomp,
+        &mut dec256,
+    )
+    .unwrap();
+    for &(qx, qy) in &[(0usize, 0usize), (128, 0), (0, 128), (128, 128)] {
+        for ry in 0..32usize {
+            let off = ((qy + ry) * 256 + qx) * 4;
+            assert_eq!(
+                &dec256[off..off + 128 * 4],
+                &full256[off..off + 128 * 4],
+                "8-subtile rescued text mismatch at quad ({qx},{qy}) row {ry}"
             );
         }
     }

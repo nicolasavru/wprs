@@ -2324,13 +2324,26 @@ pub(crate) const fn max_strip_rans_bytes(rect: TileRect) -> usize {
     MAX_TABLE_HEADER_BYTES + FIXED_META_BYTES + total_syms * 3
 }
 
-/// Returns `true` iff `rect` fits inside a `TILE_W x TILE_H` tile, exceeds
-/// `SUBTILE_W x SUBTILE_H`, and may be subdivided into `2..=4` sub-tiles.
+/// Maximum sub-tiles permitted inside a single [`TilePayload::Split`] tile
+/// (up to four `128x128` quadrants, each optionally 1-cut guillotine-split into
+/// two leaves).
+pub(crate) const MAX_SPLIT_SUBTILES: usize = 8;
+
+/// Minimum width and height (pixels) for a `<= 128x128` tile to be split into
+/// two guillotine sub-tiles.
+pub(crate) const MIN_SPLIT_DIM: u32 = 32;
+
+/// Returns `true` iff `rect` fits inside a `TILE_W x TILE_H` tile and may be
+/// subdivided into `2..=MAX_SPLIT_SUBTILES` sub-tiles (either exceeding a
+/// single `128x128` quadrant, or at least `MIN_SPLIT_DIM x MIN_SPLIT_DIM` for a
+/// 1-cut guillotine split).
 #[inline]
 pub(crate) fn is_splittable_rect(rect: TileRect) -> bool {
     rect.w <= TILE_W as u32
         && rect.h <= TILE_H as u32
-        && (rect.w > SUBTILE_W as u32 || rect.h > SUBTILE_H as u32)
+        && (rect.w > SUBTILE_W as u32
+            || rect.h > SUBTILE_H as u32
+            || (rect.w >= MIN_SPLIT_DIM && rect.h >= MIN_SPLIT_DIM))
 }
 
 /// Validates that `sub_rect` is non-empty, strictly within `parent`, and
@@ -2353,14 +2366,15 @@ fn validate_sub_rect_step(
 }
 
 /// Validates that `sub_tiles` forms a strict non-overlapping partition of
-/// splittable `parent` (`2..=4` sub-tiles covering exact area `parent.w * parent.h`).
+/// splittable `parent` (`2..=MAX_SPLIT_SUBTILES` sub-tiles covering exact area
+/// `parent.w * parent.h`).
 pub(crate) fn validate_split_rects(parent: TileRect, sub_tiles: &[SubTile]) -> Result<()> {
     if !is_splittable_rect(parent) {
         bail!("Split payload on non-splittable tile {parent:?}");
     }
-    if !(2..=4).contains(&sub_tiles.len()) {
+    if !(2..=MAX_SPLIT_SUBTILES).contains(&sub_tiles.len()) {
         bail!(
-            "invalid Split sub-tile count {}: expected 2..=4",
+            "invalid Split sub-tile count {}: expected 2..={MAX_SPLIT_SUBTILES}",
             sub_tiles.len()
         );
     }
@@ -3034,10 +3048,10 @@ impl fmt::Debug for LeafPayload {
 
 impl TilePayload {
     /// Returns deduplicated non-zero session band-dictionary IDs referenced by
-    /// this payload (`0..=4` entries; `CacheHit` returns `0`).
+    /// this payload (`0..=MAX_SPLIT_SUBTILES` entries; `CacheHit` returns `0`).
     #[inline]
-    pub(crate) fn referenced_dict_ids(&self) -> ([u32; 4], usize) {
-        let mut ids = [0u32; 4];
+    pub(crate) fn referenced_dict_ids(&self) -> ([u32; MAX_SPLIT_SUBTILES], usize) {
+        let mut ids = [0u32; MAX_SPLIT_SUBTILES];
         let mut n = 0usize;
         match self {
             Self::Leaf(LeafPayload::BandRepRow { dict_id, .. }) if *dict_id != 0 => {
@@ -3216,8 +3230,10 @@ impl TilePayload {
                     bail!("unexpected Split payload on non-splittable tile {rect:?}");
                 }
                 let n_sub = usize::from(u8::framed_read(stream).location(loc!())?);
-                if !(2..=4).contains(&n_sub) {
-                    bail!("invalid Split sub-tile count {n_sub}: expected 2..=4");
+                if !(2..=MAX_SPLIT_SUBTILES).contains(&n_sub) {
+                    bail!(
+                        "invalid Split sub-tile count {n_sub}: expected 2..={MAX_SPLIT_SUBTILES}"
+                    );
                 }
                 let mut sub_tiles = Vec::with_capacity(n_sub);
                 let mut covered_area = 0u64;

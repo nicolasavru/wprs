@@ -2879,3 +2879,169 @@ fn test_chroma_bleed_2x2_all_tiers_miri_safe() {
         });
     }
 }
+
+#[test]
+fn test_guillotine_strip_and_cut_all_tiers_miri_safe() {
+    struct CheckStripRow<'a> {
+        row: &'a [Vec4u8],
+        shift: u32,
+    }
+    impl crate::filtering::arch::WithRowKernel for CheckStripRow<'_> {
+        type Output = (
+            [u16; 16],
+            [u16; 16],
+            [u16; 16],
+            (usize, usize, usize, usize),
+        );
+        fn call<K: RowKernel>(self, kernel: K) -> Self::Output {
+            let mut sm = [0u16; 16];
+            let mut mid = [0u16; 16];
+            let mut sh = [0u16; 16];
+            // SAFETY: `self.row` has length `2..=128` of initialized pixels and `shift` is 3 or 4.
+            let totals = unsafe {
+                kernel.scan_guillotine_strip_row(
+                    self.row.as_ptr(),
+                    self.row.len(),
+                    self.shift,
+                    &mut sm,
+                    &mut mid,
+                    &mut sh,
+                )
+            };
+            (sm, mid, sh, totals)
+        }
+    }
+
+    let tiers = arch::Tier::supported_tiers();
+    let widths: &[usize] = if cfg!(miri) {
+        &[2, 5, 9, 17, 33, 69, 128]
+    } else {
+        &[
+            2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 64, 69, 96, 127, 128,
+        ]
+    };
+
+    for &tw in widths {
+        // Mix smooth (`d<=3`), mid (`4..=39`), sharp (`d>=40`), and consecutive
+        // sharp edges straddling SIMD 4/8/16-pixel seams plus varying alpha bytes
+        // (which must be ignored).
+        let mut row = vec![Vec4u8(100, 100, 100, 0x11); tw];
+        for (x, px) in row.iter_mut().enumerate() {
+            let v = match x % 11 {
+                0..=2 => 100u8,
+                3 => 103u8, // smooth (d = 3)
+                4 => 107u8, // mid (d = 4)
+                5 => 146u8, // mid (d = 39)
+                6 => 186u8, // sharp (d = 40)
+                7 => 226u8, // consecutive sharp across x=7/8 seam
+                8 => 100u8, // consecutive sharp across x=8/9 seam
+                9 => 150u8, // sharp
+                _ => 150u8, // smooth
+            };
+            *px = Vec4u8(
+                v,
+                v.wrapping_add((x & 1) as u8),
+                100,
+                ((x * 29) & 0xFF) as u8,
+            );
+        }
+        // Force consecutive sharp pairs straddling `x = 15..18` and `x = 31..34`.
+        for seam in [15usize, 31, 63] {
+            if seam + 2 < tw {
+                row[seam] = Vec4u8(10, 10, 10, 0xFF);
+                row[seam + 1] = Vec4u8(90, 10, 10, 0x00);
+                row[seam + 2] = Vec4u8(170, 10, 10, 0x7F);
+            }
+        }
+        for shift in [3u32, 4u32] {
+            let mut exp_sm = [0u16; 16];
+            let mut exp_mid = [0u16; 16];
+            let mut exp_sh = [0u16; 16];
+            // SAFETY: `row` has `2..=128` initialized pixels and `shift` is 3 or 4.
+            let exp_tot = unsafe {
+                crate::filtering::palette::scan_guillotine_strip_row_scalar(
+                    row.as_ptr(),
+                    tw,
+                    shift,
+                    &mut exp_sm,
+                    &mut exp_mid,
+                    &mut exp_sh,
+                )
+            };
+            for &tier in &tiers {
+                let (got_sm, got_mid, got_sh, got_tot) =
+                    tier.dispatch_out_of_line(CheckStripRow { row: &row, shift });
+                assert_eq!(
+                    got_sm, exp_sm,
+                    "sx_sm mismatch tier={tier:?} tw={tw} shift={shift}"
+                );
+                assert_eq!(
+                    got_mid, exp_mid,
+                    "sx_mid mismatch tier={tier:?} tw={tw} shift={shift}"
+                );
+                assert_eq!(
+                    got_sh, exp_sh,
+                    "sx_sh mismatch tier={tier:?} tw={tw} shift={shift}"
+                );
+                assert_eq!(
+                    got_tot, exp_tot,
+                    "row totals mismatch tier={tier:?} tw={tw} shift={shift}"
+                );
+            }
+        }
+    }
+
+    // End-to-end `find_guillotine_cut` + `has_crisp_edges` across all tiers on
+    // a compact odd-width (`69x64`) rect with a sharp text top (`y < 24`) and
+    // broadband mid-delta photo bottom (`y >= 24`).
+    let stride = 80usize;
+    let tw = 69usize;
+    let th = 64usize;
+    let mut img_buf = vec![Vec4u8(240, 240, 240, 0xFF); stride * th];
+    for ry in 0..24usize {
+        for rx in 0..tw {
+            // Crisp alternating text strokes every 8 px (`d = 200 >= 40`).
+            let dark = (rx / 4) % 2 == 1 && (ry % 4) < 3;
+            img_buf[ry * stride + rx] = if dark {
+                Vec4u8(40, 40, 40, 0xFF)
+            } else {
+                Vec4u8(240, 240, 240, 0xFF)
+            };
+        }
+    }
+    let tri = |v: usize| -> u8 {
+        let m = v % 400;
+        if m < 200 { m as u8 } else { (400 - m) as u8 }
+    };
+    for ry in 24..th {
+        for rx in 0..tw {
+            // Broadband mid-range triangle texture (`d = 11..=19`, zero sharp wraparound jumps).
+            let b = tri(rx * 15 + ry * 7);
+            let g = tri(rx * 11 + ry * 13);
+            let r = tri(rx * 19 + ry * 5);
+            img_buf[ry * stride + rx] = Vec4u8(b, g, r, 0xFF);
+        }
+    }
+    let ptr = img_buf.as_ptr();
+    // SAFETY: `img_buf` outlives `bp`.
+    let bp = unsafe { BufferPointer::new(&ptr, img_buf.len()) };
+    let img = crate::filtering::view::ImagePointer::new(bp, stride, th, stride);
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: tw as u32,
+        h: th as u32,
+    };
+    for &tier in &tiers {
+        let cut = crate::filtering::palette::find_guillotine_cut(tier, img, rect, 8, 16, true)
+            .expect("expected horizontal guillotine cut");
+        assert!(cut.axis_y && cut.pos == 24 && cut.text_first, "got {cut:?}");
+        let (ts_rect, ph_rect) = cut.split_rects(rect);
+        assert!(crate::filtering::palette::has_crisp_edges(
+            tier, img, ts_rect
+        ));
+        assert!(!crate::filtering::palette::has_crisp_edges(
+            tier, img, ph_rect
+        ));
+    }
+}

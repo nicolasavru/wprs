@@ -304,7 +304,9 @@ fn assert_scan_matches_oracle(
                 "packed indices mismatch"
             );
         },
-        (HybridScan::TextSafeNoPalette, Err(_)) => assert!(exp_text_safe),
+        (HybridScan::TextSafeNoPalette | HybridScan::TextSafeHighDomBg, Err(_)) => {
+            assert!(exp_text_safe);
+        },
         (HybridScan::Photo, Err(_)) => assert!(!exp_text_safe),
         (got, expected) => panic!(
             "scan_hybrid_leaf mismatch: got={got:?}, ref_pal={expected:?}, oracle_text_safe={exp_text_safe}"
@@ -1486,7 +1488,7 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
         let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
         let img = ImagePointer::new(bp, stride_px, frame.len() / stride_px, stride_px);
         assert_eq!(
-            is_bimodal_text_safe_with(ScalarKernel, img, rect),
+            is_bimodal_text_safe_with(ScalarKernel, img, rect, BIMODAL_MIN_ROW_EDGE_RUNS),
             exp,
             "scalar mismatch on {label}"
         );
@@ -1751,4 +1753,118 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
         let exp = oracle_is_bimodal_text_safe(&buf, rw, r);
         check("rand_oracle_parity", &buf, rw, r, exp);
     }
+}
+
+#[test]
+fn test_dom_bg_high_threshold_and_subrect_classify_miri_safe() {
+    let mut scratch = PaletteScratch::new();
+    let bg = Vec4u8(12, 34, 56, 0xFF);
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 64,
+        h: 64,
+    };
+    let n_px = 64 * 64;
+    // 1. Exact zero-read prefix `>= 85%` (`ceil(4096 * 85 / 100) = 3482`).
+    let make_color = |k: usize| {
+        let c = (k % 400) as u32 + 1;
+        let px = Vec4u8((c & 0xFF) as u8, ((c >> 8) + 100) as u8, 200, 0xFF);
+        assert_ne!(px, bg);
+        px
+    };
+    let mut buf_hi = vec![bg; n_px];
+    for placed in 0..(n_px - 3482) {
+        buf_hi[n_px - 1 - placed] = make_color(placed);
+    }
+    // 2. Exact zero-read prefix mismatch overflow (`615 > 4096 - 3482 = 614`).
+    let mut buf_lo_prefix = vec![bg; n_px];
+    for (i, slot) in buf_lo_prefix.iter_mut().enumerate().take(615) {
+        *slot = make_color(i % 200);
+    }
+    for i in 0..60 {
+        buf_lo_prefix[n_px - 1 - i] = make_color(200 + i);
+    }
+    // 3–4. 4-row-sampled boundary (`16 * 64 = 1024` sampled px, `ceil(1024 * 85 / 100) = 871`,
+    //      `max_mis = 153`) using column-major non-bg placement so all 4 row phases match.
+    let mut buf_samp_lo = vec![bg; n_px];
+    for placed in 0..(154 * 4) {
+        buf_samp_lo[(placed % 64) * 64 + (placed / 64)] = make_color(placed);
+    }
+    let mut buf_samp_hi = vec![bg; n_px];
+    for placed in 0..(153 * 4) {
+        buf_samp_hi[(placed % 64) * 64 + (placed / 64)] = make_color(placed);
+    }
+    for (buf, expected) in [
+        (&buf_hi, HybridScan::TextSafeHighDomBg),
+        (&buf_lo_prefix, HybridScan::TextSafeNoPalette),
+        (&buf_samp_lo, HybridScan::TextSafeNoPalette),
+        (&buf_samp_hi, HybridScan::TextSafeHighDomBg),
+    ] {
+        let p = buf.as_ptr();
+        // SAFETY: `buf` outlives `bp` and holds `n_px` initialized pixels.
+        let bp = unsafe { BufferPointer::new(&p, buf.len()) };
+        let img = ImagePointer::new(bp, 64, 64, 64);
+        assert_eq!(scratch.scan_hybrid_leaf::<false>(img, rect), expected);
+        assert_eq!(
+            scratch.scan_hybrid_quadrant::<false>(1, img, rect),
+            expected
+        );
+        assert_eq!(
+            scratch.scan_hybrid_subrect::<false>(1, img, rect),
+            HybridScan::TextSafeNoPalette
+        );
+    }
+
+    // Translucent `<= 256` unique RGB colors (> 256 BGRA, no color >= 35%)
+    // skips Cat2 on `>= 64x64`.
+    let trans_buf: Vec<Vec4u8> = (0..n_px)
+        .map(|i| Vec4u8(5, 10, 15 + ((i >> 8) & 3) as u8, (i & 0xFF) as u8))
+        .collect();
+    let pt = trans_buf.as_ptr();
+    // SAFETY: `trans_buf` outlives `bpt`.
+    let bpt = unsafe { BufferPointer::new(&pt, trans_buf.len()) };
+    let imgt = ImagePointer::new(bpt, 64, 64, 64);
+    assert_eq!(
+        scratch.scan_hybrid_quadrant::<true>(0, imgt, rect),
+        HybridScan::TextSafeHighDomBg
+    );
+
+    // `scan_hybrid_subrect_classify` preserves `quad_palette(q)` and the left
+    // half's index bytes inside the same quadrant slot.
+    let mut split_buf = vec![bg; 16 * 16];
+    for i in 0..(8 * 16) {
+        let x = i % 8;
+        let y = i / 8;
+        split_buf[y * 16 + x] = Vec4u8((i % 7) as u8, 20, 30, 0xFF);
+    }
+    let ps = split_buf.as_ptr();
+    // SAFETY: `split_buf` outlives `bps`.
+    let bps = unsafe { BufferPointer::new(&ps, split_buf.len()) };
+    let imgs = ImagePointer::new(bps, 16, 16, 16);
+    let left = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 16,
+    };
+    let right = TileRect {
+        x: 8,
+        y: 0,
+        w: 8,
+        h: 16,
+    };
+    assert_eq!(
+        scratch.scan_hybrid_subrect::<false>(2, imgs, left),
+        HybridScan::Palette { n_colors: 7 }
+    );
+    let saved_pal: Vec<u32> = scratch.quad_palette(2)[..7].to_vec();
+    let start = 2 * SUBTILE_PIXELS;
+    let saved_idx: Vec<u8> = scratch.indices[start..start + 128].to_vec();
+    assert_eq!(
+        scratch.scan_hybrid_subrect_classify::<false>(2, 128, imgs, right),
+        HybridScan::Solid([bg.0, bg.1, bg.2, bg.3])
+    );
+    assert_eq!(&scratch.quad_palette(2)[..7], saved_pal.as_slice());
+    assert_eq!(&scratch.indices[start..start + 128], saved_idx.as_slice());
 }

@@ -1379,7 +1379,8 @@ fn test_jpeg_and_split_framing_and_bounds() {
         CompressedTile::read_framed(&[small_128], false, &mut empty_jpeg_wire.as_slice()).is_err()
     );
 
-    // Split on non-splittable `<= 128x128` tile rejected before reading count.
+    // Split on non-splittable `< MIN_SPLIT_DIM` (`32x32`) tile rejected before reading count.
+    let tiny_24 = tr(0, 0, 24, 128);
     let mut nonsplit_wire = Vec::new();
     0u32.framed_write(&mut nonsplit_wire).unwrap();
     u8::from(PayloadTag::Split)
@@ -1387,11 +1388,82 @@ fn test_jpeg_and_split_framing_and_bounds() {
         .unwrap();
     2u8.framed_write(&mut nonsplit_wire).unwrap();
     let mut rdr = nonsplit_wire.as_slice();
-    assert!(CompressedTile::read_framed(&[small_128], false, &mut rdr).is_err());
+    assert!(CompressedTile::read_framed(&[tiny_24], false, &mut rdr).is_err());
     assert_eq!(rdr.len(), 1);
 
-    // Invalid Split count (`0`, `1`, `5`) rejected BEFORE reading sub-tiles.
-    for bad_count in [0u8, 1, 5, 255] {
+    // Positive round-trip: `128x128` 2-subtile guillotine Split and `256x256` 8-subtile Split.
+    let guill_128 = CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::Split(vec![
+            SubTile {
+                rect: tr(0, 0, 128, 48),
+                payload: LeafPayload::Solid([10, 20, 30, 0xFF]),
+            },
+            SubTile {
+                rect: tr(0, 48, 128, 80),
+                payload: LeafPayload::Solid([40, 50, 60, 0xFF]),
+            },
+        ]),
+    };
+    let mut g_wire = Vec::new();
+    guill_128
+        .write_framed(small_128, false, &mut g_wire)
+        .unwrap();
+    assert_eq!(
+        CompressedTile::read_framed(&[small_128], false, &mut g_wire.as_slice()).unwrap(),
+        guill_128
+    );
+
+    let split_8 = CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::Split(vec![
+            SubTile {
+                rect: tr(parent_256.x, parent_256.y, 128, 64),
+                payload: LeafPayload::Solid([1, 2, 3, 0xFF]),
+            },
+            SubTile {
+                rect: tr(parent_256.x, parent_256.y + 64, 128, 64),
+                payload: LeafPayload::Solid([4, 5, 6, 0xFF]),
+            },
+            SubTile {
+                rect: tr(parent_256.x + 128, parent_256.y, 48, 128),
+                payload: LeafPayload::Solid([7, 8, 9, 0xFF]),
+            },
+            SubTile {
+                rect: tr(parent_256.x + 176, parent_256.y, 80, 128),
+                payload: LeafPayload::Solid([10, 11, 12, 0xFF]),
+            },
+            SubTile {
+                rect: tr(parent_256.x, parent_256.y + 128, 64, 128),
+                payload: LeafPayload::Solid([13, 14, 15, 0xFF]),
+            },
+            SubTile {
+                rect: tr(parent_256.x + 64, parent_256.y + 128, 64, 128),
+                payload: LeafPayload::Solid([16, 17, 18, 0xFF]),
+            },
+            SubTile {
+                rect: tr(parent_256.x + 128, parent_256.y + 128, 128, 40),
+                payload: LeafPayload::Solid([19, 20, 21, 0xFF]),
+            },
+            SubTile {
+                rect: tr(parent_256.x + 128, parent_256.y + 168, 128, 88),
+                payload: LeafPayload::Solid([22, 23, 24, 0xFF]),
+            },
+        ]),
+    };
+    let mut s8_wire = Vec::new();
+    split_8
+        .write_framed(parent_256, false, &mut s8_wire)
+        .unwrap();
+    assert_eq!(
+        CompressedTile::read_framed(&[parent_256], false, &mut s8_wire.as_slice()).unwrap(),
+        split_8
+    );
+
+    // Invalid Split count (`0`, `1`, `9`, `255`) rejected BEFORE reading sub-tiles.
+    for bad_count in [0u8, 1, 9, 255] {
         let mut bad_cnt_wire = Vec::new();
         0u32.framed_write(&mut bad_cnt_wire).unwrap();
         u8::from(PayloadTag::Split)

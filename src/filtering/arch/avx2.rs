@@ -194,6 +194,7 @@ use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::has_chroma_bleed_2x2_row_pair_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
+use crate::filtering::palette::scan_guillotine_strip_row_scalar;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::QuadBbox;
 use crate::filtering::strip_rans::BANDS;
@@ -2537,6 +2538,153 @@ unsafe fn has_chroma_bleed_2x2_row_pair_impl(
 
 #[target_feature(enable = "avx2")]
 #[inline]
+unsafe fn scan_guillotine_strip_row_impl(
+    row_ptr: *const Vec4u8,
+    tw: usize,
+    shift: u32,
+    sx_sm: &mut [u16; 16],
+    sx_mid: &mut [u16; 16],
+    sx_sh: &mut [u16; 16],
+) -> (usize, usize, usize, usize) {
+    assert!((2..=128).contains(&tw) && (shift == 3 || shift == 4));
+    if tw < 9 {
+        // SAFETY: Caller guarantees `row_ptr` valid for `tw` reads.
+        return unsafe {
+            scan_guillotine_strip_row_scalar(row_ptr, tw, shift, sx_sm, sx_mid, sx_sh)
+        };
+    }
+    // SAFETY: Caller guarantees AVX2 and `row_ptr` valid for `tw >= 9` pixels;
+    // every 8-pixel (`32 B`) load at `x - 1` and `x` (`1 <= x <= tw - 8`) stays
+    // strictly inside `[0..tw)`.
+    unsafe {
+        let mask_rgb = _mm256_set1_epi32(0x00FF_FFFF);
+        let v_smooth = _mm256_set1_epi8(BIMODAL_SMOOTH_MAX_DELTA.cast_signed());
+        let v_sharp_m1 = _mm256_set1_epi8((BIMODAL_SHARP_MIN_DELTA - 1).cast_signed());
+        let zero = _mm256_setzero_si256();
+
+        let eval_8px = |a: __m256i, b: __m256i| -> (u32, u32) {
+            let diff = _mm256_and_si256(
+                _mm256_sub_epi8(_mm256_max_epu8(a, b), _mm256_min_epu8(a, b)),
+                mask_rgb,
+            );
+            let sm = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                _mm256_subs_epu8(diff, v_smooth),
+                zero,
+            )))
+            .cast_unsigned();
+            let nsh = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                _mm256_subs_epu8(diff, v_sharp_m1),
+                zero,
+            )))
+            .cast_unsigned();
+            (sm, nsh)
+        };
+
+        // Prefix `x = 1..8` (7 pairs, all in strip 0).
+        let (sm0, nsh0) = eval_8px(
+            _mm256_loadu_si256(row_ptr.cast::<__m256i>()),
+            _mm256_loadu_si256(row_ptr.add(1).cast::<__m256i>()),
+        );
+        let sm = sm0 & 0x7F;
+        let sh = (nsh0 ^ 0xFF) & 0x7F;
+        let sm_c = sm.count_ones() as usize;
+        let sh_c = sh.count_ones() as usize;
+        sx_sm[0] += sm_c as u16;
+        sx_mid[0] += (7 - sm_c - sh_c) as u16;
+        sx_sh[0] += sh_c as u16;
+        let mut row_sm = sm_c;
+        let mut row_sh = sh_c;
+        let mut row_runs = (sh & !(sh << 1)).count_ones() as usize;
+        let mut prev_sh = (sh >> 6) & 1;
+
+        let mut x = 8usize;
+        if shift == 4 && x + 8 <= tw {
+            // Complete strip 0 (`x = 8..16`) so the 16-pixel loop below aligns
+            // each iteration to a single 16-pixel strip (`x >> 4`).
+            let (sm_raw, nsh_raw) = eval_8px(
+                _mm256_loadu_si256(row_ptr.add(7).cast::<__m256i>()),
+                _mm256_loadu_si256(row_ptr.add(8).cast::<__m256i>()),
+            );
+            let sh_m = nsh_raw ^ 0xFF;
+            let sm_c = sm_raw.count_ones() as usize;
+            let sh_c = sh_m.count_ones() as usize;
+            sx_sm[0] += sm_c as u16;
+            sx_mid[0] += (8 - sm_c - sh_c) as u16;
+            sx_sh[0] += sh_c as u16;
+            row_sm += sm_c;
+            row_sh += sh_c;
+            row_runs += (sh_m & !((sh_m << 1) | prev_sh)).count_ones() as usize;
+            prev_sh = sh_m >> 7;
+            x = 16;
+            while x + 16 <= tw {
+                let (sm_a, nsh_a) = eval_8px(
+                    _mm256_loadu_si256(row_ptr.add(x - 1).cast::<__m256i>()),
+                    _mm256_loadu_si256(row_ptr.add(x).cast::<__m256i>()),
+                );
+                let (sm_b, nsh_b) = eval_8px(
+                    _mm256_loadu_si256(row_ptr.add(x + 7).cast::<__m256i>()),
+                    _mm256_loadu_si256(row_ptr.add(x + 8).cast::<__m256i>()),
+                );
+                let sh_16 = (nsh_a ^ 0xFF) | ((nsh_b ^ 0xFF) << 8);
+                let sm_c = (sm_a | (sm_b << 8)).count_ones() as usize;
+                let sh_c = sh_16.count_ones() as usize;
+                let bx = (x >> 4) & 7;
+                sx_sm[bx] += sm_c as u16;
+                sx_mid[bx] += (16 - sm_c - sh_c) as u16;
+                sx_sh[bx] += sh_c as u16;
+                row_sm += sm_c;
+                row_sh += sh_c;
+                row_runs += (sh_16 & !((sh_16 << 1) | prev_sh)).count_ones() as usize;
+                prev_sh = sh_16 >> 15;
+                x += 16;
+            }
+        }
+        while x + 8 <= tw {
+            let (sm_raw, nsh_raw) = eval_8px(
+                _mm256_loadu_si256(row_ptr.add(x - 1).cast::<__m256i>()),
+                _mm256_loadu_si256(row_ptr.add(x).cast::<__m256i>()),
+            );
+            let sh_m = nsh_raw ^ 0xFF;
+            let sm_c = sm_raw.count_ones() as usize;
+            let sh_c = sh_m.count_ones() as usize;
+            // `x < tw <= 128` and `shift >= 3`, so `x >> shift < 16`.
+            let bx = (x >> shift) & 15;
+            sx_sm[bx] += sm_c as u16;
+            sx_mid[bx] += (8 - sm_c - sh_c) as u16;
+            sx_sh[bx] += sh_c as u16;
+            row_sm += sm_c;
+            row_sh += sh_c;
+            row_runs += (sh_m & !((sh_m << 1) | prev_sh)).count_ones() as usize;
+            prev_sh = sh_m >> 7;
+            x += 8;
+        }
+
+        if x < tw {
+            let rem = tw - x;
+            let drop_bits = 8 - rem;
+            let (sm_raw, nsh_raw) = eval_8px(
+                _mm256_loadu_si256(row_ptr.add(tw - 9).cast::<__m256i>()),
+                _mm256_loadu_si256(row_ptr.add(tw - 8).cast::<__m256i>()),
+            );
+            let sm_m = sm_raw >> drop_bits;
+            let sh_m = (nsh_raw ^ 0xFF) >> drop_bits;
+            let sm_c = sm_m.count_ones() as usize;
+            let sh_c = sh_m.count_ones() as usize;
+            let bx = (x >> shift) & 15;
+            sx_sm[bx] += sm_c as u16;
+            sx_mid[bx] += (rem - sm_c - sh_c) as u16;
+            sx_sh[bx] += sh_c as u16;
+            row_sm += sm_c;
+            row_sh += sh_c;
+            row_runs += (sh_m & !((sh_m << 1) | prev_sh)).count_ones() as usize;
+        }
+
+        (row_sm, (tw - 1) - row_sm - row_sh, row_sh, row_runs)
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
 unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
     lut: &[u32; MAX_PALETTE_COLORS],
     packed_row: &[u8],
@@ -2661,6 +2809,20 @@ impl PaletteKernel for Kernel {
     ) -> bool {
         // SAFETY: `self` witnesses `avx2` support; caller guarantees `r0` and `r1` are valid for `tw`.
         unsafe { has_chroma_bleed_2x2_row_pair_impl(r0, r1, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_guillotine_strip_row(
+        self,
+        row_ptr: *const Vec4u8,
+        tw: usize,
+        shift: u32,
+        sx_sm: &mut [u16; 16],
+        sx_mid: &mut [u16; 16],
+        sx_sh: &mut [u16; 16],
+    ) -> (usize, usize, usize, usize) {
+        // SAFETY: `self` witnesses `avx2` support; caller guarantees `row_ptr` valid for `tw` reads.
+        unsafe { scan_guillotine_strip_row_impl(row_ptr, tw, shift, sx_sm, sx_mid, sx_sh) }
     }
 }
 

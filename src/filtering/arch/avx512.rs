@@ -230,6 +230,7 @@ use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::has_chroma_bleed_2x2_row_pair_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
+use crate::filtering::palette::scan_guillotine_strip_row_scalar;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::QuadBbox;
 use crate::filtering::strip_rans::BANDS;
@@ -2392,6 +2393,113 @@ unsafe fn has_chroma_bleed_2x2_row_pair_impl(
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
+unsafe fn scan_guillotine_strip_row_impl(
+    row_ptr: *const Vec4u8,
+    tw: usize,
+    shift: u32,
+    sx_sm: &mut [u16; 16],
+    sx_mid: &mut [u16; 16],
+    sx_sh: &mut [u16; 16],
+) -> (usize, usize, usize, usize) {
+    assert!((2..=128).contains(&tw) && (shift == 3 || shift == 4));
+    if tw < 17 {
+        // SAFETY: Caller guarantees `row_ptr` valid for `tw` reads.
+        return unsafe {
+            scan_guillotine_strip_row_scalar(row_ptr, tw, shift, sx_sm, sx_mid, sx_sh)
+        };
+    }
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and `row_ptr` valid for
+    // `tw >= 17` pixels; every 16-pixel (`64 B`) load at `x - 1` and `x`
+    // (`1 <= x <= tw - 16`) stays strictly inside `[0..tw)`.
+    unsafe {
+        let mask_rgb = _mm512_set1_epi32(0x00FF_FFFF);
+        let v_smooth = _mm512_set1_epi8(BIMODAL_SMOOTH_MAX_DELTA.cast_signed());
+        let v_sharp_m1 = _mm512_set1_epi8((BIMODAL_SHARP_MIN_DELTA - 1).cast_signed());
+        let zero = _mm512_setzero_si512();
+
+        let eval_16px = |a: __m512i, b: __m512i| -> (u16, u16) {
+            let diff = _mm512_and_si512(
+                _mm512_sub_epi8(_mm512_max_epu8(a, b), _mm512_min_epu8(a, b)),
+                mask_rgb,
+            );
+            let sm = _mm512_cmpeq_epi32_mask(_mm512_subs_epu8(diff, v_smooth), zero);
+            let sh = _mm512_cmpneq_epi32_mask(_mm512_subs_epu8(diff, v_sharp_m1), zero);
+            (sm, sh)
+        };
+
+        // Prefix `x = 1..16` (15 pairs): bits 0..7 -> strip 0, bits 7..15 -> strip `8 >> shift`.
+        let (sm0, sh0) = eval_16px(
+            _mm512_loadu_si512(row_ptr.cast::<__m512i>()),
+            _mm512_loadu_si512(row_ptr.add(1).cast::<__m512i>()),
+        );
+        let sm = sm0 & 0x7FFF;
+        let sh = sh0 & 0x7FFF;
+        let mid = (!(sm0 | sh0)) & 0x7FFF;
+        let bx_hi0 = 8usize >> shift;
+        sx_sm[0] += (sm & 0x7F).count_ones() as u16;
+        sx_mid[0] += (mid & 0x7F).count_ones() as u16;
+        sx_sh[0] += (sh & 0x7F).count_ones() as u16;
+        sx_sm[bx_hi0] += (sm >> 7).count_ones() as u16;
+        sx_mid[bx_hi0] += (mid >> 7).count_ones() as u16;
+        sx_sh[bx_hi0] += (sh >> 7).count_ones() as u16;
+        let mut row_sm = sm.count_ones() as usize;
+        let mut row_mid = mid.count_ones() as usize;
+        let mut row_sh = sh.count_ones() as usize;
+        let mut row_runs = (sh & !(sh << 1)).count_ones() as usize;
+        let mut prev_sh = (sh >> 14) & 1;
+
+        let mut x = 16usize;
+        while x + 16 <= tw {
+            let (sm_m, sh_m) = eval_16px(
+                _mm512_loadu_si512(row_ptr.add(x - 1).cast::<__m512i>()),
+                _mm512_loadu_si512(row_ptr.add(x).cast::<__m512i>()),
+            );
+            let mid_m = !(sm_m | sh_m);
+            let bx0 = x >> shift;
+            let bx1 = (x + 8) >> shift;
+            sx_sm[bx0] += (sm_m & 0xFF).count_ones() as u16;
+            sx_mid[bx0] += (mid_m & 0xFF).count_ones() as u16;
+            sx_sh[bx0] += (sh_m & 0xFF).count_ones() as u16;
+            sx_sm[bx1] += (sm_m >> 8).count_ones() as u16;
+            sx_mid[bx1] += (mid_m >> 8).count_ones() as u16;
+            sx_sh[bx1] += (sh_m >> 8).count_ones() as u16;
+            row_sm += sm_m.count_ones() as usize;
+            row_mid += mid_m.count_ones() as usize;
+            row_sh += sh_m.count_ones() as usize;
+            row_runs += (sh_m & !((sh_m << 1) | prev_sh)).count_ones() as usize;
+            prev_sh = sh_m >> 15;
+            x += 16;
+        }
+
+        if x < tw {
+            let drop_bits = 16 - (tw - x);
+            let (sm_raw, sh_raw) = eval_16px(
+                _mm512_loadu_si512(row_ptr.add(tw - 17).cast::<__m512i>()),
+                _mm512_loadu_si512(row_ptr.add(tw - 16).cast::<__m512i>()),
+            );
+            let sm_m = sm_raw >> drop_bits;
+            let sh_m = sh_raw >> drop_bits;
+            let mid_m = (!(sm_raw | sh_raw)) >> drop_bits;
+            let bx0 = x >> shift;
+            let bx1 = (x + 8) >> shift;
+            sx_sm[bx0] += (sm_m & 0xFF).count_ones() as u16;
+            sx_mid[bx0] += (mid_m & 0xFF).count_ones() as u16;
+            sx_sh[bx0] += (sh_m & 0xFF).count_ones() as u16;
+            sx_sm[bx1] += (sm_m >> 8).count_ones() as u16;
+            sx_mid[bx1] += (mid_m >> 8).count_ones() as u16;
+            sx_sh[bx1] += (sh_m >> 8).count_ones() as u16;
+            row_sm += sm_m.count_ones() as usize;
+            row_mid += mid_m.count_ones() as usize;
+            row_sh += sh_m.count_ones() as usize;
+            row_runs += (sh_m & !((sh_m << 1) | prev_sh)).count_ones() as usize;
+        }
+
+        (row_sm, row_mid, row_sh, row_runs)
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
 unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
     lut: &[u32; MAX_PALETTE_COLORS],
     packed_row: &[u8],
@@ -2532,6 +2640,21 @@ impl PaletteKernel for Kernel {
         // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
         // caller guarantees `r0` and `r1` are valid for `tw`.
         unsafe { has_chroma_bleed_2x2_row_pair_impl(r0, r1, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_guillotine_strip_row(
+        self,
+        row_ptr: *const Vec4u8,
+        tw: usize,
+        shift: u32,
+        sx_sm: &mut [u16; 16],
+        sx_mid: &mut [u16; 16],
+        sx_sh: &mut [u16; 16],
+    ) -> (usize, usize, usize, usize) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
+        // caller guarantees `row_ptr` valid for `tw` reads.
+        unsafe { scan_guillotine_strip_row_impl(row_ptr, tw, shift, sx_sm, sx_mid, sx_sh) }
     }
 }
 

@@ -47,6 +47,7 @@ use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::has_chroma_bleed_2x2_row_pair_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
+use crate::filtering::palette::scan_guillotine_strip_row_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
 use crate::filtering::scroll;
 use crate::filtering::strip_rans::MAX_PLANE_BYTES;
@@ -663,6 +664,20 @@ impl PaletteKernel for ScalarKernel {
     ) -> bool {
         // SAFETY: Caller guarantees `r0` and `r1` are each valid for `tw` reads.
         unsafe { has_chroma_bleed_2x2_row_pair_scalar(r0, r1, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_guillotine_strip_row(
+        self,
+        row_ptr: *const Vec4u8,
+        tw: usize,
+        shift: u32,
+        sx_sm: &mut [u16; 16],
+        sx_mid: &mut [u16; 16],
+        sx_sh: &mut [u16; 16],
+    ) -> (usize, usize, usize, usize) {
+        // SAFETY: Caller guarantees `row_ptr` valid for `tw` (`2..=SUBTILE_W`) reads and `shift` in `{3, 4}`.
+        unsafe { scan_guillotine_strip_row_scalar(row_ptr, tw, shift, sx_sm, sx_mid, sx_sh) }
     }
 }
 
