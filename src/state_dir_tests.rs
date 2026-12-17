@@ -258,3 +258,35 @@ fn test_k7_calloop_debounced_writer_coalesces_burst_and_flushes_on_drop() {
     drop(state);
     assert_eq!(fs::read_to_string(&target_path).unwrap(), "{\"seq\":999}");
 }
+
+#[test]
+fn test_app_session_key_formatting_and_validation() {
+    let sid = "0123456789abcdeffedcba9876543210";
+    assert!(is_valid_app_session_id(sid));
+    assert!(!is_valid_app_session_id("00000000000000000000000000000000"));
+    assert!(!is_valid_app_session_id("0123456789ABCDEFFEDCBA9876543210"));
+    assert!(!is_valid_app_session_id("0123456789abcdef"));
+
+    // Names containing `:` remain unambiguous because `session_id` is fixed-width hex.
+    let key = format_app_session_key(sid, "profile:1:main");
+    assert_eq!(key, "app:0123456789abcdeffedcba9876543210:profile:1:main");
+    assert!(is_app_session_key(&key));
+    assert!(is_valid_session_string(&key));
+    assert!(!is_app_session_key(
+        "surf:0123456789abcdeffedcba9876543210:1"
+    ));
+    assert!(!is_app_session_key(""));
+
+    assert!(!is_valid_app_toplevel_name(sid, ""));
+    assert!(!is_valid_app_toplevel_name(sid, "bad\0name"));
+
+    let max_name_len = MAX_SESSION_STRING_LEN - APP_SESSION_KEY_PREFIX.len() - sid.len() - 1;
+    let exact_max = "x".repeat(max_name_len);
+    assert!(is_valid_app_toplevel_name(sid, &exact_max));
+    assert_eq!(
+        format_app_session_key(sid, &exact_max).len(),
+        MAX_SESSION_STRING_LEN
+    );
+    let too_long = "x".repeat(max_name_len + 1);
+    assert!(!is_valid_app_toplevel_name(sid, &too_long));
+}

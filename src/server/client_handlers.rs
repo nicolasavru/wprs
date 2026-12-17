@@ -1278,7 +1278,7 @@ impl WprsServerState {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn handle_toplevel_configure(&self, configure: &ToplevelConfigure) -> Result<()> {
+    fn handle_toplevel_configure(&mut self, configure: &ToplevelConfigure) -> Result<()> {
         if let Some(surface) = self.find_toplevel_surface(configure.surface_id) {
             let surface_id = configure.surface_id;
             debug!("matched surface {surface_id:?}");
@@ -1326,6 +1326,7 @@ impl WprsServerState {
                 state.fullscreen_output = fullscreen_output;
                 state.decoration_mode = Some(configure.decoration_mode.into_smithay());
             });
+            self.emit_toplevel_restored_if_pending(surface_id, configure.session_restored);
             surface.send_configure();
             debug!("sent configure to surface {surface:?}");
         }
@@ -1753,6 +1754,11 @@ impl WprsServerState {
             surface_state_to_send.buffer_delta = pending_buffer_delta;
             if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
                 toplevel_state.icon = tracked.pending_icon_update(was_committed, icon_dirty);
+                if !was_committed {
+                    toplevel_state.session_binding = self
+                        .session_management_state
+                        .binding_for_wire(surface_id, true);
+                }
             }
 
             let mut has_buffer_to_send = false;
@@ -2882,6 +2888,12 @@ impl WprsServerState {
                     }
                 }
 
+                if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
+                    toplevel_state.session_binding = self
+                        .session_management_state
+                        .binding_for_wire(surface_id, true);
+                }
+
                 self.serializer
                     .writer()
                     .send(SendType::Object(Request::Surface(SurfaceRequest {
@@ -2969,6 +2981,10 @@ impl WprsServerState {
             self.resync_keyboard_shortcuts_inhibitors();
         }
         self.resync_idle_notifications();
+        let _ = self
+            .session_management_state
+            .prune_stale_inactive_sessions();
+        self.schedule_app_sessions_persist();
         self.session_mut().finish_initial_sync_building();
         self.maybe_emit_initial_sync_complete();
     }

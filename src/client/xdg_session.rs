@@ -28,8 +28,6 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use nix::errno::Errno;
 use nix::fcntl::Flock;
@@ -74,10 +72,6 @@ pub(crate) const MAX_PERSISTED_HOST_SESSIONS: usize = 64;
 /// Time-to-live (90 days) for inactive persisted host sessions before pruning.
 pub(crate) const HOST_SESSION_TTL_SECS: u64 = 90 * 24 * 60 * 60;
 
-/// Maximum UTF-8 byte length accepted for Wayland session IDs and toplevel
-/// names (safely below Wayland's 4 KiB wire message cap).
-pub(crate) const MAX_SESSION_STRING_LEN: usize = 3840;
-
 const HOST_SESSIONS_FILE_NAME: &str = "host-sessions.json";
 const HOST_SESSIONS_LOCK_FILE_NAME: &str = "host-sessions.lock";
 
@@ -90,11 +84,9 @@ pub(crate) fn normalize_desktop_env(raw: &str) -> String {
     raw.trim().to_owned()
 }
 
-/// Returns whether `value` is a valid non-empty Wayland UTF-8 session
-/// identifier or toplevel name without interior NUL bytes.
-pub(crate) fn is_valid_session_string(value: &str) -> bool {
-    !value.is_empty() && value.len() <= MAX_SESSION_STRING_LEN && !value.contains('\0')
-}
+pub(crate) use state_dir::is_app_session_key;
+pub(crate) use state_dir::is_valid_session_string;
+pub(crate) use state_dir::unix_epoch_secs_now;
 
 /// Formats a `wprsc`-native toplevel session key for `(server_instance_id, surface_id)`.
 pub(crate) fn format_surface_session_key(
@@ -126,12 +118,18 @@ pub(crate) fn reconcile_surface_session_keys(
         .collect()
 }
 
-/// Returns the current Unix epoch timestamp in seconds (`0` if system clock
-/// predates `UNIX_EPOCH`).
-pub(crate) fn unix_epoch_secs_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+/// Returns the deterministic sorted list of stale `"app:..."` keys present in
+/// `persisted` that are absent from `authoritative`, ignoring non-`"app:"`
+/// keys.
+pub(crate) fn reconcile_app_session_keys(
+    persisted: &BTreeSet<String>,
+    authoritative: &HashSet<String>,
+) -> Vec<String> {
+    persisted
+        .iter()
+        .filter(|key| is_app_session_key(key) && !authoritative.contains(key.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Composite lookup key identifying one host compositor session for a given
@@ -158,6 +156,7 @@ pub(crate) struct HostSessionEntry {
     pub(crate) session_id: String,
     pub(crate) last_used_epoch_secs: u64,
     pub(crate) tracked_surf_keys: BTreeSet<String>,
+    pub(crate) tracked_app_keys: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -168,6 +167,7 @@ struct SerializedHostSessionRecord {
     session_id: String,
     last_used_epoch_secs: u64,
     tracked_surf_keys: BTreeSet<String>,
+    tracked_app_keys: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -230,10 +230,16 @@ impl HostSessionStore {
                 .into_iter()
                 .filter(|k| is_valid_session_string(k))
                 .collect();
+            let tracked_app_keys: BTreeSet<String> = record
+                .tracked_app_keys
+                .into_iter()
+                .filter(|k| is_valid_session_string(k))
+                .collect();
             let entry = HostSessionEntry {
                 session_id: record.session_id,
                 last_used_epoch_secs: record.last_used_epoch_secs,
                 tracked_surf_keys,
+                tracked_app_keys,
             };
             match entries.get(&key) {
                 Some(existing) if existing.last_used_epoch_secs > entry.last_used_epoch_secs => {},
@@ -256,6 +262,7 @@ impl HostSessionStore {
                     session_id: entry.session_id.clone(),
                     last_used_epoch_secs: entry.last_used_epoch_secs,
                     tracked_surf_keys: entry.tracked_surf_keys.clone(),
+                    tracked_app_keys: entry.tracked_app_keys.clone(),
                 })
                 .collect(),
         };
@@ -383,14 +390,15 @@ impl HostSessionStore {
         self.prune_stale_entries_keeping(now_epoch_secs, |key| active_key == Some(key))
     }
 
-    /// Records a newly created host session, resetting `tracked_surf_keys` to
-    /// only the keys already registered on this live session and pruning stale
-    /// remote-host entries.
+    /// Records a newly created host session, resetting `tracked_surf_keys` and
+    /// `tracked_app_keys` to only the keys already registered on this live
+    /// session and pruning stale remote-host entries.
     pub(crate) fn record_created(
         &mut self,
         key: HostSessionKey,
         session_id: String,
         active_surf_keys: BTreeSet<String>,
+        active_app_keys: BTreeSet<String>,
         now_epoch_secs: u64,
     ) {
         self.entries.insert(
@@ -399,6 +407,7 @@ impl HostSessionStore {
                 session_id,
                 last_used_epoch_secs: now_epoch_secs,
                 tracked_surf_keys: active_surf_keys,
+                tracked_app_keys: active_app_keys,
             },
         );
         self.prune_stale_entries(now_epoch_secs, Some(&key));
@@ -406,12 +415,13 @@ impl HostSessionStore {
 
     /// Touches `last_used_epoch_secs` on a restored host session and prunes
     /// stale remote-host entries while preserving its reconciled
-    /// `tracked_surf_keys`.
+    /// `tracked_surf_keys` and `tracked_app_keys`.
     pub(crate) fn record_restored(
         &mut self,
         key: &HostSessionKey,
         session_id: &str,
         active_surf_keys: &BTreeSet<String>,
+        active_app_keys: &BTreeSet<String>,
         now_epoch_secs: u64,
     ) {
         match self.entries.get_mut(key) {
@@ -421,6 +431,9 @@ impl HostSessionStore {
                 for active in active_surf_keys {
                     entry.tracked_surf_keys.insert(active.clone());
                 }
+                for active in active_app_keys {
+                    entry.tracked_app_keys.insert(active.clone());
+                }
             },
             None => {
                 self.entries.insert(
@@ -429,6 +442,7 @@ impl HostSessionStore {
                         session_id: session_id.to_owned(),
                         last_used_epoch_secs: now_epoch_secs,
                         tracked_surf_keys: active_surf_keys.clone(),
+                        tracked_app_keys: active_app_keys.clone(),
                     },
                 );
             },
@@ -466,6 +480,32 @@ impl HostSessionStore {
             .is_some_and(|entry| entry.tracked_surf_keys.remove(surf_key))
     }
 
+    /// Inserts a newly registered `"app:..."` key into an existing persisted
+    /// entry for `key`, returning `true` when the store changed.
+    pub(crate) fn insert_tracked_app_key(
+        &mut self,
+        key: &HostSessionKey,
+        app_key: String,
+        now_epoch_secs: u64,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        let inserted = entry.tracked_app_keys.insert(app_key);
+        if inserted {
+            entry.last_used_epoch_secs = now_epoch_secs;
+        }
+        inserted
+    }
+
+    /// Removes an explicitly deleted `"app:..."` key from `key`'s persisted
+    /// entry, returning `true` when the key was present.
+    pub(crate) fn remove_tracked_app_key(&mut self, key: &HostSessionKey, app_key: &str) -> bool {
+        self.entries
+            .get_mut(key)
+            .is_some_and(|entry| entry.tracked_app_keys.remove(app_key))
+    }
+
     /// Reconciles `key`'s persisted `"surf:..."` keys against `live_surf_keys`,
     /// returning `(stale_keys_to_remove, store_modified)`.
     pub(crate) fn reconcile_surface_keys(
@@ -486,6 +526,40 @@ impl HostSessionStore {
         }
         for live in live_surf_keys {
             if is_surface_session_key(live) && entry.tracked_surf_keys.insert(live.clone()) {
+                modified = true;
+            }
+        }
+        if modified {
+            entry.last_used_epoch_secs = now_epoch_secs;
+        }
+        (stale, modified)
+    }
+
+    /// Reconciles `key`'s persisted `"app:..."` keys against `wprsd`'s
+    /// authoritative `authoritative_app_keys` (and currently mapped
+    /// `live_app_keys`), returning `(stale_keys_to_remove, store_modified)`.
+    pub(crate) fn reconcile_app_keys(
+        &mut self,
+        key: &HostSessionKey,
+        authoritative_app_keys: &HashSet<String>,
+        live_app_keys: &HashSet<String>,
+        now_epoch_secs: u64,
+    ) -> (Vec<String>, bool) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return (Vec::new(), false);
+        };
+        let stale = reconcile_app_session_keys(&entry.tracked_app_keys, authoritative_app_keys);
+        let mut modified = false;
+        for stale_key in &stale {
+            if entry.tracked_app_keys.remove(stale_key) {
+                modified = true;
+            }
+        }
+        for live in live_app_keys {
+            if is_app_session_key(live)
+                && authoritative_app_keys.contains(live.as_str())
+                && entry.tracked_app_keys.insert(live.clone())
+            {
                 modified = true;
             }
         }
@@ -655,6 +729,18 @@ impl HostXdgSession {
             .collect()
     }
 
+    pub(crate) fn active_app_keys(&self) -> BTreeSet<String> {
+        self.active_names
+            .iter()
+            .filter(|name| is_app_session_key(name))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn is_active_name(&self, name: &str) -> bool {
+        self.active_names.contains(name)
+    }
+
     /// Calls `add_toplevel` on an already-configured or mapped host toplevel,
     /// issuing `remove_toplevel(name)` first on staging `xdg_session_v1` so any
     /// stale persisted entry on this host cannot trigger `name_in_use`.
@@ -679,6 +765,9 @@ impl HostXdgSession {
         let proxy =
             match &self.proxy {
                 HostSessionProxy::Xdg(session) => {
+                    // Clear any stale persisted entry on this host compositor
+                    // before `add_toplevel` so cross-laptop or post-crash reuse
+                    // never hits `name_in_use`.
                     session.remove_toplevel(name.clone());
                     HostToplevelSessionProxy::Xdg(session.add_toplevel(
                         toplevel,
@@ -695,6 +784,59 @@ impl HostXdgSession {
             proxy: Some(proxy),
             name,
         })
+    }
+
+    /// Renames `toplevel_session` to `new_name`.
+    ///
+    /// On staging `xdg_session_v1`, clears any stale persisted entry for
+    /// `new_name` first and issues `xdg_toplevel_session_v1.rename`. On
+    /// experimental `xx_session_v1` (which lacks `rename`), removes the old
+    /// `xx_toplevel_session_v1` handle and re-adds the toplevel under
+    /// `new_name`. Returns the previous name when renamed.
+    pub(crate) fn rename_toplevel(
+        &mut self,
+        toplevel_session: &mut HostXdgToplevelSession,
+        toplevel: &XdgToplevel,
+        new_name: String,
+        udata: HostXdgToplevelSessionData,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> Option<String> {
+        if !is_valid_session_string(&new_name) {
+            warn!(name = %new_name, "Skipping invalid host session rename target.");
+            return None;
+        }
+        if toplevel_session.name == new_name {
+            return None;
+        }
+        if self.active_names.contains(&new_name) {
+            warn!(
+                name = %new_name,
+                "Skipping host session rename onto already-active key.",
+            );
+            return None;
+        }
+        match (&self.proxy, &mut toplevel_session.proxy) {
+            (HostSessionProxy::Xdg(session), Some(HostToplevelSessionProxy::Xdg(ts_proxy))) => {
+                session.remove_toplevel(new_name.clone());
+                ts_proxy.rename(new_name.clone());
+            },
+            (HostSessionProxy::Xx(session), slot @ Some(HostToplevelSessionProxy::Xx(_))) => {
+                if let Some(HostToplevelSessionProxy::Xx(old_proxy)) = slot.take() {
+                    old_proxy.remove();
+                }
+                *slot = Some(HostToplevelSessionProxy::Xx(session.add_toplevel(
+                    toplevel,
+                    new_name.clone(),
+                    qh,
+                    udata,
+                )));
+            },
+            _ => return None,
+        }
+        let old_name = mem::replace(&mut toplevel_session.name, new_name.clone());
+        self.active_names.remove(&old_name);
+        self.active_names.insert(new_name);
+        Some(old_name)
     }
 
     /// Calls `restore_toplevel` strictly prior to initial `wl_surface.commit()`,

@@ -574,6 +574,16 @@ fn test_request_and_event_priority_classification() {
             .is_err()
     );
     assert_eq!(
+        Request::RemoveAppSessionKeys(vec!["app:0123456789abcdeffedcba9876543210:a".to_owned()])
+            .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::ActiveAppSessionKeys(vec!["app:0123456789abcdeffedcba9876543210:b".to_owned()])
+            .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
         Request::Data(wayland::DataRequest::SourceRequest(
             wayland::DataSourceRequest::CancelDrag(1),
         ))
