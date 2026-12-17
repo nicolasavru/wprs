@@ -14,6 +14,40 @@
 
 use super::*;
 
+fn test_write_loop<W, ST>(stream: W, input_channel: PriorityReceiver<SendType<ST>>) -> Result<()>
+where
+    W: Write,
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    write_loop(
+        stream,
+        input_channel,
+        &AtomicU64::new(0),
+        &FramePacingDelays::default(),
+    )
+}
+
+fn test_read_loop<R, RT>(
+    conn_id: u64,
+    stream: R,
+    output_channel: channel::SyncSender<(u64, RecvType<RT>)>,
+) -> Result<()>
+where
+    R: Read,
+    RT: Serializable,
+    RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    read_loop(
+        conn_id,
+        stream,
+        output_channel,
+        &FrameRecvTimestamps::default(),
+    )
+}
+
 #[test]
 fn test_client_id_next_monotonic_nonzero() {
     let id1 = ClientId::next();
@@ -220,10 +254,26 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
         Event::SetTileCacheConfig(TileCacheConfig::DEFAULT),
         Event::SetTileCacheConfig(TileCacheConfig::DISABLED),
         Event::SetTileCacheConfig(TileCacheConfig::new(64 * 1024 * 1024, 32_768).unwrap()),
-        Event::FrameAck { seq: 1 },
-        Event::FrameAck { seq: 999_999 },
-        Event::Heartbeat { seq: 1 },
-        Event::Heartbeat { seq: u64::MAX },
+        Event::FrameAck {
+            seq: 1,
+            queue_depth: 0,
+            decode_us: 0,
+            client_recv_us: 0,
+        },
+        Event::FrameAck {
+            seq: 999_999,
+            queue_depth: 3,
+            decode_us: 4_500,
+            client_recv_us: u32::MAX,
+        },
+        Event::Heartbeat {
+            seq: 1,
+            last_rtt_us: None,
+        },
+        Event::Heartbeat {
+            seq: u64::MAX,
+            last_rtt_us: Some(42_500),
+        },
     ];
     for ev in &events {
         let ev_bytes = rkyv::to_bytes::<RancorError>(ev).unwrap();
@@ -497,11 +547,21 @@ fn test_request_and_event_priority_classification() {
         OutboundPriority::Normal
     );
     assert_eq!(
-        Event::FrameAck { seq: 1 }.priority(),
+        Event::FrameAck {
+            seq: 1,
+            queue_depth: 0,
+            decode_us: 0,
+            client_recv_us: 0,
+        }
+        .priority(),
         OutboundPriority::Normal
     );
     assert_eq!(
-        Event::Heartbeat { seq: 1 }.priority(),
+        Event::Heartbeat {
+            seq: 1,
+            last_rtt_us: None,
+        }
+        .priority(),
         OutboundPriority::Normal
     );
     assert_eq!(
@@ -574,8 +634,8 @@ fn test_live_write_read_loop_tile_boundary_interleaving() {
         Channel<(u64, RecvType<Request>)>,
     ) = channel::sync_channel(CHANNEL_SIZE);
 
-    let write_handle = thread::spawn(move || write_loop(write_sock, rx));
-    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+    let write_handle = thread::spawn(move || test_write_loop(write_sock, rx));
+    let read_handle = thread::spawn(move || test_read_loop(1, read_sock, read_tx));
 
     let tile_rects = vec![
         framing::TileRect {
@@ -815,8 +875,8 @@ fn test_live_write_read_loop_strict_surface_fifo_ordering() {
     assert!(tx.send(high_ack.priority(), SendType::Object(high_ack.clone())));
     drop(tx);
 
-    let write_handle = thread::spawn(move || write_loop(write_sock, rx));
-    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+    let write_handle = thread::spawn(move || test_write_loop(write_sock, rx));
+    let read_handle = thread::spawn(move || test_read_loop(1, read_sock, read_tx));
 
     // 1. High preempts everything.
     assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == high_ack));
@@ -863,8 +923,16 @@ fn test_live_write_read_loop_event_normal_preempts_bulk_chunks() {
         wayland::DataToTransfer::final_chunk(b"tail".to_vec()),
     ));
     let ptr_ev = Event::PointerFrame(Vec::new());
-    let ack_ev = Event::FrameAck { seq: 12 };
-    let hb_ev = Event::Heartbeat { seq: 3 };
+    let ack_ev = Event::FrameAck {
+        seq: 12,
+        queue_depth: 0,
+        decode_us: 0,
+        client_recv_us: 0,
+    };
+    let hb_ev = Event::Heartbeat {
+        seq: 3,
+        last_rtt_us: None,
+    };
 
     assert!(tx.send(bulk0.priority(), SendType::Object(bulk0.clone())));
     assert!(tx.send(bulk1.priority(), SendType::Object(bulk1.clone())));
@@ -873,8 +941,8 @@ fn test_live_write_read_loop_event_normal_preempts_bulk_chunks() {
     assert!(tx.send(hb_ev.priority(), SendType::Object(hb_ev.clone())));
     drop(tx);
 
-    let write_handle = thread::spawn(move || write_loop(write_sock, rx));
-    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+    let write_handle = thread::spawn(move || test_write_loop(write_sock, rx));
+    let read_handle = thread::spawn(move || test_read_loop(1, read_sock, read_tx));
 
     assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == ptr_ev));
     assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == ack_ev));
@@ -911,7 +979,10 @@ fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
     let mut expected = Vec::new();
 
     // 1. Small objects allocate once and reuse the exact same buffer.
-    let first = Event::Heartbeat { seq: 1 };
+    let first = Event::Heartbeat {
+        seq: 1,
+        last_rtt_us: None,
+    };
     write_serialized_object(
         MessageType::Object,
         &first,
@@ -926,7 +997,10 @@ fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
     assert!(small_cap > 0 && small_cap <= MAX_RETAINED_SERIALIZE_BUF_BYTES);
 
     for seq in 2..=20u64 {
-        let ev = Event::Heartbeat { seq };
+        let ev = Event::Heartbeat {
+            seq,
+            last_rtt_us: None,
+        };
         write_serialized_object(
             MessageType::Object,
             &ev,
@@ -994,7 +1068,10 @@ fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
     assert!(serialize_buf.capacity() <= 64 * 1024);
 
     // 4. Subsequent small object stays small and all objects decode bit-exact.
-    let tail = Event::Heartbeat { seq: 99 };
+    let tail = Event::Heartbeat {
+        seq: 99,
+        last_rtt_us: None,
+    };
     write_serialized_object(
         MessageType::Object,
         &tail,
@@ -1063,8 +1140,8 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
             assert!(tx.send(req.priority(), SendType::Object(req.clone())));
         }
 
-        let write_handle = thread::spawn(move || write_loop(counting, rx));
-        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+        let write_handle = thread::spawn(move || test_write_loop(counting, rx));
+        let read_handle = thread::spawn(move || test_read_loop(1, read_sock, read_tx));
 
         for expected in &burst {
             assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == *expected));
@@ -1156,8 +1233,8 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         assert!(tx.send(OutboundPriority::Normal, SendType::Object(req(4))));
         drop(tx);
 
-        let write_handle = thread::spawn(move || write_loop(counting, rx));
-        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+        let write_handle = thread::spawn(move || test_write_loop(counting, rx));
+        let read_handle = thread::spawn(move || test_read_loop(1, read_sock, read_tx));
 
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == req(1)));
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == req(2)));
@@ -1197,7 +1274,10 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
             Channel<(u64, RecvType<Event>)>,
         ) = channel::sync_channel(CHANNEL_SIZE);
 
-        let hb = Event::Heartbeat { seq: 7 };
+        let hb = Event::Heartbeat {
+            seq: 7,
+            last_rtt_us: None,
+        };
         let bulk0 = Event::Data(wayland::DataEvent::TransferData(
             wayland::TransferId(1),
             wayland::DataToTransfer::chunk(vec![0x11; 1024], false),
@@ -1211,8 +1291,8 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         assert!(tx.send(hb.priority(), SendType::Object(hb.clone())));
         drop(tx);
 
-        let write_handle = thread::spawn(move || write_loop(counting, rx));
-        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+        let write_handle = thread::spawn(move || test_write_loop(counting, rx));
+        let read_handle = thread::spawn(move || test_read_loop(1, read_sock, read_tx));
 
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == hb));
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == bulk0));
@@ -1259,8 +1339,8 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         }
         drop(tx);
 
-        let write_handle = thread::spawn(move || write_loop(counting, rx));
-        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+        let write_handle = thread::spawn(move || test_write_loop(counting, rx));
+        let read_handle = thread::spawn(move || test_read_loop(1, read_sock, read_tx));
 
         for expected in &burst {
             assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == *expected));
@@ -1843,8 +1923,8 @@ fn test_live_write_read_loop_pointer_motion_coalescing_and_batching() {
     assert!(tx.send(release.priority(), SendType::Object(release.clone())));
     drop(tx);
 
-    let write_handle = thread::spawn(move || write_loop(counting, rx));
-    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+    let write_handle = thread::spawn(move || test_write_loop(counting, rx));
+    let read_handle = thread::spawn(move || test_read_loop(1, read_sock, read_tx));
 
     let expected = [motion(20.0), press, motion(40.0), release];
     for exp in &expected {
@@ -1898,8 +1978,8 @@ fn test_video_frame_wire_roundtrip_and_high_priority_preemption() {
         Channel<(u64, RecvType<Request>)>,
     ) = channel::sync_channel(CHANNEL_SIZE);
 
-    let write_handle = thread::spawn(move || write_loop(write_sock, rx));
-    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+    let write_handle = thread::spawn(move || test_write_loop(write_sock, rx));
+    let read_handle = thread::spawn(move || test_read_loop(1, read_sock, read_tx));
 
     let (video_tx, video_rx) = crossbeam_channel::bounded(1);
     assert!(tx.send(
@@ -1955,4 +2035,165 @@ fn test_video_frame_wire_roundtrip_and_high_priority_preemption() {
 
     write_handle.join().unwrap().unwrap();
     assert!(read_handle.join().unwrap().is_err());
+}
+
+#[test]
+fn test_token_bucket_pacer_zero_rate_burst_and_max_wait() {
+    let t0 = Instant::now();
+    let mut pacer = TokenBucketPacer::new(WAN_PACER_BURST_BYTES);
+
+    // Zero pacing rate bypasses pacing completely without accumulating deficit.
+    assert_eq!(pacer.charge(256 * 1024, 0, t0), Duration::ZERO);
+    assert_eq!(pacer.deficit_wait(0, t0), Duration::ZERO);
+
+    // At 8 Mbps (1 byte/us), initial 16 KiB burst sends immediately.
+    assert_eq!(
+        pacer.charge(WAN_PACER_BURST_BYTES, 8_000_000, t0),
+        Duration::ZERO
+    );
+    // Charging another 16 KiB produces a 16_384 us deficit wait.
+    let wait = pacer.charge(WAN_PACER_BURST_BYTES, 8_000_000, t0);
+    assert_eq!(wait, Duration::from_micros(WAN_PACER_BURST_BYTES as u64));
+
+    // Advancing past the deficit clears the wait; long idle stays capped at 16 KiB burst.
+    let t1 = t0 + Duration::from_secs(10);
+    assert_eq!(pacer.deficit_wait(8_000_000, t1), Duration::ZERO);
+    assert_eq!(
+        pacer.charge(WAN_PACER_BURST_BYTES, 8_000_000, t1),
+        Duration::ZERO
+    );
+    assert!(pacer.charge(1, 8_000_000, t1) > Duration::ZERO);
+
+    // Extreme single charge on a tiny rate is clamped to `MAX_PACER_WAIT`.
+    assert_eq!(pacer.charge(10_000_000, 1_000, t1), MAX_PACER_WAIT);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wan_pacing_wakes_on_high_priority_and_lan_records_zero_delay() {
+    let make_raw = |seq: u64, n_tiles: usize| {
+        let (tile_tx, tile_rx) = crossbeam_channel::bounded(n_tiles);
+        let tile_rects: Vec<framing::TileRect> = (0..n_tiles)
+            .map(|i| framing::TileRect {
+                x: (i as u32) * 256,
+                y: 0,
+                w: 256,
+                h: 256,
+            })
+            .collect();
+        for i in 0..n_tiles {
+            tile_tx
+                .send(framing::CompressedTile {
+                    tile_idx: i as u32,
+                    cache_put: None,
+                    payload: framing::TilePayload::Leaf(framing::LeafPayload::Jpeg {
+                        quality: 85,
+                        data: vec![0x5A; 20 * 1024],
+                        alpha: framing::AlphaChannel::Omitted,
+                    }),
+                })
+                .unwrap();
+        }
+        drop(tile_tx);
+        SendType::RawBuffer(framing::StreamingCompressedTiles {
+            header: framing::RawBufferHeader {
+                client: ClientId(1),
+                surface: wayland::WlSurfaceId(1),
+                frame_seq: seq,
+                metadata: wayland::BufferMetadata {
+                    width: (n_tiles as i32) * 256,
+                    height: 256,
+                    stride: (n_tiles as i32) * 256 * 4,
+                    format: wayland::BufferFormat::Xrgb8888,
+                },
+                incremental: false,
+                reset_tile_cache: None,
+                dict_ops: Vec::new(),
+                copy_rects: Vec::new(),
+                tile_rects,
+            },
+            tiles: tile_rx,
+        })
+    };
+
+    // Unthrottled LAN (`pacing_bps == 0`) records zero pacing delay.
+    {
+        let (write_sock, read_sock) = UnixStream::pair().unwrap();
+        let (tx, rx) = priority_channel::<SendType<Request>>();
+        let (read_tx, read_rx) = channel::sync_channel::<(u64, RecvType<Request>)>(CHANNEL_SIZE);
+        let pacing_bps = Arc::new(AtomicU64::new(0));
+        let pacing_delays = Arc::new(FramePacingDelays::default());
+        let recv_ts = Arc::new(FrameRecvTimestamps::default());
+        let pb = Arc::clone(&pacing_bps);
+        let pd = Arc::clone(&pacing_delays);
+        let rt = Arc::clone(&recv_ts);
+        let wh = thread::spawn(move || write_loop(write_sock, rx, &pb, &pd));
+        let rh = thread::spawn(move || read_loop(1, read_sock, read_tx, &rt));
+
+        assert!(tx.send(OutboundPriority::Normal, make_raw(1, 3)));
+        drop(tx);
+        match read_rx.recv().unwrap().1 {
+            RecvType::RawBuffer(stream) => {
+                assert_eq!(stream.tiles.iter().count(), 3);
+            },
+            other => panic!("expected RawBuffer, got {other:?}"),
+        }
+        assert!(
+            recv_ts
+                .take(1)
+                .as_deref()
+                .and_then(load_recv_timestamp_us)
+                .is_some()
+        );
+        wh.join().unwrap().unwrap();
+        assert!(rh.join().unwrap().is_err());
+        assert_eq!(pacing_delays.take(1), None);
+    }
+
+    // Throttled WAN (`400 kbps`) records non-zero pacing delay and preempts the
+    // pacing sleep when a `High`-priority `HeartbeatAck` arrives mid-frame.
+    {
+        let (write_sock, read_sock) = UnixStream::pair().unwrap();
+        let (tx, rx) = priority_channel::<SendType<Request>>();
+        let (read_tx, read_rx) = channel::sync_channel::<(u64, RecvType<Request>)>(CHANNEL_SIZE);
+        let pacing_bps = Arc::new(AtomicU64::new(400_000));
+        let pacing_delays = Arc::new(FramePacingDelays::default());
+        let recv_ts = Arc::new(FrameRecvTimestamps::default());
+        let pb = Arc::clone(&pacing_bps);
+        let pd = Arc::clone(&pacing_delays);
+        let rt = Arc::clone(&recv_ts);
+        let wh = thread::spawn(move || write_loop(write_sock, rx, &pb, &pd));
+        let rh = thread::spawn(move || read_loop(1, read_sock, read_tx, &rt));
+
+        assert!(tx.send(OutboundPriority::Normal, make_raw(2, 3)));
+        let stream = match read_rx.recv().unwrap().1 {
+            RecvType::RawBuffer(stream) => stream,
+            other => panic!("expected RawBuffer, got {other:?}"),
+        };
+        // Wait for the first 20 KiB tile so write_loop is sleeping on the WAN pacer.
+        assert!(stream.tiles.recv().unwrap().is_ok());
+        let high_hb = Request::HeartbeatAck { seq: 888 };
+        let sent_high = Instant::now();
+        assert!(tx.send(high_hb.priority(), SendType::Object(high_hb.clone())));
+        let (_, msg_high) = read_rx.recv().unwrap();
+        let high_latency = sent_high.elapsed();
+        assert!(matches!(msg_high, RecvType::Object(req) if req == high_hb));
+        // Without high-notify wakeup, the remaining two 20 KiB tiles at 400 kbps
+        // would stall HeartbeatAck by ~410..490 ms, leaving wide headroom for
+        // ASan/UBSan scheduler jitter under CI load.
+        assert!(
+            high_latency < Duration::from_millis(250),
+            "High-priority HeartbeatAck stalled behind WAN pacer for {high_latency:?}"
+        );
+        assert_eq!(stream.tiles.iter().count(), 2);
+        drop(tx);
+        wh.join().unwrap().unwrap();
+        assert!(rh.join().unwrap().is_err());
+        assert!(
+            pacing_delays
+                .take(2)
+                .is_some_and(|(delay, _)| delay >= Duration::from_millis(300)),
+            "expected non-zero WAN pacing delay recorded for frame 2"
+        );
+    }
 }

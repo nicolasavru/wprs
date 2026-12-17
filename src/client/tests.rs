@@ -911,14 +911,23 @@ fn test_client_heartbeat_state_thresholds_and_recovery() {
     let mut hb = ClientHeartbeatState::new(stale, timeout);
 
     assert!(!hb.is_input_stalled(t0));
-    assert_eq!(hb.on_tick(t0), ClientHeartbeatTick::SendHeartbeat(1));
+    assert_eq!(
+        hb.on_tick(t0),
+        ClientHeartbeatTick::SendHeartbeat {
+            seq: 1,
+            last_rtt_us: None,
+        }
+    );
     assert!(!hb.is_input_stalled(t0 + stale - Duration::from_millis(1)));
     assert!(hb.is_input_stalled(t0 + stale));
 
     // Additional ticks keep the oldest unacked timestamp intact.
     assert_eq!(
         hb.on_tick(t0 + Duration::from_secs(10)),
-        ClientHeartbeatTick::SendHeartbeat(2)
+        ClientHeartbeatTick::SendHeartbeat {
+            seq: 2,
+            last_rtt_us: None,
+        }
     );
     assert!(hb.is_input_stalled(t0 + Duration::from_secs(10)));
 
@@ -927,10 +936,24 @@ fn test_client_heartbeat_state_thresholds_and_recovery() {
     assert!(!hb.is_input_stalled(t0 + Duration::from_secs(11)));
 
     let t1 = t0 + Duration::from_secs(15);
-    assert_eq!(hb.on_tick(t1), ClientHeartbeatTick::SendHeartbeat(3));
+    assert_eq!(
+        hb.on_tick(t1),
+        ClientHeartbeatTick::SendHeartbeat {
+            seq: 3,
+            last_rtt_us: None,
+        }
+    );
+    // Matching HeartbeatAck records RTT once for the next outgoing Heartbeat;
+    // mismatched or duplicate acks are ignored.
+    hb.on_heartbeat_ack(2, t1 + Duration::from_millis(5));
+    hb.on_heartbeat_ack(3, t1 + Duration::from_millis(42));
+    hb.on_heartbeat_ack(3, t1 + Duration::from_millis(99));
     assert_eq!(
         hb.on_tick(t1 + timeout - Duration::from_millis(1)),
-        ClientHeartbeatTick::SendHeartbeat(4)
+        ClientHeartbeatTick::SendHeartbeat {
+            seq: 4,
+            last_rtt_us: Some(42_000),
+        }
     );
     assert_eq!(hb.on_tick(t1 + timeout), ClientHeartbeatTick::TimedOut);
 }

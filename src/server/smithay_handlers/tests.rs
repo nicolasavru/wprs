@@ -6434,7 +6434,12 @@ impl AlphaWireHarness {
     fn ack_frame_async(&mut self, seq: u64) {
         self.state.handle_event(
             self.conn_id,
-            crate::serialization::RecvType::Object(crate::serialization::Event::FrameAck { seq }),
+            crate::serialization::RecvType::Object(crate::serialization::Event::FrameAck {
+                seq,
+                queue_depth: 0,
+                decode_us: 0,
+                client_recv_us: 0,
+            }),
         );
     }
 
@@ -7132,6 +7137,15 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     use crate::sharding_compression::ShardingDecompressor;
 
     let mut h = AlphaWireHarness::new(true);
+    let seed_low_rtt = |h: &mut AlphaWireHarness| {
+        // Keep `min_rtt` below one 60 Hz frame so contention delays never
+        // BDP-scale `max_in_flight` above `MAX_IN_FLIGHT_FRAMES` mid-test.
+        h.state
+            .session_mut()
+            .link_estimator
+            .record_heartbeat_rtt(Duration::from_millis(1), std::time::Instant::now());
+    };
+    seed_low_rtt(&mut h);
     let compositor = h.client_data.compositor.clone().unwrap();
     let subcompositor = h.client_data.subcompositor.clone().unwrap();
     let shm = h.client_data.shm.clone().unwrap();
@@ -7472,6 +7486,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     h.roundtrip();
 
     h.connect_wprsc();
+    seed_low_rtt(&mut h);
     let sync_msgs = h.drain_messages();
     let mut sync_seqs: Vec<u64> = sync_msgs
         .iter()
@@ -7591,8 +7606,24 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
     h.client_data.frame_callbacks_done.clear();
 
     // 4. Disconnecting while a surface is deferred releases its held callback
-    //    so apps never freeze on detach.
+    //    so apps never freeze on detach. Refill any extra BDP-scaled credits
+    //    opened by `ack_frame(seq0)`'s simulated RTT before testing deferral.
+    let mut filler_idx = 0u8;
+    while h.state.session_ref().has_frame_credit() {
+        commit_frame(
+            &mut h,
+            &mut file,
+            0x41 + filler_idx,
+            250 + u32::from(filler_idx),
+        );
+        filler_idx += 1;
+    }
+    h.pump_timers_until(Duration::from_secs(2), |h| {
+        h.client_data.frame_callbacks_done.len() >= usize::from(filler_idx)
+    });
+    h.client_data.frame_callbacks_done.clear();
     commit_frame(&mut h, &mut file, 0x50, 300);
+    assert_eq!(h.state.deferred_surface_count(), 1);
     h.pump_timers(Duration::from_millis(20));
     assert!(h.client_data.frame_callbacks_done.is_empty());
 
@@ -8669,8 +8700,13 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
     //    FrameAck, dormant sweep, and unsynced-surface check ALL complete
     //    immediately on the main thread without blocking.
     let t_hb = Instant::now();
-    h.state
-        .handle_event(conn_id, RecvType::Object(Event::Heartbeat { seq: 77 }));
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Heartbeat {
+            seq: 77,
+            last_rtt_us: None,
+        }),
+    );
     let hb_elapsed = t_hb.elapsed();
     assert!(
         h.state.encode_in_flight.is_some(),
@@ -8824,6 +8860,12 @@ fn test_wprsd_async_encode_defers_coalesces_pipelines_3_frames_and_unchanged_ski
     use crate::serialization::RecvType;
 
     let mut h = AlphaWireHarness::new(true);
+    // Keep `min_rtt` below one 60 Hz frame so contention delays never
+    // BDP-scale `max_in_flight` above `MAX_IN_FLIGHT_FRAMES` mid-test.
+    h.state
+        .session_mut()
+        .link_estimator
+        .record_heartbeat_rtt(Duration::from_millis(1), std::time::Instant::now());
     h.state.frame_interval = Duration::ZERO;
     let conn_id = h.conn_id;
     h.state.handle_event(

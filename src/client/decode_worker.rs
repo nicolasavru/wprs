@@ -22,6 +22,8 @@
 #[cfg(feature = "av1")]
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::thread;
 
 use crossbeam_channel::Receiver;
@@ -44,6 +46,8 @@ use crate::serialization::Request;
 use crate::serialization::VideoCodec;
 use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
+use crate::serialization::load_recv_timestamp_us;
+use crate::serialization::monotonic_clock_us;
 use crate::serialization::wayland::BufferFormat;
 #[cfg(feature = "av1")]
 use crate::serialization::wayland::ClientSurface;
@@ -59,12 +63,20 @@ pub(crate) struct DecodedFrame {
     pub(crate) damage: DecodedDamage,
 }
 
+#[inline]
+fn modular_diff_us(later: u32, earlier: u32) -> u32 {
+    let diff = later.wrapping_sub(earlier);
+    if diff >= 0x8000_0000 { 0 } else { diff }
+}
+
 /// Completed frame-decode outcome returned from the `"wprsc-decode"` worker to
 /// `wprsc`'s main `calloop` thread.
 pub struct DecodeResult {
     pub(crate) client_id: ClientId,
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) frame_seq: u64,
+    pub(crate) decode_us: u32,
+    pub(crate) client_recv_us: u32,
     pub(crate) outcome: Result<DecodedFrame>,
 }
 
@@ -75,6 +87,7 @@ enum DecodeCommand {
         frame_seq: u64,
         buffer_stream: CompressedTileStream,
         prev_buffer: Option<RemoteBuffer>,
+        recv_done_us: Option<Arc<AtomicU64>>,
     },
     FillSinglePixel {
         bgra: [u8; 4],
@@ -88,6 +101,7 @@ enum DecodeCommand {
         frame_seq: u64,
         video_frame: VideoFrame,
         prev_buffer: Option<RemoteBuffer>,
+        recv_done_us: Option<Arc<AtomicU64>>,
     },
     DropVideoDecoder {
         client_id: ClientId,
@@ -426,9 +440,11 @@ fn decode_worker_loop(
                 frame_seq,
                 buffer_stream,
                 prev_buffer,
+                recv_done_us,
             } => {
                 // Switching back to `speshka` reclaims the per-surface AV1 decoder immediately.
                 video_decoders.remove(client_id, surface_id);
+                let decode_start_us = monotonic_clock_us();
                 let outcome = decode_frame(
                     buffer_stream,
                     prev_buffer,
@@ -436,11 +452,19 @@ fn decode_worker_loop(
                     &mut decompressor,
                     &mut tile_cache,
                 );
+                let decode_done_us = monotonic_clock_us();
+                let client_recv_us = recv_done_us
+                    .as_deref()
+                    .and_then(load_recv_timestamp_us)
+                    .unwrap_or(decode_start_us);
+                let decode_us = modular_diff_us(decode_done_us, client_recv_us);
                 if result_tx
                     .send(DecodeResult {
                         client_id,
                         surface_id,
                         frame_seq,
+                        decode_us,
+                        client_recv_us,
                         outcome,
                     })
                     .is_err()
@@ -463,7 +487,9 @@ fn decode_worker_loop(
                 frame_seq,
                 video_frame,
                 prev_buffer,
+                recv_done_us,
             } => {
+                let decode_start_us = monotonic_clock_us();
                 let outcome = decode_video_frame(
                     video_frame,
                     prev_buffer,
@@ -471,11 +497,19 @@ fn decode_worker_loop(
                     &mut decompressor,
                     &mut video_decoders,
                 );
+                let decode_done_us = monotonic_clock_us();
+                let client_recv_us = recv_done_us
+                    .as_deref()
+                    .and_then(load_recv_timestamp_us)
+                    .unwrap_or(decode_start_us);
+                let decode_us = modular_diff_us(decode_done_us, client_recv_us);
                 if result_tx
                     .send(DecodeResult {
                         client_id,
                         surface_id,
                         frame_seq,
+                        decode_us,
+                        client_recv_us,
                         outcome,
                     })
                     .is_err()
@@ -547,6 +581,15 @@ impl DecodePipeline {
         self.in_flight
     }
 
+    pub(crate) fn pending_frame_count(&self) -> u16 {
+        let count = self
+            .pending_ordered_requests
+            .iter()
+            .filter(|req| matches!(req, RecvType::RawBuffer(_) | RecvType::VideoFrame(_)))
+            .count();
+        u16::try_from(count).unwrap_or(u16::MAX)
+    }
+
     /// Queues `request` behind an in-flight decode, or returns `Some(request)`
     /// when the pipeline is idle so the caller can dispatch it immediately.
     pub(crate) fn enqueue_if_in_flight(
@@ -586,6 +629,7 @@ impl DecodePipeline {
         frame_seq: u64,
         buffer_stream: CompressedTileStream,
         prev_buffer: Option<RemoteBuffer>,
+        recv_done_us: Option<Arc<AtomicU64>>,
     ) -> Result<()> {
         assert!(
             !self.in_flight,
@@ -600,6 +644,7 @@ impl DecodePipeline {
                 frame_seq,
                 buffer_stream,
                 prev_buffer,
+                recv_done_us,
             })
             .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
             .location(loc!())?;
@@ -642,6 +687,7 @@ impl DecodePipeline {
         frame_seq: u64,
         video_frame: VideoFrame,
         prev_buffer: Option<RemoteBuffer>,
+        recv_done_us: Option<Arc<AtomicU64>>,
     ) -> Result<()> {
         assert!(
             !self.in_flight,
@@ -656,6 +702,7 @@ impl DecodePipeline {
                 frame_seq,
                 video_frame,
                 prev_buffer,
+                recv_done_us,
             })
             .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
             .location(loc!())?;

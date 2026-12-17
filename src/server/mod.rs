@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -107,6 +108,7 @@ pub mod client_handlers;
 pub mod data_device;
 mod encode_worker;
 pub mod link_estimator;
+pub(crate) mod presentation;
 pub mod proto_conv;
 pub mod smithay_handlers;
 mod sync_tree;
@@ -123,6 +125,7 @@ use link_estimator::AdaptiveHybridStatus;
 use link_estimator::DegradedQuads;
 use link_estimator::FrameDeliverySample;
 use link_estimator::LinkEstimator;
+use presentation::PresentationPacer;
 use smithay_handlers::IdleInhibitManagerState;
 use smithay_handlers::IdleNotifyManagerState;
 use smithay_handlers::KeyboardShortcutsInhibitManagerState;
@@ -311,11 +314,57 @@ struct InFlightFrame {
     encoded: Option<(u64, Instant)>,
 }
 
+/// Per-frame client and transport telemetry paired with an acknowledged
+/// `frame_seq` in [`FrameBackpressure`].
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub(crate) struct FrameAckTelemetry {
+    pub(crate) queue_depth: u16,
+    pub(crate) decode_us: u32,
+    pub(crate) client_recv_us: Option<u32>,
+    pub(crate) pacing_delay: Option<(Duration, Instant)>,
+}
+
 #[derive(Debug, Copy, Clone)]
 struct AwaitingWireBytes {
     sent_at: Instant,
     ack_at: Instant,
     in_flight_before_ack: usize,
+    telemetry: FrameAckTelemetry,
+}
+
+fn build_delivery_sample(
+    dispatch_sent_at: Instant,
+    encode_done_at: Instant,
+    ack_at: Instant,
+    wire_bytes: u64,
+    in_flight_before_ack: usize,
+    telemetry: FrameAckTelemetry,
+) -> FrameDeliverySample {
+    let rtt_valid = encode_done_at <= ack_at;
+    let sent_at = if rtt_valid {
+        encode_done_at.max(dispatch_sent_at)
+    } else {
+        dispatch_sent_at
+    };
+    // Only pacing sleeps that ended after `sent_at` (`encode_done_at`) fall
+    // inside `ack_at - sent_at`; streaming frames frequently pace early tiles
+    // while `wprsd-encode` is still finishing later tiles.
+    let pacing_delay = telemetry
+        .pacing_delay
+        .map_or(Duration::ZERO, |(delay, completed_at)| {
+            delay.min(completed_at.saturating_duration_since(sent_at))
+        });
+    FrameDeliverySample {
+        sent_at,
+        ack_at,
+        wire_bytes,
+        in_flight_before_ack,
+        client_queue_depth: telemetry.queue_depth,
+        client_decode_time: Duration::from_micros(u64::from(telemetry.decode_us)),
+        client_recv_us: telemetry.client_recv_us,
+        pacing_delay,
+        rtt_valid,
+    }
 }
 
 /// Outcome of acknowledging a `frame_seq` in [`FrameBackpressure`].
@@ -378,6 +427,10 @@ impl FrameBackpressure {
             deferred_queue: VecDeque::new(),
             deferred_set: HashSet::new(),
         }
+    }
+
+    pub(crate) fn set_max_in_flight(&mut self, max_in_flight: usize) {
+        self.max_in_flight = max_in_flight.max(1);
     }
 
     /// Returns whether another frame may be dispatched under both the
@@ -463,28 +516,37 @@ impl FrameBackpressure {
         }
         if let Some(pos) = self.awaiting_wire_bytes.iter().position(|(s, _)| *s == seq) {
             let (_, awaiting) = self.awaiting_wire_bytes.remove(pos).unwrap();
-            return Some(FrameDeliverySample {
-                sent_at: encode_done_at.max(awaiting.sent_at),
-                ack_at: awaiting.ack_at,
+            return Some(build_delivery_sample(
+                awaiting.sent_at,
+                encode_done_at,
+                awaiting.ack_at,
                 wire_bytes,
-                in_flight_before_ack: awaiting.in_flight_before_ack,
-            });
+                awaiting.in_flight_before_ack,
+                awaiting.telemetry,
+            ));
         }
         None
     }
 
-    pub(crate) fn ack(&mut self, seq: u64, ack_at: Instant) -> AckOutcome {
+    pub(crate) fn ack(
+        &mut self,
+        seq: u64,
+        ack_at: Instant,
+        telemetry: FrameAckTelemetry,
+    ) -> AckOutcome {
         let in_flight_before_ack = self.in_flight.len();
         let Some(frame) = self.in_flight.remove(&seq) else {
             return AckOutcome::Unknown;
         };
         let sample = if let Some((wire_bytes, encode_done_at)) = frame.encoded {
-            Some(FrameDeliverySample {
-                sent_at: encode_done_at.max(frame.sent_at),
+            Some(build_delivery_sample(
+                frame.sent_at,
+                encode_done_at,
                 ack_at,
                 wire_bytes,
                 in_flight_before_ack,
-            })
+                telemetry,
+            ))
         } else {
             if self.awaiting_wire_bytes.len() >= MAX_AWAITING_WIRE_BYTES {
                 self.awaiting_wire_bytes.pop_front();
@@ -495,6 +557,7 @@ impl FrameBackpressure {
                     sent_at: frame.sent_at,
                     ack_at,
                     in_flight_before_ack,
+                    telemetry,
                 },
             ));
             None
@@ -1217,6 +1280,7 @@ pub struct WprsServerState {
     pub lh: LoopHandle<'static, Self>,
     pub compositor_state: CompositorState,
     pub start_time: Instant,
+    presentation_pacer: PresentationPacer,
     pub frame_interval: Duration,
     framerate_setting: FramerateSetting,
     adaptive_hybrid: AdaptiveHybridConfig,
@@ -1226,6 +1290,9 @@ pub struct WprsServerState {
     worker_count: usize,
     pub(crate) idle_refresh_timer_deadline: Option<Instant>,
     pub(crate) idle_refresh_timer_gen: u64,
+    scheduled_frame_callbacks: BTreeMap<Instant, Vec<(WlSurface, WlSurfaceId, Vec<WlCallback>)>>,
+    frame_callback_timer_deadline: Option<Instant>,
+    frame_callback_timer_gen: u64,
     pub xwayland_enabled: bool,
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
@@ -1388,11 +1455,13 @@ impl WprsServerState {
         };
         let framerate_setting = FramerateSetting::fixed(initial_hz).unwrap_or_default();
 
+        let start_time = Instant::now();
         Ok(Self {
             dh: dh.clone(),
             lh,
             compositor_state: CompositorState::new::<Self>(&dh),
-            start_time: Instant::now(),
+            start_time,
+            presentation_pacer: PresentationPacer::new(start_time),
             frame_interval,
             framerate_setting,
             adaptive_hybrid: AdaptiveHybridConfig::default(),
@@ -1402,6 +1471,9 @@ impl WprsServerState {
             worker_count: workers.get(),
             idle_refresh_timer_deadline: None,
             idle_refresh_timer_gen: 0,
+            scheduled_frame_callbacks: BTreeMap::new(),
+            frame_callback_timer_deadline: None,
+            frame_callback_timer_gen: 0,
             xwayland_enabled,
             xdg_shell_state: XdgShellState::new::<Self>(&dh),
             xdg_decoration_state: XdgDecorationState::new::<Self>(&dh),
@@ -1469,12 +1541,24 @@ impl WprsServerState {
         self.framerate_setting.resolve_base_hz(max_refresh_mhz)
     }
 
+    pub(crate) fn sync_link_limits(&mut self) {
+        let pacing_bps = if let Some(session) = self.session.as_mut() {
+            let max_in_flight = session.link_estimator.max_in_flight_frames();
+            session.frame_backpressure.set_max_in_flight(max_in_flight);
+            session.link_estimator.pacing_bps()
+        } else {
+            0
+        };
+        self.serializer.set_pacing_bps(pacing_bps);
+    }
+
     pub(crate) fn refresh_target_framerate(&mut self) {
         let base_hz = self.resolve_base_framerate_hz();
         self.frame_interval = FramerateSetting::frame_interval_for_hz(base_hz);
         if let Some(session) = self.session.as_mut() {
             session.link_estimator.set_base_framerate_hz(base_hz);
         }
+        self.sync_link_limits();
     }
 
     /// Configures `--framerate` (`Fixed(hz)` or `Auto`), immediately resolving
@@ -1507,6 +1591,7 @@ impl WprsServerState {
         {
             in_flight.clear_degraded_on_return = true;
         }
+        self.sync_link_limits();
         Ok(())
     }
 
@@ -1677,6 +1762,7 @@ impl WprsServerState {
             session
                 .link_estimator
                 .on_backpressure_saturation(now, oldest_age);
+            self.sync_link_limits();
         }
     }
 
@@ -1872,6 +1958,7 @@ impl WprsServerState {
                 session.link_estimator.record_delivery(sample);
             }
         }
+        self.sync_link_limits();
 
         if !in_flight.discard_shadow
             && let Some(session) = self
@@ -1987,15 +2074,16 @@ impl WprsServerState {
         // "The server should give some time for the client to draw and commit
         // after sending the frame callback events to let it hit the next output
         // refresh."
-        if let Some(session) = self.active_session() {
-            session.link_estimator.frame_callback_ready_at(
-                now,
+        let (period, extra_pace) = if let Some(session) = self.active_session() {
+            session.link_estimator.frame_callback_pacing(
                 self.frame_interval,
                 session.frame_backpressure.in_flight_count(),
             )
         } else {
-            now + self.frame_interval.saturating_sub(Duration::from_millis(2))
-        }
+            (self.frame_interval, Duration::ZERO)
+        };
+        self.presentation_pacer
+            .next_frame_wake(now, period, extra_pace)
     }
 
     pub(crate) fn fire_frame_callbacks(&self, surface: &WlSurface, callbacks: Vec<WlCallback>) {
@@ -2030,42 +2118,81 @@ impl WprsServerState {
         }
     }
 
+    fn flush_due_frame_callbacks(&mut self, now: Instant) {
+        while let Some(&deadline) = self.scheduled_frame_callbacks.keys().next() {
+            if deadline > now {
+                break;
+            }
+            let Some(entries) = self.scheduled_frame_callbacks.remove(&deadline) else {
+                break;
+            };
+            for (surface, surface_id, callbacks) in entries {
+                if !surface.is_alive() {
+                    continue;
+                }
+                if self.active_session().is_some_and(|session| {
+                    session.frame_backpressure.is_deferred(surface_id)
+                        || session.is_surface_paused(surface_id)
+                }) {
+                    self.hold_frame_callbacks(&surface, surface_id, callbacks, now);
+                } else {
+                    self.fire_frame_callbacks(&surface, callbacks);
+                }
+            }
+        }
+        self.arm_next_frame_callback_timer(now);
+    }
+
+    fn arm_next_frame_callback_timer(&mut self, now: Instant) {
+        let Some(&next_deadline) = self.scheduled_frame_callbacks.keys().next() else {
+            self.frame_callback_timer_deadline = None;
+            return;
+        };
+        if self
+            .frame_callback_timer_deadline
+            .is_some_and(|existing| existing <= next_deadline)
+        {
+            return;
+        }
+        self.frame_callback_timer_gen = self.frame_callback_timer_gen.wrapping_add(1);
+        let expected_gen = self.frame_callback_timer_gen;
+        self.frame_callback_timer_deadline = Some(next_deadline);
+        let delay = next_deadline.saturating_duration_since(now);
+        self.lh
+            .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                if state.frame_callback_timer_gen == expected_gen {
+                    state.frame_callback_timer_deadline = None;
+                    state.flush_due_frame_callbacks(Instant::now());
+                }
+                TimeoutAction::Drop
+            })
+            .expect("timer registration should never fail");
+    }
+
     pub(crate) fn schedule_or_fire_frame_callbacks(
         &mut self,
         surface: WlSurface,
         surface_id: WlSurfaceId,
-        mut callbacks: Vec<WlCallback>,
+        callbacks: Vec<WlCallback>,
         ready_at: Instant,
     ) {
         if callbacks.is_empty() || !surface.is_alive() {
             return;
         }
-        let delay = ready_at.saturating_duration_since(Instant::now());
-        if delay.is_zero() {
+        let now = Instant::now();
+        if ready_at <= now && self.scheduled_frame_callbacks.is_empty() {
             self.fire_frame_callbacks(&surface, callbacks);
             return;
         }
-        self.lh
-            .insert_source(Timer::from_duration(delay), move |_, _, state| {
-                if !surface.is_alive() {
-                    return TimeoutAction::Drop;
-                }
-                if state.active_session().is_some_and(|session| {
-                    session.frame_backpressure.is_deferred(surface_id)
-                        || session.is_surface_paused(surface_id)
-                }) {
-                    state.hold_frame_callbacks(
-                        &surface,
-                        surface_id,
-                        mem::take(&mut callbacks),
-                        Instant::now(),
-                    );
-                    return TimeoutAction::Drop;
-                }
-                state.fire_frame_callbacks(&surface, mem::take(&mut callbacks));
-                TimeoutAction::Drop
-            })
-            .expect("timer registration should never fail");
+        self.scheduled_frame_callbacks
+            .entry(ready_at)
+            .or_default()
+            .push((surface, surface_id, callbacks));
+        if ready_at <= now {
+            self.flush_due_frame_callbacks(now);
+        } else {
+            self.arm_next_frame_callback_timer(now);
+        }
     }
 
     pub(crate) fn release_held_frame_callbacks(&mut self, surface_id: WlSurfaceId) {

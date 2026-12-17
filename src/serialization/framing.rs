@@ -3468,12 +3468,39 @@ impl StreamingCompressedTiles {
     pub fn framed_write_with_interleave<W, F>(
         self,
         stream: &mut W,
-        mut high_notify: Option<&Receiver<()>>,
-        mut drain_high: F,
+        high_notify: Option<&Receiver<()>>,
+        drain_high: F,
     ) -> Result<usize>
     where
         W: Write,
         F: FnMut(&mut W) -> Result<bool>,
+    {
+        self.framed_write_with_interleave_and_pace(
+            stream,
+            high_notify,
+            drain_high,
+            MAX_COALESCED_TILE_BYTES,
+            |_, _, _, _| Ok(()),
+        )
+    }
+
+    /// Streams `RawBufferHeader` followed by marker-framed tiles, coalescing up
+    /// to `max_batch_bytes` per flush and invoking `on_batch_flushed` after
+    /// each flushed tile batch (with `has_more` indicating whether more tiles
+    /// remain) so WAN pacing can sleep between slices while still interleaving
+    /// `High`-priority objects via `drain_high`.
+    pub(crate) fn framed_write_with_interleave_and_pace<W, F, P>(
+        self,
+        stream: &mut W,
+        mut high_notify: Option<&Receiver<()>>,
+        mut drain_high: F,
+        max_batch_bytes: usize,
+        mut on_batch_flushed: P,
+    ) -> Result<usize>
+    where
+        W: Write,
+        F: FnMut(&mut W) -> Result<bool>,
+        P: FnMut(&mut W, usize, bool, &mut F) -> Result<()>,
     {
         let has_alpha = self.header.metadata.format == BufferFormat::Argb8888;
         self.header.framed_write(stream).location(loc!())?;
@@ -3516,10 +3543,14 @@ impl StreamingCompressedTiles {
             total_compressed_size += batch_bytes;
             remaining -= 1;
 
-            while remaining > 0 && batch_bytes < MAX_COALESCED_TILE_BYTES {
+            while remaining > 0 && batch_bytes < max_batch_bytes {
                 if drain_high(stream).location(loc!())? {
                     stream.flush().location(loc!())?;
-                    batch_bytes = 0;
+                    if batch_bytes > 0 {
+                        on_batch_flushed(stream, batch_bytes, true, &mut drain_high)
+                            .location(loc!())?;
+                        batch_bytes = 0;
+                    }
                 }
                 let Ok(tile) = self.tiles.try_recv() else {
                     break;
@@ -3532,6 +3563,10 @@ impl StreamingCompressedTiles {
             }
 
             stream.flush().location(loc!())?;
+            if batch_bytes > 0 {
+                on_batch_flushed(stream, batch_bytes, remaining > 0, &mut drain_high)
+                    .location(loc!())?;
+            }
         }
 
         Ok(total_compressed_size)
@@ -3556,17 +3591,46 @@ impl CompressedTileStream {
     pub fn read_from_stream_with_interleave<R: Read, F, G>(
         stream: &mut R,
         on_stream: F,
-        mut on_interleaved_object: G,
+        on_interleaved_object: G,
     ) -> Result<()>
     where
         F: FnOnce(Self) -> Result<()>,
         G: FnMut(&mut R) -> Result<()>,
+    {
+        Self::read_from_stream_with_interleave_and_complete(
+            stream,
+            on_stream,
+            on_interleaved_object,
+            || {},
+        )
+    }
+
+    /// Reads a `RawBuffer` stream and invokes `on_complete` immediately after
+    /// reading the final tile (right before forwarding it on `tiles_tx`, or
+    /// right before `on_stream` for zero-tile frames) so receive-completion
+    /// timestamps exclude decode time.
+    pub(crate) fn read_from_stream_with_interleave_and_complete<R: Read, F, G, C>(
+        stream: &mut R,
+        on_stream: F,
+        mut on_interleaved_object: G,
+        on_complete: C,
+    ) -> Result<()>
+    where
+        F: FnOnce(Self) -> Result<()>,
+        G: FnMut(&mut R) -> Result<()>,
+        C: FnOnce(),
     {
         let header = RawBufferHeader::framed_read(stream).location(loc!())?;
         let has_alpha = header.metadata.format == BufferFormat::Argb8888;
         let tile_rects = header.tile_rects.clone();
         let n_tiles = tile_rects.len();
         let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+        let mut on_complete = Some(on_complete);
+        if n_tiles == 0
+            && let Some(cb) = on_complete.take()
+        {
+            cb();
+        }
         on_stream(Self {
             header,
             tiles: tiles_rx,
@@ -3578,7 +3642,7 @@ impl CompressedTileStream {
             err
         };
 
-        for _ in 0..n_tiles {
+        for tile_idx in 0..n_tiles {
             let tile = loop {
                 match TileStreamMarker::framed_read(stream)
                     .map_err(forward_err)
@@ -3596,6 +3660,11 @@ impl CompressedTileStream {
                     },
                 }
             };
+            if tile_idx + 1 == n_tiles
+                && let Some(cb) = on_complete.take()
+            {
+                cb();
+            }
             // Drain all `n_tiles` off `stream` even if the consumer dropped
             // `tiles_rx` early (e.g. when `handle_buffer` fails to decode) so
             // unread tile bytes cannot desynchronize the next `MessageType` on
@@ -3766,10 +3835,7 @@ impl VideoFrame {
     pub fn wire_bytes(&self) -> u64 {
         (VIDEO_FRAME_HEADER_LEN + self.payload.len()) as u64
     }
-}
-
-impl Framed for VideoFrame {
-    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+    pub(crate) fn write_header<W: Write>(&self, stream: &mut W) -> Result<()> {
         self.validate().location(loc!())?;
         let payload_len = u32::try_from(self.payload.len())
             .context(loc!(), "VideoFrame payload length exceeds u32")?;
@@ -3798,7 +3864,13 @@ impl Framed for VideoFrame {
             cur.put_u32(self.encoded_height);
             cur.put_u32(payload_len);
         })
-        .location(loc!())?;
+        .location(loc!())
+    }
+}
+
+impl Framed for VideoFrame {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        self.write_header(stream).location(loc!())?;
         stream.write_all(&self.payload).location(loc!())?;
         Ok(())
     }

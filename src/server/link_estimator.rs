@@ -34,17 +34,58 @@ use crate::serialization::framing::TileRect;
 use crate::video::tracker::LinkSnapshot;
 
 /// Two-window baseline `min_rtt` refresh interval so upward route shifts
-/// recover within `1..=2` windows instead of pinning queuing delay forever.
-const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
+/// recover within `1..=2` windows (`60..=120 s`) without absorbing short
+/// standing queues.
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Maximum serialized frame size (bytes) eligible to advance or rotate
+/// `MinRttFilter` upward. Larger frames include serialization delay and may
+/// only lower `min_rtt` (or seed it when uninitialized).
+const MIN_RTT_MAX_SAMPLE_BYTES: u64 = 4_096;
 
 /// Minimum serialized frame size (bytes) eligible to update `estimated_bps`.
 /// Smaller frames are latency-dominated and update `min_rtt` / queuing delay
 /// without poisoning the throughput estimate.
 const MIN_THROUGHPUT_SAMPLE_BYTES: u64 = 16_384;
 
-/// Minimum serialized frame size (bytes) allowed to estimate throughput from
-/// raw `rtt` when no pipelined inter-ACK or excess queuing delay is available.
-const MIN_COLD_RTT_THROUGHPUT_BYTES: u64 = 65_536;
+/// Minimum excess queuing delay required before an unpipelined frame is
+/// treated as network-limited rather than application-limited.
+const NETWORK_LIMITED_MIN_QUEUE_DELAY: Duration = Duration::from_millis(5);
+
+/// Multiplicative bandwidth backoff factor applied when `TrendlineEstimator`
+/// reports `Overusing` without a lower network-limited delivery-rate sample.
+const OVERUSE_BACKOFF_FACTOR: f64 = 0.85;
+
+/// Minimum interval between `TrendlineEstimator`-triggered multiplicative
+/// bandwidth reductions.
+const OVERUSE_BACKOFF_COOLDOWN: Duration = Duration::from_millis(200);
+
+/// Minimum estimated bandwidth floor (100 kbps) after multiplicative backoff.
+const MIN_ESTIMATED_BPS: u64 = 100_000;
+
+/// Uninterrupted clean-hold interval before multiplying a depressed
+/// application-limited bandwidth estimate upward by `1.5x`.
+const ALR_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Ceiling (150 Mbps) for gentle `1.5x` application-limited bandwidth recovery.
+const ALR_RECOVERY_CEILING_BPS: u64 = 150_000_000;
+
+/// Duration of clean sparse-only (`< 16 KiB`) traffic after which a depressed
+/// bandwidth estimate below [`ALR_RECOVERY_CEILING_BPS`] is cleared back to
+/// unmeasured (`None`).
+const SPARSE_IDLE_RESET_DURATION: Duration = Duration::from_secs(60);
+
+/// Hard ceiling on BDP-scaled `max_in_flight_frames` so high-RTT links keep
+/// the pipe filled without unbounded memory growth.
+const MAX_BDP_IN_FLIGHT_FRAMES: usize = 12;
+
+/// Minimum RTT/estimated-bandwidth threshold (100 Mbps) below which WAN-only
+/// `16 KiB` slice pacing activates (at `1.25x` estimated bandwidth).
+pub const WAN_PACING_MAX_BPS: u64 = 100_000_000;
+
+/// Minimum pacing rate (2 Mbps) when WAN slice pacing is active so very slow
+/// links remain responsive without stalling the writer thread.
+const MIN_WAN_PACING_BPS: u64 = 2_000_000;
 
 /// Floor on per-frame delivery duration when converting bytes to bits/sec so
 /// sub-microsecond or synthetic zero-duration samples stay bounded.
@@ -137,6 +178,449 @@ fn split_quadrants(rect: TileRect) -> ([TileRect; 4], usize) {
     (out, n)
 }
 
+/// Returns `(utility, relative_wire_size)` for quality tier index `tier_idx`
+/// in the Lyapunov drift-plus-penalty objective.
+#[inline]
+fn tier_profile(tier_idx: usize) -> (f64, f64) {
+    const PROFILES: [(f64, f64); 4] = [(1.00, 1.00), (0.90, 0.58), (0.78, 0.34), (0.62, 0.20)];
+    if let Some(&profile) = PROFILES.get(tier_idx) {
+        return profile;
+    }
+    let extra = (tier_idx - (PROFILES.len() - 1)) as i32;
+    let utility = (0.62 - 0.12 * f64::from(extra)).max(0.10);
+    let rel_wire = (0.20 * 0.65_f64.powi(extra)).max(0.05);
+    (utility, rel_wire)
+}
+
+#[inline]
+fn has_proper_fps_divisor(base_hz: u32, floor_hz: u32) -> bool {
+    (floor_hz..base_hz).any(|hz| base_hz.is_multiple_of(hz))
+}
+
+/// Returns the next lower exact integer divisor of `base_hz` in
+/// `[floor_hz, current_hz)`, falling back to `3/4` stepping only when `base_hz`
+/// has no exact divisor in `[floor_hz, base_hz)`.
+fn next_lower_fps_divisor(base_hz: u32, current_hz: u32, floor_hz: u32) -> u32 {
+    if current_hz <= floor_hz {
+        return current_hz;
+    }
+    if let Some(hz) = (floor_hz..current_hz)
+        .rev()
+        .find(|hz| base_hz.is_multiple_of(*hz))
+    {
+        return hz;
+    }
+    if has_proper_fps_divisor(base_hz, floor_hz) {
+        return current_hz;
+    }
+    ((current_hz * 3) / 4)
+        .min(current_hz.saturating_sub(5))
+        .max(floor_hz)
+}
+
+/// Returns the next higher exact integer divisor of `base_hz` in
+/// `(current_hz, base_hz]`, falling back to additive stepping only when
+/// `base_hz` has no exact divisor in `[floor_hz, base_hz)`.
+fn next_higher_fps_divisor(base_hz: u32, current_hz: u32, floor_hz: u32) -> u32 {
+    if current_hz >= base_hz {
+        return base_hz;
+    }
+    if !has_proper_fps_divisor(base_hz, floor_hz) {
+        let step = (base_hz / 10).max(5);
+        return current_hz.saturating_add(step).min(base_hz);
+    }
+    ((current_hz + 1)..=base_hz)
+        .find(|hz| base_hz.is_multiple_of(*hz))
+        .unwrap_or(base_hz)
+}
+
+/// Delay-gradient bandwidth usage hypothesis emitted by `TrendlineEstimator`.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub enum BandwidthUsage {
+    #[default]
+    Normal,
+    Underusing,
+    Overusing,
+}
+
+#[derive(Debug, Copy, Clone, Default)]
+struct TrendlinePoint {
+    arrival_time_ms: f64,
+    smoothed_delay_ms: f64,
+}
+
+const TRENDLINE_WINDOW_SIZE: usize = 20;
+
+/// Fixed-size, allocation-free GCC `TrendlineEstimator` running 20-sample OLS
+/// regression over smoothed inter-arrival delay variation against an adaptive
+/// threshold.
+#[derive(Debug, Clone)]
+struct TrendlineEstimator {
+    window: [TrendlinePoint; TRENDLINE_WINDOW_SIZE],
+    head: usize,
+    count: usize,
+    num_deltas: usize,
+    accumulated_delay: f64,
+    smoothed_delay: f64,
+    threshold: f64,
+    prev_trend: f64,
+    time_over_using: f64,
+    overuse_counter: u32,
+    hypothesis: BandwidthUsage,
+    last_arrival_ms: Option<f64>,
+    last_update_ms: Option<f64>,
+}
+
+impl Default for TrendlineEstimator {
+    fn default() -> Self {
+        Self {
+            window: [TrendlinePoint::default(); TRENDLINE_WINDOW_SIZE],
+            head: 0,
+            count: 0,
+            num_deltas: 0,
+            accumulated_delay: 0.0,
+            smoothed_delay: 0.0,
+            threshold: 12.5,
+            prev_trend: 0.0,
+            time_over_using: -1.0,
+            overuse_counter: 0,
+            hypothesis: BandwidthUsage::Normal,
+            last_arrival_ms: None,
+            last_update_ms: None,
+        }
+    }
+}
+
+impl TrendlineEstimator {
+    fn reset_window(&mut self, keep_threshold: bool) {
+        self.head = 0;
+        self.count = 0;
+        self.num_deltas = 0;
+        self.accumulated_delay = 0.0;
+        self.smoothed_delay = 0.0;
+        self.prev_trend = 0.0;
+        self.time_over_using = -1.0;
+        self.overuse_counter = 0;
+        self.hypothesis = BandwidthUsage::Normal;
+        self.last_arrival_ms = None;
+        if !keep_threshold {
+            self.threshold = 12.5;
+            self.last_update_ms = None;
+        }
+    }
+
+    #[inline]
+    fn state_at(&self, now_ms: f64) -> BandwidthUsage {
+        const IDLE_RESET_MS: f64 = 1_000.0;
+        if self
+            .last_arrival_ms
+            .is_some_and(|prev| now_ms - prev > IDLE_RESET_MS)
+        {
+            BandwidthUsage::Normal
+        } else {
+            self.hypothesis
+        }
+    }
+
+    fn linear_fit_slope(&self) -> f64 {
+        let n = self.count as f64;
+        if n <= 1.0 {
+            return 0.0;
+        }
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+        for i in 0..self.count {
+            let p = self.window[(self.head + i) % TRENDLINE_WINDOW_SIZE];
+            sum_x += p.arrival_time_ms;
+            sum_y += p.smoothed_delay_ms;
+        }
+        let mean_x = sum_x / n;
+        let mean_y = sum_y / n;
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for i in 0..self.count {
+            let p = self.window[(self.head + i) % TRENDLINE_WINDOW_SIZE];
+            let dx = p.arrival_time_ms - mean_x;
+            num += dx * (p.smoothed_delay_ms - mean_y);
+            den += dx * dx;
+        }
+        if den > 1e-9 { num / den } else { 0.0 }
+    }
+
+    fn update_threshold(&mut self, modified_trend: f64, now_ms: f64) {
+        const MAX_ADAPT_OFFSET_MS: f64 = 15.0;
+        const K_UP: f64 = 0.0087;
+        const K_DOWN: f64 = 0.039;
+        let abs_trend = modified_trend.abs();
+        let Some(last_ms) = self.last_update_ms else {
+            self.last_update_ms = Some(now_ms);
+            return;
+        };
+        if abs_trend > self.threshold + MAX_ADAPT_OFFSET_MS {
+            self.last_update_ms = Some(now_ms);
+            return;
+        }
+        let k = if abs_trend < self.threshold {
+            K_DOWN
+        } else {
+            K_UP
+        };
+        let dt_ms = (now_ms - last_ms).clamp(0.0, 100.0);
+        self.threshold =
+            (self.threshold + k * (abs_trend - self.threshold) * dt_ms).clamp(6.0, 600.0);
+        self.last_update_ms = Some(now_ms);
+    }
+
+    fn update(&mut self, recv_delta_ms: f64, send_delta_ms: f64, arrival_time_ms: f64) {
+        const SMOOTHING_COEFF: f64 = 0.9;
+        const THRESHOLD_GAIN: f64 = 4.0;
+        const OVERUSE_TIME_THRESHOLD_MS: f64 = 100.0;
+        const IDLE_RESET_MS: f64 = 1_000.0;
+        const MIN_SAMPLES: usize = 4;
+
+        let idle_gap = self
+            .last_arrival_ms
+            .is_some_and(|prev| arrival_time_ms - prev > IDLE_RESET_MS || arrival_time_ms < prev);
+        if idle_gap
+            || recv_delta_ms > IDLE_RESET_MS
+            || send_delta_ms > IDLE_RESET_MS
+            || recv_delta_ms < -1.0
+            || send_delta_ms < -1.0
+        {
+            self.reset_window(true);
+            self.last_arrival_ms = Some(arrival_time_ms);
+            return;
+        }
+        self.last_arrival_ms = Some(arrival_time_ms);
+        self.num_deltas = self.num_deltas.saturating_add(1).min(1_000);
+
+        let delay_delta_ms = recv_delta_ms - send_delta_ms;
+        self.accumulated_delay += delay_delta_ms;
+        self.smoothed_delay = SMOOTHING_COEFF * self.smoothed_delay
+            + (1.0 - SMOOTHING_COEFF) * self.accumulated_delay;
+
+        let point = TrendlinePoint {
+            arrival_time_ms,
+            smoothed_delay_ms: self.smoothed_delay,
+        };
+        if self.count == TRENDLINE_WINDOW_SIZE {
+            self.window[self.head] = point;
+            self.head = (self.head + 1) % TRENDLINE_WINDOW_SIZE;
+        } else {
+            self.window[(self.head + self.count) % TRENDLINE_WINDOW_SIZE] = point;
+            self.count += 1;
+        }
+
+        if self.count < MIN_SAMPLES {
+            self.hypothesis = BandwidthUsage::Normal;
+            return;
+        }
+
+        let trend = self.linear_fit_slope();
+        let modified_trend = (self.num_deltas.min(60) as f64) * trend * THRESHOLD_GAIN;
+        let ts_delta_ms = send_delta_ms.max(1.0);
+        if modified_trend > self.threshold {
+            if self.time_over_using < 0.0 {
+                self.time_over_using = ts_delta_ms / 2.0;
+            } else {
+                self.time_over_using += ts_delta_ms;
+            }
+            self.overuse_counter = self.overuse_counter.saturating_add(1);
+            if self.time_over_using > OVERUSE_TIME_THRESHOLD_MS
+                && self.overuse_counter > 1
+                && trend >= self.prev_trend - 1e-6
+            {
+                self.time_over_using = 0.0;
+                self.overuse_counter = 0;
+                self.hypothesis = BandwidthUsage::Overusing;
+            }
+        } else if modified_trend < -self.threshold {
+            self.time_over_using = -1.0;
+            self.overuse_counter = 0;
+            self.hypothesis = BandwidthUsage::Underusing;
+        } else {
+            self.time_over_using = -1.0;
+            self.overuse_counter = 0;
+            self.hypothesis = BandwidthUsage::Normal;
+        }
+        self.prev_trend = trend;
+        self.update_threshold(modified_trend, arrival_time_ms);
+    }
+}
+
+/// Two-window rolling minimum signed relative one-way delay filter (microseconds)
+/// for clock-skew-free OWDV baseline tracking.
+#[derive(Debug, Default)]
+struct MinRelativeOwdFilter {
+    window_start: Option<Instant>,
+    prev_window_min: Option<i64>,
+    curr_window_min: Option<i64>,
+}
+
+impl MinRelativeOwdFilter {
+    fn reset(&mut self) {
+        self.window_start = None;
+        self.prev_window_min = None;
+        self.curr_window_min = None;
+    }
+
+    #[inline]
+    fn min_owd(&self) -> Option<i64> {
+        match (self.prev_window_min, self.curr_window_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn update(&mut self, owd_us: i64, now: Instant, allow_rotate: bool) -> i64 {
+        if !allow_rotate {
+            match self.min_owd() {
+                None => {
+                    self.window_start = Some(now);
+                    self.prev_window_min = None;
+                    self.curr_window_min = Some(owd_us);
+                },
+                Some(current) if owd_us < current => {
+                    self.curr_window_min = Some(owd_us);
+                    if self.window_start.is_none() {
+                        self.window_start = Some(now);
+                    }
+                },
+                Some(_) => {},
+            }
+            return self.min_owd().expect("MinRelativeOwdFilter populated");
+        }
+        match self.window_start {
+            None => {
+                self.window_start = Some(now);
+                self.prev_window_min = None;
+                self.curr_window_min = Some(owd_us);
+            },
+            Some(start) => {
+                let elapsed = now.saturating_duration_since(start);
+                if elapsed >= MIN_RTT_WINDOW * 2 {
+                    self.window_start = Some(now);
+                    self.prev_window_min = None;
+                    self.curr_window_min = Some(owd_us);
+                } else if elapsed >= MIN_RTT_WINDOW {
+                    self.window_start = Some(now);
+                    self.prev_window_min = self.curr_window_min;
+                    self.curr_window_min = Some(owd_us);
+                } else {
+                    self.curr_window_min =
+                        Some(self.curr_window_min.map_or(owd_us, |m| m.min(owd_us)));
+                }
+            },
+        }
+        self.min_owd().expect("MinRelativeOwdFilter populated")
+    }
+}
+
+/// Clock-skew-free downlink/uplink OWDV unwrap and baseline tracker driven by
+/// wrapping 32-bit `client_recv_us` timestamps echoed in `Event::FrameAck`.
+#[derive(Debug, Default)]
+struct OwdTracker {
+    prev_raw_client_recv_us: Option<u32>,
+    prev_unwrapped_client_recv_us: i64,
+    prev_effective_send_us: i64,
+    prev_client_send_ack_us: i64,
+    prev_ack_us: i64,
+    prev_ack_instant: Option<Instant>,
+    downlink_min: MinRelativeOwdFilter,
+    uplink_min: MinRelativeOwdFilter,
+    downlink_trendline: TrendlineEstimator,
+    uplink_trendline: TrendlineEstimator,
+    uplink_congested: bool,
+}
+
+impl OwdTracker {
+    fn reset(&mut self) {
+        self.prev_raw_client_recv_us = None;
+        self.prev_unwrapped_client_recv_us = 0;
+        self.prev_effective_send_us = 0;
+        self.prev_client_send_ack_us = 0;
+        self.prev_ack_us = 0;
+        self.prev_ack_instant = None;
+        self.downlink_min.reset();
+        self.uplink_min.reset();
+        self.downlink_trendline.reset_window(false);
+        self.uplink_trendline.reset_window(false);
+        self.uplink_congested = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe(
+        &mut self,
+        raw_client_recv_us: u32,
+        effective_send_us: i64,
+        ack_us: i64,
+        decode_us: i64,
+        wire_bytes: u64,
+        now: Instant,
+    ) -> (Duration, BandwidthUsage, bool) {
+        const MAX_IDLE_GAP: Duration = Duration::from_secs(10);
+        const MAX_STEP_US: i64 = 5_000_000;
+        const UPLINK_CONGESTION_QUEUE: Duration = Duration::from_millis(30);
+
+        let ack_ms = ack_us as f64 / 1_000.0;
+        let unwrapped = match (self.prev_raw_client_recv_us, self.prev_ack_instant) {
+            (Some(prev_raw), Some(prev_instant))
+                if now.saturating_duration_since(prev_instant) <= MAX_IDLE_GAP =>
+            {
+                let diff = i64::from(raw_client_recv_us.wrapping_sub(prev_raw) as i32);
+                if diff.abs() > MAX_STEP_US {
+                    self.reset();
+                    0
+                } else {
+                    self.prev_unwrapped_client_recv_us.saturating_add(diff)
+                }
+            },
+            _ => {
+                self.reset();
+                0
+            },
+        };
+
+        let client_send_ack_us = unwrapped.saturating_add(decode_us);
+        if self.prev_raw_client_recv_us.is_some() {
+            let dt_dl_recv_ms = (unwrapped - self.prev_unwrapped_client_recv_us) as f64 / 1_000.0;
+            let dt_dl_send_ms = (effective_send_us - self.prev_effective_send_us) as f64 / 1_000.0;
+            self.downlink_trendline
+                .update(dt_dl_recv_ms, dt_dl_send_ms, ack_ms);
+
+            let dt_ul_recv_ms = (ack_us - self.prev_ack_us) as f64 / 1_000.0;
+            let dt_ul_send_ms =
+                (client_send_ack_us - self.prev_client_send_ack_us) as f64 / 1_000.0;
+            self.uplink_trendline
+                .update(dt_ul_recv_ms, dt_ul_send_ms, ack_ms);
+        }
+
+        let dl_usage = self.downlink_trendline.state_at(ack_ms);
+        let ul_usage = self.uplink_trendline.state_at(ack_ms);
+        let dl_allow_rotate =
+            wire_bytes <= MIN_RTT_MAX_SAMPLE_BYTES && dl_usage != BandwidthUsage::Overusing;
+        let ul_allow_rotate = ul_usage != BandwidthUsage::Overusing;
+
+        let dl_owd_us = unwrapped.saturating_sub(effective_send_us);
+        let ul_owd_us = ack_us.saturating_sub(client_send_ack_us);
+        let dl_min = self.downlink_min.update(dl_owd_us, now, dl_allow_rotate);
+        let ul_min = self.uplink_min.update(ul_owd_us, now, ul_allow_rotate);
+        let dl_queue = Duration::from_micros(dl_owd_us.saturating_sub(dl_min).max(0) as u64);
+        let ul_queue = Duration::from_micros(ul_owd_us.saturating_sub(ul_min).max(0) as u64);
+
+        self.prev_raw_client_recv_us = Some(raw_client_recv_us);
+        self.prev_unwrapped_client_recv_us = unwrapped;
+        self.prev_effective_send_us = effective_send_us;
+        self.prev_client_send_ack_us = client_send_ack_us;
+        self.prev_ack_us = ack_us;
+        self.prev_ack_instant = Some(now);
+        self.uplink_congested =
+            ul_usage == BandwidthUsage::Overusing || ul_queue > UPLINK_CONGESTION_QUEUE;
+        (dl_queue, dl_usage, self.uplink_congested)
+    }
+}
+
 /// One completed frame round-trip measurement recorded once both
 /// `EncodeJobDone` (wire bytes) and `FrameAck` (client acknowledgement) arrive
 /// for a `frame_seq`.
@@ -146,6 +630,47 @@ pub struct FrameDeliverySample {
     pub ack_at: Instant,
     pub wire_bytes: u64,
     pub in_flight_before_ack: usize,
+    /// Number of queued ordered frames still waiting in `wprsc` when this
+    /// frame finished decoding.
+    pub client_queue_depth: u16,
+    /// Client-side decode residency time between last-tile receive and decode
+    /// completion, subtracted from raw RTT so decode stalls do not masquerade
+    /// as network queuing.
+    pub client_decode_time: Duration,
+    /// Optional wrapping 32-bit `wprsc` monotonic microsecond receive timestamp
+    /// for clock-skew-free downlink/uplink OWDV separation.
+    pub client_recv_us: Option<u32>,
+    /// Server-side WAN slice-pacing delay accumulated while transmitting this
+    /// frame, subtracted from raw RTT before updating RTT and trendline state.
+    pub pacing_delay: Duration,
+    /// `false` when `FrameAck` arrived before `EncodeJobDone` recorded a valid
+    /// `encode_done_at <= ack_at` timestamp; invalid samples must not update
+    /// RTT, trendline, or throughput estimates.
+    pub rtt_valid: bool,
+}
+
+impl FrameDeliverySample {
+    /// Constructs a delivery sample with zero client-queue/decode/pacing
+    /// overhead, no OWDV timestamp, and `rtt_valid = true`.
+    #[inline]
+    pub const fn new(
+        sent_at: Instant,
+        ack_at: Instant,
+        wire_bytes: u64,
+        in_flight_before_ack: usize,
+    ) -> Self {
+        Self {
+            sent_at,
+            ack_at,
+            wire_bytes,
+            in_flight_before_ack,
+            client_queue_depth: 0,
+            client_decode_time: Duration::ZERO,
+            client_recv_us: None,
+            pacing_delay: Duration::ZERO,
+            rtt_valid: true,
+        }
+    }
 }
 
 /// Server-side encoding parameters selected by [`LinkEstimator`] for the next
@@ -178,6 +703,9 @@ pub struct AdaptiveHybridStatus {
     pub last_wire_bytes: Option<u64>,
     pub estimated_bps: Option<u64>,
     pub target_framerate_hz: u32,
+    pub max_in_flight_frames: usize,
+    pub bandwidth_usage: BandwidthUsage,
+    pub uplink_congested: bool,
     pub idle_refresh_frames: u64,
     pub idle_refresh_tiles: u64,
 }
@@ -201,7 +729,34 @@ impl MinRttFilter {
         }
     }
 
-    fn update(&mut self, rtt: Duration, now: Instant) -> Duration {
+    fn observe_lower_bound(&mut self, rtt: Duration, now: Instant) -> Option<Duration> {
+        if rtt.is_zero() {
+            return self.min_rtt();
+        }
+        match self.min_rtt() {
+            None => {
+                self.window_start = Some(now);
+                self.prev_window_min = None;
+                self.curr_window_min = Some(rtt);
+            },
+            Some(current) if rtt < current => {
+                self.curr_window_min = Some(rtt);
+                if self.window_start.is_none() {
+                    self.window_start = Some(now);
+                }
+            },
+            Some(_) => {},
+        }
+        self.min_rtt()
+    }
+
+    fn update(&mut self, rtt: Duration, now: Instant, allow_rotate: bool) -> Option<Duration> {
+        if rtt.is_zero() {
+            return self.min_rtt();
+        }
+        if !allow_rotate {
+            return self.observe_lower_bound(rtt, now);
+        }
         match self.window_start {
             None => {
                 self.window_start = Some(now);
@@ -223,7 +778,7 @@ impl MinRttFilter {
                 }
             },
         }
-        self.min_rtt().expect("MinRttFilter populated on update")
+        self.min_rtt()
     }
 }
 
@@ -235,7 +790,7 @@ pub struct LinkEstimator {
     base_mode: CompressionMode,
     worker_count: usize,
     base_framerate_hz: u32,
-    max_in_flight: usize,
+    base_max_in_flight: usize,
     /// Effective clamped `(quality, subsamp)` ladder with Tier 0 at index 0.
     /// Empty when inactive (`Lossless` or `!config.enabled`).
     tiers: Vec<(u8, JpegSubsamp)>,
@@ -245,12 +800,24 @@ pub struct LinkEstimator {
     force_fast_link: bool,
     fast_link_active: bool,
     fast_link_streak: u32,
+    origin: Option<Instant>,
     min_rtt: MinRttFilter,
     last_rtt: Option<Duration>,
     last_queue_delay: Duration,
     last_wire_bytes: Option<u64>,
+    last_sent_at: Option<Instant>,
     last_ack_at: Option<Instant>,
+    last_decode_time: Duration,
+    rtt_trendline: TrendlineEstimator,
+    owd_tracker: OwdTracker,
+    last_bandwidth_usage: BandwidthUsage,
     estimated_bps: Option<u64>,
+    last_overuse_backoff_at: Option<Instant>,
+    clean_hold_since: Option<Instant>,
+    last_bw_probe_at: Option<Instant>,
+    sparse_clean_since: Option<Instant>,
+    virtual_queue_ms: f64,
+    baseline_frame_wire_bytes_ema: f64,
     pressure_streak: u32,
     headroom_streak: u32,
     last_tier_change_at: Option<Instant>,
@@ -274,7 +841,7 @@ impl LinkEstimator {
             base_mode,
             worker_count,
             base_framerate_hz,
-            max_in_flight,
+            base_max_in_flight: max_in_flight,
             tiers: Vec::new(),
             tier_idx: 0,
             optimize_jpeg_coding: false,
@@ -282,12 +849,24 @@ impl LinkEstimator {
             force_fast_link: false,
             fast_link_active: false,
             fast_link_streak: 0,
+            origin: None,
             min_rtt: MinRttFilter::default(),
             last_rtt: None,
             last_queue_delay: Duration::ZERO,
             last_wire_bytes: None,
+            last_sent_at: None,
             last_ack_at: None,
+            last_decode_time: Duration::ZERO,
+            rtt_trendline: TrendlineEstimator::default(),
+            owd_tracker: OwdTracker::default(),
+            last_bandwidth_usage: BandwidthUsage::Normal,
             estimated_bps: None,
+            last_overuse_backoff_at: None,
+            clean_hold_since: None,
+            last_bw_probe_at: None,
+            sparse_clean_since: None,
+            virtual_queue_ms: 0.0,
+            baseline_frame_wire_bytes_ema: 0.0,
             pressure_streak: 0,
             headroom_streak: 0,
             last_tier_change_at: None,
@@ -417,6 +996,7 @@ impl LinkEstimator {
         self.tier_idx = 0;
         self.pressure_streak = 0;
         self.headroom_streak = 0;
+        self.virtual_queue_ms = 0.0;
         self.last_tier_change_at = None;
         self.rebuild_tiers();
     }
@@ -540,9 +1120,14 @@ impl LinkEstimator {
     /// Applies in both `Hybrid` and `Lossless` modes so high-bandwidth links
     /// enter `FastLink` with hysteresis (`>= 10 Gbps` enter / `< 8 Gbps` exit)
     /// and drop back immediately when RTT queuing delay or saturation spikes.
-    fn update_fast_link_on_sample(&mut self, sample: FrameDeliverySample, queue_delay: Duration) {
+    fn update_fast_link_on_sample(
+        &mut self,
+        sample: FrameDeliverySample,
+        queue_delay: Duration,
+        max_in_flight: usize,
+    ) {
         let congested = queue_delay >= FAST_LINK_MAX_QUEUE_DELAY
-            || (sample.in_flight_before_ack >= self.max_in_flight
+            || (sample.in_flight_before_ack >= max_in_flight
                 && queue_delay >= Duration::from_millis(1));
         if congested {
             self.fast_link_active = false;
@@ -551,7 +1136,7 @@ impl LinkEstimator {
         }
         if self.force_fast_link {
             if !self.fast_link_active {
-                if sample.in_flight_before_ack < self.max_in_flight {
+                if sample.in_flight_before_ack < max_in_flight {
                     self.fast_link_streak = self.fast_link_streak.saturating_add(1);
                     if self.fast_link_streak >= FAST_LINK_ENTER_CONFIRM_SAMPLES {
                         self.fast_link_active = true;
@@ -573,7 +1158,7 @@ impl LinkEstimator {
             if bps < FAST_LINK_EXIT_BPS {
                 self.fast_link_active = false;
             }
-        } else if bps >= FAST_LINK_ENTER_BPS && sample.in_flight_before_ack < self.max_in_flight {
+        } else if bps >= FAST_LINK_ENTER_BPS && sample.in_flight_before_ack < max_in_flight {
             self.fast_link_streak = self.fast_link_streak.saturating_add(1);
             if self.fast_link_streak >= FAST_LINK_ENTER_CONFIRM_SAMPLES {
                 self.fast_link_active = true;
@@ -584,21 +1169,63 @@ impl LinkEstimator {
         }
     }
 
-    /// Returns the estimator-driven in-flight wire-byte budget (`~32 ms` of
-    /// estimated wire bandwidth, capped at `40 MB`), or `None` before a
-    /// throughput sample has been observed so callers fall back to
-    /// `MAX_IN_FLIGHT_FRAMES` alone.
+    /// Returns the BDP-scaled in-flight frame cap
+    /// (`ceil(min_rtt * target_framerate_hz) + 2`), clamped to
+    /// `[base_max_in_flight, 12.max(base_max_in_flight)]`.
+    #[inline]
+    pub fn max_in_flight_frames(&self) -> usize {
+        let Some(min_rtt) = self.min_rtt.min_rtt() else {
+            return self.base_max_in_flight;
+        };
+        let bdp_frames = (min_rtt.as_secs_f64() * f64::from(self.target_framerate_hz())).ceil();
+        let desired = (bdp_frames.max(0.0) as usize).saturating_add(2);
+        let cap = MAX_BDP_IN_FLIGHT_FRAMES.max(self.base_max_in_flight);
+        desired.clamp(self.base_max_in_flight, cap)
+    }
+
+    /// Returns the estimator-driven in-flight wire-byte budget covering
+    /// propagation delay plus `~32 ms` of queuing headroom
+    /// (`estimated_bps * (min_rtt + 32 ms) / 8`, clamped to `[4 KiB, 40 MB]`),
+    /// or `None` before a throughput sample has been observed.
     ///
     /// Applies in both `Hybrid` and `Lossless` modes because `estimated_bps` is
     /// updated on every eligible delivery sample regardless of compression mode.
     #[inline]
     pub fn in_flight_wire_byte_budget(&self) -> Option<u64> {
-        const TARGET_IN_FLIGHT_QUEUE_MS: u64 = 32;
+        const TARGET_IN_FLIGHT_QUEUE_US: u128 = 32_000;
         const MIN_IN_FLIGHT_WIRE_BYTES: u64 = 4_096;
         const MAX_IN_FLIGHT_WIRE_BYTES: u64 = 40_000_000;
         let bps = self.estimated_bps?;
-        let bytes = (u128::from(bps) * u128::from(TARGET_IN_FLIGHT_QUEUE_MS)) / 8_000;
-        Some((bytes as u64).clamp(MIN_IN_FLIGHT_WIRE_BYTES, MAX_IN_FLIGHT_WIRE_BYTES))
+        let min_rtt_us = self.min_rtt.min_rtt().map_or(0, |d| d.as_micros());
+        let bytes =
+            (u128::from(bps).saturating_mul(min_rtt_us + TARGET_IN_FLIGHT_QUEUE_US)) / 8_000_000;
+        Some(
+            (bytes.min(u128::from(MAX_IN_FLIGHT_WIRE_BYTES)) as u64)
+                .clamp(MIN_IN_FLIGHT_WIRE_BYTES, MAX_IN_FLIGHT_WIRE_BYTES),
+        )
+    }
+
+    /// Returns the WAN slice-pacing rate in bits/sec (`0` on unmeasured links,
+    /// `FastLink`, or `>= 100 Mbps` LAN so the writer takes the unthrottled
+    /// zero-delay path).
+    #[inline]
+    pub fn pacing_bps(&self) -> u64 {
+        if self.fast_link_active {
+            return 0;
+        }
+        let Some(bps) = self.estimated_bps else {
+            return 0;
+        };
+        if bps >= WAN_PACING_MAX_BPS {
+            return 0;
+        }
+        (bps.saturating_mul(5) / 4).max(MIN_WAN_PACING_BPS)
+    }
+
+    /// Returns whether OWDV telemetry currently observes uplink congestion.
+    #[inline]
+    pub fn is_uplink_congested(&self) -> bool {
+        self.owd_tracker.uplink_congested
     }
 
     /// Returns the active effective target framerate in Hz.
@@ -611,27 +1238,28 @@ impl LinkEstimator {
         }
     }
 
-    /// Computes the next `wl_surface.frame` callback ready deadline, applying
-    /// light pacing under active WAN saturation so in-flight depth stays near
-    /// `1..=2` instead of pegging at `max_in_flight`.
+    /// Returns `(frame_period, extra_pace)` for `PresentationPacer`, applying
+    /// light saturation pacing only once `in_flight` approaches the BDP-scaled
+    /// [`Self::max_in_flight_frames`] limit.
     #[inline]
-    pub fn frame_callback_ready_at(
+    pub fn frame_callback_pacing(
         &self,
-        now: Instant,
         base_interval: Duration,
         in_flight: usize,
-    ) -> Instant {
+    ) -> (Duration, Duration) {
         let interval = if self.is_active() && self.target_framerate_hz < self.base_framerate_hz {
             Duration::from_secs_f64(1.0 / f64::from(self.target_framerate_hz))
         } else {
             base_interval
         };
+        let max_in_flight = self.max_in_flight_frames();
+        let soft_in_flight = max_in_flight.saturating_sub(1).max(2);
         let extra_pace = if self.is_active()
             && (self.tier_idx > 0 || self.target_framerate_hz < self.base_framerate_hz)
         {
-            if in_flight >= self.max_in_flight {
+            if in_flight >= max_in_flight {
                 interval
-            } else if in_flight >= 2 {
+            } else if in_flight >= soft_in_flight {
                 interval / 2
             } else {
                 Duration::ZERO
@@ -639,78 +1267,201 @@ impl LinkEstimator {
         } else {
             Duration::ZERO
         };
-        now + interval
-            .saturating_add(extra_pace)
-            .saturating_sub(Duration::from_millis(2))
+        (interval, extra_pace)
     }
 
+    #[inline]
+    fn smooth_bps(prev: u64, sample_bps: u64) -> u64 {
+        let (w_prev, w_new) = if sample_bps < prev {
+            (0.65_f64, 0.35_f64)
+        } else {
+            (0.75_f64, 0.25_f64)
+        };
+        let smoothed = ((prev as f64).ln() * w_prev + (sample_bps as f64).ln() * w_new)
+            .exp()
+            .round();
+        (smoothed as u64).clamp(1, MAX_ESTIMATED_BPS)
+    }
+
+    #[inline]
+    fn bytes_per_duration_bps(wire_bytes: u64, dur: Duration) -> u64 {
+        let clamped_dur = dur.max(MIN_DELIVERY_DURATION);
+        let bits = u128::from(wire_bytes).saturating_mul(8);
+        let nanos = clamped_dur.as_nanos().max(1);
+        bits.saturating_mul(1_000_000_000)
+            .checked_div(nanos)
+            .unwrap_or(u128::from(MAX_ESTIMATED_BPS))
+            .clamp(1, u128::from(MAX_ESTIMATED_BPS)) as u64
+    }
+
+    #[inline]
+    fn signed_diff_ms(later: Instant, earlier: Instant) -> f64 {
+        match later.checked_duration_since(earlier) {
+            Some(d) => d.as_secs_f64() * 1_000.0,
+            None => -(earlier.saturating_duration_since(later).as_secs_f64() * 1_000.0),
+        }
+    }
+
+    #[inline]
+    fn server_time_us(&mut self, t: Instant) -> i64 {
+        let origin = *self.origin.get_or_insert(t);
+        match t.checked_duration_since(origin) {
+            Some(d) => d.as_micros().min(i64::MAX as u128) as i64,
+            None => {
+                -(origin
+                    .saturating_duration_since(t)
+                    .as_micros()
+                    .min(i64::MAX as u128) as i64)
+            },
+        }
+    }
+
+    /// Updates `estimated_bps` while guarding against application-limited
+    /// delivery-rate misattribution: app-limited samples are strictly a lower
+    /// bound and may only raise `estimated_bps` (never lower it).
+    ///
+    /// Returns whether this sample was classified as network-limited.
     fn update_throughput_ewma(
         &mut self,
         sample: FrameDeliverySample,
-        rtt: Duration,
-        min_rtt: Duration,
+        effective_sent_at: Instant,
+        net_rtt: Duration,
+        queue_delay: Duration,
+        prev_queue_delay: Duration,
+        overusing: bool,
+    ) -> bool {
+        let mut lowered = false;
+        let pipelined_inter_ack = self
+            .last_ack_at
+            .filter(|&prev_ack| prev_ack > effective_sent_at && sample.ack_at > prev_ack)
+            .map(|prev_ack| sample.ack_at.saturating_duration_since(prev_ack));
+
+        let back_to_back = pipelined_inter_ack.is_some()
+            && self
+                .last_sent_at
+                .zip(self.last_wire_bytes)
+                .zip(self.estimated_bps)
+                .is_some_and(|((prev_sent, prev_bytes), est_bps)| {
+                    let expected_ser_ns = (u128::from(prev_bytes).saturating_mul(8_000_000_000))
+                        / u128::from(est_bps.max(1));
+                    let send_gap_ns = effective_sent_at
+                        .saturating_duration_since(prev_sent)
+                        .as_nanos();
+                    send_gap_ns <= expected_ser_ns
+                });
+
+        let queue_growing = queue_delay > prev_queue_delay.saturating_add(Duration::from_millis(1));
+        let network_limited =
+            queue_delay >= NETWORK_LIMITED_MIN_QUEUE_DELAY || overusing || back_to_back;
+
+        if sample.wire_bytes >= MIN_THROUGHPUT_SAMPLE_BYTES {
+            let dur = if let Some(inter_ack) = pipelined_inter_ack
+                && (back_to_back || overusing || queue_growing)
+            {
+                inter_ack
+            } else if queue_delay >= NETWORK_LIMITED_MIN_QUEUE_DELAY {
+                // `queue_delay` excludes `pacing_delay` to isolate residual
+                // tail queuing, so add it back when computing throughput: the
+                // bottleneck stays busy draining earlier slices while the pacer
+                // sleeps.
+                queue_delay.saturating_add(sample.pacing_delay)
+            } else if let Some(inter_ack) = pipelined_inter_ack {
+                inter_ack
+            } else {
+                // Include `pacing_delay` on unqueued samples as well so a paced
+                // frame never reports an inflated `wire_bytes / net_rtt` rate.
+                net_rtt.saturating_add(sample.pacing_delay)
+            };
+            let sample_bps = Self::bytes_per_duration_bps(sample.wire_bytes, dur);
+
+            if network_limited {
+                if let Some(prev) = self.estimated_bps {
+                    lowered = sample_bps < prev;
+                    self.estimated_bps = Some(Self::smooth_bps(prev, sample_bps));
+                } else {
+                    self.estimated_bps = Some(sample_bps);
+                }
+            } else {
+                let fast_floor = self
+                    .config
+                    .optimize_coding_max_bps(self.worker_count)
+                    .max(self.config.ramp_up_bps);
+                match self.estimated_bps {
+                    Some(prev) if sample_bps > prev => {
+                        self.estimated_bps = Some(Self::smooth_bps(prev, sample_bps));
+                    },
+                    None if sample_bps >= fast_floor => {
+                        self.estimated_bps = Some(sample_bps);
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        if overusing
+            && !lowered
+            && let Some(prev) = self.estimated_bps
+            && self.last_overuse_backoff_at.is_none_or(|t| {
+                sample.ack_at.saturating_duration_since(t) >= OVERUSE_BACKOFF_COOLDOWN
+            })
+        {
+            let reduced = ((prev as f64) * OVERUSE_BACKOFF_FACTOR).round() as u64;
+            self.estimated_bps = Some(reduced.clamp(MIN_ESTIMATED_BPS, MAX_ESTIMATED_BPS));
+            self.last_overuse_backoff_at = Some(sample.ack_at);
+        }
+
+        network_limited
+    }
+
+    fn update_alr_recovery(
+        &mut self,
+        sample: FrameDeliverySample,
+        queue_delay: Duration,
+        overusing: bool,
+        network_limited: bool,
     ) {
-        if sample.wire_bytes < MIN_THROUGHPUT_SAMPLE_BYTES {
+        let now = sample.ack_at;
+        let ramp_up_q = Duration::from_millis(u64::from(self.config.ramp_up_queue_delay_ms));
+        let clean = queue_delay <= ramp_up_q / 2
+            && !overusing
+            && !network_limited
+            && sample.client_queue_depth == 0;
+        let depressed = self
+            .estimated_bps
+            .is_some_and(|bps| bps < ALR_RECOVERY_CEILING_BPS);
+
+        if !clean || !depressed {
+            self.clean_hold_since = None;
+            self.last_bw_probe_at = None;
+            self.sparse_clean_since = None;
             return;
         }
-        let (dur, require_fast_lower_bound) = if let Some(prev_ack) = self.last_ack_at
-            && prev_ack > sample.sent_at
-            && sample.ack_at > prev_ack
-        {
-            (sample.ack_at.saturating_duration_since(prev_ack), false)
-        } else {
-            let queue_delay = rtt.saturating_sub(min_rtt);
-            if queue_delay >= Duration::from_millis(1) {
-                (queue_delay, false)
-            } else if sample.wire_bytes >= MIN_COLD_RTT_THROUGHPUT_BYTES {
-                (rtt, false)
-            } else {
-                // Small unpipelined frames (`16..64 KiB`) with zero queuing
-                // delay are dominated by IPC/decode floor on localhost/LAN;
-                // accept them only when `wire_bytes / rtt` proves an
-                // unconstrained fast link so they never poison `estimated_bps`
-                // downward.
-                (rtt, true)
-            }
-        };
-        let clamped_dur = dur.max(MIN_DELIVERY_DURATION);
-        let bits = u128::from(sample.wire_bytes).saturating_mul(8);
-        let nanos = clamped_dur.as_nanos().max(1);
-        let sample_bps = bits
-            .saturating_mul(1_000_000_000)
-            .checked_div(nanos)
-            .unwrap_or(u128::from(MAX_ESTIMATED_BPS))
-            .clamp(1, u128::from(MAX_ESTIMATED_BPS)) as u64;
 
-        if require_fast_lower_bound {
-            let fast_floor = self
-                .config
-                .optimize_coding_max_bps(self.worker_count)
-                .max(self.config.ramp_up_bps);
-            if sample_bps < fast_floor {
+        if sample.wire_bytes < MIN_THROUGHPUT_SAMPLE_BYTES {
+            let sparse_since = *self.sparse_clean_since.get_or_insert(now);
+            if now.saturating_duration_since(sparse_since) >= SPARSE_IDLE_RESET_DURATION {
+                self.estimated_bps = None;
+                self.clean_hold_since = None;
+                self.last_bw_probe_at = None;
+                self.sparse_clean_since = None;
                 return;
             }
+        } else {
+            self.sparse_clean_since = None;
         }
 
-        self.estimated_bps = Some(match self.estimated_bps {
-            None => sample_bps,
-            Some(prev) => {
-                // Asymmetric geometric (log-space) EWMA: throughput spans 4
-                // orders of magnitude (1 Mbps..10 Gbps), so log-space smoothing
-                // reacts to localhost->WAN transitions in a few frames while
-                // staying smooth near the operating point (35% weight on drops,
-                // 25% on recoveries).
-                let (w_prev, w_new) = if sample_bps < prev {
-                    (0.65_f64, 0.35_f64)
-                } else {
-                    (0.75_f64, 0.25_f64)
-                };
-                let smoothed = ((prev as f64).ln() * w_prev + (sample_bps as f64).ln() * w_new)
-                    .exp()
-                    .round();
-                (smoothed as u64).clamp(1, MAX_ESTIMATED_BPS)
-            },
-        });
+        let hold_since = *self.clean_hold_since.get_or_insert(now);
+        let anchor = self.last_bw_probe_at.unwrap_or(hold_since);
+        if now.saturating_duration_since(anchor) >= ALR_RECOVERY_INTERVAL
+            && let Some(prev) = self.estimated_bps
+        {
+            let raised = prev
+                .saturating_mul(3)
+                .div_ceil(2)
+                .min(ALR_RECOVERY_CEILING_BPS);
+            self.estimated_bps = Some(raised);
+            self.last_bw_probe_at = Some(now);
+        }
     }
 
     fn step_framerate_down(&mut self, now: Instant) {
@@ -725,9 +1476,7 @@ impl LinkEstimator {
         {
             return;
         }
-        let next = ((self.target_framerate_hz * 3) / 4)
-            .min(self.target_framerate_hz.saturating_sub(5))
-            .max(floor);
+        let next = next_lower_fps_divisor(self.base_framerate_hz, self.target_framerate_hz, floor);
         if next < self.target_framerate_hz {
             self.target_framerate_hz = next;
             self.last_fps_change_at = Some(now);
@@ -745,31 +1494,146 @@ impl LinkEstimator {
         {
             return;
         }
-        let step = (self.base_framerate_hz / 10).max(5);
-        let next = self
-            .target_framerate_hz
-            .saturating_add(step)
-            .min(self.base_framerate_hz);
+        let next = next_higher_fps_divisor(
+            self.base_framerate_hz,
+            self.target_framerate_hz,
+            self.framerate_floor_hz(),
+        );
         if next > self.target_framerate_hz {
             self.target_framerate_hz = next;
             self.last_fps_change_at = Some(now);
         }
     }
 
-    /// Feeds a completed frame delivery sample into the estimator and updates
-    /// quality tier, optimal Huffman gate, and adaptive framerate.
-    pub fn record_delivery(&mut self, sample: FrameDeliverySample) {
-        let now = sample.ack_at;
-        let rtt = sample.ack_at.saturating_duration_since(sample.sent_at);
-        let min_rtt = self.min_rtt.update(rtt, now);
-        let queue_delay = rtt.saturating_sub(min_rtt);
-        self.last_rtt = Some(rtt);
-        self.last_queue_delay = queue_delay;
-        self.last_wire_bytes = Some(sample.wire_bytes);
+    /// Feeds a client-measured `Event::Heartbeat` round-trip probe into the
+    /// rolling `min_rtt` filter without modifying throughput or tier streaks.
+    pub fn record_heartbeat_rtt(&mut self, rtt: Duration, now: Instant) {
+        if rtt.is_zero() {
+            return;
+        }
+        let now_ms = self.server_time_us(now) as f64 / 1_000.0;
+        let overusing = self.owd_tracker.downlink_trendline.state_at(now_ms)
+            == BandwidthUsage::Overusing
+            || self.rtt_trendline.state_at(now_ms) == BandwidthUsage::Overusing;
+        self.min_rtt.update(rtt, now, !overusing);
+    }
 
-        self.update_throughput_ewma(sample, rtt, min_rtt);
+    fn select_lyapunov_tier(&self, queue_delay: Duration) -> usize {
+        const LYAPUNOV_V: f64 = 80.0;
+        const HYSTERESIS_FRAC: f64 = 0.03;
+        if self.tiers.len() <= 1 {
+            return 0;
+        }
+        let q_target_ms = f64::from(self.config.ramp_up_queue_delay_ms);
+        let q_ms = queue_delay.as_secs_f64() * 1_000.0;
+        let shadow_price = (q_ms - q_target_ms).max(0.0) + self.virtual_queue_ms;
+        if shadow_price <= 0.0 {
+            return 0;
+        }
+        let b_hat = self.estimated_bps.unwrap_or(100_000_000).max(1) as f64;
+        let base_bytes = self.baseline_frame_wire_bytes_ema;
+        let score = |tier: usize| -> f64 {
+            let (utility, rel_wire) = tier_profile(tier);
+            let tx_ms = (base_bytes * rel_wire * 8_000.0) / b_hat;
+            LYAPUNOV_V * utility - shadow_price * tx_ms
+        };
+        let cur_score = score(self.tier_idx);
+        let mut best_tier = self.tier_idx;
+        let mut best_score = cur_score;
+        for tier in 0..self.tiers.len() {
+            let candidate = score(tier);
+            if candidate > best_score {
+                best_score = candidate;
+                best_tier = tier;
+            }
+        }
+        let margin = (cur_score.abs() * HYSTERESIS_FRAC).max(LYAPUNOV_V * HYSTERESIS_FRAC);
+        if best_score - cur_score <= margin {
+            self.tier_idx
+        } else {
+            best_tier
+        }
+    }
+
+    /// Feeds a completed frame delivery sample into the estimator and updates
+    /// quality tier (via Lyapunov DPP), optimal Huffman gate, and adaptive
+    /// framerate.
+    pub fn record_delivery(&mut self, sample: FrameDeliverySample) {
+        if !sample.rtt_valid {
+            self.last_wire_bytes = Some(sample.wire_bytes);
+            return;
+        }
+        let now = sample.ack_at;
+        let raw_rtt = sample.ack_at.saturating_duration_since(sample.sent_at);
+        let net_rtt = raw_rtt
+            .saturating_sub(sample.pacing_delay)
+            .saturating_sub(sample.client_decode_time);
+        let effective_sent_at = sample
+            .sent_at
+            .checked_add(sample.pacing_delay)
+            .map_or(now, |t| t.min(now));
+
+        let send_us = self.server_time_us(effective_sent_at);
+        let ack_us = self.server_time_us(now);
+        let ack_ms = ack_us as f64 / 1_000.0;
+        let decode_us = sample.client_decode_time.as_micros().min(i64::MAX as u128) as i64;
+
+        let (rtt_usage, owd_result) = if let Some(raw_client_recv_us) = sample.client_recv_us {
+            let (dl_q, dl_usage, _) = self.owd_tracker.observe(
+                raw_client_recv_us,
+                send_us,
+                ack_us,
+                decode_us,
+                sample.wire_bytes,
+                now,
+            );
+            (dl_usage, Some((dl_q, dl_usage)))
+        } else {
+            if let (Some(prev_sent), Some(prev_ack)) = (self.last_sent_at, self.last_ack_at) {
+                let dt_send_ms = Self::signed_diff_ms(effective_sent_at, prev_sent);
+                let dt_ack_ms = Self::signed_diff_ms(now, prev_ack);
+                let dt_dec_ms = (sample.client_decode_time.as_secs_f64()
+                    - self.last_decode_time.as_secs_f64())
+                    * 1_000.0;
+                self.rtt_trendline
+                    .update(dt_ack_ms - dt_dec_ms, dt_send_ms, ack_ms);
+            }
+            (self.rtt_trendline.state_at(ack_ms), None)
+        };
+
+        let allow_rtt_rotate =
+            sample.wire_bytes <= MIN_RTT_MAX_SAMPLE_BYTES && rtt_usage != BandwidthUsage::Overusing;
+        let min_rtt = self
+            .min_rtt
+            .update(net_rtt, now, allow_rtt_rotate)
+            .unwrap_or(net_rtt);
+        let rtt_queue_delay = net_rtt.saturating_sub(min_rtt);
+        let (queue_delay, usage) = owd_result.unwrap_or((rtt_queue_delay, rtt_usage));
+        let overusing = usage == BandwidthUsage::Overusing;
+        let prev_queue_delay = self.last_queue_delay;
+
+        self.last_rtt = Some(net_rtt);
+        self.last_queue_delay = queue_delay;
+        self.last_bandwidth_usage = usage;
+
+        let network_limited = self.update_throughput_ewma(
+            sample,
+            effective_sent_at,
+            net_rtt,
+            queue_delay,
+            prev_queue_delay,
+            overusing,
+        );
+        self.update_alr_recovery(sample, queue_delay, overusing, network_limited);
+
+        self.last_wire_bytes = Some(sample.wire_bytes);
+        let prev_ack_at = self.last_ack_at;
+        self.last_sent_at = Some(effective_sent_at);
         self.last_ack_at = Some(now);
-        self.update_fast_link_on_sample(sample, queue_delay);
+        self.last_decode_time = sample.client_decode_time;
+
+        let max_in_flight = self.max_in_flight_frames();
+        self.update_fast_link_on_sample(sample, queue_delay, max_in_flight);
 
         if !self.is_active() {
             return;
@@ -777,47 +1641,65 @@ impl LinkEstimator {
 
         self.update_optimize_coding_on_sample();
 
+        if sample.wire_bytes > MIN_RTT_MAX_SAMPLE_BYTES {
+            let (_, rel_wire) = tier_profile(self.tier_idx);
+            let normalized = (sample.wire_bytes as f64) / rel_wire;
+            if self.baseline_frame_wire_bytes_ema <= 0.0 {
+                self.baseline_frame_wire_bytes_ema = normalized;
+            } else {
+                let alpha = if normalized > self.baseline_frame_wire_bytes_ema {
+                    0.5
+                } else {
+                    0.3
+                };
+                self.baseline_frame_wire_bytes_ema =
+                    (1.0 - alpha) * self.baseline_frame_wire_bytes_ema + alpha * normalized;
+            }
+        }
+
         let step_down_q = Duration::from_millis(u64::from(self.config.step_down_queue_delay_ms));
         let ramp_up_q = Duration::from_millis(u64::from(self.config.ramp_up_queue_delay_ms));
-        let bw_pressure = self
-            .estimated_bps
-            .is_some_and(|bps| bps < self.config.step_down_bps);
-        let queue_pressure = queue_delay >= step_down_q;
+        let q_ms = queue_delay.as_secs_f64() * 1_000.0;
+        let q_target_ms = f64::from(self.config.ramp_up_queue_delay_ms);
+        if let Some(prev_ack) = prev_ack_at {
+            let gap_ms = Self::signed_diff_ms(now, prev_ack);
+            if gap_ms > 1_000.0 {
+                self.virtual_queue_ms = (self.virtual_queue_ms - gap_ms).max(0.0);
+            }
+        }
+        self.virtual_queue_ms = (self.virtual_queue_ms + q_ms - q_target_ms).clamp(0.0, 2_000.0);
+        if overusing {
+            let impulse = (f64::from(self.config.step_down_queue_delay_ms) * 0.5).max(10.0);
+            self.virtual_queue_ms = (self.virtual_queue_ms + impulse).min(2_000.0);
+        } else if usage == BandwidthUsage::Underusing {
+            self.virtual_queue_ms *= 0.75;
+        }
+
+        let best_tier = self.select_lyapunov_tier(queue_delay);
+        let queue_pressure = queue_delay >= step_down_q || overusing;
         let pipe_saturated =
-            sample.in_flight_before_ack >= self.max_in_flight && rtt >= step_down_q;
-        let under_pressure = bw_pressure || queue_pressure || pipe_saturated;
+            sample.in_flight_before_ack >= max_in_flight && queue_delay >= step_down_q;
 
-        let bw_headroom = self
-            .estimated_bps
-            .is_none_or(|bps| bps >= self.config.ramp_up_bps);
-        let has_headroom = bw_headroom
-            && queue_delay <= ramp_up_q
-            && sample.in_flight_before_ack < self.max_in_flight;
-
-        if under_pressure {
+        if best_tier > self.tier_idx {
             self.last_pressure_at = Some(now);
             self.headroom_streak = 0;
             self.pressure_streak = self.pressure_streak.saturating_add(1);
-
             let cooldown = Duration::from_millis(u64::from(self.config.step_down_cooldown_ms));
             let cooldown_elapsed = self
                 .last_tier_change_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= cooldown);
-            if self.pressure_streak >= self.config.step_down_confirm_samples
-                && self.tier_idx + 1 < self.tiers.len()
-                && cooldown_elapsed
-            {
-                self.tier_idx += 1;
+            if self.pressure_streak >= self.config.step_down_confirm_samples && cooldown_elapsed {
+                self.tier_idx = best_tier;
                 self.pressure_streak = 0;
                 self.last_tier_change_at = Some(now);
             }
-            if pipe_saturated || (sample.in_flight_before_ack >= 2 && queue_pressure) {
-                self.step_framerate_down(now);
-            }
-        } else if has_headroom {
+        } else if best_tier < self.tier_idx
+            && !overusing
+            && queue_delay <= ramp_up_q
+            && sample.client_queue_depth == 0
+        {
             self.pressure_streak = 0;
             self.headroom_streak = self.headroom_streak.saturating_add(1);
-
             let hold = Duration::from_millis(u64::from(self.config.ramp_up_hold_ms));
             let held_since_pressure = self
                 .last_pressure_at
@@ -825,8 +1707,7 @@ impl LinkEstimator {
             let held_since_change = self
                 .last_tier_change_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= hold);
-            if self.tier_idx > 0
-                && self.headroom_streak >= self.config.ramp_up_confirm_samples
+            if self.headroom_streak >= self.config.ramp_up_confirm_samples
                 && held_since_pressure
                 && held_since_change
             {
@@ -834,13 +1715,22 @@ impl LinkEstimator {
                 self.headroom_streak = 0;
                 self.last_tier_change_at = Some(now);
             }
-            if sample.in_flight_before_ack <= 1 {
-                self.step_framerate_up(now);
-            }
         } else {
-            // Hysteresis deadband: hold current tier without flapping.
+            if queue_pressure || pipe_saturated {
+                self.last_pressure_at = Some(now);
+            }
             self.pressure_streak = 0;
             self.headroom_streak = 0;
+        }
+
+        if pipe_saturated || (sample.in_flight_before_ack >= 2 && queue_pressure) {
+            self.step_framerate_down(now);
+        } else if queue_delay <= ramp_up_q
+            && !overusing
+            && sample.in_flight_before_ack < max_in_flight
+            && sample.client_queue_depth == 0
+        {
+            self.step_framerate_up(now);
         }
     }
 
@@ -848,7 +1738,9 @@ impl LinkEstimator {
     /// in-flight credits (frame count or wire-byte budget) were exhausted and
     /// the oldest unacknowledged frame has waited `oldest_in_flight_age`.
     pub fn on_backpressure_saturation(&mut self, now: Instant, oldest_in_flight_age: Duration) {
-        if oldest_in_flight_age >= FAST_LINK_MAX_QUEUE_DELAY {
+        let excess_age =
+            oldest_in_flight_age.saturating_sub(self.min_rtt.min_rtt().unwrap_or(Duration::ZERO));
+        if excess_age >= FAST_LINK_MAX_QUEUE_DELAY {
             self.fast_link_active = false;
             self.fast_link_streak = 0;
         }
@@ -856,7 +1748,7 @@ impl LinkEstimator {
             return;
         }
         let step_down_q = Duration::from_millis(u64::from(self.config.step_down_queue_delay_ms));
-        if oldest_in_flight_age < step_down_q {
+        if excess_age < step_down_q {
             return;
         }
         self.last_pressure_at = Some(now);
@@ -897,6 +1789,9 @@ impl LinkEstimator {
             last_wire_bytes: self.last_wire_bytes,
             estimated_bps: self.estimated_bps,
             target_framerate_hz: self.target_framerate_hz(),
+            max_in_flight_frames: self.max_in_flight_frames(),
+            bandwidth_usage: self.last_bandwidth_usage,
+            uplink_congested: self.owd_tracker.uplink_congested,
             idle_refresh_frames,
             idle_refresh_tiles,
         }

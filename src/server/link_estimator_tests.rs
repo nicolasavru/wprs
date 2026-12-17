@@ -17,6 +17,8 @@ use std::time::Instant;
 
 use crate::args::AdaptiveHybridConfig;
 use crate::args::FramerateSetting;
+use crate::args::HybridQualityTier;
+use crate::args::JpegQuality;
 use crate::filtering::tile_cache::LOSSY_MASK_BOTTOM_RIGHT;
 use crate::filtering::tile_cache::LOSSY_MASK_FULL;
 use crate::filtering::tile_cache::LOSSY_MASK_SPLIT;
@@ -25,6 +27,7 @@ use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::TileRect;
+use crate::server::link_estimator::BandwidthUsage;
 use crate::server::link_estimator::DegradedQuads;
 use crate::server::link_estimator::FAST_LINK_ENTER_BPS;
 use crate::server::link_estimator::FAST_LINK_EXIT_BPS;
@@ -44,12 +47,12 @@ fn test_inactive_for_lossless_and_disabled_config() {
     assert!(!lossless.is_active());
     for i in 0..10u64 {
         let sent = t0 + Duration::from_millis(i * 200);
-        lossless.record_delivery(FrameDeliverySample {
-            sent_at: sent,
-            ack_at: sent + Duration::from_millis(120),
-            wire_bytes: 100_000,
-            in_flight_before_ack: 3,
-        });
+        lossless.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_millis(120),
+            100_000,
+            3,
+        ));
     }
     let params = lossless.current_encode_params();
     assert_eq!(params.mode, CompressionMode::Lossless);
@@ -67,12 +70,12 @@ fn test_inactive_for_lossless_and_disabled_config() {
     assert!(!disabled.is_active());
     for i in 0..10u64 {
         let sent = t0 + Duration::from_millis(i * 200);
-        disabled.record_delivery(FrameDeliverySample {
-            sent_at: sent,
-            ack_at: sent + Duration::from_millis(120),
-            wire_bytes: 100_000,
-            in_flight_before_ack: 3,
-        });
+        disabled.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_millis(120),
+            100_000,
+            3,
+        ));
     }
     let params = disabled.current_encode_params();
     assert_eq!(params.mode, CompressionMode::hybrid_default());
@@ -123,12 +126,12 @@ fn test_min_rtt_window_refresh_and_small_frame_isolation() {
     // Baseline 5 ms small frames establish `min_rtt = 5 ms` without setting
     // `estimated_bps` (preventing latency-dominated small frames from
     // poisoning throughput).
-    est.record_delivery(FrameDeliverySample {
-        sent_at: t0,
-        ack_at: t0 + Duration::from_millis(5),
-        wire_bytes: 2_000,
-        in_flight_before_ack: 1,
-    });
+    est.record_delivery(FrameDeliverySample::new(
+        t0,
+        t0 + Duration::from_millis(5),
+        2_000,
+        1,
+    ));
     let st = est.status(0, 0);
     assert_eq!(st.min_rtt, Some(Duration::from_millis(5)));
     assert_eq!(st.estimated_bps, None);
@@ -136,25 +139,37 @@ fn test_min_rtt_window_refresh_and_small_frame_isolation() {
 
     // A short spike keeps min_rtt anchored at 5 ms and reports queue delay = 50 ms.
     let t1 = t0 + Duration::from_secs(2);
-    est.record_delivery(FrameDeliverySample {
-        sent_at: t1,
-        ack_at: t1 + Duration::from_millis(55),
-        wire_bytes: 2_000,
-        in_flight_before_ack: 1,
-    });
+    est.record_delivery(FrameDeliverySample::new(
+        t1,
+        t1 + Duration::from_millis(55),
+        2_000,
+        1,
+    ));
     let st = est.status(0, 0);
     assert_eq!(st.min_rtt, Some(Duration::from_millis(5)));
     assert_eq!(st.last_queue_delay, Duration::from_millis(50));
 
+    // A post-idle large frame (> 4 KiB) after 2 * MIN_RTT_WINDOW must NOT
+    // poison or raise `min_rtt`.
+    let t_large = t1 + MIN_RTT_WINDOW * 2 + Duration::from_millis(500);
+    est.record_delivery(FrameDeliverySample::new(
+        t_large,
+        t_large + Duration::from_millis(180),
+        120_000,
+        1,
+    ));
+    assert_eq!(est.status(0, 0).min_rtt, Some(Duration::from_millis(5)));
+
     // After two full `MIN_RTT_WINDOW` periods on a higher-latency route (30 ms),
-    // the old 5 ms window expires and `min_rtt` adapts to 30 ms so queue_delay drops to 0.
+    // a small frame (<= 4 KiB) expires the old 5 ms window and adapts `min_rtt`
+    // to 30 ms so queue_delay drops to 0.
     let t2 = t1 + MIN_RTT_WINDOW * 2 + Duration::from_secs(1);
-    est.record_delivery(FrameDeliverySample {
-        sent_at: t2,
-        ack_at: t2 + Duration::from_millis(30),
-        wire_bytes: 2_000,
-        in_flight_before_ack: 1,
-    });
+    est.record_delivery(FrameDeliverySample::new(
+        t2,
+        t2 + Duration::from_millis(30),
+        2_000,
+        1,
+    ));
     let st = est.status(0, 0);
     assert_eq!(st.min_rtt, Some(Duration::from_millis(30)));
     assert_eq!(st.last_queue_delay, Duration::ZERO);
@@ -170,12 +185,12 @@ fn test_step_down_hysteresis_and_conservative_ramp_up() {
     // `optimize_jpeg_coding = false`.
     let mut now = t0;
     for _ in 0..6 {
-        est.record_delivery(FrameDeliverySample {
-            sent_at: now,
-            ack_at: now + Duration::from_millis(1),
-            wire_bytes: 100_000, // 800 Mbps over 1 ms
-            in_flight_before_ack: 1,
-        });
+        est.record_delivery(FrameDeliverySample::new(
+            now,
+            now + Duration::from_millis(1),
+            100_000, // 800 Mbps over 1 ms
+            1,
+        ));
         now += Duration::from_millis(16);
     }
     let st = est.status(0, 0);
@@ -184,52 +199,24 @@ fn test_step_down_hysteresis_and_conservative_ramp_up() {
     assert!(st.estimated_bps.unwrap() > 500_000_000);
 
     // 2. Single transient pressure sample does NOT step down (`confirm_samples = 2`).
-    est.record_delivery(FrameDeliverySample {
-        sent_at: now,
-        ack_at: now + Duration::from_millis(80), // queue delay 79 ms >= 40 ms
-        wire_bytes: 100_000,                     // ~10 Mbps
-        in_flight_before_ack: 2,
-    });
+    est.record_delivery(FrameDeliverySample::new(
+        now,
+        now + Duration::from_millis(80), // queue delay 79 ms
+        100_000,                         // ~10 Mbps
+        2,
+    ));
     assert_eq!(est.current_encode_params().tier_idx, 0);
 
-    // 3. Second consecutive pressure sample steps down to Tier 1 (Q85 4:2:0).
+    // 3. Second consecutive severe pressure sample jumps directly to the
+    // Lyapunov-optimal degraded tier (Tier 2, Q70 4:2:0) instead of lagging
+    // across multiple cooldowns.
     now += Duration::from_millis(100);
-    est.record_delivery(FrameDeliverySample {
-        sent_at: now,
-        ack_at: now + Duration::from_millis(80),
-        wire_bytes: 100_000,
-        in_flight_before_ack: 2,
-    });
-    assert_eq!(est.current_encode_params().tier_idx, 1);
-    assert_eq!(
-        est.current_encode_params().mode,
-        CompressionMode::Hybrid {
-            quality: 85,
-            subsamp: JpegSubsamp::Sub420,
-        }
-    );
-
-    // 4. Immediate pressure inside `step_down_cooldown_ms` (250 ms) holds Tier 1.
-    now += Duration::from_millis(90);
-    est.record_delivery(FrameDeliverySample {
-        sent_at: now,
-        ack_at: now + Duration::from_millis(80),
-        wire_bytes: 100_000,
-        in_flight_before_ack: 2,
-    });
-    assert_eq!(est.current_encode_params().tier_idx, 1);
-
-    // 5. Sustained WAN pressure past cooldown steps down to Tier 2 (Q70 4:2:0)
-    // and engages `optimize_jpeg_coding = true`.
-    for _ in 0..4 {
-        now += Duration::from_millis(150);
-        est.record_delivery(FrameDeliverySample {
-            sent_at: now,
-            ack_at: now + Duration::from_millis(80),
-            wire_bytes: 100_000,
-            in_flight_before_ack: 3,
-        });
-    }
+    est.record_delivery(FrameDeliverySample::new(
+        now,
+        now + Duration::from_millis(80),
+        100_000,
+        2,
+    ));
     let p2 = est.current_encode_params();
     assert_eq!(p2.tier_idx, 2);
     assert_eq!(
@@ -239,45 +226,55 @@ fn test_step_down_hysteresis_and_conservative_ramp_up() {
             subsamp: JpegSubsamp::Sub420,
         }
     );
-    assert!(p2.optimize_jpeg_coding);
 
-    // 6. Hysteresis deadband (~50 Mbps, between 40 Mbps step_down and 60 Mbps
-    // ramp_up, low queue delay): holds Tier 2 without flapping!
-    // First drive EWMA into ~50 Mbps using 100 KiB / 16 ms = 50 Mbps.
-    for _ in 0..20 {
+    // 4. Continued low-bandwidth samples engage `optimize_jpeg_coding = true`.
+    for _ in 0..2 {
+        now += Duration::from_millis(150);
+        est.record_delivery(FrameDeliverySample::new(
+            now,
+            now + Duration::from_millis(80),
+            100_000,
+            3,
+        ));
+    }
+    assert!(est.should_optimize_jpeg_coding());
+
+    // 5. While queue delay remains right at `q_target` (15 ms), virtual queue
+    // does not drain and Tier 2 holds without flapping.
+    for _ in 0..10 {
         now += Duration::from_millis(200);
-        est.record_delivery(FrameDeliverySample {
-            sent_at: now,
-            ack_at: now + Duration::from_millis(16),
-            wire_bytes: 100_000,
-            in_flight_before_ack: 1,
-        });
+        est.record_delivery(FrameDeliverySample::new(
+            now,
+            now + Duration::from_millis(16), // queue delay 15 ms == ramp_up_q
+            100_000,
+            1,
+        ));
     }
     assert_eq!(est.current_encode_params().tier_idx, 2);
 
-    // 7. Sustained high headroom (~800 Mbps, 1 ms RTT) past `ramp_up_hold_ms`
-    // (3000 ms) ramps smoothly Tier 2 -> Tier 1 -> Tier 0 and turns off
+    // 6. Sustained high headroom (~800 Mbps, 1 ms RTT) drains the virtual queue
+    // and ramps smoothly Tier 2 -> Tier 1 -> Tier 0, disabling
     // `optimize_jpeg_coding`.
     now += Duration::from_millis(u64::from(cfg.ramp_up_hold_ms) + 100);
-    for _ in 0..10 {
-        est.record_delivery(FrameDeliverySample {
-            sent_at: now,
-            ack_at: now + Duration::from_millis(1),
-            wire_bytes: 100_000,
-            in_flight_before_ack: 1,
-        });
+    for _ in 0..30 {
+        est.record_delivery(FrameDeliverySample::new(
+            now,
+            now + Duration::from_millis(1),
+            100_000,
+            1,
+        ));
         now += Duration::from_millis(20);
     }
     assert_eq!(est.current_encode_params().tier_idx, 1);
 
     now += Duration::from_millis(u64::from(cfg.ramp_up_hold_ms) + 100);
-    for _ in 0..10 {
-        est.record_delivery(FrameDeliverySample {
-            sent_at: now,
-            ack_at: now + Duration::from_millis(1),
-            wire_bytes: 100_000,
-            in_flight_before_ack: 1,
-        });
+    for _ in 0..12 {
+        est.record_delivery(FrameDeliverySample::new(
+            now,
+            now + Duration::from_millis(1),
+            100_000,
+            1,
+        ));
         now += Duration::from_millis(20);
     }
     let p_recovered = est.current_encode_params();
@@ -298,13 +295,14 @@ fn test_wan_gated_optimize_coding_worker_count_thresholds() {
         60,
         3,
     );
-    cold.record_delivery(FrameDeliverySample {
-        sent_at: t0,
-        ack_at: t0 + Duration::from_millis(25),
-        wire_bytes: 100_000,
-        in_flight_before_ack: 1,
-    });
+    cold.record_delivery(FrameDeliverySample::new(
+        t0,
+        t0 + Duration::from_millis(25),
+        100_000,
+        1,
+    ));
     assert!(!cold.should_optimize_jpeg_coding());
+    assert_eq!(cold.status(0, 0).estimated_bps, None);
 
     // Repeated small localhost frames (20 KiB at 3 ms zero-queue IPC/decode floor)
     // must NOT falsely depress `estimated_bps` or engage `optimize_jpeg_coding`.
@@ -317,12 +315,12 @@ fn test_wan_gated_optimize_coding_worker_count_thresholds() {
     );
     for i in 0..8u64 {
         let sent = t0 + Duration::from_millis(i * 20);
-        local.record_delivery(FrameDeliverySample {
-            sent_at: sent,
-            ack_at: sent + Duration::from_millis(3),
-            wire_bytes: 20_000,
-            in_flight_before_ack: 1,
-        });
+        local.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_millis(3),
+            20_000,
+            1,
+        ));
     }
     assert!(!local.should_optimize_jpeg_coding());
     assert_eq!(local.status(0, 0).estimated_bps, None);
@@ -331,36 +329,83 @@ fn test_wan_gated_optimize_coding_worker_count_thresholds() {
     let mut hi_workers =
         LinkEstimator::new(cfg.clone(), CompressionMode::hybrid_default(), 8, 60, 3);
     let mut lo_workers = LinkEstimator::new(cfg, CompressionMode::hybrid_default(), 4, 60, 3);
+    // Anchor unloaded min_rtt = 1 ms via heartbeat so excess queue delay reflects serialization.
+    hi_workers.record_heartbeat_rtt(Duration::from_millis(1), t0);
+    lo_workers.record_heartbeat_rtt(Duration::from_millis(1), t0);
 
-    // Feed ~80 Mbps samples (100 KiB over 10 ms = 80 Mbps):
+    // Feed network-limited ~80 Mbps samples (100 KB over 10 ms excess queue delay = 80 Mbps):
     // - 8-worker host enables `optimize_jpeg_coding` (80 <= 150 Mbps).
     // - 4-worker host keeps `optimize_jpeg_coding = false` (80 > 40 Mbps).
     for i in 0..6u64 {
-        let sent = t0 + Duration::from_millis(i * 30);
-        let sample = FrameDeliverySample {
-            sent_at: sent,
-            ack_at: sent + Duration::from_millis(10),
-            wire_bytes: 100_000,
-            in_flight_before_ack: 1,
-        };
+        let sent = t0 + Duration::from_millis(10 + i * 30);
+        let sample = FrameDeliverySample::new(sent, sent + Duration::from_millis(11), 100_000, 1);
         hi_workers.record_delivery(sample);
         lo_workers.record_delivery(sample);
     }
     assert!(hi_workers.should_optimize_jpeg_coding());
     assert!(!lo_workers.should_optimize_jpeg_coding());
 
-    // Drop link to ~20 Mbps (100 KiB over 40 ms = 20 Mbps):
+    // Drop link to network-limited ~20 Mbps (100 KB over 40 ms queue delay = 20 Mbps):
     // now 4-worker host also enables `optimize_jpeg_coding` (<= 40 Mbps).
     for i in 0..8u64 {
         let sent = t0 + Duration::from_secs(1) + Duration::from_millis(i * 60);
-        lo_workers.record_delivery(FrameDeliverySample {
-            sent_at: sent,
-            ack_at: sent + Duration::from_millis(40),
-            wire_bytes: 100_000,
-            in_flight_before_ack: 1,
-        });
+        lo_workers.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_millis(41),
+            100_000,
+            1,
+        ));
     }
     assert!(lo_workers.should_optimize_jpeg_coding());
+}
+
+#[test]
+fn test_pacing_delay_does_not_inflate_throughput_estimate() {
+    let t0 = Instant::now();
+    let cfg = AdaptiveHybridConfig {
+        step_down_confirm_samples: 2,
+        optimize_coding_max_bps_low_workers: 40_000_000,
+        ..AdaptiveHybridConfig::default()
+    };
+    let mut est = LinkEstimator::new(cfg, CompressionMode::hybrid_default(), 2, 60, 3);
+    est.record_heartbeat_rtt(Duration::from_millis(2), t0);
+
+    // Seed `estimated_bps` at 20 Mbps with a single unpaced network-limited frame
+    // (100 KB over 40 ms excess queue delay = 20 Mbps).
+    est.record_delivery(FrameDeliverySample::new(
+        t0 + Duration::from_millis(10),
+        t0 + Duration::from_millis(52),
+        100_000,
+        1,
+    ));
+    assert_eq!(est.status(0, 0).estimated_bps, Some(20_000_000));
+
+    // A pacer-limited unqueued frame (100 KB paced over 40 ms, residual `net_rtt`
+    // 2 ms -> `queue_delay = 0`) must NOT compute `100 KB / 2 ms = 400 Mbps` and
+    // spike `estimated_bps` above 20 Mbps.
+    let mut unqueued_paced = FrameDeliverySample::new(
+        t0 + Duration::from_millis(100),
+        t0 + Duration::from_millis(142),
+        100_000,
+        1,
+    );
+    unqueued_paced.pacing_delay = Duration::from_millis(40);
+    est.record_delivery(unqueued_paced);
+    assert_eq!(est.status(0, 0).estimated_bps, Some(20_000_000));
+
+    // A network-limited frame with concurrent pacing (100 KB, 20 ms pacing +
+    // 20 ms residual queue delay + 2 ms `min_rtt` = 42 ms raw RTT -> true 20 Mbps
+    // bottleneck) must use `queue_delay + pacing_delay = 40 ms`, NOT `20 ms` (40 Mbps).
+    let mut queued_paced = FrameDeliverySample::new(
+        t0 + Duration::from_millis(200),
+        t0 + Duration::from_millis(242),
+        100_000,
+        1,
+    );
+    queued_paced.pacing_delay = Duration::from_millis(20);
+    est.record_delivery(queued_paced);
+    assert_eq!(est.status(0, 0).estimated_bps, Some(20_000_000));
+    assert!(est.should_optimize_jpeg_coding());
 }
 
 #[test]
@@ -376,40 +421,46 @@ fn test_adaptive_framerate_and_frame_callback_pacing() {
 
     // Unconstrained link: zero extra callback pacing even at in_flight = 2.
     assert_eq!(
-        est.frame_callback_ready_at(t0, base_interval, 2),
-        t0 + base_interval.saturating_sub(Duration::from_millis(2))
+        est.frame_callback_pacing(base_interval, 2),
+        (base_interval, Duration::ZERO)
     );
 
-    // Sustained pipe saturation steps effective framerate down toward floor (20 Hz).
+    // Sustained pipe saturation steps effective framerate down along exact
+    // integer divisors of 120 Hz: 120 -> 60 -> 40 -> 30 -> 24 -> 20.
     let mut now = t0;
-    for _ in 0..10 {
+    let mut down_steps = Vec::new();
+    for _ in 0..6 {
         now += Duration::from_millis(300);
         est.on_backpressure_saturation(now, Duration::from_millis(60));
+        down_steps.push(est.target_framerate_hz());
     }
-    assert_eq!(est.target_framerate_hz(), 20);
+    assert_eq!(down_steps, vec![60, 40, 30, 24, 20, 20]);
 
-    // Under active saturation, in_flight >= 2 adds light pacing beyond the
-    // stepped-down frame interval so in_flight stays near 1..=2.
-    let paced_1 = est.frame_callback_ready_at(now, base_interval, 1);
-    let paced_2 = est.frame_callback_ready_at(now, base_interval, 2);
-    let paced_3 = est.frame_callback_ready_at(now, base_interval, 3);
-    assert!(paced_1 > now + base_interval);
-    assert!(paced_2 > paced_1);
-    assert!(paced_3 > paced_2);
+    // Under active saturation, in_flight near `max_in_flight` adds pacing
+    // beyond the stepped-down frame interval.
+    let (interval, extra_1) = est.frame_callback_pacing(base_interval, 1);
+    let (_, extra_2) = est.frame_callback_pacing(base_interval, 2);
+    let (_, extra_3) = est.frame_callback_pacing(base_interval, 3);
+    assert!(interval > base_interval);
+    assert_eq!(extra_1, Duration::ZERO);
+    assert_eq!(extra_2, interval / 2);
+    assert_eq!(extra_3, interval);
 
-    // Updating output refresh rate while stepped down clamps cleanly; sustained
-    // headroom recovers framerate back to the new base rate (60 Hz).
+    // Updating output refresh rate to 60 Hz recovers along exact divisors
+    // 20 -> 30 -> 60.
     est.set_base_framerate_hz(60);
-    for _ in 0..12 {
+    let mut up_steps = Vec::new();
+    for _ in 0..3 {
         now += Duration::from_millis(300);
-        est.record_delivery(FrameDeliverySample {
-            sent_at: now,
-            ack_at: now + Duration::from_millis(1),
-            wire_bytes: 100_000,
-            in_flight_before_ack: 1,
-        });
+        est.record_delivery(FrameDeliverySample::new(
+            now,
+            now + Duration::from_millis(1),
+            100_000,
+            1,
+        ));
+        up_steps.push(est.target_framerate_hz());
     }
-    assert_eq!(est.target_framerate_hz(), 60);
+    assert_eq!(up_steps, vec![30, 60, 60]);
 }
 
 #[test]
@@ -604,35 +655,74 @@ fn test_in_flight_wire_byte_budget_across_link_speeds_and_lossless() {
     assert_eq!(est_hybrid.in_flight_wire_byte_budget(), None);
 
     // Small latency-dominated frames (< 16 KiB) keep budget `None`.
-    est_hybrid.record_delivery(FrameDeliverySample {
-        sent_at: t0,
-        ack_at: t0 + Duration::from_millis(5),
-        wire_bytes: 2_000,
-        in_flight_before_ack: 1,
-    });
+    est_hybrid.record_delivery(FrameDeliverySample::new(
+        t0,
+        t0 + Duration::from_millis(5),
+        2_000,
+        1,
+    ));
     assert_eq!(est_hybrid.in_flight_wire_byte_budget(), None);
 
-    // Exact ~32 ms bandwidth-delay budgets across 10 Mbps, 50 Mbps, 1 Gbps,
-    // 10 Gbps, and floor-clamped ultra-slow links.
+    // Exact BDP + 32 ms queue budgets: `bps * (min_rtt + 32 ms) / 8`, clamped
+    // to `[4 KiB, 40 MB]`. Anchor `min_rtt` via heartbeat so WAN samples carry
+    // explicit excess queue delay (`>= 5 ms`) and satisfy the app-limited guard.
     let cases = [
-        (100_000u64, Duration::from_millis(80), 40_000u64), // 10 Mbps -> 40_000 B
-        (100_000u64, Duration::from_millis(16), 200_000u64), // 50 Mbps -> 200_000 B
-        (100_000u64, Duration::from_micros(800), 4_000_000u64), // 1 Gbps -> 4_000_000 B
-        (200_000u64, Duration::from_micros(50), 40_000_000u64), // >= 10 Gbps clamped -> 40_000_000 B
-        (100_000u64, Duration::from_millis(1_600), 4_096u64), // 500 kbps -> 2_000 B clamped to 4 KiB
+        // 10 Mbps, min_rtt 80 ms -> 10e6 * 112 ms / 8 = 140_000 B
+        (
+            Duration::from_millis(80),
+            100_000u64,
+            Duration::from_millis(160),
+            140_000u64,
+        ),
+        // 100 Mbps, min_rtt 80 ms -> 100e6 * 112 ms / 8 = 1_400_000 B
+        (
+            Duration::from_millis(80),
+            100_000u64,
+            Duration::from_millis(88),
+            1_400_000u64,
+        ),
+        // 50 Mbps, min_rtt 1 ms -> 50e6 * 33 ms / 8 = 206_250 B
+        (
+            Duration::from_millis(1),
+            100_000u64,
+            Duration::from_millis(17),
+            206_250u64,
+        ),
+        // 1 Gbps, min_rtt 800 us -> 1e9 * 32.8 ms / 8 = 4_100_000 B
+        (
+            Duration::from_micros(800),
+            100_000u64,
+            Duration::from_micros(800),
+            4_100_000u64,
+        ),
+        // >= 10 Gbps clamped -> 40_000_000 B
+        (
+            Duration::from_micros(50),
+            200_000u64,
+            Duration::from_micros(50),
+            40_000_000u64,
+        ),
+        // 500 kbps, min_rtt 10 ms -> 500e3 * 42 ms / 8 = 2_625 B clamped to 4 KiB
+        (
+            Duration::from_millis(10),
+            100_000u64,
+            Duration::from_millis(1_610),
+            4_096u64,
+        ),
     ];
-    for (wire_bytes, rtt, expected_budget) in cases {
+    for (min_rtt, wire_bytes, rtt, expected_budget) in cases {
         let mut est = LinkEstimator::new(cfg.clone(), CompressionMode::hybrid_default(), 8, 60, 3);
-        est.record_delivery(FrameDeliverySample {
-            sent_at: t0,
-            ack_at: t0 + rtt,
+        est.record_heartbeat_rtt(min_rtt, t0);
+        est.record_delivery(FrameDeliverySample::new(
+            t0 + Duration::from_millis(1),
+            t0 + Duration::from_millis(1) + rtt,
             wire_bytes,
-            in_flight_before_ack: 1,
-        });
+            1,
+        ));
         assert_eq!(
             est.in_flight_wire_byte_budget(),
             Some(expected_budget),
-            "wire_bytes={wire_bytes}, rtt={rtt:?}",
+            "min_rtt={min_rtt:?}, wire_bytes={wire_bytes}, rtt={rtt:?}",
         );
     }
 
@@ -640,13 +730,14 @@ fn test_in_flight_wire_byte_budget_across_link_speeds_and_lossless() {
     let mut est_lossless = LinkEstimator::new(cfg, CompressionMode::Lossless, 8, 60, 3);
     assert!(!est_lossless.is_active());
     assert_eq!(est_lossless.in_flight_wire_byte_budget(), None);
-    est_lossless.record_delivery(FrameDeliverySample {
-        sent_at: t0,
-        ack_at: t0 + Duration::from_millis(80),
-        wire_bytes: 100_000, // 10 Mbps
-        in_flight_before_ack: 1,
-    });
-    assert_eq!(est_lossless.in_flight_wire_byte_budget(), Some(40_000));
+    est_lossless.record_heartbeat_rtt(Duration::from_millis(80), t0);
+    est_lossless.record_delivery(FrameDeliverySample::new(
+        t0 + Duration::from_millis(1),
+        t0 + Duration::from_millis(161),
+        100_000, // 10 Mbps over 80 ms excess queue delay
+        1,
+    ));
+    assert_eq!(est_lossless.in_flight_wire_byte_budget(), Some(140_000));
 }
 
 #[test]
@@ -663,12 +754,12 @@ fn test_should_use_strip_rans_gating() {
 
     // Measured throughput `< 500 Mbps` (200 Mbps: 100 KB in 4 ms) enables
     // `StripRans` only for `Lossless` mode, never for `Hybrid`.
-    est.record_delivery(FrameDeliverySample {
-        sent_at: t0,
-        ack_at: t0 + Duration::from_millis(4),
-        wire_bytes: 100_000,
-        in_flight_before_ack: 1,
-    });
+    est.record_delivery(FrameDeliverySample::new(
+        t0,
+        t0 + Duration::from_millis(4),
+        100_000,
+        1,
+    ));
     assert!(
         est.status(0, 0)
             .estimated_bps
@@ -692,12 +783,12 @@ fn test_should_use_strip_rans_gating() {
     // Measured throughput at or above `500 Mbps` disables `StripRans` on LAN.
     let mut now = t0 + Duration::from_millis(16);
     for _ in 0..8 {
-        est.record_delivery(FrameDeliverySample {
-            sent_at: now,
-            ack_at: now + Duration::from_micros(800),
-            wire_bytes: 100_000, // 1 Gbps
-            in_flight_before_ack: 1,
-        });
+        est.record_delivery(FrameDeliverySample::new(
+            now,
+            now + Duration::from_micros(800),
+            100_000, // 1 Gbps
+            1,
+        ));
         now += Duration::from_millis(16);
     }
     assert!(
@@ -711,12 +802,12 @@ fn test_should_use_strip_rans_gating() {
 
     // Exact boundary check: `500 Mbps` (`100_000 B / 1600 us`) stays disabled.
     let mut boundary = LinkEstimator::new(cfg, CompressionMode::Lossless, 8, 60, 3);
-    boundary.record_delivery(FrameDeliverySample {
-        sent_at: t0,
-        ack_at: t0 + Duration::from_micros(1_600),
-        wire_bytes: 100_000,
-        in_flight_before_ack: 1,
-    });
+    boundary.record_delivery(FrameDeliverySample::new(
+        t0,
+        t0 + Duration::from_micros(1_600),
+        100_000,
+        1,
+    ));
     assert_eq!(
         boundary.status(0, 0).estimated_bps,
         Some(STRIP_RANS_MAX_BPS)
@@ -741,40 +832,39 @@ fn test_fast_link_entry_hysteresis_dropback_and_lossless() {
         // Two >= 10 Gbps samples are not enough (requires 3 consecutive).
         for i in 0..2u64 {
             let sent = t0 + Duration::from_millis(i * 16);
-            est.record_delivery(FrameDeliverySample {
-                sent_at: sent,
-                ack_at: sent + Duration::from_micros(50),
-                wire_bytes: 200_000, // 32 Gbps
-                in_flight_before_ack: 1,
-            });
+            est.record_delivery(FrameDeliverySample::new(
+                sent,
+                sent + Duration::from_micros(50),
+                200_000, // 32 Gbps
+                1,
+            ));
             assert!(!est.should_use_fast_link(), "mode={mode:?} sample={i}");
         }
 
         // Third consecutive >= 10 Gbps sample engages `FastLink`.
         let sent2 = t0 + Duration::from_millis(32);
-        est.record_delivery(FrameDeliverySample {
-            sent_at: sent2,
-            ack_at: sent2 + Duration::from_micros(50),
-            wire_bytes: 200_000,
-            in_flight_before_ack: 1,
-        });
+        est.record_delivery(FrameDeliverySample::new(
+            sent2,
+            sent2 + Duration::from_micros(50),
+            200_000,
+            1,
+        ));
         assert!(est.should_use_fast_link(), "mode={mode:?}");
         assert_eq!(est.link_speed_tier(), LinkSpeedTier::FastLink);
         assert!(est.status(0, 0).fast_link);
         assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
         assert!(!est.should_use_strip_rans(hybrid));
 
-        // Drive estimated_bps into the 8..10 Gbps hysteresis deadband: must hold FastLink.
-        let mut now = sent2 + Duration::from_millis(16);
+        // Back-to-back pipelined 9 Gbps burst (225 KB / 200 us inter-ACK) moves
+        // EWMA into the 8..10 Gbps hysteresis deadband: must hold FastLink.
+        let burst_start = sent2 + Duration::from_millis(16);
         let mut hit_deadband = false;
-        for _ in 0..8 {
-            est.record_delivery(FrameDeliverySample {
-                sent_at: now,
-                ack_at: now + Duration::from_micros(200),
-                wire_bytes: 225_000, // 9 Gbps
-                in_flight_before_ack: 1,
-            });
-            now += Duration::from_millis(16);
+        let mut last_ack = burst_start;
+        for i in 0..10u64 {
+            let sent = burst_start + Duration::from_micros(i * 10);
+            let ack = burst_start + Duration::from_micros(50 + (i + 1) * 200);
+            est.record_delivery(FrameDeliverySample::new(sent, ack, 225_000, 2));
+            last_ack = ack;
             let bps = est.status(0, 0).estimated_bps.unwrap();
             if (FAST_LINK_EXIT_BPS..FAST_LINK_ENTER_BPS).contains(&bps) {
                 hit_deadband = true;
@@ -786,30 +876,30 @@ fn test_fast_link_entry_hysteresis_dropback_and_lossless() {
         }
         assert!(hit_deadband, "expected EWMA to enter 8..10 Gbps deadband");
 
-        // Drop below 8 Gbps -> must exit FastLink to Lan.
-        for _ in 0..8 {
-            est.record_delivery(FrameDeliverySample {
-                sent_at: now,
-                ack_at: now + Duration::from_micros(500),
-                wire_bytes: 100_000, // 1.6 Gbps
-                in_flight_before_ack: 1,
-            });
-            now += Duration::from_millis(16);
+        // Back-to-back pipelined 1.6 Gbps burst (100 KB / 500 us inter-ACK)
+        // drops below 8 Gbps -> must exit FastLink to Lan.
+        let slow_burst = last_ack + Duration::from_millis(16);
+        for i in 0..8u64 {
+            let sent = slow_burst + Duration::from_micros(i * 10);
+            let ack = slow_burst + Duration::from_micros(50 + (i + 1) * 500);
+            est.record_delivery(FrameDeliverySample::new(sent, ack, 100_000, 2));
+            last_ack = ack;
         }
         assert!(!est.should_use_fast_link(), "mode={mode:?}");
         assert_eq!(est.link_speed_tier(), LinkSpeedTier::Lan);
         assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
         assert!(!est.should_use_strip_rans(hybrid));
 
-        // Drop below 150 Mbps -> transitions to Wan (and enables `StripRans`
+        // Drop below 80 Mbps -> transitions to Wan (and enables `StripRans`
         // for `Lossless` only).
+        let mut now = last_ack + Duration::from_millis(16);
         for _ in 0..16 {
-            est.record_delivery(FrameDeliverySample {
-                sent_at: now,
-                ack_at: now + Duration::from_millis(20),
-                wire_bytes: 100_000, // 40 Mbps
-                in_flight_before_ack: 1,
-            });
+            est.record_delivery(FrameDeliverySample::new(
+                now,
+                now + Duration::from_millis(20),
+                100_000, // 40 Mbps
+                1,
+            ));
             now += Duration::from_millis(40);
         }
         assert_eq!(est.link_speed_tier(), LinkSpeedTier::Wan);
@@ -821,35 +911,35 @@ fn test_fast_link_entry_hysteresis_dropback_and_lossless() {
     let mut est = LinkEstimator::new(cfg, CompressionMode::Lossless, 8, 60, 3);
     for i in 0..3u64 {
         let sent = t0 + Duration::from_millis(i * 16);
-        est.record_delivery(FrameDeliverySample {
-            sent_at: sent,
-            ack_at: sent + Duration::from_micros(50),
-            wire_bytes: 200_000,
-            in_flight_before_ack: 1,
-        });
+        est.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_micros(50),
+            200_000,
+            1,
+        ));
     }
     assert!(est.should_use_fast_link());
 
     // Queue delay spike >= 5 ms drops back immediately.
     let spike = t0 + Duration::from_millis(64);
-    est.record_delivery(FrameDeliverySample {
-        sent_at: spike,
-        ack_at: spike + Duration::from_millis(6),
-        wire_bytes: 200_000,
-        in_flight_before_ack: 1,
-    });
+    est.record_delivery(FrameDeliverySample::new(
+        spike,
+        spike + Duration::from_millis(6),
+        200_000,
+        1,
+    ));
     assert!(!est.should_use_fast_link());
 
     // Re-enter once EWMA recovers >= 10 Gbps for 3 consecutive clean fast samples,
     // then verify backpressure saturation drops back immediately.
     for i in 0..4u64 {
         let sent = spike + Duration::from_millis((i + 1) * 16);
-        est.record_delivery(FrameDeliverySample {
-            sent_at: sent,
-            ack_at: sent + Duration::from_micros(50),
-            wire_bytes: 200_000,
-            in_flight_before_ack: 1,
-        });
+        est.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_micros(50),
+            200_000,
+            1,
+        ));
     }
     assert!(est.should_use_fast_link());
     est.on_backpressure_saturation(spike + Duration::from_millis(96), Duration::from_millis(6));
@@ -879,12 +969,12 @@ fn test_force_fast_link_immediate_entry_congestion_dropback_and_recovery() {
     // `< 500 Mbps`.
     for i in 0..3u64 {
         let sent = t0 + Duration::from_millis(i * 16);
-        est.record_delivery(FrameDeliverySample {
-            sent_at: sent,
-            ack_at: sent + Duration::from_millis(2),
-            wire_bytes: 100_000, // 400 Mbps raw RTT, but zero queue delay
-            in_flight_before_ack: 1,
-        });
+        est.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_millis(2),
+            100_000, // 400 Mbps raw RTT, but zero queue delay
+            1,
+        ));
         assert!(est.should_use_fast_link());
         assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
         assert!(!est.should_use_strip_rans(hybrid));
@@ -893,12 +983,12 @@ fn test_force_fast_link_immediate_entry_congestion_dropback_and_recovery() {
     // Sustained queuing delay (>= 5 ms above min_rtt) drops back immediately,
     // allowing `< 500 Mbps` `Lossless` frames to enable `StripRans`.
     let q_t = t0 + Duration::from_millis(64);
-    est.record_delivery(FrameDeliverySample {
-        sent_at: q_t,
-        ack_at: q_t + Duration::from_millis(8),
-        wire_bytes: 100_000,
-        in_flight_before_ack: 1,
-    });
+    est.record_delivery(FrameDeliverySample::new(
+        q_t,
+        q_t + Duration::from_millis(8),
+        100_000,
+        1,
+    ));
     assert!(!est.should_use_fast_link());
     assert!(est.should_use_strip_rans(CompressionMode::Lossless));
     assert!(!est.should_use_strip_rans(hybrid));
@@ -906,21 +996,21 @@ fn test_force_fast_link_immediate_entry_congestion_dropback_and_recovery() {
     // Recovers after 3 consecutive uncongested samples.
     for i in 0..2u64 {
         let sent = q_t + Duration::from_millis((i + 1) * 16);
-        est.record_delivery(FrameDeliverySample {
-            sent_at: sent,
-            ack_at: sent + Duration::from_millis(2),
-            wire_bytes: 100_000,
-            in_flight_before_ack: 1,
-        });
+        est.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_millis(2),
+            100_000,
+            1,
+        ));
         assert!(!est.should_use_fast_link());
     }
     let rec_t = q_t + Duration::from_millis(48);
-    est.record_delivery(FrameDeliverySample {
-        sent_at: rec_t,
-        ack_at: rec_t + Duration::from_millis(2),
-        wire_bytes: 100_000,
-        in_flight_before_ack: 1,
-    });
+    est.record_delivery(FrameDeliverySample::new(
+        rec_t,
+        rec_t + Duration::from_millis(2),
+        100_000,
+        1,
+    ));
     assert!(est.should_use_fast_link());
     assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
     assert!(!est.should_use_strip_rans(hybrid));
@@ -931,4 +1021,364 @@ fn test_force_fast_link_immediate_entry_congestion_dropback_and_recovery() {
     assert!(!est.should_use_fast_link());
     assert!(est.should_use_strip_rans(CompressionMode::Lossless));
     assert!(!est.should_use_strip_rans(hybrid));
+}
+
+#[test]
+fn test_bdp_max_in_flight_and_min_rtt_subtraction_on_saturation() {
+    let t0 = Instant::now();
+    let cfg = AdaptiveHybridConfig::default();
+    let mut est = LinkEstimator::new(cfg, CompressionMode::hybrid_default(), 8, 60, 3);
+    assert_eq!(est.max_in_flight_frames(), 3);
+
+    // 80 ms min_rtt at 60 Hz -> ceil(0.08 * 60) + 2 = 5 + 2 = 7.
+    est.record_heartbeat_rtt(Duration::from_millis(80), t0);
+    assert_eq!(est.max_in_flight_frames(), 7);
+    assert_eq!(est.status(0, 0).max_in_flight_frames, 7);
+
+    // 500 ms min_rtt at 60 Hz caps at 12.
+    est.record_heartbeat_rtt(Duration::from_millis(500), t0 + MIN_RTT_WINDOW * 3);
+    assert_eq!(est.max_in_flight_frames(), 12);
+
+    // Back at 80 ms min_rtt: pipe_saturated and on_backpressure_saturation must
+    // subtract `min_rtt`, so an 80 ms RTT frame or 82 ms oldest in-flight age
+    // does NOT drop FPS or kill `FastLink`.
+    let t1 = t0 + MIN_RTT_WINDOW * 3 + Duration::from_secs(1);
+    est.record_heartbeat_rtt(Duration::from_millis(80), t1);
+    est.set_force_fast_link(true);
+    est.record_delivery(FrameDeliverySample::new(
+        t1,
+        t1 + Duration::from_millis(80),
+        20_000,
+        7,
+    ));
+    assert_eq!(est.target_framerate_hz(), 60);
+    assert!(est.should_use_fast_link());
+
+    est.on_backpressure_saturation(t1 + Duration::from_secs(1), Duration::from_millis(82));
+    assert_eq!(est.target_framerate_hz(), 60);
+    assert!(est.should_use_fast_link());
+
+    // Excess age of 50 ms (130 - 80) drops both `FastLink` and FPS (60 -> 30).
+    est.on_backpressure_saturation(t1 + Duration::from_secs(2), Duration::from_millis(130));
+    assert_eq!(est.target_framerate_hz(), 30);
+    assert!(!est.should_use_fast_link());
+}
+
+#[test]
+fn test_app_limited_guard_prevents_wan_abr_death_spiral_and_cold_crash() {
+    let t0 = Instant::now();
+    let cfg = AdaptiveHybridConfig::default();
+
+    // 1. 100 Mbps / 50 ms WAN running 60 fps 40 KB/frame (19.2 Mbps, pipelined):
+    // must NOT collapse `estimated_bps` to the app send rate or trigger ABR spiral.
+    let mut est = LinkEstimator::new(cfg.clone(), CompressionMode::hybrid_default(), 8, 60, 3);
+    est.record_heartbeat_rtt(Duration::from_millis(50), t0);
+    // Seed 100 Mbps via a single network-limited 100 KB frame (8 ms serialization).
+    est.record_delivery(FrameDeliverySample::new(
+        t0,
+        t0 + Duration::from_millis(58),
+        100_000,
+        1,
+    ));
+    assert_eq!(est.status(0, 0).estimated_bps, Some(100_000_000));
+
+    for i in 0..120u64 {
+        let sent = t0 + Duration::from_millis(100) + Duration::from_micros(i * 16_667);
+        // 40 KB / 100 Mbps = 3.2 ms serialization (< 5 ms), queue_delay = 3.2 ms.
+        let ack = sent + Duration::from_micros(53_200);
+        est.record_delivery(FrameDeliverySample::new(sent, ack, 40_000, 3));
+    }
+    assert!(
+        est.status(0, 0).estimated_bps.unwrap() >= 80_000_000,
+        "app-limited 60 fps stream dragged estimated_bps down to {:?}",
+        est.status(0, 0).estimated_bps
+    );
+    assert_eq!(est.current_encode_params().tier_idx, 0);
+
+    // 2. 1 Gbps / 80 ms WAN with sparse unpipelined 80 KB tab switches must NOT
+    // crash `estimated_bps` from 1 Gbps to 8 Mbps.
+    let mut sparse = LinkEstimator::new(cfg, CompressionMode::hybrid_default(), 8, 60, 3);
+    sparse.record_delivery(FrameDeliverySample::new(
+        t0,
+        t0 + Duration::from_micros(800),
+        100_000, // 1 Gbps
+        1,
+    ));
+    let base = t0 + MIN_RTT_WINDOW * 2 + Duration::from_secs(1);
+    sparse.record_heartbeat_rtt(Duration::from_millis(80), base);
+    for i in 0..10u64 {
+        let sent = base + Duration::from_secs(1 + i);
+        sparse.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_micros(80_640),
+            80_000,
+            1,
+        ));
+    }
+    assert!(
+        sparse.status(0, 0).estimated_bps.unwrap() >= 800_000_000,
+        "sparse tab switches crashed estimated_bps to {:?}",
+        sparse.status(0, 0).estimated_bps
+    );
+}
+
+#[test]
+fn test_trendline_standing_queue_and_route_shift_recovery() {
+    let t0 = Instant::now();
+    let cfg = AdaptiveHybridConfig::default();
+    let mut est = LinkEstimator::new(cfg, CompressionMode::hybrid_default(), 8, 60, 3);
+    est.record_heartbeat_rtt(Duration::from_millis(50), t0);
+
+    // 1. Growing standing queue (+8 ms per 16 ms frame) triggers `Overusing`
+    // and keeps `min_rtt` anchored at 50 ms even when small frames arrive.
+    let mut saw_overusing = false;
+    for i in 0..40u64 {
+        let sent = t0 + Duration::from_millis(16 * (i + 1));
+        let rtt = Duration::from_millis(50 + 8 * (i + 1));
+        est.record_delivery(FrameDeliverySample::new(sent, sent + rtt, 2_000, 2));
+        if est.status(0, 0).bandwidth_usage == BandwidthUsage::Overusing {
+            saw_overusing = true;
+        }
+    }
+    assert!(
+        saw_overusing,
+        "expected TrendlineEstimator to detect queue growth"
+    );
+    assert_eq!(est.status(0, 0).min_rtt, Some(Duration::from_millis(50)));
+
+    // 2. Permanent +30 ms route shift (constant 80 ms RTT after idle reset)
+    // settles to `Normal` within 30 frames without locking a degraded tier.
+    let mut route = LinkEstimator::new(
+        AdaptiveHybridConfig::default(),
+        CompressionMode::hybrid_default(),
+        8,
+        60,
+        3,
+    );
+    for i in 0..10u64 {
+        let sent = t0 + Duration::from_millis(16 * i);
+        route.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_millis(50),
+            2_000,
+            1,
+        ));
+    }
+    for i in 10..50u64 {
+        let sent = t0 + Duration::from_millis(16 * i);
+        route.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_millis(80),
+            2_000,
+            1,
+        ));
+    }
+    assert_eq!(route.status(0, 0).bandwidth_usage, BandwidthUsage::Normal);
+    assert_eq!(route.current_encode_params().tier_idx, 0);
+}
+
+#[test]
+fn test_alr_bandwidth_and_framerate_recovery_on_clean_wan() {
+    let t0 = Instant::now();
+    let cfg = AdaptiveHybridConfig::default();
+    let mut est = LinkEstimator::new(cfg, CompressionMode::hybrid_default(), 8, 60, 3);
+    est.record_heartbeat_rtt(Duration::from_millis(100), t0);
+
+    // Depress estimated_bps to 5 Mbps (100 KB / 160 ms queue delay) and FPS to 20 Hz.
+    est.record_delivery(FrameDeliverySample::new(
+        t0,
+        t0 + Duration::from_millis(260),
+        100_000,
+        2,
+    ));
+    assert_eq!(est.status(0, 0).estimated_bps, Some(5_000_000));
+    let mut now = t0 + Duration::from_millis(300);
+    for _ in 0..4 {
+        now += Duration::from_millis(300);
+        est.on_backpressure_saturation(now, Duration::from_millis(200));
+    }
+    assert_eq!(est.target_framerate_hz(), 20);
+
+    // Wait past cooldown, then feed clean 12 KB frames (< 16 KiB) with
+    // `in_flight = 2` over 15 s: FPS recovers to 60 Hz and `estimated_bps`
+    // climbs above 40 Mbps via 1.5x / 2 s clean-hold probing.
+    now += Duration::from_secs(1);
+    for i in 0..150u64 {
+        let sent = now + Duration::from_millis(i * 100);
+        est.record_delivery(FrameDeliverySample::new(
+            sent,
+            sent + Duration::from_millis(100),
+            12_000,
+            2,
+        ));
+    }
+    assert_eq!(est.target_framerate_hz(), 60);
+    assert!(
+        est.status(0, 0).estimated_bps.unwrap() > 40_000_000,
+        "expected ALR recovery > 40 Mbps, got {:?}",
+        est.status(0, 0).estimated_bps
+    );
+
+    // A client decode backlog (`client_queue_depth > 0`) blocks premature FPS ramp.
+    let mut queued = LinkEstimator::new(
+        AdaptiveHybridConfig::default(),
+        CompressionMode::hybrid_default(),
+        8,
+        60,
+        3,
+    );
+    queued.on_backpressure_saturation(t0, Duration::from_millis(60));
+    assert_eq!(queued.target_framerate_hz(), 30);
+    let mut s = FrameDeliverySample::new(
+        t0 + Duration::from_secs(1),
+        t0 + Duration::from_secs(1) + Duration::from_millis(1),
+        20_000,
+        1,
+    );
+    s.client_queue_depth = 1;
+    queued.record_delivery(s);
+    assert_eq!(queued.target_framerate_hz(), 30);
+}
+
+#[test]
+fn test_invalid_rtt_sample_ignored_and_decode_time_subtracted() {
+    let t0 = Instant::now();
+    let cfg = AdaptiveHybridConfig::default();
+    let mut est = LinkEstimator::new(cfg, CompressionMode::hybrid_default(), 8, 60, 3);
+    est.record_heartbeat_rtt(Duration::from_millis(50), t0);
+
+    // Ordering-B invalid RTT sample must not poison `min_rtt` or `estimated_bps`.
+    let mut invalid = FrameDeliverySample::new(t0, t0, 200_000, 1);
+    invalid.rtt_valid = false;
+    est.record_delivery(invalid);
+    assert_eq!(est.status(0, 0).min_rtt, Some(Duration::from_millis(50)));
+    assert_eq!(est.status(0, 0).estimated_bps, None);
+
+    // 90 ms raw RTT with 40 ms client decode time and 0 ms pacing -> 50 ms net RTT (0 queue).
+    let mut decoded = FrameDeliverySample::new(
+        t0 + Duration::from_millis(10),
+        t0 + Duration::from_millis(100),
+        100_000,
+        1,
+    );
+    decoded.client_decode_time = Duration::from_millis(40);
+    est.record_delivery(decoded);
+    assert_eq!(est.status(0, 0).last_rtt, Some(Duration::from_millis(50)));
+    assert_eq!(est.status(0, 0).last_queue_delay, Duration::ZERO);
+}
+
+#[test]
+fn test_owdv_separates_uplink_congestion_and_handles_u32_wrap() {
+    let t0 = Instant::now();
+    let cfg = AdaptiveHybridConfig::default();
+    let mut est = LinkEstimator::new(cfg, CompressionMode::hybrid_default(), 8, 60, 3);
+    // Start client clock right near `u32::MAX` to exercise wrapping + arbitrary offset.
+    let client_offset: u32 = u32::MAX.wrapping_sub(50_000);
+    let dl_delay_us = 25_000u32;
+
+    for i in 0..40u64 {
+        let sent_us = i * 20_000;
+        let sent = t0 + Duration::from_micros(sent_us);
+        // Downlink stays completely flat at 25 ms; uplink saturates to +150 ms after frame 5.
+        let ul_delay_us = if i < 5 { 25_000u64 } else { 175_000u64 };
+        let ack = sent + Duration::from_micros(u64::from(dl_delay_us) + ul_delay_us);
+        let client_recv_us = client_offset
+            .wrapping_add(sent_us as u32)
+            .wrapping_add(dl_delay_us);
+        let mut sample = FrameDeliverySample::new(sent, ack, 80_000, 2);
+        sample.client_recv_us = Some(client_recv_us);
+        est.record_delivery(sample);
+    }
+
+    let st = est.status(0, 0);
+    assert!(st.uplink_congested, "expected uplink congestion flagged");
+    assert_eq!(st.bandwidth_usage, BandwidthUsage::Normal);
+    assert_eq!(st.last_queue_delay, Duration::ZERO);
+    assert_eq!(st.tier_idx, 0);
+}
+
+#[test]
+fn test_lyapunov_dpp_four_tier_light_vs_heavy_and_pacing_bps() {
+    let t0 = Instant::now();
+    let cfg_4tier = AdaptiveHybridConfig {
+        tiers: vec![
+            HybridQualityTier {
+                quality: JpegQuality::new(85).unwrap(),
+                subsamp: JpegSubsamp::Sub420,
+            },
+            HybridQualityTier {
+                quality: JpegQuality::new(70).unwrap(),
+                subsamp: JpegSubsamp::Sub420,
+            },
+            HybridQualityTier {
+                quality: JpegQuality::new(55).unwrap(),
+                subsamp: JpegSubsamp::Sub420,
+            },
+        ],
+        ..AdaptiveHybridConfig::default()
+    };
+
+    let mut est = LinkEstimator::new(cfg_4tier, CompressionMode::hybrid_default(), 8, 30, 3);
+    assert_eq!(est.status(0, 0).tier_count, 4);
+    assert_eq!(est.pacing_bps(), 0);
+
+    // Seed 15 Mbps / 80 ms WAN (150 KB over 80 ms excess queue delay = 15 Mbps).
+    est.record_heartbeat_rtt(Duration::from_millis(80), t0);
+    est.record_delivery(FrameDeliverySample::new(
+        t0,
+        t0 + Duration::from_millis(160),
+        150_000,
+        1,
+    ));
+    assert_eq!(est.status(0, 0).estimated_bps, Some(15_000_000));
+    let expected_pacing = est.status(0, 0).estimated_bps.unwrap() * 5 / 4;
+    assert_eq!(est.pacing_bps(), expected_pacing);
+
+    // Light IDE/text traffic (35 KB @ 30 Hz = 8.4 Mbps, 0 queue delay) stays Tier 0
+    // even though 15 Mbps < `step_down_bps` (40 Mbps).
+    let mut now = t0 + Duration::from_secs(5);
+    for _ in 0..10 {
+        est.record_delivery(FrameDeliverySample::new(
+            now,
+            now + Duration::from_millis(80),
+            35_000,
+            1,
+        ));
+        now += Duration::from_millis(33);
+    }
+    assert_eq!(est.current_encode_params().tier_idx, 0);
+
+    // Heavy 220 KB photo burst building queue delay drops to Tier 3.
+    for _ in 0..4 {
+        est.record_delivery(FrameDeliverySample::new(
+            now,
+            now + Duration::from_millis(200),
+            220_000,
+            3,
+        ));
+        now += Duration::from_millis(300);
+    }
+    assert_eq!(est.current_encode_params().tier_idx, 3);
+
+    // Forced FastLink or >= 100 Mbps disables pacing immediately.
+    est.set_force_fast_link(true);
+    assert_eq!(est.pacing_bps(), 0);
+    est.set_force_fast_link(false);
+    let expected_pacing = est.status(0, 0).estimated_bps.unwrap() * 5 / 4;
+    assert_eq!(est.pacing_bps(), expected_pacing);
+
+    let mut lan = LinkEstimator::new(
+        AdaptiveHybridConfig::default(),
+        CompressionMode::hybrid_default(),
+        8,
+        60,
+        3,
+    );
+    lan.record_delivery(FrameDeliverySample::new(
+        t0,
+        t0 + Duration::from_millis(1),
+        100_000, // 800 Mbps
+        1,
+    ));
+    assert_eq!(lan.pacing_bps(), 0);
 }
