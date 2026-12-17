@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::time::Duration;
-use std::time::Instant;
 
 use crate::client::CapabilitiesLatch;
 use crate::client::reconnect::DEFAULT_INITIAL_BACKOFF;
@@ -23,10 +22,11 @@ use crate::client::reconnect::ReconnectBackoff;
 use crate::client::reconnect::should_retry_disconnect;
 use crate::serialization::Capabilities;
 use crate::serialization::DisconnectReason;
+use crate::time::BootTime;
 
 #[test]
 fn test_backoff_doubles_and_caps() {
-    let t0 = Instant::now();
+    let t0 = BootTime::from_duration(Duration::from_secs(100));
     let mut backoff = ReconnectBackoff::default();
     assert_eq!(backoff.attempts(), 0);
     assert_eq!(backoff.next_delay(), DEFAULT_INITIAL_BACKOFF);
@@ -50,7 +50,7 @@ fn test_backoff_doubles_and_caps() {
 
 #[test]
 fn test_backoff_resets_only_after_stability_window_with_server_message() {
-    let t0 = Instant::now();
+    let t0 = BootTime::from_duration(Duration::from_secs(100));
     let mut backoff = ReconnectBackoff::default();
 
     // Advance backoff to 800 ms.
@@ -106,7 +106,7 @@ fn test_backoff_resets_only_after_stability_window_with_server_message() {
 
 #[test]
 fn test_backoff_resets_in_place_when_server_message_arrives_after_window() {
-    let t0 = Instant::now();
+    let t0 = BootTime::from_duration(Duration::from_secs(100));
     let mut backoff = ReconnectBackoff::new(
         Duration::from_millis(100),
         Duration::from_secs(2),
@@ -212,4 +212,29 @@ fn test_capabilities_latch_clear_allows_reconnected_session_update() {
     };
     latch.set(caps2.clone()).unwrap();
     assert_eq!(latch.get(Duration::ZERO), Some(caps2));
+}
+
+#[test]
+fn test_backoff_suspend_jump_resets_only_when_server_message_received() {
+    let t0 = BootTime::from_duration(Duration::from_secs(500));
+    let mut backoff = ReconnectBackoff::default();
+    let _ = backoff.on_disconnect_or_failure(t0);
+    let _ = backoff.on_disconnect_or_failure(t0 + Duration::from_secs(1));
+    assert_eq!(backoff.next_delay(), Duration::from_millis(800));
+
+    // Suspend for 1 hour without ever receiving a server message -> stays backed off.
+    backoff.on_connected(t0 + Duration::from_secs(2));
+    assert_eq!(
+        backoff.on_disconnect_or_failure(t0 + Duration::from_secs(3602)),
+        Duration::from_millis(800),
+    );
+
+    // Connect, receive server traffic, suspend for 1 hour -> fast initial 200 ms reconnect on wake.
+    let t_conn = t0 + Duration::from_secs(3603);
+    backoff.on_connected(t_conn);
+    backoff.on_server_message(t_conn + Duration::from_millis(20));
+    assert_eq!(
+        backoff.on_disconnect_or_failure(t_conn + Duration::from_secs(3600)),
+        DEFAULT_INITIAL_BACKOFF,
+    );
 }

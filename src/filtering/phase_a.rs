@@ -4595,6 +4595,9 @@ pub struct PreparedFrame {
     pub(super) miss_pixels: u64,
     pub(super) total_pixels: usize,
     pub(super) incremental: bool,
+    pub(super) has_dict_ops: bool,
+    pub(super) has_reset_tile_cache: bool,
+    pub(super) cache_seq: u64,
     pub(super) cache_plan: Option<FrameCachePlan>,
     pub(super) uncached_tiles: Vec<TileRect>,
     pub(super) uncached_metas: Vec<TileEncodeMeta>,
@@ -4635,6 +4638,19 @@ impl PreparedFrame {
     #[inline]
     pub fn mode(&self) -> CompressionMode {
         self.mode
+    }
+
+    /// Whether this frame participates in `ServerTileCache` lockstep tracking.
+    #[inline]
+    pub fn has_tile_cache_plan(&self) -> bool {
+        self.cache_plan.is_some()
+    }
+
+    /// Records the wire `cache_seq` stamped on this frame's header so Phase B
+    /// commits its `ServerTileCache` WAL entry under the exact wire sequence.
+    #[inline]
+    pub fn set_cache_seq(&mut self, cache_seq: u64) {
+        self.cache_seq = cache_seq;
     }
 
     /// Enables or disables two-pass optimal JPEG Huffman coding for lossy tiles
@@ -5283,6 +5299,8 @@ pub fn finalize_incremental_frame(
         None
     };
 
+    let has_dict_ops = !dict_ops.is_empty();
+    let has_reset_tile_cache = reset_tile_cache.is_some();
     let header = RawBufferHeader {
         frame_seq: 0,
         client,
@@ -5292,6 +5310,7 @@ pub fn finalize_incremental_frame(
         copy_rects: snapshot.copy_rects,
         reset_tile_cache,
         dict_ops,
+        cache_seq: 0,
         tile_rects,
     };
 
@@ -5324,6 +5343,9 @@ pub fn finalize_incremental_frame(
         miss_pixels,
         total_pixels: snapshot.total_pixels,
         incremental: true,
+        has_dict_ops,
+        has_reset_tile_cache,
+        cache_seq: 0,
         cache_plan,
         uncached_tiles,
         uncached_metas: Vec::new(),
@@ -5674,6 +5696,8 @@ pub fn finalize_full_frame(
         None
     };
 
+    let has_dict_ops = !dict_ops.is_empty();
+    let has_reset_tile_cache = reset_tile_cache.is_some();
     let header = RawBufferHeader {
         frame_seq: 0,
         client,
@@ -5683,6 +5707,7 @@ pub fn finalize_full_frame(
         copy_rects: Vec::new(),
         reset_tile_cache,
         dict_ops,
+        cache_seq: 0,
         tile_rects,
     };
 
@@ -5715,6 +5740,9 @@ pub fn finalize_full_frame(
         miss_pixels,
         total_pixels: snapshot.total_pixels,
         incremental: false,
+        has_dict_ops,
+        has_reset_tile_cache,
+        cache_seq: 0,
         cache_plan,
         uncached_tiles,
         uncached_metas,
@@ -5920,6 +5948,8 @@ pub fn prepare_shadow_refresh_frame(
         None
     };
 
+    let has_dict_ops = !dict_ops.is_empty();
+    let has_reset_tile_cache = reset_tile_cache.is_some();
     let header = RawBufferHeader {
         frame_seq: 0,
         client,
@@ -5929,6 +5959,7 @@ pub fn prepare_shadow_refresh_frame(
         copy_rects: Vec::new(),
         reset_tile_cache,
         dict_ops,
+        cache_seq: 0,
         tile_rects: header_tile_rects,
     };
     let prepared = PreparedFrame {
@@ -5945,6 +5976,9 @@ pub fn prepare_shadow_refresh_frame(
         miss_pixels,
         total_pixels,
         incremental: true,
+        has_dict_ops,
+        has_reset_tile_cache,
+        cache_seq: 0,
         cache_plan,
         uncached_tiles,
         uncached_metas: Vec::new(),

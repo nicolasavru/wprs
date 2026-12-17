@@ -933,8 +933,8 @@ fn test_toplevel_icon_size_collector() {
 fn test_client_heartbeat_state_thresholds_and_recovery() {
     let stale = Duration::from_secs(5);
     let timeout = Duration::from_secs(20);
-    let t0 = Instant::now();
-    let mut hb = ClientHeartbeatState::new(stale, timeout);
+    let t0 = BootTime::from_duration(Duration::from_secs(100));
+    let mut hb = ClientHeartbeatState::new(stale, timeout, t0);
 
     assert!(!hb.is_input_stalled(t0));
     assert_eq!(
@@ -958,8 +958,9 @@ fn test_client_heartbeat_state_thresholds_and_recovery() {
     assert!(hb.is_input_stalled(t0 + Duration::from_secs(10)));
 
     // Any server activity clears stall state and resets timeout tracking.
-    hb.on_server_activity();
-    assert!(!hb.is_input_stalled(t0 + Duration::from_secs(11)));
+    let t_ack = t0 + Duration::from_secs(11);
+    hb.on_server_activity(t_ack);
+    assert!(!hb.is_input_stalled(t_ack));
 
     let t1 = t0 + Duration::from_secs(15);
     assert_eq!(
@@ -975,13 +976,55 @@ fn test_client_heartbeat_state_thresholds_and_recovery() {
     hb.on_heartbeat_ack(3, t1 + Duration::from_millis(42));
     hb.on_heartbeat_ack(3, t1 + Duration::from_millis(99));
     assert_eq!(
-        hb.on_tick(t1 + timeout - Duration::from_millis(1)),
+        hb.on_tick(t_ack + timeout - Duration::from_millis(1)),
         ClientHeartbeatTick::SendHeartbeat {
             seq: 4,
             last_rtt_us: Some(42_000),
         }
     );
-    assert_eq!(hb.on_tick(t1 + timeout), ClientHeartbeatTick::TimedOut);
+    assert_eq!(hb.on_tick(t_ack + timeout), ClientHeartbeatTick::TimedOut);
+}
+
+#[test]
+fn test_client_heartbeat_suspend_wake_detected_immediately_after_ack() {
+    let stale = Duration::from_secs(5);
+    let timeout = Duration::from_secs(20);
+    let mut now = BootTime::from_duration(Duration::from_secs(1_000));
+    let mut hb = ClientHeartbeatState::new(stale, timeout, now);
+
+    // Healthy periodic heartbeats + acks every 5 s never false-stall or timeout.
+    for step in 1..=100u64 {
+        now = now + Duration::from_secs(5);
+        assert!(!hb.is_input_stalled(now));
+        assert_eq!(
+            hb.on_tick(now),
+            ClientHeartbeatTick::SendHeartbeat {
+                seq: step,
+                last_rtt_us: None,
+            }
+        );
+        now = now + Duration::from_millis(20);
+        hb.on_server_activity(now);
+        assert!(!hb.is_input_stalled(now));
+    }
+
+    // Laptop suspends right AFTER a HeartbeatAck (`oldest_unacked_sent_at == None`)
+    // and wakes 1 hour later: input is stalled immediately before any tick, and
+    // the very first tick returns `TimedOut` without waiting another 20 s.
+    let wake = now + Duration::from_secs(3600);
+    assert!(hb.is_input_stalled(wake));
+    assert_eq!(hb.on_tick(wake), ClientHeartbeatTick::TimedOut);
+
+    // Resetting for a new connection clears the prior suspend silence.
+    hb.reset(wake);
+    assert!(!hb.is_input_stalled(wake));
+    assert_eq!(
+        hb.on_tick(wake),
+        ClientHeartbeatTick::SendHeartbeat {
+            seq: 1,
+            last_rtt_us: None,
+        }
+    );
 }
 
 #[test]

@@ -1389,6 +1389,7 @@ fn test_malformed_dict_xsplit_and_compact_tilerect_wire_miri_safe() {
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
                 dict_ops: Vec::new(),
+                cache_seq: 0,
                 tile_rects: vec![rect8],
             },
             tiles: rx,
@@ -1438,6 +1439,7 @@ fn test_malformed_dict_xsplit_and_compact_tilerect_wire_miri_safe() {
         copy_rects: Vec::new(),
         reset_tile_cache: None,
         dict_ops: Vec::new(),
+        cache_seq: 0,
         tile_rects: vec![TileRect {
             x: COMPACT_TILE_RECT_MAX_DIM,
             y: 0,
@@ -1466,6 +1468,7 @@ fn test_malformed_dict_xsplit_and_compact_tilerect_wire_miri_safe() {
         copy_rects: Vec::new(),
         reset_tile_cache: None,
         dict_ops: vec![BandDictOp::Retire { dict_id: 1 }],
+        cache_seq: 0,
         tile_rects: vec![TileRect {
             x: 0,
             y: 0,

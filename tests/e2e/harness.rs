@@ -53,8 +53,12 @@ use wprs::serialization::Request;
 use wprs::serialization::Serializer;
 use wprs::serialization::ServerOptions;
 use wprs::serialization::TileCacheConfig;
+use wprs::serialization::TileCacheResumeToken;
+use wprs::serialization::VideoCodec;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
+use wprs::time::BootTime;
+use wprs::video;
 
 use crate::mock_host::MockHost;
 use crate::pipe_io::AsyncPipeReader;
@@ -316,7 +320,7 @@ impl WprscNode {
     ) -> std::result::Result<(Self, Client), DisconnectReason> {
         let (serializer, initial_retry_reason) = match Serializer::new_client_with_options(
             &reconnect_config.socket_path,
-            reconnect_config.connect_options,
+            reconnect_config.connect_options.clone(),
         ) {
             Ok(serializer) => (serializer, None),
             Err(reason) if should_retry_disconnect(reconnect_config.auto_reconnect, &reason) => {
@@ -361,10 +365,10 @@ impl WprscNode {
 
         match initial_retry_reason {
             None => state
-                .start_connected_transport(reconnect_config, None, Instant::now())
+                .start_connected_transport(reconnect_config, None, BootTime::now())
                 .expect("start_connected_transport failed."),
             Some(reason) => {
-                state.start_reconnecting_transport(reconnect_config, None, reason, Instant::now());
+                state.start_reconnecting_transport(reconnect_config, None, reason, BootTime::now());
             },
         }
 
@@ -394,9 +398,24 @@ impl WprscNode {
         ))
     }
 
-    fn connect(socket_path: &Path, host: &mut MockHost, options: ClientOptions) -> (Self, Client) {
-        Self::try_connect(socket_path, host, options, ClientConnectOptions::default())
+    fn connect_with_options(
+        socket_path: &Path,
+        host: &mut MockHost,
+        options: ClientOptions,
+        supported_video_codecs: Vec<VideoCodec>,
+    ) -> (Self, Client) {
+        let connect_options = ClientConnectOptions {
+            force: true,
+            tile_cache_l2: options.tile_cache_l2.clamped(),
+            cache_resume: TileCacheResumeToken::NONE,
+            supported_video_codecs,
+        };
+        Self::try_connect(socket_path, host, options, connect_options)
             .expect("wprsc Serializer::new_client_with_options failed.")
+    }
+
+    fn connect(socket_path: &Path, host: &mut MockHost, options: ClientOptions) -> (Self, Client) {
+        Self::connect_with_options(socket_path, host, options, video::supported_video_codecs())
     }
 
     pub fn pump(&mut self) {
@@ -532,6 +551,20 @@ impl Drop for WanThrottleProxy {
     }
 }
 
+/// Extra test-only configuration for [`E2eHarness::with_config`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct E2eConfig {
+    pub supported_video_codecs: Vec<VideoCodec>,
+}
+
+impl Default for E2eConfig {
+    fn default() -> Self {
+        Self {
+            supported_video_codecs: video::supported_video_codecs(),
+        }
+    }
+}
+
 /// Complete in-process E2E stack: `RemoteApp <-> wprsd <-> Unix socket <-> wprsc <-> MockHost`.
 pub struct E2eHarness {
     // Drop order matters:
@@ -559,6 +592,7 @@ impl E2eHarness {
         server_options: ServerOptions,
         mut host: MockHost,
         focus_host_data_device: bool,
+        supported_video_codecs: Vec<VideoCodec>,
         use_wan_proxy: bool,
     ) -> Self {
         let temp_dir = TempSocketDir::new(tag);
@@ -579,7 +613,12 @@ impl E2eHarness {
         } else {
             (socket_path, None)
         };
-        let (client, host_client) = WprscNode::connect(&client_connect_path, &mut host, options);
+        let (client, host_client) = WprscNode::connect_with_options(
+            &client_connect_path,
+            &mut host,
+            options,
+            supported_video_codecs,
+        );
 
         let mut harness = Self {
             client: Some(client),
@@ -603,12 +642,40 @@ impl E2eHarness {
         harness
     }
 
+    pub fn with_config(tag: &str, options: ClientOptions, config: E2eConfig) -> Self {
+        Self::with_mock_host_focus(
+            tag,
+            options,
+            ServerOptions::default(),
+            MockHost::new(),
+            true,
+            config.supported_video_codecs,
+            false,
+        )
+    }
+
     pub fn with_mock_host(tag: &str, options: ClientOptions, host: MockHost) -> Self {
-        Self::with_mock_host_focus(tag, options, ServerOptions::default(), host, true, false)
+        Self::with_mock_host_focus(
+            tag,
+            options,
+            ServerOptions::default(),
+            host,
+            true,
+            video::supported_video_codecs(),
+            false,
+        )
     }
 
     pub fn with_unfocused_mock_host(tag: &str, options: ClientOptions, host: MockHost) -> Self {
-        Self::with_mock_host_focus(tag, options, ServerOptions::default(), host, false, false)
+        Self::with_mock_host_focus(
+            tag,
+            options,
+            ServerOptions::default(),
+            host,
+            false,
+            video::supported_video_codecs(),
+            false,
+        )
     }
 
     pub fn with_wan_throttle(tag: &str, options: ClientOptions) -> Self {
@@ -618,6 +685,7 @@ impl E2eHarness {
             ServerOptions::default(),
             MockHost::new(),
             true,
+            video::supported_video_codecs(),
             true,
         )
     }
@@ -634,7 +702,15 @@ impl E2eHarness {
         options: ClientOptions,
         server_options: ServerOptions,
     ) -> Self {
-        Self::with_mock_host_focus(tag, options, server_options, MockHost::new(), true, false)
+        Self::with_mock_host_focus(
+            tag,
+            options,
+            server_options,
+            MockHost::new(),
+            true,
+            video::supported_video_codecs(),
+            false,
+        )
     }
 
     /// Creates an E2E harness whose `wprsc` runs the shared production
@@ -655,7 +731,12 @@ impl E2eHarness {
         let mut host = MockHost::new();
         let reconnect_config = ReconnectConfig {
             socket_path,
-            connect_options: ClientConnectOptions::default(),
+            connect_options: ClientConnectOptions {
+                force: true,
+                tile_cache_l2: options.tile_cache_l2.clamped(),
+                cache_resume: TileCacheResumeToken::NONE,
+                ..ClientConnectOptions::default()
+            },
             auto_reconnect,
             initial_backoff: Duration::from_millis(20),
             max_backoff: Duration::from_millis(100),

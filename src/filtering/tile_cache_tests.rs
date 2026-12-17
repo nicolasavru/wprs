@@ -14,8 +14,15 @@
 
 use std::mem::MaybeUninit;
 
+use proptest::prelude::ProptestConfig;
+use proptest::prelude::any;
+use proptest::proptest;
+
 use super::*;
+use crate::filtering::band_dict::BAND_DICT_MIN_RAW_BYTES;
 use crate::serialization::framing::AlphaChannel;
+use crate::serialization::framing::BandDictMeta;
+use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::L2_SLOT_OVERHEAD_BYTES;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_TILE_CACHE_L2_BYTES;
@@ -820,33 +827,33 @@ fn test_flat_sub_hashes_freelist_recycling_and_ghost_ring_churn() {
         has_alpha: false,
     };
     let mut g0 = GhostDir::new();
-    g0.insert(seed, gkey(1), 0);
+    g0.insert(seed, gkey(1), 0, None);
     assert_eq!(g0.len(), 0);
 
     let mut g1 = GhostDir::new();
-    g1.insert(seed, gkey(1), 1);
-    g1.insert(seed, gkey(1), 1);
+    g1.insert(seed, gkey(1), 1, None);
+    g1.insert(seed, gkey(1), 1, None);
     assert!(g1.contains(seed, &gkey(1)));
-    g1.insert(seed, gkey(2), 1);
+    g1.insert(seed, gkey(2), 1, None);
     assert!(!g1.contains(seed, &gkey(1)));
     assert!(g1.contains(seed, &gkey(2)));
     assert_eq!(g1.slots.len(), 1);
-    g1.remove(seed, &gkey(2));
+    g1.remove(seed, &gkey(2), None);
     assert!(g1.is_empty());
-    g1.insert(seed, gkey(3), 1);
+    g1.insert(seed, gkey(3), 1, None);
     assert!(g1.contains(seed, &gkey(3)));
     assert_eq!(g1.slots.len(), 1);
 
     let mut g3 = GhostDir::new();
     for id in 1..=3 {
-        g3.insert(seed, gkey(id), 3);
+        g3.insert(seed, gkey(id), 3, None);
     }
-    g3.insert(seed, gkey(1), 3);
-    g3.remove(seed, &gkey(3));
+    g3.insert(seed, gkey(1), 3, None);
+    g3.remove(seed, &gkey(3), None);
     assert_eq!(g3.len(), 2);
-    g3.insert(seed, gkey(4), 3);
+    g3.insert(seed, gkey(4), 3, None);
     assert!(g3.contains(seed, &gkey(2)));
-    g3.insert(seed, gkey(5), 3);
+    g3.insert(seed, gkey(5), 3, None);
     assert!(!g3.contains(seed, &gkey(2)));
     assert!(g3.contains(seed, &gkey(1)));
     assert!(g3.contains(seed, &gkey(4)));
@@ -1892,6 +1899,7 @@ fn test_guillotine_direct_l2_quad_hit() {
                 copy_rects: Vec::new(),
                 reset_tile_cache: reset,
                 dict_ops: Vec::new(),
+                cache_seq: 0,
                 tile_rects,
             },
             tiles: rx,
@@ -2053,4 +2061,732 @@ fn test_client_l1_ewma_thrash_guard_bypass_and_recovery() {
     assert_eq!(run_tab(&mut cli, last_start), 0);
     assert_eq!(cli.l1_bypass_remaining, 0);
     assert!(cli.l1_ewma_hit_q8 >= 128);
+}
+
+fn make_band_dict_payload(dict_id: u32, color_len: usize) -> TilePayload {
+    TilePayload::Leaf(LeafPayload::BandRepRow {
+        dict_id,
+        is_rep: vec![0u8; 4],
+        fallback_bg: None,
+        color: EncodedBytes::Uncompressed(vec![0x33u8; color_len]),
+        alpha: AlphaChannel::Omitted,
+    })
+}
+
+fn make_synthetic_band_dict_meta() -> BandDictMeta {
+    BandDictMeta {
+        dict_bg: [0x20, 0x20, 0x20],
+        dict_pad_h: 16,
+    }
+}
+
+fn make_synthetic_band_dict_raw(tag: u8) -> Vec<u8> {
+    let mut raw = vec![0u8; BAND_DICT_MIN_RAW_BYTES];
+    for (i, b) in raw.iter_mut().enumerate() {
+        *b = tag.wrapping_add((i % 251) as u8);
+    }
+    raw
+}
+
+fn run_wal_rollback_sequence(
+    seed: u64,
+    max_slots: u32,
+    l2_budget_bytes: u32,
+    frame_count: usize,
+    rollback_target_idx: usize,
+    with_band_dict: bool,
+) {
+    let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let cfg = TileCacheConfig::new(l2_budget_bytes, max_slots).unwrap();
+    let mut srv = ServerTileCache::with_config(cfg);
+    let mut cli = ClientTileCache::with_budgets(0, cfg);
+    let client = ClientId(1);
+    let surf = WlSurfaceId(1);
+
+    let mut dict_id = 0u32;
+    let mut dict_ops = Vec::new();
+    if with_band_dict {
+        dict_id = srv
+            .band_dicts_mut()
+            .define_synthetic_for_test(
+                client,
+                surf,
+                make_synthetic_band_dict_meta(),
+                make_synthetic_band_dict_raw((seed & 0xFF) as u8),
+                &mut dict_ops,
+            )
+            .unwrap();
+    }
+
+    assert_eq!(srv.state_digest(), 0);
+    assert_eq!(cli.state_digest(), 0);
+    assert_eq!(srv.recompute_xor_digest(), 0);
+    assert_eq!(cli.recompute_xor_digest(), 0);
+
+    let mut snapshots = Vec::with_capacity(frame_count + 1);
+    snapshots.push(srv.snapshot_for_test());
+
+    let modes = [
+        CompressionMode::Lossless,
+        CompressionMode::Hybrid {
+            quality: 85,
+            subsamp: JpegSubsamp::Sub420,
+        },
+        CompressionMode::Hybrid {
+            quality: 90,
+            subsamp: JpegSubsamp::Sub444,
+        },
+    ];
+
+    for frame_idx in 1..=frame_count {
+        let mode = modes[(next_u64() as usize) % modes.len()];
+        let has_alpha = (next_u64() & 1) == 0;
+        let tile_count = 1 + ((next_u64() as usize) % 6);
+        let mut entries = Vec::with_capacity(tile_count);
+        let mut scans = Vec::new();
+
+        for t in 0..tile_count {
+            let kind = next_u64() % 3;
+            let pick_id = |r: &mut dyn FnMut() -> u64| -> u64 {
+                if r().is_multiple_of(4) {
+                    // Novel unique hash to push evictions and ghost churn.
+                    1000 + (frame_idx as u64) * 32 + (r() % 32)
+                } else {
+                    // Small working set to exercise hits, intra-frame dedup, and ghost re-admits.
+                    1 + (r() % 14)
+                }
+            };
+            match kind {
+                0 => {
+                    // 256x256 splittable Tile2D with 4 sub-quads.
+                    let rect = TileRect {
+                        x: (t as u32) * 256,
+                        y: 0,
+                        w: 256,
+                        h: 256,
+                    };
+                    let mut quad_slots = [0usize; 4];
+                    for slot in &mut quad_slots {
+                        *slot = scans.len();
+                        let qid = pick_id(&mut next_u64);
+                        scans.push(make_scan(qid));
+                    }
+                    entries.push(BaseScanEntry::Tile2D {
+                        rect,
+                        quad_slots,
+                        n_quads: 4,
+                    });
+                },
+                1 => {
+                    // 128x128 unsplittable Tile2D (can hit sub-quads of 256x256 slots!).
+                    let rect = TileRect {
+                        x: (t as u32) * 128,
+                        y: 0,
+                        w: 128,
+                        h: 128,
+                    };
+                    let id = pick_id(&mut next_u64);
+                    let slot = scans.len();
+                    scans.push(make_scan(id));
+                    entries.push(BaseScanEntry::Tile2D {
+                        rect,
+                        quad_slots: [slot, 0, 0, 0],
+                        n_quads: 1,
+                    });
+                },
+                _ => {
+                    let rect = TileRect {
+                        x: (t as u32) * 64,
+                        y: 0,
+                        w: 64,
+                        h: 64,
+                    };
+                    let id = pick_id(&mut next_u64);
+                    let slot = scans.len();
+                    scans.push(make_scan(id));
+                    entries.push(BaseScanEntry::Strip1D {
+                        rect,
+                        slot_idx: slot,
+                    });
+                },
+            }
+        }
+
+        let frame_dict_ops = if frame_idx == 1 {
+            std::mem::take(&mut dict_ops)
+        } else {
+            Vec::new()
+        };
+        let has_dict_ops = !frame_dict_ops.is_empty();
+
+        let plan = srv.plan_frame(&entries, None, &scans, has_alpha, mode);
+        if plan.reset_tile_cache.is_some() || has_dict_ops {
+            cli.apply_header_ops(plan.reset_tile_cache, &frame_dict_ops)
+                .unwrap();
+        }
+
+        let n = plan.tile_rects.len();
+        let put_results: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+        let hit_refs: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+        let mut frame_puts: Vec<Option<FramePut>> = (0..n).map(|_| None).collect();
+
+        for (tile_idx, &action) in plan.actions.iter().enumerate() {
+            match action {
+                TileCacheAction::Hit(hit_ref) => {
+                    hit_refs[tile_idx].store(hit_ref.to_u24().unwrap() + 1, Ordering::Relaxed);
+                },
+                TileCacheAction::Put(put) => {
+                    let oversized = next_u64().is_multiple_of(11);
+                    let use_dict = dict_id != 0 && !oversized && next_u64().is_multiple_of(3);
+                    let payload = if oversized {
+                        make_synthetic_payload(
+                            (tile_idx as u64) + 1,
+                            (l2_budget_bytes as usize) + 64,
+                        )
+                    } else if use_dict {
+                        let color_len = 64 + ((next_u64() as usize) % 256);
+                        make_band_dict_payload(dict_id, color_len)
+                    } else {
+                        let raw_len = 64 + ((next_u64() as usize) % 320);
+                        make_synthetic_payload((frame_idx as u64) * 16 + (tile_idx as u64), raw_len)
+                    };
+                    let l2_bytes = payload.l2_cached_bytes();
+                    let promo_mask = if matches!(mode, CompressionMode::Hybrid { .. }) {
+                        (next_u64() as u8) & PROMOTE_ALL
+                    } else {
+                        0
+                    };
+                    let chosen_dict = if use_dict { dict_id } else { 0 };
+                    put_results[tile_idx].store(
+                        pack_put_result_with_dict(l2_bytes, promo_mask, chosen_dict),
+                        Ordering::Relaxed,
+                    );
+                    frame_puts[tile_idx] = Some(FramePut {
+                        put,
+                        rect: plan.tile_rects[tile_idx],
+                        payload,
+                    });
+                },
+                TileCacheAction::Solid(_) | TileCacheAction::Uncached => {},
+            }
+        }
+
+        srv.commit_frame_with_wal(
+            &plan,
+            &put_results,
+            has_alpha,
+            mode,
+            frame_idx as u64,
+            has_dict_ops,
+        );
+        cli.commit_frame_s3fifo(&hit_refs, frame_puts, has_alpha)
+            .unwrap();
+
+        assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+        assert_eq!(srv.used_bytes(), cli.used_bytes());
+        assert_eq!(srv.small_slots(), cli.small_slots());
+        assert_eq!(srv.main_slots(), cli.main_slots());
+        assert_eq!(srv.l2_slot_states(), cli.l2_slot_states());
+        assert_eq!(
+            srv.state_digest(),
+            srv.recompute_xor_digest(),
+            "server incremental XOR digest diverged at frame {frame_idx}"
+        );
+        assert_eq!(
+            cli.state_digest(),
+            cli.recompute_xor_digest(),
+            "client incremental XOR digest diverged at frame {frame_idx}"
+        );
+        assert_eq!(
+            srv.state_digest(),
+            cli.state_digest(),
+            "server/client XOR digest mismatch at frame {frame_idx}"
+        );
+        assert_eq!(
+            srv.expected_digest_at(frame_idx as u64),
+            Some(srv.state_digest())
+        );
+
+        snapshots.push(srv.snapshot_for_test());
+    }
+
+    // Frame 1 carried `reset_tile_cache: Some(cfg)`, so seqs `1..=frame_count`
+    // are continuously reachable in the WAL undo ring.
+    let target_seq = 1 + (rollback_target_idx % frame_count);
+    assert_eq!(
+        srv.expected_resume_digest_at(target_seq as u64),
+        Some(snapshots[target_seq].state_digest),
+    );
+    srv.rollback_to_seq(target_seq as u64).unwrap();
+    assert_eq!(
+        srv.snapshot_for_test(),
+        snapshots[target_seq],
+        "WAL rollback to seq {target_seq}/{frame_count} was not bit-exact"
+    );
+    assert_eq!(srv.state_digest(), srv.recompute_xor_digest());
+
+    // Rolling back further to seq 1 must also restore exact frame-1 state.
+    if target_seq > 1 {
+        srv.rollback_to_seq(1).unwrap();
+        assert_eq!(
+            srv.snapshot_for_test(),
+            snapshots[1],
+            "second-stage WAL rollback to seq 1 was not bit-exact"
+        );
+        assert_eq!(srv.state_digest(), srv.recompute_xor_digest());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: if cfg!(miri) { 2 } else { 64 },
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn proptest_server_tile_cache_wal_rollback_bit_exact(
+        seed in any::<u64>(),
+        max_slots in 4u32..=12,
+        budget_slots in 2u32..=8,
+        frame_count in 2usize..=8,
+        rollback_target_idx in 0usize..8,
+        with_band_dict in any::<bool>(),
+    ) {
+        let l2_budget = budget_slots * (256 + L2_SLOT_OVERHEAD_BYTES as u32);
+        run_wal_rollback_sequence(
+            seed,
+            max_slots,
+            l2_budget,
+            frame_count,
+            rollback_target_idx,
+            with_band_dict,
+        );
+    }
+}
+
+#[test]
+fn test_xor_state_digest_lockstep_puts_hits_promotions_evictions_and_resets() {
+    let slot_bytes = 128 + L2_SLOT_OVERHEAD_BYTES;
+    // Budget fits exactly 4 slots (10% small = 1 slot, 90% main = 3 slots).
+    let cfg = TileCacheConfig::new((slot_bytes * 4) as u32, 4).unwrap();
+    let mut srv = ServerTileCache::with_config(cfg);
+    let mut cli = ClientTileCache::with_budgets(0, cfg);
+    let client = ClientId(1);
+    let surf = WlSurfaceId(1);
+
+    let assert_lockstep = |srv: &ServerTileCache, cli: &ClientTileCache, step: &str| {
+        assert_eq!(
+            srv.state_digest(),
+            srv.recompute_xor_digest(),
+            "server digest mismatch at {step}"
+        );
+        assert_eq!(
+            cli.state_digest(),
+            cli.recompute_xor_digest(),
+            "client digest mismatch at {step}"
+        );
+        assert_eq!(
+            srv.state_digest(),
+            cli.state_digest(),
+            "server/client digest mismatch at {step}"
+        );
+    };
+
+    assert_eq!(srv.state_digest(), 0);
+    assert_lockstep(&srv, &cli, "initial");
+
+    // Frame 1: Put tile 1 into Small (with a live BandDict ref).
+    let mut ops = Vec::new();
+    let dict_id = srv
+        .band_dicts_mut()
+        .define_synthetic_for_test(
+            client,
+            surf,
+            make_synthetic_band_dict_meta(),
+            make_synthetic_band_dict_raw(7),
+            &mut ops,
+        )
+        .unwrap();
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 16,
+    };
+    let plan1 = srv.plan_frame(
+        &[BaseScanEntry::Strip1D { rect, slot_idx: 0 }],
+        None,
+        &[make_scan(1)],
+        false,
+        CompressionMode::Lossless,
+    );
+    cli.apply_header_ops(plan1.reset_tile_cache, &ops).unwrap();
+    let TileCacheAction::Put(put1) = plan1.actions[0] else {
+        panic!("expected Put for tile 1");
+    };
+    let p1 = make_band_dict_payload(dict_id, 64);
+    let p1_bytes = p1.l2_cached_bytes();
+    srv.commit_frame_with_wal(
+        &plan1,
+        &[AtomicU64::new(pack_put_result_with_dict(
+            p1_bytes, 0, dict_id,
+        ))],
+        false,
+        CompressionMode::Lossless,
+        1,
+        true,
+    );
+    cli.commit_frame_s3fifo(
+        &[AtomicU32::new(0)],
+        vec![Some(FramePut {
+            put: put1,
+            rect,
+            payload: p1,
+        })],
+        false,
+    )
+    .unwrap();
+    assert_ne!(srv.state_digest(), 0);
+    assert_lockstep(&srv, &cli, "put_with_dict");
+
+    // Frames 2..=5: 4 consecutive hits bump freq 0 -> 1 -> 2 -> 3, then saturate.
+    let mut digest_prev = srv.state_digest();
+    for hit_num in 1..=4usize {
+        let (_, _, _) = drive_synthetic_frame(&mut srv, &mut cli, &[1], 128, false);
+        assert_lockstep(&srv, &cli, &format!("hit_{hit_num}"));
+        if hit_num <= S3FIFO_MAX_FREQ as usize {
+            assert_ne!(
+                srv.state_digest(),
+                digest_prev,
+                "freq bump {hit_num} must change state_digest"
+            );
+        } else {
+            assert_eq!(
+                srv.state_digest(),
+                digest_prev,
+                "saturated freq hit must leave state_digest unchanged"
+            );
+        }
+        digest_prev = srv.state_digest();
+    }
+
+    // Drive enough puts to promote tile 1 Small->Main, trigger Main reinsert,
+    // evict from Small (ghost) & Main, and re-admit from Ghost into Main.
+    let mut seq = srv.committed_seq();
+    let snap_before_churn = srv.snapshot_for_test();
+    let seq_before_churn = seq;
+    for batch in [
+        &[2u64, 3][..],
+        &[4, 5][..],
+        &[2, 6][..],
+        &[7, 8][..],
+        &[3, 9][..],
+    ] {
+        seq += 1;
+        let entries: Vec<BaseScanEntry> = (0..batch.len())
+            .map(|i| BaseScanEntry::Strip1D { rect, slot_idx: i })
+            .collect();
+        let scans: Vec<TileHashResult> = batch.iter().map(|&id| make_scan(id)).collect();
+        let plan = srv.plan_frame(&entries, None, &scans, false, CompressionMode::Lossless);
+        let n = plan.tile_rects.len();
+        let put_results: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+        let hit_refs: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+        let mut frame_puts: Vec<Option<FramePut>> = (0..n).map(|_| None).collect();
+        for (i, &act) in plan.actions.iter().enumerate() {
+            match act {
+                TileCacheAction::Hit(h) => {
+                    hit_refs[i].store(h.to_u24().unwrap() + 1, Ordering::Relaxed);
+                },
+                TileCacheAction::Put(put) => {
+                    let payload = make_synthetic_payload(batch[i], 128);
+                    let l2_bytes = payload.l2_cached_bytes();
+                    put_results[i].store(pack_put_result(l2_bytes, 0), Ordering::Relaxed);
+                    frame_puts[i] = Some(FramePut { put, rect, payload });
+                },
+                TileCacheAction::Solid(_) | TileCacheAction::Uncached => {},
+            }
+        }
+        srv.commit_frame_with_wal(
+            &plan,
+            &put_results,
+            false,
+            CompressionMode::Lossless,
+            seq,
+            false,
+        );
+        cli.commit_frame_s3fifo(&hit_refs, frame_puts, false)
+            .unwrap();
+        assert_lockstep(&srv, &cli, &format!("churn_seq_{seq}"));
+    }
+
+    // Roll back server to `seq_before_churn` and verify digest & full state match.
+    srv.rollback_to_seq(seq_before_churn).unwrap();
+    assert_eq!(srv.snapshot_for_test(), snap_before_churn);
+    assert_eq!(srv.state_digest(), srv.recompute_xor_digest());
+
+    // Reset returns both digests to 0.
+    srv.reset_for_peer();
+    cli.clear();
+    assert_eq!(srv.state_digest(), 0);
+    assert_eq!(cli.state_digest(), 0);
+    assert_lockstep(&srv, &cli, "post_reset");
+}
+
+#[test]
+fn test_wal_cold_fill_rollback_barrier_caps_prune_abort_and_retired_dict_restore() {
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 64,
+        h: 64,
+    };
+    let slot_bytes = 128 + L2_SLOT_OVERHEAD_BYTES;
+    let cfg = TileCacheConfig::new((slot_bytes * 4) as u32, 4).unwrap();
+    let mut srv = ServerTileCache::with_config(cfg);
+
+    // 1. `ColdFill` rollback (`seq 1 -> seq 0`) and subsequent delta rollback.
+    let snap0 = srv.snapshot_for_test();
+    let _ = srv.take_reset_pending();
+    let mut dedup = srv.take_cold_fill_dedup(2);
+    let h1 = make_hash(101);
+    let h2 = make_hash(102);
+    let p1 = dedup.claim_tile(rect, h1, None, false, TileQuality::Lossless);
+    let p2 = dedup.claim_tile(rect, h2, None, false, TileQuality::Lossless);
+    let (TileCacheAction::Put(put1), TileCacheAction::Put(put2)) = (p1, p2) else {
+        panic!("expected Put for cold fill tiles");
+    };
+    let outcomes = vec![
+        ColdTileOutcome::Put {
+            put: put1,
+            hash: h1,
+            sub_quads: None,
+            l2_bytes: slot_bytes,
+            promo_mask: 0,
+            dict_id: 0,
+        },
+        ColdTileOutcome::Put {
+            put: put2,
+            hash: h2,
+            sub_quads: None,
+            l2_bytes: slot_bytes,
+            promo_mask: 0,
+            dict_id: 0,
+        },
+    ];
+    srv.commit_cold_fill_with_wal(
+        dedup,
+        &[rect, rect],
+        &outcomes,
+        false,
+        CompressionMode::Lossless,
+        1,
+        false,
+    );
+    let snap1 = srv.snapshot_for_test();
+    assert_eq!(srv.wal_frame_count(), 1);
+    assert_eq!(srv.expected_resume_digest_at(0), None);
+    assert_eq!(srv.expected_resume_digest_at(1), Some(srv.state_digest()));
+
+    // Commit a delta frame at seq 2, then test `abort_planned_frame` on seq 3.
+    let plan2 = srv.plan_frame(
+        &[BaseScanEntry::Strip1D { rect, slot_idx: 0 }],
+        None,
+        &[make_scan(103)],
+        false,
+        CompressionMode::Lossless,
+    );
+    srv.commit_frame_with_wal(
+        &plan2,
+        &[AtomicU64::new(pack_put_result(slot_bytes, 0))],
+        false,
+        CompressionMode::Lossless,
+        2,
+        false,
+    );
+    let snap2 = srv.snapshot_for_test();
+    assert_eq!(srv.wal_frame_count(), 2);
+    assert!(srv.wal_live_bytes() > 0);
+    assert!(srv.wal_allocated_bytes() > 0);
+
+    // Plan frame 3 (allocating headroom slot) and abort it -> exact snap2 restored.
+    let plan3 = srv.plan_frame(
+        &[BaseScanEntry::Strip1D { rect, slot_idx: 0 }],
+        None,
+        &[make_scan(104)],
+        false,
+        CompressionMode::Lossless,
+    );
+    srv.abort_planned_frame(&plan3);
+    assert_eq!(srv.snapshot_for_test(), snap2);
+
+    // Roll back `2 -> 1 -> 0` bit-exact across delta AND ColdFill.
+    srv.rollback_to_seq(1).unwrap();
+    assert_eq!(srv.snapshot_for_test(), snap1);
+    srv.rollback_to_seq(0).unwrap();
+    assert_eq!(srv.snapshot_for_test(), snap0);
+    assert_eq!(srv.state_digest(), 0);
+
+    // 2. Retired `BandDict` last-L2-ref eviction rollback (`restore_l2_ref`) +
+    //    `has_dict_ops` barrier keeping `expected_digest_at` intact.
+    let client = ClientId(1);
+    let surf = WlSurfaceId(1);
+    let mut ops1 = Vec::new();
+    let d1 = srv
+        .band_dicts_mut()
+        .define_synthetic_for_test(
+            client,
+            surf,
+            make_synthetic_band_dict_meta(),
+            make_synthetic_band_dict_raw(1),
+            &mut ops1,
+        )
+        .unwrap();
+    let plan_d1 = srv.plan_frame(
+        &[BaseScanEntry::Strip1D { rect, slot_idx: 0 }],
+        None,
+        &[make_scan(201)],
+        false,
+        CompressionMode::Lossless,
+    );
+    srv.commit_frame_with_wal(
+        &plan_d1,
+        &[AtomicU64::new(pack_put_result_with_dict(slot_bytes, 0, d1))],
+        false,
+        CompressionMode::Lossless,
+        10,
+        true,
+    );
+    let digest_10 = srv.state_digest();
+    assert_eq!(srv.band_dicts().l2_refcount(d1), 1);
+
+    // Replace surface's dict -> retires `d1` (still pinned with `l2_refs == 1`).
+    let mut ops2 = Vec::new();
+    let _d2 = srv
+        .band_dicts_mut()
+        .define_synthetic_for_test(
+            client,
+            surf,
+            make_synthetic_band_dict_meta(),
+            make_synthetic_band_dict_raw(2),
+            &mut ops2,
+        )
+        .unwrap();
+    assert!(!ops2.is_empty());
+    let plan_d2 = srv.plan_frame(
+        &[BaseScanEntry::Strip1D { rect, slot_idx: 0 }],
+        None,
+        &[make_scan(202)],
+        false,
+        CompressionMode::Lossless,
+    );
+    srv.commit_frame_with_wal(
+        &plan_d2,
+        &[AtomicU64::new(pack_put_result(slot_bytes, 0))],
+        false,
+        CompressionMode::Lossless,
+        11,
+        true,
+    );
+    // Barrier at seq 11 blocks rollback to seq 10, but keeps `expected_digest_at(10)`
+    // so an in-flight `FrameAck` for seq 10 still verifies cleanly.
+    assert_eq!(srv.expected_resume_digest_at(10), None);
+    assert!(srv.rollback_to_seq(10).is_err());
+    assert_eq!(srv.expected_digest_at(10), Some(digest_10));
+    let snap11 = srv.snapshot_for_test();
+    assert_eq!(srv.band_dicts().l2_refcount(d1), 1);
+
+    // Frame 12 evicts tile 201 (the last L2 pin on retired `d1`), removing `d1`
+    // from `ServerBandDictTable::entries`.
+    let entries_evict: Vec<BaseScanEntry> = (0..4)
+        .map(|i| BaseScanEntry::Strip1D { rect, slot_idx: i })
+        .collect();
+    let scans_evict: Vec<TileHashResult> = (203u64..207).map(make_scan).collect();
+    let plan_evict = srv.plan_frame(
+        &entries_evict,
+        None,
+        &scans_evict,
+        false,
+        CompressionMode::Lossless,
+    );
+    let pr_evict: Vec<AtomicU64> = (0..plan_evict.tile_rects.len())
+        .map(|_| AtomicU64::new(pack_put_result(slot_bytes, 0)))
+        .collect();
+    srv.commit_frame_with_wal(
+        &plan_evict,
+        &pr_evict,
+        false,
+        CompressionMode::Lossless,
+        12,
+        false,
+    );
+    assert_eq!(srv.band_dicts().l2_refcount(d1), 0);
+
+    // Roll back `12 -> 11`: `restore_l2_ref(d1)` must re-insert the retired stub
+    // entry so `snapshot_for_test()` matches `snap11` bit-for-bit!
+    srv.rollback_to_seq(11).unwrap();
+    assert_eq!(srv.snapshot_for_test(), snap11);
+    assert_eq!(srv.band_dicts().l2_refcount(d1), 1);
+
+    // 3. `prune_wal_through` and WAL op/byte cap overflow fallback.
+    for seq in 12u64..=14 {
+        let p = srv.plan_frame(
+            &[BaseScanEntry::Strip1D { rect, slot_idx: 0 }],
+            None,
+            &[make_scan(300 + seq)],
+            false,
+            CompressionMode::Lossless,
+        );
+        srv.commit_frame_with_wal(
+            &p,
+            &[AtomicU64::new(pack_put_result(slot_bytes, 0))],
+            false,
+            CompressionMode::Lossless,
+            seq,
+            false,
+        );
+    }
+    assert_eq!(srv.wal_frame_count(), 3);
+    srv.prune_wal_through(13);
+    assert_eq!(srv.wal_frame_count(), 1);
+    assert_eq!(srv.expected_resume_digest_at(12), None);
+    assert!(srv.expected_resume_digest_at(13).is_some());
+    assert!(srv.wal_allocated_bytes() > 0);
+
+    // Tight WAL op cap triggers clean overflow fallback without corrupting state_digest.
+    srv.set_wal_limits(16, 1, 64 * 1024);
+    let p_over = srv.plan_frame(
+        &[
+            BaseScanEntry::Strip1D { rect, slot_idx: 0 },
+            BaseScanEntry::Strip1D { rect, slot_idx: 1 },
+        ],
+        None,
+        &[make_scan(401), make_scan(402)],
+        false,
+        CompressionMode::Lossless,
+    );
+    srv.commit_frame_with_wal(
+        &p_over,
+        &[
+            AtomicU64::new(pack_put_result(slot_bytes, 0)),
+            AtomicU64::new(pack_put_result(slot_bytes, 0)),
+        ],
+        false,
+        CompressionMode::Lossless,
+        15,
+        false,
+    );
+    assert_eq!(srv.wal_frame_count(), 0);
+    assert_eq!(srv.wal_live_bytes(), 0);
+    assert_eq!(srv.expected_resume_digest_at(14), None);
+    assert_eq!(srv.expected_digest_at(15), Some(srv.state_digest()));
+    assert_eq!(srv.state_digest(), srv.recompute_xor_digest());
 }

@@ -66,6 +66,7 @@ pub(crate) mod strip_rans;
 #[cfg(test)]
 mod tests;
 pub mod tile_cache;
+mod tile_cache_wal;
 pub(crate) mod tile_hash;
 pub(crate) mod view;
 

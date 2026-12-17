@@ -2232,6 +2232,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                 .as_ref()
                 .map(|prep| BandDictEncodeCtx::from_prepared(prep, false));
             let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+            let has_dict_ops_or_reset = !dict_ops.is_empty() || reset_tile_cache.is_some();
             let header = RawBufferHeader {
                 frame_seq: 0,
                 client,
@@ -2241,6 +2242,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                 copy_rects: Vec::new(),
                 reset_tile_cache,
                 dict_ops,
+                cache_seq: 0,
                 tile_rects: tile_rects.clone(),
             };
             on_stream_ready(StreamingCompressedTiles {
@@ -2565,7 +2567,15 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                 cache.abort_cold_fill(dedup);
             } else {
                 let outcomes = cold_outcomes.into_vec();
-                cache.commit_cold_fill(dedup, &tile_rects, &outcomes, has_alpha, mode);
+                cache.commit_cold_fill_with_wal(
+                    dedup,
+                    &tile_rects,
+                    &outcomes,
+                    has_alpha,
+                    mode,
+                    0,
+                    has_dict_ops_or_reset,
+                );
                 if band_dict.is_none() {
                     let seed_img = if let Some(shadow) = shadow_out.as_deref() {
                         let shadow_aos = BufferPointer::from_slice(&shadow.pixels()[..byte_len])
@@ -2794,6 +2804,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         let band_dict = band_dict_prep
             .as_ref()
             .map(|prep| BandDictEncodeCtx::from_prepared(prep, false));
+        let has_dict_ops = !dict_ops.is_empty();
         let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
         let header = RawBufferHeader {
             frame_seq: 0,
@@ -2804,6 +2815,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
             copy_rects: Vec::new(),
             reset_tile_cache: plan.reset_tile_cache,
             dict_ops,
+            cache_seq: 0,
             tile_rects: plan.tile_rects.clone(),
         };
         on_stream_ready(StreamingCompressedTiles {
@@ -2860,9 +2872,13 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         });
 
         if disconnected.load(Ordering::Relaxed) {
-            cache.reset_for_peer();
+            if has_dict_ops || plan.reset_tile_cache.is_some() {
+                cache.reset_for_peer();
+            } else {
+                cache.abort_planned_frame(&plan);
+            }
         } else {
-            cache.commit_frame(&plan, &put_results, has_alpha, mode);
+            cache.commit_frame_with_wal(&plan, &put_results, has_alpha, mode, 0, has_dict_ops);
             if band_dict.is_none() {
                 cache.band_dicts_mut().maybe_start_async_dict_build(
                     client,
@@ -2927,6 +2943,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         copy_rects: Vec::new(),
         reset_tile_cache: disabled_reset,
         dict_ops,
+        cache_seq: 0,
         tile_rects,
     };
     on_stream_ready(StreamingCompressedTiles {
@@ -3176,6 +3193,7 @@ pub fn header_wire_bytes(header: &RawBufferHeader) -> u64 {
     const RAW_BUFFER_HEADER_FIXED_BYTES: u64 = 42;
     const COPY_RECT_WIRE_BYTES: u64 = 24;
     const TILE_CACHE_CONFIG_WIRE_BYTES: u64 = 8;
+    const CACHE_SEQ_WIRE_BYTES: u64 = 8;
 
     let copy_bytes = if header.copy_rects.is_empty() {
         0
@@ -3196,6 +3214,11 @@ pub fn header_wire_bytes(header: &RawBufferHeader) -> u64 {
             .map(BandDictOp::wire_len)
             .sum::<u64>()
     };
+    let cache_seq_bytes = if header.cache_seq != 0 {
+        CACHE_SEQ_WIRE_BYTES
+    } else {
+        0
+    };
     let tile_rect_bytes = TileRect::wire_len_for_frame(
         header.metadata.width.max(0) as u32,
         header.metadata.height.max(0) as u32,
@@ -3204,6 +3227,7 @@ pub fn header_wire_bytes(header: &RawBufferHeader) -> u64 {
         + copy_bytes
         + reset_bytes
         + dict_ops_bytes
+        + cache_seq_bytes
         + header.tile_rects.len() as u64 * tile_rect_bytes
 }
 
@@ -3259,9 +3283,17 @@ pub struct EncodeFrameStats {
     /// quadrants encoded as opaque non-`TextSafe` `LeafPayload::Jpeg` photo
     /// payloads (empty in `Lossless` mode or on stream disconnect).
     pub dirty_photo_tiles: Vec<(u16, u16)>,
-    /// Whether the tile stream disconnected mid-frame, causing `ServerTileCache`
-    /// to call `reset_for_peer()` instead of committing `cache_plan`.
+    /// Whether the tile stream disconnected mid-frame, preventing `cache_plan`
+    /// from being committed to `ServerTileCache`.
     pub disconnected: bool,
+    /// Whether a mid-frame disconnect forced `ServerTileCache::reset_for_peer()`
+    /// (due to header `dict_ops` or an in-band `reset_tile_cache`) instead of
+    /// preserving committed cache and WAL state via `abort_planned_frame()`.
+    pub cache_reset: bool,
+    /// Number of tiles satisfied from `ServerTileCache` (`CacheHit`) in this frame.
+    pub cache_hits: u32,
+    /// Number of tiles inserted into `ServerTileCache` (`CachePut`) in this frame.
+    pub cache_puts: u32,
 }
 #[inline(always)]
 fn alpha_channel_is_translucent(alpha: &AlphaChannel) -> bool {
@@ -3769,13 +3801,42 @@ fn encode_prepared_frame_inner(
         Vec::new()
     };
 
+    let (cache_hits, cache_puts) =
+        if !was_disconnected && let Some(plan) = prepared.cache_plan.as_ref() {
+            let mut hits = 0u32;
+            let mut puts = 0u32;
+            for action in &plan.actions {
+                match action {
+                    TileCacheAction::Hit(_) => hits += 1,
+                    TileCacheAction::Put(_) => puts += 1,
+                    TileCacheAction::Solid(_) | TileCacheAction::Uncached => {},
+                }
+            }
+            (hits, puts)
+        } else {
+            (0, 0)
+        };
+
+    let mut cache_reset = false;
     if let Some(cache) = tile_cache {
         if was_disconnected {
-            cache.reset_for_peer();
             shadow.motion_bypass.reset();
+            if prepared.has_dict_ops || prepared.has_reset_tile_cache {
+                cache.reset_for_peer();
+                cache_reset = true;
+            } else if let Some(plan) = prepared.cache_plan.as_ref() {
+                cache.abort_planned_frame(plan);
+            }
         } else {
             if let Some(plan) = prepared.cache_plan.as_ref() {
-                cache.commit_frame(plan, &put_results, has_alpha, mode);
+                cache.commit_frame_with_wal(
+                    plan,
+                    &put_results,
+                    has_alpha,
+                    mode,
+                    prepared.cache_seq,
+                    prepared.has_dict_ops,
+                );
             }
             if band_dict.is_none() {
                 cache.band_dicts_mut().maybe_start_async_dict_build(
@@ -3813,6 +3874,9 @@ fn encode_prepared_frame_inner(
         tile_lossy_masks,
         dirty_photo_tiles,
         disconnected: was_disconnected,
+        cache_reset,
+        cache_hits,
+        cache_puts,
     };
     (tiles, stats)
 }

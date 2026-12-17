@@ -867,6 +867,7 @@ fn strip_rans_end_to_end_pipeline_and_wire_size_accounting() {
             copy_rects: Vec::new(),
             reset_tile_cache: None,
             dict_ops: Vec::new(),
+            cache_seq: 0,
             tile_rects: header.tile_rects.clone(),
         };
         let (wtx, wrx) = crossbeam_channel::bounded(1);

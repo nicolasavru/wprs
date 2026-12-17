@@ -21,6 +21,10 @@
 //! never stalls `wprsd`'s Wayland `calloop` thread while preserving exact wire
 //! commit ordering and connection-wide `ServerTileCache` lockstep.
 
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
 use std::thread;
 #[cfg(feature = "av1")]
 use std::time::Duration;
@@ -108,6 +112,8 @@ pub(crate) struct VideoOutsideTilesJob {
 pub(crate) struct VideoOutsideTilesDone {
     pub(crate) frame_seq: u64,
     pub(crate) wire_bytes: u64,
+    pub(crate) cache_hits: u32,
+    pub(crate) cache_puts: u32,
 }
 
 /// Codec-specific Phase-B payload for an [`EncodeJob`].
@@ -170,19 +176,30 @@ pub(crate) struct EncodeJob {
 }
 
 /// Codec-specific completion payload returned in [`EncodeJobDone`].
-#[cfg(feature = "av1")]
 pub(crate) enum EncodeJobOutcome {
     Tiles {
+        #[cfg(feature = "av1")]
         is_hybrid_frame: bool,
+        #[cfg(feature = "av1")]
         dirty_pixels: u64,
+        #[cfg(feature = "av1")]
         photo_pixels: u64,
+        #[cfg(feature = "av1")]
         dirty_photo_tiles: Vec<(u16, u16)>,
+        #[cfg(feature = "av1")]
         had_copy_rects: bool,
+        #[cfg(feature = "av1")]
         has_translucent_alpha: bool,
+        #[cfg(feature = "av1")]
         content_type: ContentType,
+        #[cfg(feature = "av1")]
         motion_summary: Option<MotionSummary>,
+        #[cfg(feature = "av1")]
         next_motion_probe: Option<MotionProbeSnapshot>,
+        cache_hits: u32,
+        cache_puts: u32,
     },
+    #[cfg(feature = "av1")]
     Video {
         dst_rect: VideoRect,
         encoder: Option<Av1Encoder>,
@@ -204,7 +221,6 @@ pub(crate) struct EncodeJobDone {
     pub(crate) compressor: ShardingCompressor,
     pub(crate) tile_cache: ServerTileCache,
     pub(crate) synced: SyncedSurfaceBuffer,
-    #[cfg(feature = "av1")]
     pub(crate) outcome: EncodeJobOutcome,
 }
 
@@ -366,17 +382,27 @@ fn run_encode_job(
                 compressor: job.compressor,
                 tile_cache: job.tile_cache,
                 synced: job.synced,
-                #[cfg(feature = "av1")]
                 outcome: EncodeJobOutcome::Tiles {
+                    #[cfg(feature = "av1")]
                     is_hybrid_frame,
+                    #[cfg(feature = "av1")]
                     dirty_pixels: stats.dirty_pixels,
+                    #[cfg(feature = "av1")]
                     photo_pixels: stats.photo_pixels,
+                    #[cfg(feature = "av1")]
                     dirty_photo_tiles,
+                    #[cfg(feature = "av1")]
                     had_copy_rects,
+                    #[cfg(feature = "av1")]
                     has_translucent_alpha: stats.has_translucent_alpha,
+                    #[cfg(feature = "av1")]
                     content_type,
+                    #[cfg(feature = "av1")]
                     motion_summary,
+                    #[cfg(feature = "av1")]
                     next_motion_probe,
+                    cache_hits: stats.cache_hits,
+                    cache_puts: stats.cache_puts,
                 },
             }
         },
@@ -563,6 +589,8 @@ fn run_encode_job(
                     wire_bytes: outside
                         .header_wire_bytes
                         .saturating_add(out_stats.tiles_wire_bytes),
+                    cache_hits: out_stats.cache_hits,
+                    cache_puts: out_stats.cache_puts,
                 }
             });
 
@@ -588,7 +616,16 @@ fn run_encode_job(
     }
 }
 
-fn encode_worker_loop(cmd_rx: Receiver<EncodeJob>, result_tx: channel::Sender<EncodeJobDone>) {
+struct EncodeDoneState {
+    queue: VecDeque<EncodeJobDone>,
+    closed: bool,
+}
+
+fn encode_worker_loop(
+    cmd_rx: Receiver<EncodeJob>,
+    done_state: Arc<(Mutex<EncodeDoneState>, Condvar)>,
+    wake_tx: channel::Sender<()>,
+) {
     #[cfg(feature = "av1")]
     let mut downscale_scratch = Vec::new();
     while let Ok(job) = cmd_rx.recv() {
@@ -597,34 +634,52 @@ fn encode_worker_loop(cmd_rx: Receiver<EncodeJob>, result_tx: channel::Sender<En
             #[cfg(feature = "av1")]
             &mut downscale_scratch,
         );
-        if result_tx.send(done).is_err() {
+        {
+            let mut guard = done_state.0.lock().unwrap();
+            guard.queue.push_back(done);
+            done_state.1.notify_all();
+        }
+        if wake_tx.send(()).is_err() {
             break;
         }
     }
+    let mut guard = done_state.0.lock().unwrap();
+    guard.closed = true;
+    done_state.1.notify_all();
 }
 
 pub(crate) struct EncodePipeline {
     cmd_tx: Option<Sender<EncodeJob>>,
+    done: Arc<(Mutex<EncodeDoneState>, Condvar)>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl EncodePipeline {
-    pub(crate) fn new() -> Result<(Self, Channel<EncodeJobDone>)> {
+    pub(crate) fn new() -> Result<(Self, Channel<()>)> {
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
-        let (result_tx, result_rx) = channel::channel();
+        let (wake_tx, wake_rx) = channel::channel();
+        let done = Arc::new((
+            Mutex::new(EncodeDoneState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let done_worker = Arc::clone(&done);
         let worker = thread::Builder::new()
             .name("wprsd-encode".to_string())
             .spawn(move || {
-                encode_worker_loop(cmd_rx, result_tx);
+                encode_worker_loop(cmd_rx, done_worker, wake_tx);
             })
             .context(loc!(), "failed to spawn wprsd-encode worker thread")?;
 
         Ok((
             Self {
                 cmd_tx: Some(cmd_tx),
+                done,
                 worker: Some(worker),
             },
-            result_rx,
+            wake_rx,
         ))
     }
 
@@ -635,6 +690,19 @@ impl EncodePipeline {
             .send(job)
             .map_err(|_| anyhow!("wprsd-encode worker thread exited unexpectedly"))
             .location(loc!())
+    }
+
+    pub(crate) fn try_pop_done(&self) -> Option<EncodeJobDone> {
+        self.done.0.lock().unwrap().queue.pop_front()
+    }
+
+    pub(crate) fn wait_next_done(&self) -> Option<EncodeJobDone> {
+        let (lock, cvar) = &*self.done;
+        let mut guard = lock.lock().unwrap();
+        while guard.queue.is_empty() && !guard.closed {
+            guard = cvar.wait(guard).unwrap();
+        }
+        guard.queue.pop_front()
     }
 }
 

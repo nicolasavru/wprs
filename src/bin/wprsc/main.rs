@@ -16,7 +16,6 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
-use std::time::Instant;
 
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::channel::Event;
@@ -43,7 +42,9 @@ use wprs::serialization::DisconnectReason;
 use wprs::serialization::JpegSubsamp;
 use wprs::serialization::Serializer;
 use wprs::serialization::TileCacheConfig;
+use wprs::serialization::TileCacheResumeToken;
 use wprs::systemd::TerminationSignalSource;
+use wprs::time::BootTime;
 use wprs::utils;
 
 wprs::define_bin_config! {
@@ -116,9 +117,12 @@ fn main() -> Result<()> {
     fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;
     let connect_options = ClientConnectOptions {
         force: config.force,
+        tile_cache_l2: tile_cache_l2.clamped(),
+        cache_resume: TileCacheResumeToken::NONE,
+        supported_video_codecs: wprs::video::supported_video_codecs(),
     };
     let (serializer, initial_retry_reason) =
-        match Serializer::new_client_with_options(&config.socket, connect_options) {
+        match Serializer::new_client_with_options(&config.socket, connect_options.clone()) {
             Ok(serializer) => (serializer, None),
             Err(reason) if should_retry_disconnect(config.auto_reconnect, &reason) => {
                 info!(
@@ -140,7 +144,6 @@ fn main() -> Result<()> {
         compression_mode,
         tile_cache_l1_bytes,
         tile_cache_l2,
-        supported_video_codecs: wprs::video::supported_video_codecs(),
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),
@@ -163,14 +166,14 @@ fn main() -> Result<()> {
             .start_connected_transport(
                 reconnect_config,
                 Some(event_loop.get_signal()),
-                Instant::now(),
+                BootTime::now(),
             )
             .location(loc!())?,
         Some(reason) => state.start_reconnecting_transport(
             reconnect_config,
             Some(event_loop.get_signal()),
             reason,
-            Instant::now(),
+            BootTime::now(),
         ),
     }
 
