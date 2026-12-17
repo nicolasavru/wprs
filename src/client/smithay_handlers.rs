@@ -117,6 +117,11 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::Shm;
 use smithay_client_toolkit::shm::ShmHandler;
 use tracing::Span;
+use wayland_protocols_experimental::session_management::v1::client::xx_session_manager_v1::XxSessionManagerV1;
+use wayland_protocols_experimental::session_management::v1::client::xx_session_v1;
+use wayland_protocols_experimental::session_management::v1::client::xx_session_v1::XxSessionV1;
+use wayland_protocols_experimental::session_management::v1::client::xx_toplevel_session_v1;
+use wayland_protocols_experimental::session_management::v1::client::xx_toplevel_session_v1::XxToplevelSessionV1;
 
 use crate::args;
 use crate::client::ActivationTokenData;
@@ -132,13 +137,17 @@ use crate::client::HostPointerGesturesManager;
 use crate::client::HostPointerWarpManager;
 use crate::client::HostRelativePointerManager;
 use crate::client::HostSelectionOffer;
+use crate::client::HostSessionProxyRef;
 use crate::client::HostSystemBell;
 use crate::client::HostTabletManager;
 use crate::client::HostTearingControlManager;
 use crate::client::HostTextInputManager;
+use crate::client::HostToplevelSessionProxyRef;
 use crate::client::HostToplevelTagManager;
 use crate::client::HostTouch;
+use crate::client::HostXdgSessionManager;
 use crate::client::HostXdgToplevelDragManager;
+use crate::client::HostXdgToplevelSessionData;
 use crate::client::HostXdgWmDialog;
 use crate::client::IconShmBufferData;
 use crate::client::InitialOutputSyncData;
@@ -191,6 +200,11 @@ use crate::serialization::xdg_shell::ToplevelClose;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::time::BootTime;
+use crate::xdg_session_protocol::client::xdg_session_manager_v1::XdgSessionManagerV1;
+use crate::xdg_session_protocol::client::xdg_session_v1;
+use crate::xdg_session_protocol::client::xdg_session_v1::XdgSessionV1;
+use crate::xdg_session_protocol::client::xdg_toplevel_session_v1;
+use crate::xdg_session_protocol::client::xdg_toplevel_session_v1::XdgToplevelSessionV1;
 
 impl WprsClientState {
     pub(crate) fn send_surface_outputs(&self, surface: &WlSurface) {
@@ -1634,6 +1648,8 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgTo
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelDragManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelDragV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgDialogV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgSessionManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XxSessionManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgSystemBellV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
@@ -1660,6 +1676,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostSystemBell,
         HostTabletManager,
         HostToplevelTagManager,
+        HostXdgSessionManager,
         HostXdgToplevelDragManager,
         HostXdgWmDialog,
     ];
@@ -1902,5 +1919,88 @@ impl Dispatch<ExtBackgroundEffectManagerV1, ()> for WprsClientState {
             WEnum::Unknown(raw) => raw,
         };
         state.on_background_effect_capabilities(proxy, raw_bits);
+    }
+}
+
+impl Dispatch<XdgSessionV1, ()> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &XdgSessionV1,
+        event: xdg_session_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let proxy_ref = HostSessionProxyRef::Xdg(proxy);
+        match event {
+            xdg_session_v1::Event::Created { session_id } => {
+                state.on_host_session_created(proxy_ref, session_id);
+            },
+            xdg_session_v1::Event::Restored => {
+                state.on_host_session_restored(proxy_ref);
+            },
+            xdg_session_v1::Event::Replaced => {
+                state.on_host_session_replaced(proxy_ref);
+            },
+        }
+    }
+}
+
+impl Dispatch<XdgToplevelSessionV1, HostXdgToplevelSessionData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &XdgToplevelSessionV1,
+        event: xdg_toplevel_session_v1::Event,
+        data: &HostXdgToplevelSessionData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, xdg_toplevel_session_v1::Event::Restored) {
+            state.on_host_toplevel_session_restored(HostToplevelSessionProxyRef::Xdg(proxy), *data);
+        }
+    }
+}
+
+impl Dispatch<XxSessionV1, ()> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &XxSessionV1,
+        event: xx_session_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let proxy_ref = HostSessionProxyRef::Xx(proxy);
+        match event {
+            xx_session_v1::Event::Created { id } => {
+                state.on_host_session_created(proxy_ref, id);
+            },
+            xx_session_v1::Event::Restored => {
+                state.on_host_session_restored(proxy_ref);
+            },
+            xx_session_v1::Event::Replaced => {
+                state.on_host_session_replaced(proxy_ref);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XxToplevelSessionV1, HostXdgToplevelSessionData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &XxToplevelSessionV1,
+        event: xx_toplevel_session_v1::Event,
+        data: &HostXdgToplevelSessionData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, xx_toplevel_session_v1::Event::Restored { .. }) {
+            state.on_host_toplevel_session_restored(HostToplevelSessionProxyRef::Xx(proxy), *data);
+        }
     }
 }

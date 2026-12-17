@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::env;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -43,6 +44,7 @@ use wprs::serialization::JpegSubsamp;
 use wprs::serialization::Serializer;
 use wprs::serialization::TileCacheConfig;
 use wprs::serialization::TileCacheResumeToken;
+use wprs::state_dir;
 use wprs::systemd::TerminationSignalSource;
 use wprs::time::BootTime;
 use wprs::utils;
@@ -144,6 +146,8 @@ fn main() -> Result<()> {
         compression_mode,
         tile_cache_l1_bytes,
         tile_cache_l2,
+        state_dir: state_dir::default_wprs_state_dir(),
+        desktop_env: env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),
