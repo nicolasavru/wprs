@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::time::Duration;
 
 use bimap::BiMap;
 use calloop::PostAction;
@@ -34,10 +35,15 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId as CompositorObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as CompositorWlSurface;
+use smithay::utils::IsAlive;
+use smithay::utils::Logical;
 use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use smithay::xwayland::X11Surface;
+use smithay::xwayland::xwm::MwmHints;
+use smithay::xwayland::xwm::PrimaryOutputError;
+use smithay::xwayland::xwm::WmInputModel;
 use smithay::xwayland::xwm::WmWindowType;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::Surface;
@@ -49,6 +55,7 @@ use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::backend::ObjectId as ClientObjectId;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
+use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput as ClientWlOutput;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -64,6 +71,7 @@ use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::serialization::wayland::KeyState;
+use crate::serialization::wayland::RawModifiers as SerRawModifiers;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::TransferId;
 use crate::serialization::xdg_shell::DialogHint;
@@ -96,6 +104,8 @@ use compositor::WprsCompositorState;
 use compositor::X11RoleTarget;
 use compositor::XauthorityFile;
 use compositor::XwaylandOptions;
+use decoration::effective_mwm_decorations;
+use decoration::effective_mwm_functions;
 use keyboard_grab::OuterKeyboardShortcutsInhibitor;
 use keyboard_grab::XWaylandKeyboardGrabBridge;
 use reconnect::OuterReconnectDriver;
@@ -103,6 +113,7 @@ use reconnect::RetainedBuffer;
 use shape::X11ShapeMirror;
 use shape::masked_retained_buffer;
 use shape::x11_shape_input_region;
+use wmname::X11AuxConnection;
 
 /// Maximum UTF-8 byte length forwarded for X11 window titles and `WM_CLASS`
 /// `app_id` strings over the outer Wayland socket (well under `wayland-backend`'s
@@ -243,47 +254,197 @@ pub(crate) fn logical_buffer_size(
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(crate) enum WaylandWindowType {
-    Toplevel,
+pub(crate) enum WaylandWindowRole {
+    Toplevel { fullscreen: bool, splash: bool },
     Popup,
 }
 
-/// Classifies an X11 window into its target Wayland shell role.
+#[derive(Debug, Clone)]
+pub(crate) struct X11RoleHints<'a> {
+    pub(crate) window_type: Option<WmWindowType>,
+    pub(crate) is_override_redirect: bool,
+    pub(crate) has_transient_for: bool,
+    pub(crate) motif_hints: &'a MwmHints,
+    pub(crate) forced_size: bool,
+    pub(crate) accepts_input: bool,
+    pub(crate) wm_class: &'a str,
+    pub(crate) dims: (i32, i32),
+    pub(crate) output_sizes: &'a [(i32, i32)],
+}
+
+/// Returns the X11 root-coordinate geometry of `surface`.
 ///
-/// Override-redirect windows and EWMH popup window types map to `Popup` so
-/// context menus, dropdowns, and tooltips receive `xdg_positioner` constraint
-/// adjustments. All managed window types (including `WM_TRANSIENT_FOR` dialogs)
-/// map to `Toplevel`, where transient relationships are forwarded via
-/// `xdg_toplevel.set_parent` and `xdg_dialog_v1`.
-pub(crate) fn classify_wayland_window_type(
-    window_type: Option<WmWindowType>,
-    is_override_redirect: bool,
-) -> WaylandWindowType {
-    if is_override_redirect {
-        return WaylandWindowType::Popup;
+/// Smithay's `X11Surface::geometry()` returns surface-local `(0, 0)` minus
+/// `_GTK_FRAME_EXTENTS`, so every root-coordinate lookup must read
+/// `last_configure()` instead.
+pub(crate) fn x11_root_geometry(surface: &X11Surface) -> Rectangle<i32, Logical> {
+    surface.last_configure()
+}
+
+/// Computes the global X11 output scale from connected `wl_output` scales
+/// (maximum valid scale, defaulting to `1.0`) rather than transient per-surface
+/// output entry so dragging a window across mixed-DPI outputs does not flap DPI.
+pub(crate) fn global_output_scale(scales: impl IntoIterator<Item = f64>) -> f64 {
+    scales
+        .into_iter()
+        .filter(|s| s.is_finite() && *s >= 0.25)
+        .map(|s| s.min(8.0))
+        .fold(None, |acc: Option<f64>, s| {
+            Some(acc.map_or(s, |cur| cur.max(s)))
+        })
+        .unwrap_or(1.0)
+}
+
+/// Rounds a floating-point coordinate half-away-from-zero into `i32` (avoiding
+/// truncating off-by-one coordinates on fractional scales such as 1.25x).
+pub(crate) fn round_to_i32_half_up(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Computes the effective Xft DPI for `output_scale` and `text_scaling_factor`.
+pub(crate) fn xft_dpi_for_scale(output_scale: f64, text_scaling_factor: f64) -> f64 {
+    let scale = if output_scale.is_finite() {
+        output_scale.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
+    let text_scale = if text_scaling_factor.is_finite() {
+        text_scaling_factor.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    96.0 * scale * text_scale
+}
+
+/// Formats `dpi` for `RESOURCE_MANAGER` (`Xft.dpi`), emitting an integer when
+/// within `1e-3` of a whole number (for example `96`, `120`, `144`, `192`).
+pub(crate) fn format_xft_dpi(dpi: f64) -> String {
+    let rounded = round_to_i32_half_up(dpi);
+    if dpi.is_finite() && rounded > 0 && (dpi - f64::from(rounded)).abs() < 1e-3 {
+        format!("{rounded}")
+    } else if dpi.is_finite() && dpi > 0.0 {
+        format!("{dpi:.2}")
+    } else {
+        "96".to_string()
+    }
+}
+
+/// Returns `true` for 1x1 invisible dummy X11 windows (such as Wine's hidden
+/// opacity-0 or empty-shaped helper windows) that should stay tracked in X11
+/// without materializing an outer Wayland surface or role.
+pub(crate) fn is_hidden_dummy_x11_window(
+    dims: (i32, i32),
+    opacity: Option<u32>,
+    has_empty_bounding_shape: bool,
+) -> bool {
+    dims == (1, 1) && (opacity == Some(0) || has_empty_bounding_shape)
+}
+
+/// Selects the target inner output ID for an EWMH `_NET_WM_FULLSCREEN_MONITORS`
+/// `[top, bottom, left, right]` quadruple given deterministically sorted output
+/// IDs.
+pub(crate) fn select_fullscreen_monitor_output_id(
+    monitors: [u32; 4],
+    sorted_output_ids: &[u32],
+) -> Option<u32> {
+    sorted_output_ids.get(monitors[0] as usize).copied()
+}
+
+/// Classifies an X11 window into its target Wayland shell role.
+pub(crate) fn classify_wayland_window_type(hints: &X11RoleHints<'_>) -> WaylandWindowRole {
+    if hints.window_type == Some(WmWindowType::Splash) && !hints.is_override_redirect {
+        return WaylandWindowRole::Toplevel {
+            fullscreen: false,
+            splash: true,
+        };
     }
 
-    match window_type {
+    let motif_functions_empty = hints.motif_hints.functions.is_some()
+        && effective_mwm_functions(hints.motif_hints.functions).is_empty();
+    let motif_no_decor = hints.motif_hints.decorations.is_some()
+        && effective_mwm_decorations(hints.motif_hints.decorations).is_empty();
+    let is_yabridge = matches!(hints.wm_class, "yabridge-host.exe" | "yabridge-host.exe.so");
+    let is_explicit_popup = matches!(
+        hints.window_type,
         Some(
             WmWindowType::Combo
-            | WmWindowType::Dnd
-            | WmWindowType::DropdownMenu
-            | WmWindowType::Menu
-            | WmWindowType::Notification
-            | WmWindowType::PopupMenu
-            | WmWindowType::Toolbar
-            | WmWindowType::Tooltip,
-        ) => WaylandWindowType::Popup,
-        None
-        | Some(
-            WmWindowType::Desktop
-            | WmWindowType::Dialog
-            | WmWindowType::Dock
-            | WmWindowType::Normal
-            | WmWindowType::Splash
-            | WmWindowType::Utility,
-        ) => WaylandWindowType::Toplevel,
+                | WmWindowType::Dnd
+                | WmWindowType::DropdownMenu
+                | WmWindowType::Menu
+                | WmWindowType::Notification
+                | WmWindowType::PopupMenu
+                | WmWindowType::Toolbar
+                | WmWindowType::Tooltip,
+        )
+    );
+    let is_transient_tool_popup = matches!(
+        hints.window_type,
+        Some(WmWindowType::Dialog | WmWindowType::Utility)
+    ) && hints.has_transient_for
+        && motif_no_decor
+        && (hints.forced_size || !hints.accepts_input);
+
+    if hints.is_override_redirect
+        || is_explicit_popup
+        || motif_functions_empty
+        || is_yabridge
+        || is_transient_tool_popup
+    {
+        let is_passive_popup = matches!(
+            hints.window_type,
+            Some(WmWindowType::Dnd | WmWindowType::Tooltip | WmWindowType::Notification)
+        );
+        let matches_output_size = hints.dims.0 > 0
+            && hints.dims.1 > 0
+            && hints
+                .output_sizes
+                .iter()
+                .any(|&(w, h)| w > 0 && h > 0 && (w, h) == hints.dims);
+        if !is_passive_popup && matches_output_size {
+            return WaylandWindowRole::Toplevel {
+                fullscreen: true,
+                splash: false,
+            };
+        }
+        return WaylandWindowRole::Popup;
     }
+
+    WaylandWindowRole::Toplevel {
+        fullscreen: false,
+        splash: false,
+    }
+}
+
+pub(crate) fn classify_x11_surface_role(
+    x11_surface: &X11Surface,
+    output_sizes: &[(i32, i32)],
+) -> WaylandWindowRole {
+    let motif_hints = x11_surface.motif_hints();
+    let wm_class = x11_surface.class();
+    let size = x11_root_geometry(x11_surface).size;
+    let forced_size = x11_surface
+        .min_size()
+        .zip(x11_surface.max_size())
+        .is_some_and(|(min, max)| min.w > 0 && min.h > 0 && min == max);
+    let has_transient_for = x11_surface
+        .is_transient_for()
+        .is_some_and(|parent| parent != x11_surface.window_id());
+    classify_wayland_window_type(&X11RoleHints {
+        window_type: x11_surface.window_type(),
+        is_override_redirect: x11_surface.is_override_redirect(),
+        has_transient_for,
+        motif_hints: &motif_hints,
+        forced_size,
+        accepts_input: x11_surface.input_model() != WmInputModel::None,
+        wm_class: &wm_class,
+        dims: (size.w, size.h),
+        output_sizes,
+    })
 }
 
 /// Classifies the `xdg_dialog_v1` hint for a managed X11 toplevel window.
@@ -371,6 +532,10 @@ pub struct XWaylandSurface {
     /// if the X11 client does not repaint.
     pub(crate) unmasked_buffer: Option<RetainedBuffer>,
     pub(crate) buffer_attached: bool,
+    pub(crate) frame_callback_pending: bool,
+    pub(crate) pending_frame_commit: bool,
+    pub(crate) hidden_dummy: bool,
+    pub(crate) last_focused_seq: u64,
     pub(crate) buffer_scale: i32,
     pub(crate) buffer_transform: SctkTransform,
     pub(crate) inner_input_region: Option<Region>,
@@ -394,6 +559,10 @@ impl Default for XWaylandSurface {
             retained_buffer: None,
             unmasked_buffer: None,
             buffer_attached: false,
+            frame_callback_pending: false,
+            pending_frame_commit: false,
+            hidden_dummy: false,
+            last_focused_seq: 0,
             buffer_scale: 1,
             buffer_transform: SctkTransform::Normal,
             inner_input_region: None,
@@ -629,7 +798,7 @@ impl XWaylandSurface {
     fn commit_buffer(&mut self, qh: &QueueHandle<WprsState>) {
         if !self.buffer_attached && self.buffer.is_some() {
             self.try_draw_buffer();
-            self.frame(qh);
+            self.request_frame(qh);
             self.commit();
         }
     }
@@ -660,13 +829,25 @@ impl XWaylandSurface {
         .log_and_ignore(loc!());
 
         match role_target {
-            X11RoleTarget::Toplevel(parent) => {
+            X11RoleTarget::Toplevel {
+                parent,
+                fullscreen,
+                splash,
+                inherited_title,
+                inherited_class,
+                fullscreen_output,
+            } => {
                 debug!("creating xdg_toplevel for {self:?}");
                 XWaylandXdgToplevel::set_role(
                     self,
                     parent.as_ref().map(|p| &p.xdg_toplevel),
                     client_state,
                     decoration_behavior,
+                    fullscreen,
+                    splash,
+                    inherited_title.as_deref(),
+                    inherited_class.as_deref(),
+                    fullscreen_output.as_ref(),
                 )
                 .location(loc!())?;
                 self.parent_id = parent.map(|p| p.surface_id);
@@ -739,6 +920,9 @@ pub struct WprsState {
     pub(crate) x11_clipboard_pending_republish: bool,
     pub(crate) x11_primary_pending_republish: bool,
     next_transfer_id: u64,
+    focus_seq_counter: u64,
+    randr_primary_retry_count: u8,
+    randr_primary_retry_scheduled: bool,
     shape_drain_rescheduled: bool,
     systemd_notifier: SystemdNotifier,
     notified_ready: bool,
@@ -777,6 +961,9 @@ impl WprsState {
             x11_clipboard_pending_republish: false,
             x11_primary_pending_republish: false,
             next_transfer_id: 1,
+            focus_seq_counter: 0,
+            randr_primary_retry_count: 0,
+            randr_primary_retry_scheduled: false,
             shape_drain_rescheduled: false,
             systemd_notifier: SystemdNotifier::default(),
             notified_ready: false,
@@ -844,6 +1031,9 @@ impl WprsState {
             x11_clipboard_pending_republish: false,
             x11_primary_pending_republish: false,
             next_transfer_id: 1,
+            focus_seq_counter: 0,
+            randr_primary_retry_count: 0,
+            randr_primary_retry_scheduled: false,
             shape_drain_rescheduled: false,
             systemd_notifier: SystemdNotifier::default(),
             notified_ready: false,
@@ -992,6 +1182,160 @@ impl WprsState {
         );
     }
 
+    pub(crate) fn next_focus_seq(&mut self) -> u64 {
+        self.focus_seq_counter = self.focus_seq_counter.wrapping_add(1).max(1);
+        self.focus_seq_counter
+    }
+
+    pub(crate) fn find_non_or_ancestor_surface_id(
+        &self,
+        surface_id: &CompositorObjectId,
+    ) -> Option<CompositorObjectId> {
+        let mut cur = self.surfaces.get(surface_id)?.parent_id.as_ref();
+        for _ in 0..64 {
+            let id = cur?;
+            if id == surface_id {
+                return None;
+            }
+            let surface = self.surfaces.get(id)?;
+            if let Some(x11) = &surface.x11_surface
+                && !x11.is_override_redirect()
+                && x11.alive()
+            {
+                return Some(id.clone());
+            }
+            cur = surface.parent_id.as_ref();
+        }
+        None
+    }
+
+    pub(crate) fn clear_depressed_and_latched_modifiers(&mut self) {
+        let seat = self.compositor_state.seat.clone();
+        let Some(keyboard) = seat.get_keyboard() else {
+            return;
+        };
+        let serialized = keyboard.modifier_state().serialized;
+        if serialized.depressed == 0 && serialized.latched == 0 {
+            return;
+        }
+        compositor_utils::sync_keyboard_modifiers(
+            &seat,
+            self,
+            SerRawModifiers {
+                depressed: 0,
+                latched: 0,
+                locked: serialized.locked,
+            },
+            serialized.layout_effective,
+        );
+    }
+
+    pub(crate) fn resolve_fullscreen_monitor_output(
+        &self,
+        window: &X11Surface,
+    ) -> Option<ClientWlOutput> {
+        let monitors = self
+            .compositor_state
+            .x11_aux
+            .as_ref()?
+            .read_fullscreen_monitors(window.window_id())?;
+        let mut rects = self.compositor_state.output_logical_rects();
+        rects.sort_by_key(|(id, r)| (r.loc.x, r.loc.y, *id));
+        let sorted_ids: Vec<u32> = rects.into_iter().map(|(id, _)| id).collect();
+        let target_inner_id = select_fullscreen_monitor_output_id(monitors, &sorted_ids)?;
+        let client_state = self.client_state()?;
+        client_state.output_state.outputs().find(|output| {
+            client_state
+                .output_state
+                .info(output)
+                .is_some_and(|info| info.id == target_inner_id)
+        })
+    }
+
+    fn schedule_randr_primary_retry(&mut self) {
+        const MAX_RANDR_PRIMARY_RETRIES: u8 = 10;
+        if self.randr_primary_retry_scheduled
+            || self.randr_primary_retry_count >= MAX_RANDR_PRIMARY_RETRIES
+        {
+            return;
+        }
+        self.randr_primary_retry_scheduled = true;
+        self.randr_primary_retry_count += 1;
+        if let Err(err) = self.event_loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(50)),
+            |_, _, state: &mut Self| {
+                state.randr_primary_retry_scheduled = false;
+                state.sync_randr_primary_output();
+                TimeoutAction::Drop
+            },
+        ) {
+            self.randr_primary_retry_scheduled = false;
+            warn!("Failed to schedule RandR primary output retry: {err}");
+        }
+    }
+
+    pub(crate) fn sync_randr_primary_output(&mut self) {
+        if let Some(current_id) = self.compositor_state.randr_primary_output_id
+            && self.compositor_state.outputs.contains_key(&current_id)
+        {
+            self.randr_primary_retry_count = 0;
+            return;
+        }
+        let chosen_id = self
+            .compositor_state
+            .output_logical_rects()
+            .into_iter()
+            .min_by_key(|(id, r)| (r.loc.x, r.loc.y, *id))
+            .map(|(id, _)| id)
+            .or_else(|| self.compositor_state.outputs.keys().copied().min());
+        let Some(chosen_id) = chosen_id else {
+            self.compositor_state.randr_primary_output_id = None;
+            self.randr_primary_retry_count = 0;
+            return;
+        };
+        let Some(output) = self
+            .compositor_state
+            .outputs
+            .get(&chosen_id)
+            .map(|(output, _)| output.clone())
+        else {
+            return;
+        };
+        let Some(xwm) = self.compositor_state.xwm.as_mut() else {
+            return;
+        };
+        match xwm.set_randr_primary_output(Some(&output)) {
+            Ok(()) => {
+                self.compositor_state.randr_primary_output_id = Some(chosen_id);
+                self.randr_primary_retry_count = 0;
+            },
+            Err(PrimaryOutputError::OutputUnknown) => {
+                self.schedule_randr_primary_retry();
+            },
+            Err(err) => {
+                warn!("Failed to set RandR primary output: {err}");
+            },
+        }
+    }
+
+    pub(crate) fn sync_x11_outputs_metadata(&mut self) {
+        let rects = self.compositor_state.output_logical_rects();
+        let dpi = xft_dpi_for_scale(self.compositor_state.global_output_scale(), 1.0);
+        if let Some(aux) = self.compositor_state.x11_aux.as_ref() {
+            if let Some((w, h)) = compositor::desktop_bounding_size(&rects)
+                && let Err(err) = aux.set_desktop_geometry_and_workarea(w, h)
+            {
+                warn!("Failed to update _NET_DESKTOP_GEOMETRY/_NET_WORKAREA: {err:#}");
+            }
+            let dpi_str = format_xft_dpi(dpi);
+            if let Err(err) = aux.update_resource_manager(&[("Xft.dpi", &dpi_str)]) {
+                warn!("Failed to update RESOURCE_MANAGER Xft.dpi: {err:#}");
+            }
+        }
+        self.randr_primary_retry_count = 0;
+        self.sync_randr_primary_output();
+    }
+
     pub(crate) fn has_active_x11_keyboard_focus(&self) -> bool {
         self.compositor_state
             .seat
@@ -1020,6 +1364,19 @@ impl WprsState {
             auth_cookie,
             &self.event_loop_handle,
         );
+        self.compositor_state.x11_aux = match X11AuxConnection::connect(display_number, auth_cookie)
+        {
+            Ok(aux) => Some(aux),
+            Err(err) => {
+                warn!(
+                    display_number,
+                    "Failed to open auxiliary X11 connection: {err:#}"
+                );
+                None
+            },
+        };
+        self.compositor_state.randr_primary_output_id = None;
+        self.sync_x11_outputs_metadata();
         let status = self.format_systemd_status();
         if !self.notified_ready {
             self.notified_ready = true;
@@ -1031,6 +1388,9 @@ impl WprsState {
 
     pub(crate) fn on_xwayland_error(&mut self) {
         let _ = self.compositor_state.xwm.take();
+        self.compositor_state.x11_aux = None;
+        self.compositor_state.randr_primary_output_id = None;
+        self.compositor_state.known_x11_windows.clear();
         self.stop_x11_shape_mirror();
     }
 
@@ -1312,6 +1672,8 @@ impl WprsState {
             xws.local_surface = None;
             xws.buffer = None;
             xws.buffer_attached = false;
+            xws.frame_callback_pending = false;
+            xws.pending_frame_commit = false;
             xws.damage = FrameDamage::Empty;
             xws.children.clear();
             xws.parent_id.take()
@@ -1333,6 +1695,13 @@ impl WprsState {
             }
             if client_state.last_keyboard_surface.as_ref() == Some(surface_id) {
                 client_state.last_keyboard_surface = fallback_focus;
+            }
+            if client_state
+                .pending_popup_enter
+                .as_ref()
+                .is_some_and(|pending| &pending.surface_id == surface_id)
+            {
+                client_state.pending_popup_enter = None;
             }
         }
         self.surface_bimap.remove_by_left(surface_id);
@@ -1356,16 +1725,34 @@ impl WprsState {
             .map(|surface| surface.children.iter().cloned().collect())
             .unwrap_or_default();
 
-        // Destroy child `xdg_popup`s recursively before this surface drops,
-        // while detaching surviving transient `xdg_toplevel` children so
+        // Destroy child `xdg_popup`s strictly before this surface drops,
+        // promoting still-mapped managed children to `xdg_toplevel` after parent
+        // teardown, and detach surviving transient `xdg_toplevel` children so
         // closing a parent window never closes its open dialogs.
+        let mut promote_children = Vec::new();
         for child_id in children {
             let is_popup = self
                 .surfaces
                 .get(&child_id)
                 .is_some_and(|child| matches!(child.role, Some(Role::XdgPopup(_))));
             if is_popup {
-                self.remove_surface(&child_id);
+                let surviving_managed = self
+                    .surfaces
+                    .get(&child_id)
+                    .and_then(|child| child.x11_surface.clone())
+                    .filter(|x11| !x11.is_override_redirect() && x11.alive() && x11.is_mapped())
+                    .and_then(|x11| {
+                        let inner = self
+                            .compositor_surface_from_id(&child_id)
+                            .filter(IsAlive::alive)?;
+                        Some((child_id.clone(), inner, x11))
+                    });
+                if let Some(entry) = surviving_managed {
+                    self.detach_outer_popup_role(&child_id);
+                    promote_children.push(entry);
+                } else {
+                    self.remove_surface(&child_id);
+                }
             } else if let Some(child) = self.surfaces.get_mut(&child_id) {
                 child.parent_id = None;
                 if let Some(Role::XdgToplevel(toplevel)) = &child.role {
@@ -1416,6 +1803,13 @@ impl WprsState {
             if client_state.last_keyboard_surface.as_ref() == Some(surface_id) {
                 client_state.last_keyboard_surface = fallback_focus;
             }
+            if client_state
+                .pending_popup_enter
+                .as_ref()
+                .is_some_and(|pending| &pending.surface_id == surface_id)
+            {
+                client_state.pending_popup_enter = None;
+            }
         }
 
         // this MUST come after removing xwayland_surface, because xwayland_surface's role needs
@@ -1423,6 +1817,18 @@ impl WprsState {
         // ultimately, the wayland object should be destroyed in order from:
         // xdg_popup/xdg_toplevel -> xdg_surface -> wl_surface
         self.surface_bimap.remove_by_left(surface_id);
+
+        if self.outer.is_some() {
+            for (child_id, inner_surface, x11_surface) in promote_children {
+                if self.surfaces.contains_key(&child_id)
+                    && x11_surface.alive()
+                    && inner_surface.alive()
+                {
+                    compositor::promote_x11_surface_to_toplevel(self, &inner_surface, x11_surface)
+                        .log_and_ignore(loc!());
+                }
+            }
+        }
     }
 
     #[instrument(
@@ -1628,7 +2034,7 @@ impl WprsState {
             && !has_popup_children
             && let Some(x11_surface) = &xwayland_surface.x11_surface
         {
-            let geo = x11_surface.geometry();
+            let geo = x11_root_geometry(x11_surface);
             if compositor::toplevel_needs_output_reposition(
                 &output_rects,
                 &xwayland_surface.output_ids,

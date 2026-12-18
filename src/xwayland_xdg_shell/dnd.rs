@@ -245,7 +245,7 @@ pub(crate) fn x11_surface_accepts_input(x11_surface: &X11Surface, position: (f64
         return false;
     }
     if x11_surface.is_override_redirect() {
-        let size = x11_surface.geometry().size;
+        let size = crate::xwayland_xdg_shell::x11_root_geometry(x11_surface).size;
         let probe = clamp_probe_point(position, (size.w, size.h));
         return x11_surface
             .surface_under(probe, (0, 0), WindowSurfaceType::TOPLEVEL)
@@ -1532,7 +1532,7 @@ impl WprsState {
         drag_offer.set_actions(supported, preferred);
         let _ = self.expect_client_state().conn.flush();
 
-        let surface_loc = x11_surface.geometry().loc;
+        let surface_loc = crate::xwayland_xdg_shell::x11_root_geometry(&x11_surface).loc;
         let global_loc = pointer_global_location(surface_loc, (x, y));
         {
             let client_state = self.expect_client_state_mut();
@@ -1716,7 +1716,7 @@ impl WprsState {
                 if !x11_surface_accepts_input(&x11_surface, (x, y)) {
                     return;
                 }
-                let surface_loc = x11_surface.geometry().loc;
+                let surface_loc = crate::xwayland_xdg_shell::x11_root_geometry(&x11_surface).loc;
                 let global_loc = pointer_global_location(surface_loc, (x, y));
                 self.expect_client_state_mut().dnd.last_global_pointer_loc = global_loc;
                 if let Some(pointer) = self.compositor_state.seat.get_pointer() {

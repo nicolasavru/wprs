@@ -256,12 +256,12 @@ fn test_two_slot_swapchain_ping_pong_accumulation_and_fallback() {
 
 #[test]
 fn test_popup_coordinate_roundtrip_and_constraints() {
-    // Must allow sliding and flipping at screen edges without resizing
-    // X11 override-redirect windows.
+    // Must allow sliding at screen edges without flipping (which desyncs
+    // override-redirect X11 coordinates) or resizing.
     assert!(POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::SlideX));
     assert!(POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::SlideY));
-    assert!(POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::FlipX));
-    assert!(POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::FlipY));
+    assert!(!POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::FlipX));
+    assert!(!POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::FlipY));
     assert!(!POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::ResizeX));
     assert!(!POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::ResizeY));
 
