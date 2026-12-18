@@ -101,12 +101,32 @@ use crate::server::proto_conv::IntoSmithay;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::client::Role;
+use crate::xwayland_xdg_shell::client::XWaylandBuffer;
 use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
 use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabServerState;
-use crate::xwayland_xdg_shell::shape::RetainedBuffer;
+use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
 use crate::xwayland_xdg_shell::shape::X11ShapeMirror;
+use crate::xwayland_xdg_shell::shape::masked_retained_buffer;
 use crate::xwayland_xdg_shell::shape::x11_shape_input_region;
 use crate::xwayland_xdg_shell::wmname;
+
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+pub enum DecorationBehavior {
+    #[default]
+    Auto,
+    AlwaysEnabled,
+    AlwaysDisabled,
+}
+
+pub struct XwaylandOptions<K, V, I>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    pub display: Option<u32>,
+    pub env: I,
+}
 
 /// Clears keyboard, clipboard, and primary selection focus on `seat`.
 pub(crate) fn clear_seat_focus_and_selection<D>(dh: &DisplayHandle, seat: &Seat<D>, state: &mut D)
@@ -145,24 +165,6 @@ where
     primary_selection::set_primary_focus(dh, seat, Some(client));
     keyboard.set_focus(state, Some(target), SERIAL_COUNTER.next_serial());
     Ok(())
-}
-
-#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
-pub enum DecorationBehavior {
-    #[default]
-    Auto,
-    AlwaysEnabled,
-    AlwaysDisabled,
-}
-
-pub struct XwaylandOptions<K, V, I>
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<OsStr>,
-    V: AsRef<OsStr>,
-{
-    pub display: Option<u32>,
-    pub env: I,
 }
 
 /// Returns an output's logical bounding rectangle matching what Smithay
@@ -325,29 +327,6 @@ pub struct WprsCompositorState {
     pub(crate) x11_shape_mirror: Option<X11ShapeMirror>,
 }
 
-pub(crate) fn init_default_seat<D>(dh: &DisplayHandle) -> Result<(SeatState<D>, Seat<D>)>
-where
-    D: smithay::reexports::wayland_server::GlobalDispatch<
-            smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
-            smithay::wayland::seat::SeatGlobalData<D>,
-        > + SeatHandler
-        + 'static,
-    <D as SeatHandler>::PointerFocus: smithay::wayland::seat::WaylandFocus,
-    <D as SeatHandler>::KeyboardFocus: smithay::wayland::seat::WaylandFocus,
-{
-    let mut seat_state = SeatState::new();
-    let mut seat = seat_state.new_wl_seat(dh, "wprs");
-    let _keyboard = seat
-        .add_keyboard(
-            Default::default(),
-            compositor_utils::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
-            compositor_utils::DEFAULT_KEYBOARD_REPEAT_RATE_HZ,
-        )
-        .location(loc!())?;
-    let _pointer = seat.add_pointer();
-    Ok((seat_state, seat))
-}
-
 #[cfg(all(test, not(miri)))]
 #[derive(Default)]
 pub(crate) struct TestXWaylandClientData {
@@ -370,7 +349,16 @@ impl WprsCompositorState {
         dh: DisplayHandle,
         decoration_behavior: DecorationBehavior,
     ) -> Result<Self> {
-        let (seat_state, seat) = init_default_seat(&dh)?;
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&dh, "wprs");
+        let _keyboard = seat
+            .add_keyboard(
+                Default::default(),
+                compositor_utils::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
+                compositor_utils::DEFAULT_KEYBOARD_REPEAT_RATE_HZ,
+            )
+            .location(loc!())?;
+        let _pointer = seat.add_pointer();
         Ok(Self {
             dh: dh.clone(),
             compositor_state: CompositorState::new::<WprsState>(&dh),
@@ -416,7 +404,7 @@ impl WprsCompositorState {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        let state = Self::new_without_xwayland(dh.clone(), decoration_behavior)?;
+        let state = Self::new_without_xwayland(dh.clone(), decoration_behavior).location(loc!())?;
 
         let (xwayland, client) = XWayland::spawn(
             &dh,
@@ -496,13 +484,18 @@ impl WprsCompositorState {
     }
 
     #[instrument(skip(self), level = "debug")]
-    pub(crate) fn destroy_output(&mut self, output: OutputInfo) -> Option<Output> {
-        if let Some((_, (local_output, global_id))) = self.outputs.remove_entry(&output.id) {
+    pub(crate) fn destroy_output_by_id(&mut self, output_id: u32) -> Option<Output> {
+        if let Some((_, (local_output, global_id))) = self.outputs.remove_entry(&output_id) {
             self.dh.remove_global::<WprsState>(global_id);
             Some(local_output)
         } else {
             None
         }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn destroy_output(&mut self, output: OutputInfo) -> Option<Output> {
+        self.destroy_output_by_id(output.id)
     }
 }
 
@@ -966,13 +959,19 @@ fn resolve_popup_parent(
     x11_surface: &X11Surface,
 ) -> Option<X11ParentForPopup> {
     let candidates = parent_candidates(state);
+    let last_pointer = state
+        .client_state()
+        .and_then(|cs| cs.last_pointer_surface.as_ref());
+    let last_keyboard = state
+        .client_state()
+        .and_then(|cs| cs.last_keyboard_surface.as_ref());
     let parent_id = select_x11_parent_id(
         child_id,
         x11_surface.is_transient_for(),
         x11_surface.pid(),
         x11_surface.geometry(),
-        state.client_state.last_pointer_surface.as_ref(),
-        state.client_state.last_keyboard_surface.as_ref(),
+        last_pointer,
+        last_keyboard,
         &candidates,
     )?
     .clone();
@@ -990,6 +989,17 @@ pub fn associate_x11_surface(
     }
 
     state.ensure_x11_window_shape_tracked(&x11_surface);
+
+    if state.outer.is_none() {
+        let client_win = x11_surface.window_id();
+        let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
+        xwayland_surface.x11_surface = Some(x11_surface.clone());
+        state.apply_x11_shape_to_surface(client_win);
+        // Send a synthetic configure so newly-mapped X11 windows do not block
+        // waiting for initial ConfigureNotify while detached.
+        x11_surface.configure(None).log_and_ignore(loc!());
+        return Ok(());
+    }
 
     let role_target = match crate::xwayland_xdg_shell::classify_wayland_window_type(
         x11_surface.window_type(),
@@ -1019,13 +1029,18 @@ pub fn associate_x11_surface(
             .as_ref()
             .and_then(|mirror| mirror.window_shape(client_win))
             .unwrap_or((None, None));
+        let outer = state
+            .outer
+            .as_mut()
+            .expect("Outer session verified present above.");
+        let client_state = &mut outer.client_state;
         let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
         if !xwayland_surface.has_client_surface() {
             xwayland_surface
                 .update_local_surface(
                     surface,
-                    &state.client_state.compositor_state,
-                    &state.client_state.qh,
+                    &client_state.compositor_state,
+                    &client_state.qh,
                     &mut state.surface_bimap,
                 )
                 .location(loc!())?;
@@ -1039,29 +1054,44 @@ pub fn associate_x11_surface(
                 role_target,
                 shape_input_region,
                 bounding_rects.is_some(),
-                &state.client_state,
+                client_state,
                 state.compositor_state.decoration_behavior,
             )
             .location(loc!())?;
 
-        if let Some(bounding_rects) = bounding_rects
-            && let Some(pool) = state.client_state.pool.as_mut()
-        {
-            if xwayland_surface.unmasked_buffer.is_none()
-                && let Some(buffer) = &xwayland_surface.buffer
+        if let Some(pool) = client_state.pool.as_mut() {
+            if let Some(bounding_rects) = bounding_rects {
+                if xwayland_surface.unmasked_buffer.is_none() {
+                    if let Some(buffer) = &xwayland_surface.buffer {
+                        let slot = buffer.active_buffer.slot();
+                        let raw = pool.raw_data_mut(&slot);
+                        xwayland_surface.unmasked_buffer =
+                            RetainedBuffer::from_slice(buffer.metadata, raw);
+                    } else if let Some(retained) = xwayland_surface.retained_buffer.take() {
+                        xwayland_surface.unmasked_buffer = Some(retained);
+                    }
+                }
+                if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
+                    let res =
+                        xwayland_surface.update_shaped_buffer(&unmasked, bounding_rects, pool);
+                    xwayland_surface.unmasked_buffer = Some(unmasked);
+                    res.location(loc!())?;
+                    xwayland_surface.retained_buffer = None;
+                    xwayland_surface.damage = FrameDamage::Full;
+                    xwayland_surface.buffer_attached = false;
+                }
+            } else if xwayland_surface.buffer.is_none()
+                && let Some(retained) = xwayland_surface.retained_buffer.as_ref()
             {
-                let slot = buffer.active_buffer.slot();
-                let raw = pool.raw_data_mut(&slot);
-                xwayland_surface.unmasked_buffer = RetainedBuffer::from_slice(buffer.metadata, raw);
-            }
-            if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
-                let res = xwayland_surface.update_shaped_buffer(&unmasked, bounding_rects, pool);
-                xwayland_surface.unmasked_buffer = Some(unmasked);
-                res.location(loc!())?;
+                let buffer = XWaylandBuffer::from_slice(retained.metadata, &retained.pixels, pool)
+                    .location(loc!())?;
+                xwayland_surface.buffer = Some(buffer);
+                xwayland_surface.retained_buffer = None;
                 xwayland_surface.damage = FrameDamage::Full;
                 xwayland_surface.buffer_attached = false;
             }
         }
+
         xwayland_surface.parent_id.clone()
     };
 
@@ -1086,8 +1116,9 @@ pub fn associate_x11_surface(
         && xwayland_surface.ready()
         && !xwayland_surface.buffer_attached
         && xwayland_surface.buffer.is_some()
+        && let Some(outer) = state.outer.as_ref()
     {
-        xwayland_surface.commit_buffer(&state.client_state.qh);
+        xwayland_surface.commit_buffer(&outer.client_state.qh);
     }
 
     Ok(())
@@ -1131,15 +1162,71 @@ pub fn commit_inner(
         .map(SerRegion::from_smithay);
     let shape_input_region =
         x11_shape_input_region(bounding_rects, input_rects, xwayland_surface.buffer_scale);
+    let outer_compositor_state = state
+        .outer
+        .as_ref()
+        .map(|outer| outer.client_state.compositor_state.as_ref());
     xwayland_surface
         .sync_effective_regions(
             shape_input_region,
             bounding_rects.is_some(),
-            Some(&*state.client_state.compositor_state),
+            outer_compositor_state,
         )
         .location(loc!())?;
 
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
+
+    let Some(outer) = state.outer.as_mut() else {
+        match &surface_attributes.buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => {
+                compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<()> {
+                    let damage = compositor_utils::damage_to_buffer_rects(
+                        &surface_attributes.damage,
+                        surface_attributes.buffer_scale,
+                        surface_attributes.buffer_transform.into(),
+                        None,
+                        Some((spec.width, spec.height)),
+                    );
+                    if let Some(bounding_rects) = bounding_rects {
+                        xwayland_surface
+                            .update_unmasked_buffer(&spec, data, &damage)
+                            .location(loc!())?;
+                        if let Some(unmasked) = &xwayland_surface.unmasked_buffer {
+                            xwayland_surface.retained_buffer =
+                                masked_retained_buffer(unmasked, bounding_rects);
+                        }
+                    } else {
+                        xwayland_surface.unmasked_buffer = None;
+                        xwayland_surface
+                            .update_retained_buffer(&spec, data, &damage)
+                            .location(loc!())?;
+                    }
+                    Ok(())
+                })
+                .location(loc!())?
+                .location(loc!())?;
+                surface_attributes.damage.clear();
+            },
+            Some(BufferAssignment::Removed) => {
+                surface_attributes.damage.clear();
+                xwayland_surface.retained_buffer = None;
+                xwayland_surface.unmasked_buffer = None;
+            },
+            None => {},
+        }
+
+        // Fire frame callbacks immediately while detached so X11 applications
+        // do not stall waiting on an absent outer compositor.
+        compositor_utils::send_frames(
+            surface,
+            &surface_data.data_map,
+            surface_attributes,
+            state.compositor_state.start_time.elapsed(),
+            Duration::ZERO,
+        )
+        .location(loc!())?;
+        return Ok(());
+    };
 
     match &surface_attributes.buffer {
         Some(BufferAssignment::NewBuffer(buffer)) => {
@@ -1155,10 +1242,10 @@ pub fn commit_inner(
                         None,
                         Some((spec.width, spec.height)),
                     );
-                    let pool = state.client_state.pool.as_mut().location(loc!())?;
+                    let pool = outer.client_state.pool.as_mut().location(loc!())?;
                     if let Some(bounding_rects) = bounding_rects {
                         xwayland_surface
-                            .update_unmasked_buffer(&spec, data)
+                            .update_unmasked_buffer(&spec, data, &damage)
                             .location(loc!())?;
                         if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
                             let res = xwayland_surface.update_shaped_buffer(
@@ -1187,6 +1274,7 @@ pub fn commit_inner(
         Some(BufferAssignment::Removed) => {
             surface_attributes.damage.clear();
             xwayland_surface.buffer = None;
+            xwayland_surface.retained_buffer = None;
             xwayland_surface.unmasked_buffer = None;
             xwayland_surface.buffer_attached = false;
             xwayland_surface.damage = FrameDamage::Empty;
@@ -1209,7 +1297,7 @@ pub fn commit_inner(
     }
 
     if xwayland_surface.ready() {
-        xwayland_surface.frame(&state.client_state.qh);
+        xwayland_surface.frame(&outer.client_state.qh);
         xwayland_surface.try_draw_buffer();
         xwayland_surface.commit();
     }
@@ -1245,9 +1333,12 @@ impl SeatHandler for WprsState {
 
     #[instrument(skip(self, _seat), level = "debug")]
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        let Some(outer) = self.outer.as_mut() else {
+            return;
+        };
+        let client_state = &mut outer.client_state;
         // TODO: support multiple seats
-        let Some(themed_pointer) = self
-            .client_state
+        let Some(themed_pointer) = client_state
             .seat_objects
             .last()
             .and_then(|seat| seat.pointer.as_ref())
@@ -1283,14 +1374,25 @@ impl SeatHandler for WprsState {
                 if !xwayland_surface.has_client_surface() {
                     log_and_return!(xwayland_surface.update_local_surface(
                         &surface,
-                        &self.client_state.compositor_state,
-                        &self.client_state.qh,
+                        &client_state.compositor_state,
+                        &client_state.qh,
                         &mut self.surface_bimap,
                     ));
                 }
 
                 xwayland_surface.role = Some(Role::Cursor);
                 xwayland_surface.sync_buffer_scale_and_transform(buffer_scale, buffer_transform);
+                if xwayland_surface.buffer.is_none()
+                    && let Some(retained) = xwayland_surface.retained_buffer.as_ref()
+                    && let Some(pool) = client_state.pool.as_mut()
+                    && let Ok(buffer) =
+                        XWaylandBuffer::from_slice(retained.metadata, &retained.pixels, pool)
+                {
+                    xwayland_surface.buffer = Some(buffer);
+                    xwayland_surface.retained_buffer = None;
+                    xwayland_surface.damage = FrameDamage::Full;
+                    xwayland_surface.buffer_attached = false;
+                }
                 if !xwayland_surface.buffer_attached && xwayland_surface.buffer.is_some() {
                     xwayland_surface.try_draw_buffer();
                     xwayland_surface.commit();
@@ -1299,7 +1401,7 @@ impl SeatHandler for WprsState {
                 // TODO: expose serial to this function, then remove
                 // last_enter_serial on client.
                 pointer.set_cursor(
-                    self.client_state.last_enter_serial,
+                    client_state.last_enter_serial,
                     Some(xwayland_surface.wl_surface()),
                     hotspot.x,
                     hotspot.y,
@@ -1307,7 +1409,7 @@ impl SeatHandler for WprsState {
             },
             CursorImageStatus::Named(name) => {
                 themed_pointer
-                    .set_cursor(&self.client_state.conn, name)
+                    .set_cursor(&client_state.conn, name)
                     .log_and_ignore(loc!());
             },
         }

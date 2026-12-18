@@ -455,17 +455,16 @@ impl WprsState {
         surface_id: &CompositorObjectId,
     ) {
         if !self
-            .client_state
             .keyboard_shortcuts_inhibit_bridge
             .is_surface_grabbed(surface_id)
         {
             return;
         }
-        let Some(manager) = self
-            .client_state
-            .keyboard_shortcuts_inhibit_manager
-            .as_ref()
-        else {
+        let Some(outer) = self.outer.as_ref() else {
+            return;
+        };
+        let client_state = &outer.client_state;
+        let Some(manager) = client_state.keyboard_shortcuts_inhibit_manager.as_ref() else {
             return;
         };
         let Some(outer_surface) = self
@@ -477,8 +476,7 @@ impl WprsState {
         else {
             return;
         };
-        let outer_seats: Vec<ClientWlSeat> = self
-            .client_state
+        let outer_seats: Vec<ClientWlSeat> = client_state
             .seat_state
             .seats()
             .filter(Proxy::is_alive)
@@ -486,36 +484,25 @@ impl WprsState {
         for seat in outer_seats {
             let seat_id = seat.id();
             if self
-                .client_state
                 .keyboard_shortcuts_inhibit_bridge
                 .has_outer_proxy(surface_id, &seat_id)
             {
                 continue;
             }
-            let inhibitor = manager.inhibit_shortcuts(&outer_surface, &seat, &self.client_state.qh);
-            self.client_state
-                .keyboard_shortcuts_inhibit_bridge
+            let inhibitor = manager.inhibit_shortcuts(&outer_surface, &seat, &client_state.qh);
+            self.keyboard_shortcuts_inhibit_bridge
                 .insert_outer_proxy(surface_id, seat_id, inhibitor);
         }
     }
 
     pub(crate) fn materialize_all_outer_keyboard_shortcuts_inhibitors(&mut self) {
-        if self
-            .client_state
-            .keyboard_shortcuts_inhibit_manager
-            .is_none()
-            || self
-                .client_state
-                .keyboard_shortcuts_inhibit_bridge
-                .is_empty()
-        {
+        let has_manager = self
+            .client_state()
+            .is_some_and(|cs| cs.keyboard_shortcuts_inhibit_manager.is_some());
+        if !has_manager || self.keyboard_shortcuts_inhibit_bridge.is_empty() {
             return;
         }
-        for surface_id in self
-            .client_state
-            .keyboard_shortcuts_inhibit_bridge
-            .grabbed_surfaces()
-        {
+        for surface_id in self.keyboard_shortcuts_inhibit_bridge.grabbed_surfaces() {
             self.materialize_keyboard_shortcuts_inhibitor_for_surface(&surface_id);
         }
     }
@@ -524,8 +511,7 @@ impl WprsState {
         &mut self,
         surface_id: &CompositorObjectId,
     ) {
-        self.client_state
-            .keyboard_shortcuts_inhibit_bridge
+        self.keyboard_shortcuts_inhibit_bridge
             .clear_outer_proxies_for_surface(surface_id);
     }
 
@@ -533,14 +519,12 @@ impl WprsState {
         &mut self,
         surface_id: &CompositorObjectId,
     ) {
-        self.client_state
-            .keyboard_shortcuts_inhibit_bridge
+        self.keyboard_shortcuts_inhibit_bridge
             .on_compositor_surface_destroyed(surface_id);
     }
 
     pub(crate) fn clear_all_outer_keyboard_shortcuts_inhibitors(&mut self) {
-        self.client_state
-            .keyboard_shortcuts_inhibit_bridge
+        self.keyboard_shortcuts_inhibit_bridge
             .clear_all_outer_proxies();
     }
 
@@ -548,8 +532,7 @@ impl WprsState {
         &mut self,
         seat_id: &ClientObjectId,
     ) {
-        self.client_state
-            .keyboard_shortcuts_inhibit_bridge
+        self.keyboard_shortcuts_inhibit_bridge
             .on_outer_seat_removed(seat_id);
     }
 
@@ -558,37 +541,37 @@ impl WprsState {
         qh: &QueueHandle<Self>,
         name: u32,
     ) {
-        if self
-            .client_state
-            .keyboard_shortcuts_inhibit_manager
-            .is_some()
-        {
+        let Some(client_state) = self.client_state_mut() else {
+            return;
+        };
+        if client_state.keyboard_shortcuts_inhibit_manager.is_some() {
             return;
         }
         let Some(manager) = OuterKeyboardShortcutsInhibitManager::bind_runtime(
-            &self.client_state.registry_state,
+            &client_state.registry_state,
             qh,
             name,
         ) else {
             return;
         };
-        self.client_state.keyboard_shortcuts_inhibit_manager = Some(manager);
+        client_state.keyboard_shortcuts_inhibit_manager = Some(manager);
         self.materialize_all_outer_keyboard_shortcuts_inhibitors();
     }
 
     pub(crate) fn on_outer_keyboard_shortcuts_inhibit_global_removed(&mut self, name: u32) {
-        if !self
-            .client_state
-            .keyboard_shortcuts_inhibit_manager
-            .as_ref()
-            .is_some_and(|mgr| mgr.global_name() == name)
-        {
+        let matches = self
+            .client_state()
+            .and_then(|cs| cs.keyboard_shortcuts_inhibit_manager.as_ref())
+            .is_some_and(|mgr| mgr.global_name() == name);
+        if !matches {
             return;
         }
         // Destroy every outer inhibitor strictly BEFORE dropping the outer
         // manager global while preserving desired grabs for re-advertisement.
         self.clear_all_outer_keyboard_shortcuts_inhibitors();
-        self.client_state.keyboard_shortcuts_inhibit_manager = None;
+        if let Some(client_state) = self.client_state_mut() {
+            client_state.keyboard_shortcuts_inhibit_manager = None;
+        }
     }
 }
 
@@ -642,13 +625,9 @@ impl Dispatch<ZwpXwaylandKeyboardGrabManagerV1, ()> for WprsState {
                     return;
                 }
                 let surface_id = surface.id();
-                let handle = state
-                    .client_state
-                    .keyboard_shortcuts_inhibit_bridge
-                    .allocate_handle();
+                let handle = state.keyboard_shortcuts_inhibit_bridge.allocate_handle();
                 data_init.init(id, XWaylandGrabResourceData::live(handle));
                 if state
-                    .client_state
                     .keyboard_shortcuts_inhibit_bridge
                     .insert_allocated_grab(handle, surface_id.clone())
                 {
@@ -675,10 +654,7 @@ impl Dispatch<ZwpXwaylandKeyboardGrabV1, XWaylandGrabResourceData> for WprsState
         if let zwp_xwayland_keyboard_grab_v1::Request::Destroy = request
             && let Some(handle) = data.handle
         {
-            let _ = state
-                .client_state
-                .keyboard_shortcuts_inhibit_bridge
-                .destroy_grab(handle);
+            let _ = state.keyboard_shortcuts_inhibit_bridge.destroy_grab(handle);
         }
     }
 
@@ -690,10 +666,7 @@ impl Dispatch<ZwpXwaylandKeyboardGrabV1, XWaylandGrabResourceData> for WprsState
         data: &XWaylandGrabResourceData,
     ) {
         if let Some(handle) = data.handle {
-            let _ = state
-                .client_state
-                .keyboard_shortcuts_inhibit_bridge
-                .destroy_grab(handle);
+            let _ = state.keyboard_shortcuts_inhibit_bridge.destroy_grab(handle);
         }
     }
 }
