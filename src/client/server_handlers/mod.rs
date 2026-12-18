@@ -573,6 +573,12 @@ impl WprsClientState {
         self.pipe_pump.set_max_chunk_bytes(chunk_bytes);
     }
 
+    #[instrument(skip(self), level = "debug")]
+    fn handle_local_shm_pool_resize(&mut self, pool_id: u32, new_size: u32) -> Result<()> {
+        self.local_shm
+            .handle_pool_resize(pool_id, new_size, &self.globals.shm_state)
+    }
+
     fn remote_surface(&self, target: ClientSurface) -> Option<&RemoteSurface> {
         self.remote_display
             .clients
@@ -807,6 +813,9 @@ impl WprsClientState {
                 Ok(())
             },
             RecvType::Object(Request::InitialSyncComplete) => self.handle_initial_sync_complete(),
+            RecvType::Object(Request::LocalShmPoolResize { pool_id, new_size }) => {
+                self.handle_local_shm_pool_resize(pool_id, new_size)
+            },
             RecvType::Object(Request::HeartbeatAck {
                 seq,
                 uplink_congested,
