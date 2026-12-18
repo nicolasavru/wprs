@@ -718,16 +718,39 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
     commit_and_sync(&mut h, tl_state.clone());
     assert_eq!(h.host.commit_state_reqs, vec![]);
 
-    // Unmap (`BufferAssignment::Removed`) clears cached `window_geometry` so
-    // remap re-emits it cleanly on the first remapped buffer commit after
-    // reconfigure.
+    // Unmap (`BufferAssignment::Removed`) clears cached toplevel properties and
+    // `window_geometry` so remap re-emits properties immediately and
+    // `window_geometry` on the first remapped buffer commit after reconfigure.
     let mut unmap_tl = tl_state.clone();
     unmap_tl.buffer = Some(BufferAssignment::Removed);
     commit_and_sync(&mut h, unmap_tl);
     assert_eq!(h.host.commit_state_reqs, vec![]);
 
     commit_and_sync(&mut h, tl_state.clone());
-    assert_eq!(h.host.commit_state_reqs, vec![]);
+    assert_eq!(
+        h.host.commit_state_reqs,
+        vec![
+            HostCommitStateReq::ToplevelSetMaxSize {
+                surface_id: tl_proto,
+                width: 800,
+                height: 600,
+            },
+            HostCommitStateReq::ToplevelSetMinSize {
+                surface_id: tl_proto,
+                width: 100,
+                height: 80,
+            },
+            HostCommitStateReq::ToplevelSetTitle {
+                surface_id: tl_proto,
+                title: "Main".to_string(),
+            },
+            HostCommitStateReq::ToplevelSetAppId {
+                surface_id: tl_proto,
+                app_id: "org.example.app".to_string(),
+            },
+        ]
+    );
+    h.host.commit_state_reqs.clear();
     h.host.xdg_toplevels[&tl_proto].configure(640, 480, Vec::new());
     h.host.xdg_surfaces[&tl_proto].configure(2);
     h.sync();
@@ -1469,4 +1492,112 @@ fn test_wprsc_reemits_window_geometry_atomically_on_unmap_then_buffered_remap_co
     h.host.commit_state_reqs.clear();
     commit_and_sync(&mut h, tl_state);
     assert_eq!(h.host.commit_state_reqs, vec![]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_pre_map_null_attach_keeps_configured_and_unmap_resyncs_toplevel() {
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(7);
+    let tl_id = WlSurfaceId(71);
+    let mut tl_state = make_client_surface_state(
+        client_id,
+        tl_id,
+        Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+            title: Some("Game".to_string()),
+            app_id: Some("org.example.game".to_string()),
+            ..Default::default()
+        })),
+    );
+    tl_state.xdg_surface_state = Some(xdg_shell::XdgSurfaceState {
+        window_geometry: None,
+        min_size: (320, 200).into(),
+        max_size: (1920, 1080).into(),
+    });
+    commit_and_sync(&mut h, tl_state.clone());
+    let tl_proto = proto_id_of(&mut h, client_id, tl_id);
+
+    // Host configures the unmapped toplevel -> `configured == true`.
+    h.host.xdg_toplevels[&tl_proto].configure(640, 480, Vec::new());
+    h.host.xdg_surfaces[&tl_proto].configure(1);
+    h.sync();
+    assert!(
+        h.client
+            .remote_display
+            .client(&client_id)
+            .surface(&tl_id)
+            .unwrap()
+            .xdg_toplevel()
+            .unwrap()
+            .configured
+    );
+
+    // A pre-map `attach(NULL)` (`Removed` before any buffer was ever committed)
+    // must NOT reset `configured` or clear cached toplevel properties.
+    h.host.commit_state_reqs.clear();
+    let mut pre_map_null = tl_state.clone();
+    pre_map_null.buffer = Some(BufferAssignment::Removed);
+    commit_and_sync(&mut h, pre_map_null);
+    assert!(
+        h.client
+            .remote_display
+            .client(&client_id)
+            .surface(&tl_id)
+            .unwrap()
+            .xdg_toplevel()
+            .unwrap()
+            .configured,
+        "Pre-map attach(NULL) must not drop configured state."
+    );
+    commit_and_sync(&mut h, tl_state.clone());
+    assert_eq!(h.host.commit_state_reqs, vec![]);
+
+    // Map with a buffer, then unmap -> `configured` resets and cached
+    // properties are cleared and re-emitted on the remap commit.
+    let mut mapped = tl_state.clone();
+    mapped.buffer = Some(solid_buffer());
+    commit_and_sync(&mut h, mapped);
+    h.fire_frame_callbacks();
+    assert!(
+        h.client
+            .remote_display
+            .client(&client_id)
+            .surface(&tl_id)
+            .unwrap()
+            .has_committed_buffer
+    );
+
+    let mut unmap = tl_state.clone();
+    unmap.buffer = Some(BufferAssignment::Removed);
+    commit_and_sync(&mut h, unmap);
+    assert!(
+        !h.client
+            .remote_display
+            .client(&client_id)
+            .surface(&tl_id)
+            .unwrap()
+            .xdg_toplevel()
+            .unwrap()
+            .configured,
+        "Real unmap must clear configured state."
+    );
+
+    h.host.commit_state_reqs.clear();
+    commit_and_sync(&mut h, tl_state);
+    assert!(
+        h.host
+            .commit_state_reqs
+            .contains(&HostCommitStateReq::ToplevelSetTitle {
+                surface_id: tl_proto,
+                title: "Game".to_string(),
+            })
+            && h.host
+                .commit_state_reqs
+                .contains(&HostCommitStateReq::ToplevelSetAppId {
+                    surface_id: tl_proto,
+                    app_id: "org.example.game".to_string(),
+                }),
+        "Remap commit must re-emit cleared toplevel properties: {:?}",
+        h.host.commit_state_reqs
+    );
 }

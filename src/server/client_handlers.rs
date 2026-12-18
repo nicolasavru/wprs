@@ -4449,6 +4449,57 @@ impl WprsServerState {
                 });
                 return Ok(());
             },
+            SurfaceEventPayload::PreferredBufferScale(scale) => {
+                if scale < 1 {
+                    warn!(
+                        surface = surface_event.surface_id.0,
+                        scale, "Ignoring invalid PreferredBufferScale event."
+                    );
+                    return Ok(());
+                }
+                let Ok((_, _, surface)) =
+                    self.object_client_surface_from_id(&surface_event.surface_id)
+                else {
+                    return Ok(());
+                };
+                if !surface.is_alive() {
+                    return Ok(());
+                }
+                let (scale, transform) = self
+                    .session_mut()
+                    .set_preferred_buffer_scale(surface_event.surface_id, scale);
+                compositor::with_states(&surface, |surface_data| {
+                    compositor::send_surface_state(
+                        &surface,
+                        surface_data,
+                        scale,
+                        transform.into_smithay(),
+                    );
+                });
+                return Ok(());
+            },
+            SurfaceEventPayload::PreferredBufferTransform(transform) => {
+                let Ok((_, _, surface)) =
+                    self.object_client_surface_from_id(&surface_event.surface_id)
+                else {
+                    return Ok(());
+                };
+                if !surface.is_alive() {
+                    return Ok(());
+                }
+                let (scale, transform) = self
+                    .session_mut()
+                    .set_preferred_buffer_transform(surface_event.surface_id, transform);
+                compositor::with_states(&surface, |surface_data| {
+                    compositor::send_surface_state(
+                        &surface,
+                        surface_data,
+                        scale,
+                        transform.into_smithay(),
+                    );
+                });
+                return Ok(());
+            },
             SurfaceEventPayload::Paused(paused) => {
                 let surface_id = surface_event.surface_id;
                 let was_paused = self.session_mut().set_surface_paused(surface_id, paused);

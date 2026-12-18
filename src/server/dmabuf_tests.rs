@@ -3498,3 +3498,74 @@ fn test_r16_chained_pending_dmabuf_prefers_local_passthrough() {
         "chained pending_dmabuf must be forwarded as BufferAssignment::LocalDmabuf"
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_syncobj_cached_state_drop_and_merge_signals_release_point() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use smithay::wayland::compositor::Cacheable;
+
+    use super::WprsSyncobjCachedState;
+    use super::WprsSyncobjPoint;
+    use super::WprsSyncobjTimeline;
+
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let dh = display.handle();
+
+    let (r1, _w1) = std::os::unix::net::UnixStream::pair().unwrap();
+    let signals_1 = Arc::new(AtomicUsize::new(0));
+    let tl1 = WprsSyncobjTimeline::new_for_test(r1.into(), Some(Arc::clone(&signals_1)));
+
+    let (r2, _w2) = std::os::unix::net::UnixStream::pair().unwrap();
+    let signals_2 = Arc::new(AtomicUsize::new(0));
+    let tl2 = WprsSyncobjTimeline::new_for_test(r2.into(), Some(Arc::clone(&signals_2)));
+
+    // Dropping an uncommitted or queued `WprsSyncobjCachedState` signals its
+    // release point exactly once.
+    {
+        let cached = WprsSyncobjCachedState {
+            acquire_point: Some(WprsSyncobjPoint {
+                timeline: tl1.clone(),
+                point: 1,
+            }),
+            release_point: Some(WprsSyncobjPoint {
+                timeline: tl1.clone(),
+                point: 2,
+            }),
+        };
+        drop(cached);
+    }
+    assert_eq!(signals_1.load(Ordering::Acquire), 1);
+
+    // `merge_into` signals the superseded release point once and transfers the
+    // newer release point without double-signaling on drop.
+    {
+        let mut into = WprsSyncobjCachedState {
+            acquire_point: Some(WprsSyncobjPoint {
+                timeline: tl1.clone(),
+                point: 3,
+            }),
+            release_point: Some(WprsSyncobjPoint {
+                timeline: tl1,
+                point: 4,
+            }),
+        };
+        let incoming = WprsSyncobjCachedState {
+            acquire_point: Some(WprsSyncobjPoint {
+                timeline: tl2.clone(),
+                point: 1,
+            }),
+            release_point: Some(WprsSyncobjPoint {
+                timeline: tl2,
+                point: 2,
+            }),
+        };
+        incoming.merge_into(&mut into, &dh);
+        assert_eq!(signals_1.load(Ordering::Acquire), 2);
+        assert_eq!(signals_2.load(Ordering::Acquire), 0);
+    }
+    assert_eq!(signals_2.load(Ordering::Acquire), 1);
+}

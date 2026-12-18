@@ -442,3 +442,52 @@ fn test_collect_sync_subsurface_commit_order_sync_chains_and_cycle_guard() {
         collect_sync_subsurface_commit_order(&[s1], 2, |id| cyclic.get(&id).copied());
     assert_eq!(cyclic_order, vec![s1, s2]);
 }
+
+#[test]
+fn test_commit_sync_children_bottom_up_and_stops_at_desync() {
+    let c1 = WlSurfaceId(1);
+    let c2 = WlSurfaceId(2);
+    let c3 = WlSurfaceId(3);
+    let d1 = WlSurfaceId(4);
+    let d1_sync = WlSurfaceId(5);
+
+    // `c1 (sync) -> c2 (desync, effectively sync) -> c3 (sync)` commits `c3`, `c2`, `c1`.
+    // `d1 (desync) -> d1_sync (sync)` stops at `d1` and never flushes `d1_sync`.
+    let tree: HashMap<WlSurfaceId, (bool, bool, Vec<WlSurfaceId>)> = HashMap::from([
+        (c1, (true, true, vec![c1, c2])),
+        (c2, (false, true, vec![c2, c3])),
+        (c3, (true, true, vec![c3])),
+        (d1, (false, true, vec![d1, d1_sync])),
+        (d1_sync, (true, true, vec![d1_sync])),
+    ]);
+
+    let mut drawn = Vec::new();
+    let committed_sync = commit_sync_children_in(
+        c1,
+        false,
+        false,
+        &mut |id| Ok(tree[&id].clone()),
+        &mut |id| {
+            drawn.push(id);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(committed_sync);
+    assert_eq!(drawn, vec![c3, c2, c1]);
+
+    drawn.clear();
+    let committed_desync = commit_sync_children_in(
+        d1,
+        false,
+        false,
+        &mut |id| Ok(tree[&id].clone()),
+        &mut |id| {
+            drawn.push(id);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!committed_desync);
+    assert!(drawn.is_empty());
+}

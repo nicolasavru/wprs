@@ -339,6 +339,7 @@ pub struct RemoteXdgToplevel {
     pub(crate) session_restored: bool,
     pub(crate) pending_session_restored: bool,
     pub configured: bool,
+    needs_remap_state_resync: bool,
     pub(crate) reconnecting: bool,
     pub(crate) last_host_configure: Option<ToplevelConfigure>,
     pub(crate) last_host_suspended: bool,
@@ -490,6 +491,7 @@ impl RemoteXdgToplevel {
             session_restored: false,
             pending_session_restored: false,
             configured: false,
+            needs_remap_state_resync: false,
             reconnecting: false,
             last_host_configure: None,
             last_host_suspended: false,
@@ -760,7 +762,22 @@ impl RemoteXdgToplevel {
 
     pub(crate) fn reset_on_unmap(&mut self) {
         self.configured = false;
+        self.needs_remap_state_resync = true;
         self.window_geometry.reset();
+        self.applied_parent = None;
+        self.maximized = None;
+        self.fullscreen = None;
+        self.title = None;
+        self.app_id = None;
+        self.applied_tag = None;
+        self.applied_description = None;
+        self.applied_dialog_hint = DialogHint::None;
+        self.host_dialog = None;
+        self.decoration_mode = None;
+        self.min_size = (0, 0).into();
+        self.max_size = (0, 0).into();
+        self.applied_icon = None;
+        self.host_icon = None;
     }
 
     fn set_max_size(&mut self, max_size: Size<i32>) {
@@ -846,8 +863,9 @@ impl RemoteXdgToplevel {
             .location(loc!())?;
 
         let exited_reconnecting = mem::replace(&mut remote_toplevel.reconnecting, false);
+        let remap_resync = mem::replace(&mut remote_toplevel.needs_remap_state_resync, false);
         remote_toplevel.apply_parent_update(desired_parent, parent_window);
-        if rebound_from_preserve {
+        if rebound_from_preserve || remap_resync {
             remote_toplevel.sync_maximized_and_fullscreen(
                 toplevel_state.maximized,
                 toplevel_state.fullscreen,

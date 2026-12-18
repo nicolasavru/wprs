@@ -4727,3 +4727,308 @@ fn test_server_remote_host_id_persists_across_restarts_and_capabilities() {
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[test]
+fn test_is_viewport_source_within_buffer_f64_precision_and_transform() {
+    use smithay::utils::Logical;
+    use smithay::utils::Rectangle;
+    use smithay::utils::Transform as SmithayTransform;
+
+    use crate::server::smithay_handlers::is_viewport_source_within_buffer;
+
+    let rect = |x: f64, y: f64, w: f64, h: f64| {
+        Rectangle::<f64, Logical>::new((x, y).into(), (w, h).into())
+    };
+
+    // 1x1 buffer at scale=2 has exact logical size 0.5x0.5 (integer truncation
+    // would collapse it to 0x0 and falsely reject).
+    assert!(is_viewport_source_within_buffer(
+        rect(0.0, 0.0, 0.5, 0.5),
+        (1, 1),
+        2,
+        SmithayTransform::Normal,
+    ));
+    assert!(!is_viewport_source_within_buffer(
+        rect(0.0, 0.0, 0.6, 0.5),
+        (1, 1),
+        2,
+        SmithayTransform::Normal,
+    ));
+    // Odd buffer 3x2 at scale=2 allows fractional crop up to 1.5x1.0.
+    assert!(is_viewport_source_within_buffer(
+        rect(0.0, 0.0, 1.5, 1.0),
+        (3, 2),
+        2,
+        SmithayTransform::Normal,
+    ));
+    assert!(!is_viewport_source_within_buffer(
+        rect(0.5, 0.0, 1.25, 1.0),
+        (3, 2),
+        2,
+        SmithayTransform::Normal,
+    ));
+    // 90-degree rotation swaps width and height before scaling.
+    assert!(is_viewport_source_within_buffer(
+        rect(0.0, 0.0, 1.0, 2.0),
+        (4, 2),
+        2,
+        SmithayTransform::_90,
+    ));
+    assert!(!is_viewport_source_within_buffer(
+        rect(0.0, 0.0, 2.0, 1.0),
+        (4, 2),
+        2,
+        SmithayTransform::_90,
+    ));
+    // Negative, zero, and non-finite bounds are rejected.
+    assert!(!is_viewport_source_within_buffer(
+        rect(-0.1, 0.0, 0.5, 0.5),
+        (4, 4),
+        1,
+        SmithayTransform::Normal,
+    ));
+    assert!(!is_viewport_source_within_buffer(
+        rect(0.0, 0.0, 0.0, 0.5),
+        (4, 4),
+        1,
+        SmithayTransform::Normal,
+    ));
+    assert!(!is_viewport_source_within_buffer(
+        Rectangle::<f64, Logical> {
+            loc: (f64::NAN, 0.0).into(),
+            size: (0.5, 0.5).into(),
+        },
+        (4, 4),
+        1,
+        SmithayTransform::Normal,
+    ));
+    assert!(!is_viewport_source_within_buffer(
+        rect(0.0, 0.0, 1.0, 1.0),
+        (4, 4),
+        0,
+        SmithayTransform::Normal,
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_fallback_fractional_scale_preserves_fractional_custom_scale() {
+    use smithay::output::Output;
+    use smithay::output::PhysicalProperties;
+    use smithay::output::Scale;
+    use smithay::output::Subpixel;
+
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let dh = display.handle();
+    let output = Output::new(
+        "DP-1".to_string(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Test".to_string(),
+            model: "Test".to_string(),
+            serial_number: String::new(),
+        },
+    );
+    output.change_current_state(None, None, Some(Scale::Fractional(1.5)), None);
+    let global_id = output.create_global::<WprsServerState>(&dh);
+    let outputs = HashMap::from([(7u32, (output, global_id))]);
+    assert_eq!(fallback_fractional_scale(&[7], &outputs), 1.5);
+    assert_eq!(fallback_fractional_scale(&[], &outputs), 1.0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wl_compositor_v6_preferred_buffer_scale_and_transform_wire() {
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::Dispatch;
+    use smithay_client_toolkit::reexports::client::WEnum;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as ClientTransform;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+
+    #[derive(Default)]
+    struct V6App {
+        compositor_version: u32,
+        compositor: Option<WlCompositor>,
+        preferred_scales: Vec<i32>,
+        preferred_transforms: Vec<ClientTransform>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for V6App {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "wl_compositor"
+            {
+                state.compositor_version = version;
+                state.compositor =
+                    Some(reg.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+            }
+        }
+    }
+    impl Dispatch<WlCompositor, ()> for V6App {
+        fn event(
+            _: &mut Self,
+            _: &WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for V6App {
+        fn event(
+            state: &mut Self,
+            _: &wl_surface::WlSurface,
+            event: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_surface::Event::PreferredBufferScale { factor } => {
+                    state.preferred_scales.push(factor);
+                },
+                wl_surface::Event::PreferredBufferTransform {
+                    transform: WEnum::Value(transform),
+                } => {
+                    state.preferred_transforms.push(transform);
+                },
+                _ => {},
+            }
+        }
+    }
+    impl
+        Dispatch<
+            smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback,
+            Arc<AtomicBool>,
+        > for V6App
+    {
+        fn event(
+            _: &mut Self,
+            _: &smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback,
+            event: smithay_client_toolkit::reexports::client::protocol::wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(
+                event,
+                smithay_client_toolkit::reexports::client::protocol::wl_callback::Event::Done { .. }
+            ) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let serializer = Serializer::new_test_server();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    let (conn_id, _rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
+    let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            srv_sock,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(cli_sock).unwrap();
+    let mut queue = conn.new_event_queue::<V6App>();
+    let qh = queue.handle();
+    let mut app = V6App::default();
+    let reg = conn.display().get_registry(&qh, ());
+    let sync = |display: &mut Display<WprsServerState>,
+                state: &mut WprsServerState,
+                conn: &Connection,
+                queue: &mut EventQueue<V6App>,
+                app: &mut V6App| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        while !done.load(Ordering::Acquire) {
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            queue.dispatch_pending(app).unwrap();
+        }
+    };
+    sync(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.compositor_version, 6);
+
+    let surface = app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    surface.commit();
+    sync(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let pid = surface.id().protocol_id();
+    let sid = state
+        .object_map
+        .iter()
+        .find_map(|(&sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+        .unwrap();
+
+    // Invalid scale 0 is ignored.
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: sid,
+            payload: SurfaceEventPayload::PreferredBufferScale(0),
+        })),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: sid,
+            payload: SurfaceEventPayload::PreferredBufferScale(2),
+        })),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: sid,
+            payload: SurfaceEventPayload::PreferredBufferTransform(
+                crate::serialization::wayland::Transform::_90,
+            ),
+        })),
+    );
+    sync(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.preferred_scales, vec![2]);
+    assert_eq!(app.preferred_transforms, vec![ClientTransform::_90]);
+    drop((surface, reg, app, qh, queue, conn));
+    let _ = display.dispatch_clients(&mut state);
+}

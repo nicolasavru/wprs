@@ -67,6 +67,8 @@ pub(crate) use surface::ScanDamage;
 pub use surface::commit;
 pub(crate) use surface::committed_subsurface_location;
 pub(crate) use surface::get_surface_z_order;
+#[cfg(test)]
+pub(crate) use surface::is_viewport_source_within_buffer;
 pub use surface::set_alpha_multiplier;
 pub use surface::set_blur_region;
 pub use surface::set_content_type;

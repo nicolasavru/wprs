@@ -6127,6 +6127,8 @@ pub struct RemoteSurface {
     pub current_content_type: ContentType,
     pub fractional_scale_obj: Option<WpFractionalScaleV1>,
     pub(crate) fractional_scale_tracker: FractionalScaleTracker,
+    pub(crate) last_preferred_buffer_scale: Option<i32>,
+    pub(crate) last_preferred_buffer_transform: Option<crate::serialization::wayland::Transform>,
 }
 
 impl RemoteSurface {
@@ -6205,6 +6207,8 @@ impl RemoteSurface {
             current_content_type: ContentType::None,
             fractional_scale_obj,
             fractional_scale_tracker: FractionalScaleTracker::default(),
+            last_preferred_buffer_scale: None,
+            last_preferred_buffer_transform: None,
         })
     }
 

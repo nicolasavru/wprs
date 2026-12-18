@@ -1062,9 +1062,7 @@ impl HardwareSyncobjHandle {
 #[cfg(feature = "dmabuf")]
 impl Drop for HardwareSyncobjHandle {
     fn drop(&mut self) {
-        if let Some(device) = self.device.upgrade() {
-            let _ = device.destroy_syncobj(self.syncobj);
-        }
+        self.invalidate();
     }
 }
 
@@ -1372,15 +1370,33 @@ impl Cacheable for WprsSyncobjCachedState {
         }
     }
 
-    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+    fn merge_into(mut self, into: &mut Self, _dh: &DisplayHandle) {
         if self.acquire_point.is_some() && self.release_point.is_some() {
-            if let Some(release_point) = &into.release_point
+            if let Some(release_point) = into.release_point.take()
                 && let Err(err) = release_point.signal()
             {
                 warn!(?err, "Failed to signal superseded syncobj release point.");
             }
-            into.acquire_point = self.acquire_point;
-            into.release_point = self.release_point;
+            into.acquire_point = self.acquire_point.take();
+            into.release_point = self.release_point.take();
+        }
+    }
+}
+
+impl Drop for WprsSyncobjCachedState {
+    fn drop(&mut self) {
+        // Signal any unconsumed release point — including entries stored in
+        // Smithay's private `CachedState::cache` for queued transactions (e.g.
+        // synchronized subsurfaces or fence-blocked commits) when the surface
+        // or client is destroyed, or after `wp_linux_drm_syncobj_surface_v1`
+        // itself was destroyed.
+        if let Some(release_point) = self.release_point.take()
+            && let Err(err) = release_point.signal()
+        {
+            warn!(
+                ?err,
+                "Failed to signal syncobj release point on cached state drop."
+            );
         }
     }
 }
@@ -1404,7 +1420,6 @@ pub(crate) struct WprsSyncobjManagerData;
 pub(crate) struct WprsSyncobjSurfaceData {
     surface: WlWeak<WlSurface>,
     commit_hook_id: HookId,
-    destruction_hook_id: HookId,
 }
 
 /// Resource user data for `wp_linux_drm_syncobj_timeline_v1`.
@@ -1547,31 +1562,6 @@ fn syncobj_pre_commit_hook<D: WprsSyncobjHandler>(
     });
 }
 
-fn syncobj_destruction_hook<D: WprsSyncobjHandler>(_data: &mut D, surface: &WlSurface) {
-    compositor::with_states(surface, |states| {
-        if !states.cached_state.has::<WprsSyncobjCachedState>() {
-            return;
-        }
-        let mut cached = states.cached_state.get::<WprsSyncobjCachedState>();
-        if let Some(release_point) = cached.pending().release_point.take()
-            && let Err(err) = release_point.signal()
-        {
-            warn!(
-                ?err,
-                "Failed to signal pending syncobj release point on surface destruction."
-            );
-        }
-        if let Some(release_point) = cached.current().release_point.take()
-            && let Err(err) = release_point.signal()
-        {
-            warn!(
-                ?err,
-                "Failed to signal current syncobj release point on surface destruction."
-            );
-        }
-    });
-}
-
 impl GlobalDispatch<WpLinuxDrmSyncobjManagerV1, WprsSyncobjGlobalData> for WprsServerState {
     fn bind(
         _state: &mut Self,
@@ -1612,14 +1602,11 @@ impl Dispatch<WpLinuxDrmSyncobjManagerV1, WprsSyncobjManagerData> for WprsServer
                 }
                 let commit_hook_id =
                     compositor::add_pre_commit_hook::<Self, _>(&surface, syncobj_pre_commit_hook);
-                let destruction_hook_id =
-                    compositor::add_destruction_hook::<Self, _>(&surface, syncobj_destruction_hook);
                 let syncobj_surface = data_init.init(
                     id,
                     WprsSyncobjSurfaceData {
                         surface: surface.downgrade(),
                         commit_hook_id,
-                        destruction_hook_id,
                     },
                 );
                 compositor::with_states(&surface, |states| {
@@ -1695,7 +1682,6 @@ impl Dispatch<WpLinuxDrmSyncobjSurfaceV1, WprsSyncobjSurfaceData> for WprsServer
             wp_linux_drm_syncobj_surface_v1::Request::Destroy => {
                 if let Ok(surface) = data.surface.upgrade() {
                     compositor::remove_pre_commit_hook(&surface, &data.commit_hook_id);
-                    compositor::remove_destruction_hook(&surface, &data.destruction_hook_id);
                     compositor::with_states(&surface, |states| {
                         if let Some(cell) = states
                             .data_map
@@ -2836,6 +2822,8 @@ pub(crate) fn attach_dmabuf_fence_blocker(
         if acq.timeline == rel.timeline && rel.point <= acq.point {
             return;
         }
+    } else if release_point.is_some() {
+        return;
     }
 
     let local_dmabuf = state

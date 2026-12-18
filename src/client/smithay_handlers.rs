@@ -270,26 +270,90 @@ fn commit_children_and_draw(
 }
 
 impl CompositorHandler for WprsClientState {
-    #[instrument(skip(self, _conn, _qh, _surface, _new_factor), level = "debug")]
+    #[instrument(skip(self, _conn, _qh, surface), level = "debug")]
     fn scale_factor_changed(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &WlSurface,
-        _new_factor: i32,
+        surface: &WlSurface,
+        new_factor: i32,
     ) {
-        // Surface output membership is forwarded by `surface_enter`/`surface_leave`.
+        if new_factor < 1 {
+            return;
+        }
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&surface.id())
+        else {
+            return;
+        };
+        let is_detached = self.is_surface_detached(client_id, surface_id);
+        let Some(remote_surface) = self
+            .remote_display
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.surfaces.get_mut(&surface_id))
+        else {
+            return;
+        };
+        if remote_surface.last_preferred_buffer_scale == Some(new_factor) {
+            return;
+        }
+        remote_surface.last_preferred_buffer_scale = Some(new_factor);
+        if !is_detached {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::Surface(SurfaceEvent {
+                    surface_id,
+                    payload:
+                        crate::serialization::wayland::SurfaceEventPayload::PreferredBufferScale(
+                            new_factor,
+                        ),
+                })));
+        }
     }
 
-    #[instrument(skip(self, _conn, _qh, _surface, _new_transform), level = "debug")]
+    #[instrument(skip(self, _conn, _qh, surface), level = "debug")]
     fn transform_changed(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &WlSurface,
-        _new_transform: Transform,
+        surface: &WlSurface,
+        new_transform: Transform,
     ) {
-        // Surface output membership is forwarded by `surface_enter`/`surface_leave`.
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&surface.id())
+        else {
+            return;
+        };
+        let wire_transform = crate::serialization::wayland::Transform::from_sctk(new_transform);
+        let is_detached = self.is_surface_detached(client_id, surface_id);
+        let Some(remote_surface) = self
+            .remote_display
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.surfaces.get_mut(&surface_id))
+        else {
+            return;
+        };
+        if remote_surface.last_preferred_buffer_transform == Some(wire_transform) {
+            return;
+        }
+        remote_surface.last_preferred_buffer_transform = Some(wire_transform);
+        if !is_detached {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::Surface(SurfaceEvent {
+                    surface_id,
+                    payload:
+                        crate::serialization::wayland::SurfaceEventPayload::PreferredBufferTransform(
+                            wire_transform,
+                        ),
+                })));
+        }
     }
 
     #[instrument(skip(self, _conn, qh, _time), level = "debug")]

@@ -367,37 +367,71 @@ pub(crate) fn populate_subsurfaces(
     )
 }
 
+fn commit_sync_children_in<FInspect, FDraw>(
+    surface_id: WlSurfaceId,
+    parent_is_sync: bool,
+    only_dirty: bool,
+    inspect: &mut FInspect,
+    draw: &mut FDraw,
+) -> Result<bool>
+where
+    FInspect: FnMut(WlSurfaceId) -> Result<(bool, bool, Vec<WlSurfaceId>)>,
+    FDraw: FnMut(WlSurfaceId) -> Result<()>,
+{
+    let (surface_is_sync, is_dirty, children) = inspect(surface_id)?;
+    let is_sync = parent_is_sync || surface_is_sync;
+    if !is_sync {
+        return Ok(false);
+    }
+
+    let mut committed = false;
+    for child in children.into_iter().filter(|&id| id != surface_id) {
+        committed |=
+            commit_sync_children_in(child, is_sync, only_dirty, inspect, draw).location(loc!())?;
+    }
+
+    if !only_dirty || is_dirty {
+        draw(surface_id)?;
+        committed = true;
+    }
+    Ok(committed)
+}
+
 fn commit_sync_children_impl(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
     parent_is_sync: bool,
     only_dirty: bool,
 ) -> Result<bool> {
-    let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
-    let surface_is_sync = remote_surface
-        .role
-        .as_ref()
-        .location(loc!())?
-        .as_sub_surface()
-        .location(loc!())?
-        .sync;
-    let is_sync = parent_is_sync | surface_is_sync;
-    let mut committed = false;
-    if is_sync && (!only_dirty || remote_surface.has_dirty_buffer()) {
-        remote_surface.draw_buffer()?;
-        committed = true;
-    }
-
-    let children = surfaces
-        .get(&surface_id)
-        .location(loc!())?
-        .z_ordered_children
-        .clone();
-    for child in children.into_iter().filter(|c| c.id != surface_id) {
-        committed |=
-            commit_sync_children_impl(child.id, surfaces, is_sync, only_dirty).location(loc!())?;
-    }
-    Ok(committed)
+    let surfaces_cell = std::cell::RefCell::new(surfaces);
+    commit_sync_children_in(
+        surface_id,
+        parent_is_sync,
+        only_dirty,
+        &mut |id| {
+            let surfaces = surfaces_cell.borrow();
+            let remote_surface = surfaces.get(&id).location(loc!())?;
+            let surface_is_sync = remote_surface
+                .role
+                .as_ref()
+                .location(loc!())?
+                .as_sub_surface()
+                .location(loc!())?
+                .sync;
+            let is_dirty = remote_surface.has_dirty_buffer();
+            let children = remote_surface
+                .z_ordered_children
+                .iter()
+                .map(|c| c.id)
+                .collect();
+            Ok((surface_is_sync, is_dirty, children))
+        },
+        &mut |id| {
+            let mut surfaces = surfaces_cell.borrow_mut();
+            let remote_surface = surfaces.get_mut(&id).location(loc!())?;
+            remote_surface.draw_buffer()
+        },
+    )
 }
 
 /// Computes a deterministic bottom-up `wl_surface.commit()` order for surfaces

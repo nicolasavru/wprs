@@ -4692,9 +4692,21 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
     );
 
     // 3. Reorder siblings across parent: `c3` below `p`, `c1` above `p` ->
-    //    `[c2, c3, p, c1]`.
+    //    `[c2, c3, p, c1]`. Before `p.commit()`, `get_surface_z_order` must
+    //    retain the last committed stacking order (`S15` double-buffering).
     sub_c3.place_below(&p);
     sub_c1.place_above(&p);
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let (_, _, srv_p) = state.object_client_surface_from_id(&p_id).ok().unwrap();
+    assert_eq!(
+        crate::server::smithay_handlers::get_surface_z_order(&srv_p),
+        vec![
+            sp(c2_id, 30, 40),
+            sp(c1_id, 10, 20),
+            sp(p_id, 0, 0),
+            sp(c3_id, 50, 60),
+        ]
+    );
     p.commit();
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
 
@@ -10176,4 +10188,129 @@ fn test_wprsd_frame_ack_cache_state_digest_mismatch_triggers_cold_reset() {
     );
     h.ack_frame_with_digest_async(hdr3.frame_seq, cli_cache.state_digest());
     assert!(!h.state.tile_cache.as_ref().unwrap().is_reset_pending());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_invalid_size_and_bufferless_damage_wire() {
+    use std::io::Seek;
+    use std::io::Write;
+    use std::num::NonZeroUsize;
+
+    use smithay_client_toolkit::reexports::client::backend::WaylandError;
+
+    use crate::filtering;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::TileCacheConfig;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    // 1. Bufferless `damage_buffer` + `commit()` after in-place SHM write must
+    //    re-encode and deliver the updated pixels without a new `attach()`.
+    let mut h = AlphaWireHarness::new(true);
+    let conn_id = h.conn_id;
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
+    );
+    let (width, height) = (32usize, 32usize);
+    let stride = width * 4;
+    let (surf, _pool, buf, mut file, mut pixels) =
+        make_async_test_shm_surface("bufferless_damage", width, height, &mut h);
+    for px in pixels.as_chunks_mut::<4>().0 {
+        *px = [0x11, 0x11, 0x11, 0xFF];
+    }
+    file.rewind().unwrap();
+    file.write_all(&pixels).unwrap();
+
+    let mut decomp =
+        crate::sharding_compression::ShardingDecompressor::new(NonZeroUsize::new(1).unwrap())
+            .unwrap();
+    let mut cli_cache = filtering::ClientTileCache::new();
+    let mut canvas = vec![0u8; pixels.len()];
+
+    surf.attach(Some(&buf), 0, 0);
+    surf.damage_buffer(0, 0, width as i32, height as i32);
+    surf.commit();
+    h.roundtrip();
+    let mut seq1 = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut canvas, stride, &mut decomp, &mut cli_cache);
+            seq1 = Some(hdr.frame_seq);
+        }
+    }
+    let seq1 = seq1.expect("Initial frame must be encoded.");
+    assert_eq!(canvas, pixels);
+    h.ack_frame(seq1);
+
+    // Mutate SHM buffer in place and commit damage without calling `attach`.
+    for px in pixels[0..16].as_chunks_mut::<4>().0 {
+        *px = [0xEE, 0xEE, 0xEE, 0xFF];
+    }
+    file.rewind().unwrap();
+    file.write_all(&pixels).unwrap();
+    surf.damage_buffer(0, 0, 4, 1);
+    surf.commit();
+    h.roundtrip();
+    let mut saw_raw = false;
+    let mut saw_commit = false;
+    for msg in h.drain_messages() {
+        match msg {
+            SendType::RawBuffer(rb) => {
+                let _ =
+                    decode_wire_raw_buffer(rb, &mut canvas, stride, &mut decomp, &mut cli_cache);
+                saw_raw = true;
+            },
+            SendType::Object(Request::Surface(sr))
+                if matches!(sr.payload, SurfaceRequestPayload::Commit(_)) =>
+            {
+                saw_commit = true;
+            },
+            _ => {},
+        }
+    }
+    assert!(saw_raw, "Bufferless damage must emit updated RawBuffer.");
+    assert!(saw_commit, "Bufferless damage must emit Surface Commit.");
+    assert_eq!(canvas[0..16], pixels[0..16]);
+
+    // 2. Odd-dimension buffer at `buffer_scale = 2` without viewport must post
+    //    `wl_surface::Error::InvalidSize` (2) and not forward a commit.
+    let mut h_bad = AlphaWireHarness::new(true);
+    let (bad_surf, _bad_pool, bad_buf, _bad_file, _bad_px) =
+        make_async_test_shm_surface("invalid_size", 3, 2, &mut h_bad);
+    let _ = h_bad.drain_messages();
+    bad_surf.set_buffer_scale(2);
+    bad_surf.attach(Some(&bad_buf), 0, 0);
+    bad_surf.damage_buffer(0, 0, 3, 2);
+    bad_surf.commit();
+    let bad_conn = h_bad.conn.as_ref().unwrap();
+    let _ = bad_conn.flush();
+    let _ = h_bad.display.dispatch_clients(&mut h_bad.state);
+    let _ = h_bad.display.flush_clients();
+    if let Some(guard) = bad_conn.prepare_read() {
+        let _ = guard.read();
+    }
+    let _ = h_bad
+        .queue
+        .as_mut()
+        .unwrap()
+        .dispatch_pending(&mut h_bad.client_data);
+    let err = bad_conn
+        .protocol_error()
+        .or_else(|| match bad_conn.backend().last_error() {
+            Some(WaylandError::Protocol(p)) => Some(p),
+            _ => None,
+        })
+        .expect("Odd buffer at scale=2 must raise a protocol error.");
+    assert_eq!(err.code, 2, "Expected wl_surface::Error::InvalidSize (2).");
+    assert!(
+        !h_bad.drain_messages().into_iter().any(|m| matches!(
+            m,
+            SendType::Object(Request::Surface(sr))
+                if matches!(sr.payload, SurfaceRequestPayload::Commit(_))
+        )),
+        "Rejected InvalidSize commit must not be forwarded."
+    );
 }
