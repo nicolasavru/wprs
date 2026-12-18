@@ -159,6 +159,16 @@ mod tests {
             disabled.contains("xwayland-xdg-shell.service"),
             "xwayland-xdg-shell.service must be disabled by default to avoid :100 conflicts with wprsd.service.",
         );
+        assert!(
+            disabled.contains("wprs-tray.service"),
+            "wprs-tray.service must be disabled by default.",
+        );
+        let tray_unit = read_repo_file("wprs-tray.service");
+        assert!(
+            tray_unit.contains("After=graphical-session.target dbus.socket")
+                && tray_unit.contains("Wants=dbus.socket"),
+            "wprs-tray.service must order after and want dbus.socket.",
+        );
     }
 
     #[test]
