@@ -1070,16 +1070,12 @@ pub(crate) fn compute_tile_rep_words<K: RowKernel>(
     let mut rep_words = [0u64; 4];
     for ry in 1..th {
         if pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-            // SAFETY: `y0 + ry + PHASE_B_ROW_LOOKAHEAD < y0 + th <= img.height()`
-            // and `x0 + tw <= img.width()`.
-            unsafe {
-                prefetch::row_t0(
-                    img.row_ptr(y0 + ry + prefetch::PHASE_B_ROW_LOOKAHEAD)
-                        .add(x0)
-                        .cast::<u8>(),
-                    tw * 4,
-                );
-            }
+            prefetch::row_t0(
+                img.row_ptr(y0 + ry + prefetch::PHASE_B_ROW_LOOKAHEAD)
+                    .wrapping_add(x0)
+                    .cast::<u8>(),
+                tw * 4,
+            );
         }
         // SAFETY: `img.assert_rect_in_bounds(rect)` verified `x0 + tw <= img.width()`
         // and `y0 + th <= img.height()`, and `1 <= ry < th`.

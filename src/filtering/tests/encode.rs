@@ -66,7 +66,9 @@ use crate::filtering::snapshot_full_frame;
 use crate::filtering::snapshot_incremental_frame;
 use crate::filtering::tile_cache::TileEncodeMeta;
 use crate::filtering::tile_hash::RectScanMeta;
+use crate::filtering::view::EncodeImage;
 use crate::filtering::view::ImagePointer;
+use crate::filtering::view::OwnedImagePointer;
 use crate::filtering::view::TileViewMut;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
@@ -1559,11 +1561,25 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     );
                     let ph_payload = if HAS_ALPHA && !meta.tile.all_opaque {
                         encode_jpeg_leaf::<true>(
-                            tier, img, false, ph_rect, quality, subsamp, false, false, state,
+                            tier,
+                            EncodeImage::Shared(img),
+                            ph_rect,
+                            quality,
+                            subsamp,
+                            false,
+                            false,
+                            state,
                         )
                     } else {
                         encode_jpeg_leaf::<false>(
-                            tier, img, false, ph_rect, quality, subsamp, false, false, state,
+                            tier,
+                            EncodeImage::Shared(img),
+                            ph_rect,
+                            quality,
+                            subsamp,
+                            false,
+                            false,
+                            state,
                         )
                     };
                     let (p0, p1) = if text_first {
@@ -1595,11 +1611,25 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                 }
             } else if HAS_ALPHA && !meta.tile.all_opaque {
                 encode_jpeg_leaf::<true>(
-                    tier, img, false, rect, quality, subsamp, false, false, state,
+                    tier,
+                    EncodeImage::Shared(img),
+                    rect,
+                    quality,
+                    subsamp,
+                    false,
+                    false,
+                    state,
                 )
             } else {
                 encode_jpeg_leaf::<false>(
-                    tier, img, false, rect, quality, subsamp, false, false, state,
+                    tier,
+                    EncodeImage::Shared(img),
+                    rect,
+                    quality,
+                    subsamp,
+                    false,
+                    false,
+                    state,
                 )
             });
         }
@@ -1643,11 +1673,25 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         } else if !any_g && text_safe_count == 0 {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
                 encode_jpeg_leaf::<true>(
-                    tier, img, false, rect, quality, subsamp, false, false, state,
+                    tier,
+                    EncodeImage::Shared(img),
+                    rect,
+                    quality,
+                    subsamp,
+                    false,
+                    false,
+                    state,
                 )
             } else {
                 encode_jpeg_leaf::<false>(
-                    tier, img, false, rect, quality, subsamp, false, false, state,
+                    tier,
+                    EncodeImage::Shared(img),
+                    rect,
+                    quality,
+                    subsamp,
+                    false,
+                    false,
+                    state,
                 )
             })
         } else {
@@ -1675,11 +1719,25 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     );
                     let ph_payload = if HAS_ALPHA && !qmeta.all_opaque {
                         encode_jpeg_leaf::<true>(
-                            tier, img, false, ph_rect, quality, subsamp, false, false, state,
+                            tier,
+                            EncodeImage::Shared(img),
+                            ph_rect,
+                            quality,
+                            subsamp,
+                            false,
+                            false,
+                            state,
                         )
                     } else {
                         encode_jpeg_leaf::<false>(
-                            tier, img, false, ph_rect, quality, subsamp, false, false, state,
+                            tier,
+                            EncodeImage::Shared(img),
+                            ph_rect,
+                            quality,
+                            subsamp,
+                            false,
+                            false,
+                            state,
                         )
                     };
                     let (p0, p1) = if text_first {
@@ -1711,11 +1769,25 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     }
                 } else if HAS_ALPHA && !qmeta.all_opaque {
                     encode_jpeg_leaf::<true>(
-                        tier, img, false, qrect, quality, subsamp, false, false, state,
+                        tier,
+                        EncodeImage::Shared(img),
+                        qrect,
+                        quality,
+                        subsamp,
+                        false,
+                        false,
+                        state,
                     )
                 } else {
                     encode_jpeg_leaf::<false>(
-                        tier, img, false, qrect, quality, subsamp, false, false, state,
+                        tier,
+                        EncodeImage::Shared(img),
+                        qrect,
+                        quality,
+                        subsamp,
+                        false,
+                        false,
+                        state,
                     )
                 };
                 sub_tiles.push(SubTile {
@@ -1844,9 +1916,8 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
     let mut comp_ref = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
 
     let mut check_case = |label: &str, buf: &[u8], rect: TileRect| {
-        let ptr = buf.as_ptr().cast::<Vec4u8>();
-        let aos = unsafe { BufferPointer::new(&ptr, buf.len() / 4) };
-        let img = ImagePointer::new(aos, stride, canvas_h, stride);
+        let owned_img = OwnedImagePointer::from_bytes(buf, stride, canvas_h, stride);
+        let img = owned_img.as_image_pointer();
         let meta_xrgb = build_tile_meta::<false>(buf, stride, rect);
         let meta_argb = build_tile_meta::<true>(buf, stride, rect);
 
@@ -1858,8 +1929,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
             comp_got.pool.execute(1, |st_got| {
                 let gx = filter_hybrid_tile::<false>(
                     tier,
-                    img,
-                    true,
+                    EncodeImage::Owned(owned_img),
                     rect,
                     85,
                     JpegSubsamp::Sub420,
@@ -1871,8 +1941,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                 );
                 let ga = filter_hybrid_tile::<true>(
                     tier,
-                    img,
-                    true,
+                    EncodeImage::Owned(owned_img),
                     rect,
                     85,
                     JpegSubsamp::Sub420,
@@ -3355,11 +3424,14 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                 *aos_slot.lock().unwrap() = Some(payload);
 
                 if tw >= MIN_JPEG_DIM && th >= MIN_JPEG_DIM {
-                    for owned_shadow in [true, false] {
+                    let owned_img = OwnedImagePointer::from_slice(&frame, tw, th, stride_px);
+                    for (owned_shadow, enc_img) in [
+                        (true, EncodeImage::Owned(owned_img)),
+                        (false, EncodeImage::Shared(img)),
+                    ] {
                         let LeafPayload::Jpeg { alpha: ja, .. } = encode_jpeg_leaf::<true>(
                             tier,
-                            img,
-                            owned_shadow,
+                            enc_img,
                             rect,
                             85,
                             JpegSubsamp::Sub420,
@@ -3490,11 +3562,14 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                 *aos_slot.lock().unwrap() = Some(payload);
 
                 if tw >= MIN_JPEG_DIM && th >= MIN_JPEG_DIM {
-                    for owned_shadow in [true, false] {
+                    let owned_img = OwnedImagePointer::from_slice(&frame, tw, th, stride_px);
+                    for (owned_shadow, enc_img) in [
+                        (true, EncodeImage::Owned(owned_img)),
+                        (false, EncodeImage::Shared(img)),
+                    ] {
                         let LeafPayload::Jpeg { alpha: ja, .. } = encode_jpeg_leaf::<true>(
                             tier,
-                            img,
-                            owned_shadow,
+                            enc_img,
                             rect,
                             85,
                             JpegSubsamp::Sub420,
@@ -4295,14 +4370,11 @@ fn test_hybrid_420_chroma_bleed_promotes_to_444_and_slashes_max_error() {
         let px_vec: &[Vec4u8] = bytemuck::cast_slice(pixels);
         let out_slot = std::sync::Mutex::new(None);
         comp.pool.execute(1, |state| {
-            let p = px_vec.as_ptr();
-            // SAFETY: `px_vec` lives for the duration of `execute` and has `tw * th` pixels.
-            let bp = unsafe { BufferPointer::new(&p, px_vec.len()) };
-            let img = ImagePointer::new(bp, tw, th, tw);
+            let owned_img = OwnedImagePointer::from_slice(px_vec, tw, th, tw);
+            let img = owned_img.as_image_pointer();
             let LeafPayload::Jpeg { data: owned, .. } = encode_jpeg_leaf::<false>(
                 tier,
-                img,
-                true,
+                EncodeImage::Owned(owned_img),
                 rect,
                 85,
                 JpegSubsamp::Sub420,
@@ -4314,8 +4386,7 @@ fn test_hybrid_420_chroma_bleed_promotes_to_444_and_slashes_max_error() {
             };
             let LeafPayload::Jpeg { data: bounced, .. } = encode_jpeg_leaf::<false>(
                 tier,
-                img,
-                false,
+                EncodeImage::Shared(img),
                 rect,
                 85,
                 JpegSubsamp::Sub420,

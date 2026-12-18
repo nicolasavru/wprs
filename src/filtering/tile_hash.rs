@@ -1023,8 +1023,9 @@ pub(crate) mod x86_aes {
                     if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }
@@ -1051,8 +1052,9 @@ pub(crate) mod x86_aes {
                     if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }
@@ -2358,8 +2360,9 @@ pub(crate) mod x86_vaes256 {
                     if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }
@@ -2387,8 +2390,9 @@ pub(crate) mod x86_vaes256 {
                     if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }
@@ -3834,8 +3838,9 @@ pub(crate) mod aarch64_aes {
                     if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }
@@ -3864,8 +3869,9 @@ pub(crate) mod aarch64_aes {
                     if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }

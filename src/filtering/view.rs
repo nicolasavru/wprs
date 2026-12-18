@@ -448,20 +448,72 @@ impl<'a, T> TileViewMut<'a, MaybeUninit<T>> {
     }
 }
 
-/// Validated 2D read-only view over a [`BufferPointer`] (such as `wl_shm`).
+/// Row-by-row iterator over a validated sub-rectangle of an [`ImagePointer`].
+///
+/// Validates rectangle bounds once at construction so per-row iteration
+/// advances a single pointer without per-row bounds checks.
+pub(crate) struct ImageRows<'a, T: 'a + Copy = Vec4u8> {
+    ptr: NonNull<T>,
+    remaining: usize,
+    width: usize,
+    stride: usize,
+    _marker: PhantomData<&'a T>,
+}
+
+impl<'a, T: 'a + Copy> Iterator for ImageRows<'a, T> {
+    type Item = BufferPointer<'a, T>;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        // SAFETY: Constructor validated all `remaining` rows of `width`
+        // elements spaced by `stride` lie within a live allocation readable
+        // for `'a`, and `self.ptr` is aligned for `T`.
+        let row = unsafe { BufferPointer::new_unchecked(self.ptr, self.width, PhantomData) };
+        self.remaining -= 1;
+        if self.remaining > 0 {
+            // SAFETY: At least one row remains, so `self.ptr.add(self.stride)`
+            // stays within the validated rectangle's backing allocation.
+            self.ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(self.stride)) };
+        }
+        Some(row)
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<'a, T: 'a + Copy> ExactSizeIterator for ImageRows<'a, T> {}
+
+/// Validated 2D read-only view over strided rows of `T` (such as `wl_shm` or
+/// an initialized tile rectangle in a shadow buffer).
 ///
 /// Validates once at construction that all `height` rows of `width` elements
-/// spaced by `stride` lie within the underlying `BufferPointer`, making
-/// per-row and sub-row slicing safe without creating `&[T]` references over
-/// shared memory.
+/// spaced by `stride` lie within a single live allocation, making per-row and
+/// sub-row slicing safe without creating `&[T]` references over shared memory
+/// or requiring inter-row stride gaps `[width..stride)` to be initialized.
 pub(crate) struct ImagePointer<'a, T: 'a + Copy = Vec4u8> {
-    // Safety invariant: when `height > 0`, `width <= stride` and
-    // `(height - 1) * stride + width <= buf.len()` (computed without overflow).
-    buf: BufferPointer<'a, T>,
+    // Safety invariant: `ptr` is non-null and aligned for `T`, and when
+    // `height > 0`, `width <= stride`, `(height - 1) * stride + width` elements
+    // fit within `isize::MAX` bytes of a single live allocation, and every row
+    // `y in 0..height` at `ptr.add(y * stride)` contains `width` initialized
+    // valid `T` values readable for `'a`.
+    ptr: NonNull<T>,
     width: usize,
     height: usize,
     stride: usize,
+    _marker: PhantomData<&'a T>,
 }
+
+// SAFETY: `ImagePointer` is a read-only handle over `T` values whose backing
+// allocation outlives `'a`, matching `BufferPointer`'s `Send`/`Sync` contract.
+unsafe impl<'a, T: 'a + Copy + Send + Sync> Send for ImagePointer<'a, T> {}
+// SAFETY: Read-only access to `T: Sync` can be shared across threads.
+unsafe impl<'a, T: 'a + Copy + Send + Sync> Sync for ImagePointer<'a, T> {}
 
 impl<'a, T: 'a + Copy> Copy for ImagePointer<'a, T> {}
 
@@ -500,11 +552,56 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
                 buf.len()
             );
         }
+        let ptr = NonNull::new(buf.ptr().cast_mut()).expect("BufferPointer is non-null.");
         Self {
-            buf,
+            ptr,
             width,
             height,
             stride,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Constructs a validated strided 2D view over raw initialized rows.
+    ///
+    /// # Safety
+    /// When `height > 0`, `ptr` must be aligned for `T`, lie within a single
+    /// live allocation covering at least `(height - 1) * stride + width`
+    /// elements, and every row `y in 0..height` at `ptr.add(y * stride)` must
+    /// contain `width` initialized `T` values readable for `'a`. Inter-row
+    /// stride gaps `[width..stride)` are never accessed and need not be
+    /// initialized.
+    #[inline]
+    unsafe fn from_raw_strided(
+        ptr: NonNull<T>,
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Self {
+        assert!(ptr.is_aligned(), "ImagePointer pointer is unaligned.");
+        if height > 0 {
+            assert!(
+                width <= stride,
+                "ImagePointer width ({width}) exceeds stride ({stride})"
+            );
+            let required = (height - 1)
+                .checked_mul(stride)
+                .and_then(|v| v.checked_add(width))
+                .expect("ImagePointer extent overflow");
+            let byte_span = required
+                .checked_mul(size_of::<T>())
+                .expect("ImagePointer byte extent overflow");
+            assert!(
+                byte_span <= isize::MAX as usize,
+                "ImagePointer byte extent exceeds isize::MAX"
+            );
+        }
+        Self {
+            ptr,
+            width,
+            height,
+            stride,
+            _marker: PhantomData,
         }
     }
 
@@ -529,7 +626,7 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
     /// Returns the raw base pointer of the underlying buffer.
     #[inline(always)]
     pub(crate) fn as_ptr(self) -> *const T {
-        self.buf.ptr()
+        self.ptr.as_ptr()
     }
 
     /// Returns a [`BufferPointer`] covering row `y` (`0..self.width()`).
@@ -540,14 +637,16 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
     pub(crate) fn row(self, y: usize) -> BufferPointer<'a, T> {
         assert!(y < self.height, "ImagePointer row out of bounds");
         let off = y * self.stride;
-        // SAFETY: `y < self.height` and the constructor invariant
-        // `(height - 1) * stride + width <= buf.len()` guarantee
-        // `off + self.width <= self.buf.len()`.
+        // SAFETY: `y < self.height` and the constructor invariant guarantee
+        // `self.ptr.add(off)` is non-null, aligned, and points to `self.width`
+        // consecutive initialized `T` values readable for `'a`.
         unsafe {
-            std::hint::assert_unchecked(off <= self.buf.len());
-            std::hint::assert_unchecked(self.width <= self.buf.len() - off);
+            BufferPointer::new_unchecked(
+                NonNull::new_unchecked(self.ptr.as_ptr().add(off)),
+                self.width,
+                PhantomData,
+            )
         }
-        self.buf.split_at(off).1.split_at(self.width).0
     }
 
     /// Returns a [`BufferPointer`] covering `len` elements on row `y` starting
@@ -562,13 +661,16 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
         assert!(x_end <= self.width, "ImagePointer sub_row out of bounds");
         let off = y * self.stride + x;
         // SAFETY: `y < self.height` and `x + len <= self.width` with the
-        // constructor invariant `(height - 1) * stride + width <= buf.len()`
-        // guarantee `off + len <= self.buf.len()`.
+        // constructor invariant guarantee `self.ptr.add(off)` is non-null,
+        // aligned, and points to `len` consecutive initialized `T` values
+        // readable for `'a`.
         unsafe {
-            std::hint::assert_unchecked(off <= self.buf.len());
-            std::hint::assert_unchecked(len <= self.buf.len() - off);
+            BufferPointer::new_unchecked(
+                NonNull::new_unchecked(self.ptr.as_ptr().add(off)),
+                len,
+                PhantomData,
+            )
         }
-        self.buf.split_at(off).1.split_at(len).0
     }
 
     /// Returns a raw pointer to the start of row `y` (valid for reads of
@@ -580,8 +682,8 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
     pub(crate) fn row_ptr(self, y: usize) -> *const T {
         assert!(y < self.height, "ImagePointer row out of bounds");
         // SAFETY: `y < self.height` and the constructor invariant guarantee
-        // `y * self.stride <= self.buf.len()`.
-        unsafe { self.buf.ptr().add(y * self.stride) }
+        // `y * self.stride` stays within the allocation.
+        unsafe { self.ptr.as_ptr().add(y * self.stride) }
     }
 
     /// Returns a raw pointer to a `STRIP_W`-element horizontal probe strip at
@@ -596,8 +698,9 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
             "ImagePointer strip out of bounds"
         );
         // SAFETY: `y < self.height` and `x + STRIP_W <= self.width` with the
-        // constructor invariant guarantee `y * self.stride + x + STRIP_W <= self.buf.len()`.
-        unsafe { self.buf.ptr().add(y * self.stride + x) }
+        // constructor invariant guarantee `y * self.stride + x + STRIP_W` lies
+        // within row `y`'s initialized span.
+        unsafe { self.ptr.as_ptr().add(y * self.stride + x) }
     }
 
     /// Verifies that `rect` lies inside `self` without `usize` overflow and
@@ -622,6 +725,35 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
             .expect("ImagePointer rect area overflow.")
     }
 
+    /// Returns a row iterator yielding each [`BufferPointer`] row inside `rect`
+    /// after validating `rect` once up front.
+    ///
+    /// # Panics
+    /// Panics if `rect` overflows or lies outside `self`.
+    #[inline]
+    pub(crate) fn rows_in_rect(self, rect: TileRect) -> ImageRows<'a, T> {
+        let _ = self.assert_rect_in_bounds(rect);
+        let x0 = rect.x as usize;
+        let y0 = rect.y as usize;
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let ptr = if th == 0 {
+            self.ptr
+        } else {
+            // SAFETY: `assert_rect_in_bounds` verified `y0 + th <= self.height`
+            // and `x0 + tw <= self.width`, so `y0 * self.stride + x0` lies
+            // within the validated allocation.
+            unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(y0 * self.stride + x0)) }
+        };
+        ImageRows {
+            ptr,
+            remaining: th,
+            width: tw,
+            stride: self.stride,
+            _marker: PhantomData,
+        }
+    }
+
     /// Reads element `(x, y)` by value without creating a Rust reference into
     /// shared memory.
     ///
@@ -634,8 +766,8 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
             "ImagePointer pixel out of bounds"
         );
         // SAFETY: `y < self.height` and `x < self.width` with the constructor
-        // invariant guarantee `y * self.stride + x < self.buf.len()`.
-        unsafe { self.buf.ptr().add(y * self.stride + x).read() }
+        // invariant guarantee `y * self.stride + x` is initialized and readable.
+        unsafe { self.ptr.as_ptr().add(y * self.stride + x).read() }
     }
 
     /// Returns a view cropped horizontally to `[x_start..self.width)` while
@@ -647,16 +779,154 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
     pub(crate) fn crop_x(self, x_start: usize) -> Self {
         assert!(x_start <= self.width, "ImagePointer crop_x out of bounds");
         let new_width = self.width - x_start;
-        let buf = if self.height == 0 {
-            self.buf
+        let ptr = if self.height == 0 {
+            self.ptr
         } else {
-            self.buf.split_at(x_start).1
+            // SAFETY: `x_start <= self.width` and `self.height > 0` keep
+            // `self.ptr.add(x_start)` within row 0's live allocation.
+            unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(x_start)) }
         };
         Self {
-            buf,
+            ptr,
             width: new_width,
             height: self.height,
             stride: self.stride,
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// Read-only strided 2D view over initialized, exclusively-owned (or
+/// post-Phase-A globally immutable) `Vec4u8` pixel rows anchored at frame
+/// coordinates `(origin_x, origin_y)`.
+///
+/// Carries a type-level guarantee that every row in `[0..height) x [0..width)`
+/// is process-private, initialized, and not concurrently mutated for `'a` —
+/// permitting zero-copy strided `libjpeg`/TurboJPEG reads and raw pointer SIMD
+/// scans without bouncing through worker scratch.
+#[derive(Copy, Clone)]
+pub(crate) struct OwnedImagePointer<'a> {
+    img: ImagePointer<'a, Vec4u8>,
+    origin_x: u32,
+    origin_y: u32,
+}
+
+impl<'a> OwnedImagePointer<'a> {
+    /// Constructs a full-frame owned view anchored at `(0, 0)` from a regular
+    /// Rust slice of `Vec4u8` pixels.
+    #[inline]
+    pub(crate) fn from_slice(
+        pixels: &'a [Vec4u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Self {
+        let img = ImagePointer::new(BufferPointer::from_slice(pixels), width, height, stride);
+        Self {
+            img,
+            origin_x: 0,
+            origin_y: 0,
+        }
+    }
+
+    /// Constructs a full-frame owned view anchored at `(0, 0)` from a raw byte
+    /// slice (`len` must be a multiple of 4).
+    #[inline]
+    pub(crate) fn from_bytes(pixels: &'a [u8], width: usize, height: usize, stride: usize) -> Self {
+        Self::from_slice(bytemuck::cast_slice(pixels), width, height, stride)
+    }
+
+    /// Constructs a rect-scoped owned view anchored at `(rect.x, rect.y)` over
+    /// an initialized, race-free rectangle inside a larger strided allocation
+    /// (such as an in-progress `MaybeUninit<u8>` shadow buffer whose sibling
+    /// tiles are concurrently written by other workers).
+    ///
+    /// # Safety
+    /// When `rect.h > 0`, `rect_ptr` must be non-null, aligned for `Vec4u8`,
+    /// and lie within a single live allocation covering at least
+    /// `(rect.h - 1) * stride + rect.w` pixels, with every row `ry in 0..rect.h`
+    /// at `rect_ptr.add(ry * stride)` containing `rect.w` initialized `Vec4u8`
+    /// pixels that are not mutated by any thread or external process for `'a`.
+    #[inline]
+    pub(crate) unsafe fn from_raw_rect(
+        rect_ptr: *const Vec4u8,
+        rect: TileRect,
+        stride: usize,
+    ) -> Self {
+        let ptr = NonNull::new(rect_ptr.cast_mut()).expect("OwnedImagePointer must be non-null.");
+        // SAFETY: Caller upholds all strided row initialization, alignment,
+        // live-allocation, and immutability invariants for `'a`.
+        let img = unsafe {
+            ImagePointer::from_raw_strided(ptr, rect.w as usize, rect.h as usize, stride)
+        };
+        Self {
+            img,
+            origin_x: rect.x,
+            origin_y: rect.y,
+        }
+    }
+
+    /// Frame-coordinate origin `(origin_x, origin_y)` of pixel `(0, 0)` in this view.
+    #[inline(always)]
+    pub(crate) fn origin(self) -> (u32, u32) {
+        (self.origin_x, self.origin_y)
+    }
+
+    /// Underlying local-coordinate [`ImagePointer`].
+    #[inline(always)]
+    pub(crate) fn as_image_pointer(self) -> ImagePointer<'a, Vec4u8> {
+        self.img
+    }
+
+    /// Translates frame-coordinate `rect` into local coordinates within `self`,
+    /// asserting containment.
+    #[inline(always)]
+    pub(crate) fn view_rect(self, rect: TileRect) -> (ImagePointer<'a, Vec4u8>, TileRect) {
+        let local_x = rect
+            .x
+            .checked_sub(self.origin_x)
+            .expect("OwnedImagePointer rect x precedes origin.");
+        let local_y = rect
+            .y
+            .checked_sub(self.origin_y)
+            .expect("OwnedImagePointer rect y precedes origin.");
+        let local = TileRect {
+            x: local_x,
+            y: local_y,
+            w: rect.w,
+            h: rect.h,
+        };
+        let _ = self.img.assert_rect_in_bounds(local);
+        (self.img, local)
+    }
+}
+
+/// Source image passed into tile encoders, statically distinguishing shared
+/// `wl_shm` memory (which must be bounced to worker scratch before calling FFI
+/// encoders) from owned shadow memory (safe for zero-copy strided reads).
+#[derive(Copy, Clone)]
+pub(crate) enum EncodeImage<'a> {
+    Shared(ImagePointer<'a, Vec4u8>),
+    Owned(OwnedImagePointer<'a>),
+}
+
+impl<'a> EncodeImage<'a> {
+    /// Frame-coordinate origin `(origin_x, origin_y)` of the underlying view.
+    #[inline(always)]
+    pub(crate) fn origin(self) -> (u32, u32) {
+        match self {
+            Self::Shared(_) => (0, 0),
+            Self::Owned(owned) => owned.origin(),
+        }
+    }
+
+    /// Returns `(local_img, local_rect)` for reading pixels inside
+    /// frame-coordinate `rect`.
+    #[inline(always)]
+    pub(crate) fn view_rect(self, rect: TileRect) -> (ImagePointer<'a, Vec4u8>, TileRect) {
+        match self {
+            Self::Shared(img) => (img, rect),
+            Self::Owned(owned) => owned.view_rect(rect),
         }
     }
 }

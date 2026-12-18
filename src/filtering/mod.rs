@@ -90,9 +90,10 @@ pub(crate) mod prefetch {
     pub(crate) const SCROLL_DECODE_ROW_LOOKAHEAD: usize = 2;
 
     #[inline(always)]
-    fn read_t0(ptr: *const u8) {
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
-        // SAFETY: SSE (`prefetcht0`) is baseline on `x86_64`; prefetch never faults or mutates memory.
+    pub(crate) fn read_t0(ptr: *const u8) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
+        // SAFETY: `target_feature = "sse"` is enabled (`prefetcht0`); prefetch is a
+        // non-faulting hint that never mutates memory.
         unsafe {
             std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast::<i8>());
         }
@@ -105,14 +106,21 @@ pub(crate) mod prefetch {
                 options(readonly, nostack, preserves_flags),
             );
         }
-        #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))))]
+        #[cfg(not(all(
+            any(
+                all(target_arch = "x86_64", target_feature = "sse"),
+                target_arch = "aarch64"
+            ),
+            not(miri)
+        )))]
         let _ = ptr;
     }
 
     #[inline(always)]
     fn read_nta(ptr: *const u8) {
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
-        // SAFETY: SSE (`prefetchnta`) is baseline on `x86_64`; prefetch never faults or mutates memory.
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
+        // SAFETY: `target_feature = "sse"` is enabled (`prefetchnta`); prefetch is a
+        // non-faulting hint that never mutates memory.
         unsafe {
             std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_NTA }>(
                 ptr.cast::<i8>(),
@@ -127,35 +135,35 @@ pub(crate) mod prefetch {
                 options(readonly, nostack, preserves_flags),
             );
         }
-        #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))))]
+        #[cfg(not(all(
+            any(
+                all(target_arch = "x86_64", target_feature = "sse"),
+                target_arch = "aarch64"
+            ),
+            not(miri)
+        )))]
         let _ = ptr;
     }
 
     /// Prefetches every cache line of `len_bytes` starting at `ptr` into L1d (`T0`).
-    ///
-    /// # Safety
-    /// `ptr` must be valid for reads of `len_bytes` bytes.
     #[inline(always)]
-    pub(crate) unsafe fn row_t0(ptr: *const u8, len_bytes: usize) {
+    pub(crate) fn row_t0(ptr: *const u8, len_bytes: usize) {
+        let limit = len_bytes.min(isize::MAX as usize);
         let mut off = 0usize;
-        while off < len_bytes {
-            // SAFETY: `off < len_bytes`, caller guarantees `ptr` is valid for `len_bytes`.
-            read_t0(unsafe { ptr.add(off) });
+        while off < limit {
+            read_t0(ptr.wrapping_add(off));
             off += CACHE_LINE_BYTES;
         }
     }
 
     /// Prefetches every cache line of `len_bytes` starting at `ptr` with a
     /// non-temporal read hint (`NTA`) so single-use source rows avoid polluting L2/L3.
-    ///
-    /// # Safety
-    /// `ptr` must be valid for reads of `len_bytes` bytes.
     #[inline(always)]
-    pub(crate) unsafe fn row_nta(ptr: *const u8, len_bytes: usize) {
+    pub(crate) fn row_nta(ptr: *const u8, len_bytes: usize) {
+        let limit = len_bytes.min(isize::MAX as usize);
         let mut off = 0usize;
-        while off < len_bytes {
-            // SAFETY: `off < len_bytes`, caller guarantees `ptr` is valid for `len_bytes`.
-            read_nta(unsafe { ptr.add(off) });
+        while off < limit {
+            read_nta(ptr.wrapping_add(off));
             off += CACHE_LINE_BYTES;
         }
     }
@@ -641,16 +649,16 @@ pub(crate) trait PaletteKernel: Copy {
         dst: &mut [MaybeUninit<Vec4u8>],
     );
 
-    /// Counts `(smooth_cnt, sharp_cnt, edge_runs)` over the `tw - 1`
-    /// horizontal adjacent pixel pairs in `row_ptr[..tw]` (ignoring alpha/X
-    /// byte 3): `smooth_cnt` counts pairs with `max(|dB|, |dG|, |dR|) <=
+    /// Counts `(smooth_cnt, sharp_cnt, edge_runs)` over the `row.len() - 1`
+    /// horizontal adjacent pixel pairs in `row` (ignoring alpha/X byte 3):
+    /// `smooth_cnt` counts pairs with `max(|dB|, |dG|, |dR|) <=
     /// BIMODAL_SMOOTH_MAX_DELTA`, `sharp_cnt` counts pairs with delta
     /// `>= BIMODAL_SHARP_MIN_DELTA`, and `edge_runs` counts maximal contiguous
     /// runs of sharp pairs (`sharp[x] && !sharp[x - 1]`).
     ///
-    /// # Safety
-    /// `row_ptr` must be valid for `tw` `Vec4u8` reads (`tw >= 2`).
-    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize);
+    /// # Panics
+    /// Panics if `row.len() < 2`.
+    fn scan_bimodal_row(self, row: BufferPointer<Vec4u8>) -> (usize, usize, usize);
 
     /// Returns `true` iff any `2x2`-aligned pixel block across the adjacent
     /// row pair `r0[..tw & !1]` and `r1[..tw & !1]` exceeds the chroma-bleed

@@ -1518,10 +1518,9 @@ fn verify_chroma_bleed_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name:
 fn verify_bimodal_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str) {
     let check_row = |label: &str, row: &[Vec4u8]| {
         let tw = row.len();
-        // SAFETY: `row` has `tw >= 2` initialized pixels.
-        let got = unsafe { kernel.scan_bimodal_row(row.as_ptr(), tw) };
-        // SAFETY: `row` has `tw >= 2` initialized pixels.
-        let exp = unsafe { ScalarKernel.scan_bimodal_row(row.as_ptr(), tw) };
+        let row_bp = BufferPointer::from_slice(row);
+        let got = kernel.scan_bimodal_row(row_bp);
+        let exp = ScalarKernel.scan_bimodal_row(row_bp);
         assert_eq!(
             got, exp,
             "[{tier_name}] scan_bimodal_row mismatch on {label} (tw={tw})"

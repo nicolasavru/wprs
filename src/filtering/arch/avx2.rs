@@ -271,121 +271,136 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
     let mut x = 0usize;
     let mut di = 0usize;
 
-    // SAFETY: This function requires AVX2; `di + 28 <= dst_bgr.len()` for
-    // `x < lim`, `di + 24 <= dst_bgr.len()` for `x < full8`,
-    // `di + 12 <= dst_bgr.len()` for `full8 < full4`, `di + 3 <= dst_bgr.len()`
-    // in the `tw & 3` tail, and `dst_alpha.len() == tw` when `HAS_ALPHA`.
-    unsafe {
-        let shuf_g = _mm256_set_epi8(
-            -1, 13, -1, 13, -1, 9, -1, 9, -1, 5, -1, 5, -1, 1, -1, 1, -1, 13, -1, 13, -1, 9, -1, 9,
-            -1, 5, -1, 5, -1, 1, -1, 1,
-        );
-        let pack12 = _mm256_set_epi8(
-            -1, -1, -1, -1, 14, 13, 12, 10, 9, 8, 6, 5, 4, 2, 1, 0, -1, -1, -1, -1, 14, 13, 12, 10,
-            9, 8, 6, 5, 4, 2, 1, 0,
-        );
-        let shuf_a = _mm256_set_epi8(
-            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 15, 11, 7, 3, -1, -1, -1, -1, -1, -1,
-            -1, -1, -1, -1, -1, -1, 15, 11, 7, 3,
-        );
-        let sub_sg_vec = _mm256_set1_epi32(
-            u32::from_le_bytes([sub_sg[0], sub_sg[1], sub_sg[2], 0]).cast_signed(),
-        );
-        let dst_p = dst_bgr.as_mut_ptr();
-        let alpha_p = dst_alpha.as_mut_ptr();
+    let shuf_g = _mm256_set_epi8(
+        -1, 13, -1, 13, -1, 9, -1, 9, -1, 5, -1, 5, -1, 1, -1, 1, -1, 13, -1, 13, -1, 9, -1, 9, -1,
+        5, -1, 5, -1, 1, -1, 1,
+    );
+    let pack12 = _mm256_set_epi8(
+        -1, -1, -1, -1, 14, 13, 12, 10, 9, 8, 6, 5, 4, 2, 1, 0, -1, -1, -1, -1, 14, 13, 12, 10, 9,
+        8, 6, 5, 4, 2, 1, 0,
+    );
+    let shuf_a = _mm256_set_epi8(
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 15, 11, 7, 3, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, 15, 11, 7, 3,
+    );
+    let sub_sg_vec =
+        _mm256_set1_epi32(u32::from_le_bytes([sub_sg[0], sub_sg[1], sub_sg[2], 0]).cast_signed());
+    let src_p = src.ptr();
+    let dst_p = dst_bgr.as_mut_ptr();
+    let alpha_p = dst_alpha.as_mut_ptr();
 
-        while x < lim {
-            let v = _mm256_loadu_si256(src.ptr().add(x).cast::<__m256i>());
-            let g = _mm256_shuffle_epi8(v, shuf_g);
-            let mut sg = _mm256_sub_epi8(v, g);
-            if SUB_BG {
-                sg = _mm256_sub_epi8(sg, sub_sg_vec);
-            }
-            let pk = _mm256_shuffle_epi8(sg, pack12);
+    while x < lim {
+        // SAFETY: `x + 8 <= lim <= tw == src.len()`.
+        let v = unsafe { _mm256_loadu_si256(src_p.add(x).cast::<__m256i>()) };
+        let g = _mm256_shuffle_epi8(v, shuf_g);
+        let mut sg = _mm256_sub_epi8(v, g);
+        if SUB_BG {
+            sg = _mm256_sub_epi8(sg, sub_sg_vec);
+        }
+        let pk = _mm256_shuffle_epi8(sg, pack12);
+        // SAFETY: `x < lim` guarantees `di + 28 <= tw * 3 == dst_bgr.len()`.
+        unsafe {
             _mm_storeu_si128(dst_p.add(di).cast::<__m128i>(), _mm256_castsi256_si128(pk));
             _mm_storeu_si128(
                 dst_p.add(di + 12).cast::<__m128i>(),
                 _mm256_extracti128_si256::<1>(pk),
             );
-            if HAS_ALPHA {
-                let a_pk = _mm256_shuffle_epi8(v, shuf_a);
-                let a8 = _mm_unpacklo_epi32(
-                    _mm256_castsi256_si128(a_pk),
-                    _mm256_extracti128_si256::<1>(a_pk),
-                );
-                _mm_storel_epi64(alpha_p.add(x).cast::<__m128i>(), a8);
-            }
-            x += 8;
-            di += 24;
         }
-        if x < full8 {
-            let v = _mm256_loadu_si256(src.ptr().add(x).cast::<__m256i>());
-            let g = _mm256_shuffle_epi8(v, shuf_g);
-            let mut sg = _mm256_sub_epi8(v, g);
-            if SUB_BG {
-                sg = _mm256_sub_epi8(sg, sub_sg_vec);
-            }
-            let pk = _mm256_shuffle_epi8(sg, pack12);
-            let lo = _mm256_castsi256_si128(pk);
-            let hi = _mm256_extracti128_si256::<1>(pk);
-            let b0_15 = _mm_or_si128(lo, _mm_slli_si128::<12>(hi));
-            let b16_23 = _mm_srli_si128::<4>(hi);
+        if HAS_ALPHA {
+            let a_pk = _mm256_shuffle_epi8(v, shuf_a);
+            let a8 = _mm_unpacklo_epi32(
+                _mm256_castsi256_si128(a_pk),
+                _mm256_extracti128_si256::<1>(a_pk),
+            );
+            // SAFETY: `HAS_ALPHA` asserted `dst_alpha.len() == tw` and `x + 8 <= tw`.
+            unsafe { _mm_storel_epi64(alpha_p.add(x).cast::<__m128i>(), a8) };
+        }
+        x += 8;
+        di += 24;
+    }
+    if x < full8 {
+        // SAFETY: `x + 8 <= full8 <= tw == src.len()`.
+        let v = unsafe { _mm256_loadu_si256(src_p.add(x).cast::<__m256i>()) };
+        let g = _mm256_shuffle_epi8(v, shuf_g);
+        let mut sg = _mm256_sub_epi8(v, g);
+        if SUB_BG {
+            sg = _mm256_sub_epi8(sg, sub_sg_vec);
+        }
+        let pk = _mm256_shuffle_epi8(sg, pack12);
+        let lo = _mm256_castsi256_si128(pk);
+        let hi = _mm256_extracti128_si256::<1>(pk);
+        let b0_15 = _mm_or_si128(lo, _mm_slli_si128::<12>(hi));
+        let b16_23 = _mm_srli_si128::<4>(hi);
+        // SAFETY: `x + 8 <= full8 <= tw`, so `di + 24 <= dst_bgr.len()`.
+        unsafe {
             _mm_storeu_si128(dst_p.add(di).cast::<__m128i>(), b0_15);
             _mm_storel_epi64(dst_p.add(di + 16).cast::<__m128i>(), b16_23);
-            if HAS_ALPHA {
-                let a_pk = _mm256_shuffle_epi8(v, shuf_a);
-                let a8 = _mm_unpacklo_epi32(
-                    _mm256_castsi256_si128(a_pk),
-                    _mm256_extracti128_si256::<1>(a_pk),
-                );
-                _mm_storel_epi64(alpha_p.add(x).cast::<__m128i>(), a8);
-            }
-            x += 8;
-            di += 24;
         }
-        if full8 < full4 {
-            let v = _mm_loadu_si128(src.ptr().add(x).cast::<__m128i>());
-            let g = _mm_shuffle_epi8(v, _mm256_castsi256_si128(shuf_g));
-            let mut sg = _mm_sub_epi8(v, g);
-            if SUB_BG {
-                sg = _mm_sub_epi8(sg, _mm256_castsi256_si128(sub_sg_vec));
-            }
-            let pk = _mm_shuffle_epi8(sg, _mm256_castsi256_si128(pack12));
+        if HAS_ALPHA {
+            let a_pk = _mm256_shuffle_epi8(v, shuf_a);
+            let a8 = _mm_unpacklo_epi32(
+                _mm256_castsi256_si128(a_pk),
+                _mm256_extracti128_si256::<1>(a_pk),
+            );
+            // SAFETY: `HAS_ALPHA` asserted `dst_alpha.len() == tw` and `x + 8 <= tw`.
+            unsafe { _mm_storel_epi64(alpha_p.add(x).cast::<__m128i>(), a8) };
+        }
+        x += 8;
+        di += 24;
+    }
+    if full8 < full4 {
+        // SAFETY: `x == full8` and `x + 4 == full4 <= tw == src.len()`.
+        let v = unsafe { _mm_loadu_si128(src_p.add(x).cast::<__m128i>()) };
+        let g = _mm_shuffle_epi8(v, _mm256_castsi256_si128(shuf_g));
+        let mut sg = _mm_sub_epi8(v, g);
+        if SUB_BG {
+            sg = _mm_sub_epi8(sg, _mm256_castsi256_si128(sub_sg_vec));
+        }
+        let pk = _mm_shuffle_epi8(sg, _mm256_castsi256_si128(pack12));
+        let last4 = _mm_cvtsi128_si32(_mm_srli_si128::<8>(pk)) as u32;
+        // SAFETY: `x + 4 <= tw`, so `di + 12 <= dst_bgr.len()`.
+        unsafe {
             _mm_storel_epi64(dst_p.add(di).cast::<__m128i>(), pk);
-            let last4 = _mm_cvtsi128_si32(_mm_srli_si128::<8>(pk)) as u32;
             dst_p
                 .add(di + 8)
                 .cast::<u32>()
                 .write_unaligned(last4.to_le());
-            if HAS_ALPHA {
-                let a4 =
-                    _mm_cvtsi128_si32(_mm_shuffle_epi8(v, _mm256_castsi256_si128(shuf_a))) as u32;
-                alpha_p.add(x).cast::<u32>().write_unaligned(a4.to_le());
-            }
-            x += 4;
-            di += 12;
         }
-        for _ in 0..(tw & 3) {
-            let px = src.ptr().add(x).read();
+        if HAS_ALPHA {
+            let a4 = _mm_cvtsi128_si32(_mm_shuffle_epi8(v, _mm256_castsi256_si128(shuf_a))) as u32;
+            // SAFETY: `HAS_ALPHA` asserted `dst_alpha.len() == tw` and `x + 4 <= tw`.
+            unsafe { alpha_p.add(x).cast::<u32>().write_unaligned(a4.to_le()) };
+        }
+        x += 4;
+        di += 12;
+    }
+    for _ in 0..(tw & 3) {
+        // SAFETY: `x < tw == src.len()`.
+        let px = unsafe { src_p.add(x).read() };
+        let b = px.0.wrapping_sub(px.1);
+        let g = px.1;
+        let r = px.2.wrapping_sub(px.1);
+        let (ob, og, or) = if SUB_BG {
+            (
+                b.wrapping_sub(sub_sg[0]),
+                g.wrapping_sub(sub_sg[1]),
+                r.wrapping_sub(sub_sg[2]),
+            )
+        } else {
+            (b, g, r)
+        };
+        // SAFETY: `di + 3 <= tw * 3 == dst_bgr.len()`, and `x < tw == dst_alpha.len()` when `HAS_ALPHA`.
+        unsafe {
             let out = dst_p.add(di);
-            let b = px.0.wrapping_sub(px.1);
-            let g = px.1;
-            let r = px.2.wrapping_sub(px.1);
-            if SUB_BG {
-                out.write(b.wrapping_sub(sub_sg[0]));
-                out.add(1).write(g.wrapping_sub(sub_sg[1]));
-                out.add(2).write(r.wrapping_sub(sub_sg[2]));
-            } else {
-                out.write(b);
-                out.add(1).write(g);
-                out.add(2).write(r);
-            }
+            out.write(ob);
+            out.add(1).write(og);
+            out.add(2).write(or);
             if HAS_ALPHA {
                 alpha_p.add(x).write(px.3);
             }
-            x += 1;
-            di += 3;
         }
+        x += 1;
+        di += 3;
     }
 }
 
@@ -535,84 +550,90 @@ fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]
 #[inline]
 fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
     let len = src.len().min(dst.len());
-    debug_assert_eq!(src.len(), dst.len());
-    let lim32 = (len / 32) * 32;
+    let src = &src[..len];
+    let dst = &mut dst[..len];
+    if len >= 32 {
+        let (src0, _) = src.split_first_chunk::<32>().unwrap();
+        let (dst0, mut d_rem) = dst.split_first_chunk_mut::<32>().unwrap();
+        let v0: __m256i = bytemuck::cast(*src0);
+        let prev_lane = _mm256_permute2x128_si256::<0x21>(_mm256_setzero_si256(), v0);
+        let sh0 = _mm256_alignr_epi8::<13>(v0, prev_lane);
+        *dst0 = bytemuck::cast(_mm256_sub_epi8(v0, sh0));
+
+        let mut s_rem = &src[29..];
+        while d_rem.len() >= 32 && s_rem.len() >= 35 {
+            let v: __m256i = bytemuck::cast(*s_rem[3..35].as_array::<32>().unwrap());
+            let sh: __m256i = bytemuck::cast(*s_rem[0..32].as_array::<32>().unwrap());
+            *d_rem[0..32].as_mut_array::<32>().unwrap() = bytemuck::cast(_mm256_sub_epi8(v, sh));
+            s_rem = &s_rem[32..];
+            d_rem = &mut d_rem[32..];
+        }
+        if d_rem.len() >= 16 && s_rem.len() >= 19 {
+            let v: __m128i = bytemuck::cast(*s_rem[3..19].as_array::<16>().unwrap());
+            let sh: __m128i = bytemuck::cast(*s_rem[0..16].as_array::<16>().unwrap());
+            *d_rem[0..16].as_mut_array::<16>().unwrap() = bytemuck::cast(_mm_sub_epi8(v, sh));
+            s_rem = &s_rem[16..];
+            d_rem = &mut d_rem[16..];
+        }
+        while let (Some(&s), Some(&p), Some((d, d_next))) =
+            (s_rem.get(3), s_rem.first(), d_rem.split_first_mut())
+        {
+            *d = s.wrapping_sub(p);
+            s_rem = &s_rem[1..];
+            d_rem = d_next;
+        }
+        return;
+    }
     let mut i = 0usize;
-    // SAFETY: This function requires AVX2; `i + 32 <= len` in main loop,
-    // `i - 3 >= 29` for `i >= 32`, `i + 16 <= len` in 16-byte tail, and
-    // `j < len` in scalar tail.
-    unsafe {
-        let src_p = src.as_ptr();
-        let dst_p = dst.as_mut_ptr();
-        if lim32 >= 32 {
-            let v0 = _mm256_loadu_si256(src_p.cast::<__m256i>());
-            let prev_lane = _mm256_permute2x128_si256::<0x21>(_mm256_setzero_si256(), v0);
-            let sh0 = _mm256_alignr_epi8::<13>(v0, prev_lane);
-            _mm256_storeu_si256(dst_p.cast::<__m256i>(), _mm256_sub_epi8(v0, sh0));
-            i = 32;
-            while i < lim32 {
-                let v = _mm256_loadu_si256(src_p.add(i).cast::<__m256i>());
-                let sh = _mm256_loadu_si256(src_p.add(i - 3).cast::<__m256i>());
-                _mm256_storeu_si256(dst_p.add(i).cast::<__m256i>(), _mm256_sub_epi8(v, sh));
-                i += 32;
-            }
-        }
-        if i + 16 <= len {
-            let v = _mm_loadu_si128(src_p.add(i).cast::<__m128i>());
-            let sh = if i >= 3 {
-                _mm_loadu_si128(src_p.add(i - 3).cast::<__m128i>())
-            } else {
-                _mm_slli_si128::<3>(v)
-            };
-            _mm_storeu_si128(dst_p.add(i).cast::<__m128i>(), _mm_sub_epi8(v, sh));
-            i += 16;
-        }
-        for j in i..len {
-            let p = if j >= 3 { *src_p.add(j - 3) } else { 0 };
-            *dst_p.add(j) = (*src_p.add(j)).wrapping_sub(p);
-        }
+    if let (Some(s16), Some(d16)) = (src.first_chunk::<16>(), dst.first_chunk_mut::<16>()) {
+        let v: __m128i = bytemuck::cast(*s16);
+        let sh = _mm_slli_si128::<3>(v);
+        *d16 = bytemuck::cast(_mm_sub_epi8(v, sh));
+        i = 16;
+    }
+    for j in i..len {
+        let p = if j >= 3 { src[j - 3] } else { 0 };
+        dst[j] = src[j].wrapping_sub(p);
     }
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
 fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
-    let len = buf.len();
-    let mut i = len;
-    // SAFETY: This function requires AVX2; backwards 32-byte and 16-byte steps
-    // write `i..i + step` strictly above all subsequent reads `..i` with
-    // `i >= 3`, and `0..32` stays in bounds when `i >= 32` (`i <= 34`).
-    unsafe {
-        let p = buf.as_mut_ptr();
-        while i >= 35 {
-            i -= 32;
-            let v = _mm256_loadu_si256(p.add(i).cast::<__m256i>());
-            let sh = _mm256_loadu_si256(p.add(i - 3).cast::<__m256i>());
-            _mm256_storeu_si256(p.add(i).cast::<__m256i>(), _mm256_sub_epi8(v, sh));
+    let mut rem = buf;
+    while rem.len() >= 35 {
+        let n = rem.len();
+        let v: __m256i = bytemuck::cast(*rem[n - 32..n].as_array::<32>().unwrap());
+        let sh: __m256i = bytemuck::cast(*rem[n - 35..n - 3].as_array::<32>().unwrap());
+        *rem[n - 32..n].as_mut_array::<32>().unwrap() = bytemuck::cast(_mm256_sub_epi8(v, sh));
+        rem = &mut rem[..n - 32];
+    }
+    if rem.len() >= 32 {
+        // `rem.len()` is in `32..=34`; handle the `0..=2` bytes above `32` first.
+        if rem.len() == 34 {
+            rem[33] = rem[33].wrapping_sub(rem[30]);
         }
-        if i >= 32 {
-            // `i` is in `32..=34`; handle the `0..=2` bytes above `32` first.
-            if i == 34 {
-                *p.add(33) = (*p.add(33)).wrapping_sub(*p.add(30));
-            }
-            if i >= 33 {
-                *p.add(32) = (*p.add(32)).wrapping_sub(*p.add(29));
-            }
-            let v0 = _mm256_loadu_si256(p.cast::<__m256i>());
-            let prev_lane = _mm256_permute2x128_si256::<0x21>(_mm256_setzero_si256(), v0);
-            let sh0 = _mm256_alignr_epi8::<13>(v0, prev_lane);
-            _mm256_storeu_si256(p.cast::<__m256i>(), _mm256_sub_epi8(v0, sh0));
-            return;
+        if rem.len() >= 33 {
+            rem[32] = rem[32].wrapping_sub(rem[29]);
         }
-        if i >= 19 {
-            i -= 16;
-            let v = _mm_loadu_si128(p.add(i).cast::<__m128i>());
-            let sh = _mm_loadu_si128(p.add(i - 3).cast::<__m128i>());
-            _mm_storeu_si128(p.add(i).cast::<__m128i>(), _mm_sub_epi8(v, sh));
-        }
-        for j in (3..i).rev() {
-            *p.add(j) = (*p.add(j)).wrapping_sub(*p.add(j - 3));
-        }
+        let head = rem.first_chunk_mut::<32>().unwrap();
+        let v0: __m256i = bytemuck::cast(*head);
+        let prev_lane = _mm256_permute2x128_si256::<0x21>(_mm256_setzero_si256(), v0);
+        let sh0 = _mm256_alignr_epi8::<13>(v0, prev_lane);
+        *head = bytemuck::cast(_mm256_sub_epi8(v0, sh0));
+        return;
+    }
+    if rem.len() >= 19 {
+        let n = rem.len();
+        let v: __m128i = bytemuck::cast(*rem[n - 16..n].as_array::<16>().unwrap());
+        let sh: __m128i = bytemuck::cast(*rem[n - 19..n - 3].as_array::<16>().unwrap());
+        *rem[n - 16..n].as_mut_array::<16>().unwrap() = bytemuck::cast(_mm_sub_epi8(v, sh));
+        rem = &mut rem[..n - 16];
+    }
+    while rem.len() > 3 {
+        let n = rem.len();
+        rem[n - 1] = rem[n - 1].wrapping_sub(rem[n - 4]);
+        rem = &mut rem[..n - 1];
     }
 }
 
@@ -909,14 +930,48 @@ unsafe fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// Stores 8 `Vec4u8` (`32 B`) pixels into `dst`, using a non-temporal streaming
+/// store when `STREAM` is `true`.
+///
+/// # Safety
+/// When `STREAM` is `true`, `dst` must be 32-byte aligned and the caller must
+/// issue `_mm_sfence` before any subsequent read of `dst`.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store_8px_bgra<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>; 8], v: __m256i) {
+    if STREAM {
+        // SAFETY: Caller guarantees 32-byte alignment and fence; `dst` is 32 writable bytes.
+        unsafe { _mm256_stream_si256(dst.as_mut_ptr().cast::<__m256i>(), v) };
+    } else {
+        dst.write_copy_of_slice(&bytemuck::cast::<__m256i, [Vec4u8; 8]>(v));
+    }
+}
+
+/// Stores 8 `Vec4u8` (`32 B`) pixels at raw pointer `dst_p`, using a
+/// non-temporal streaming store when `STREAM` is `true`.
+///
+/// # Safety
+/// `dst_p` must be valid for writes of 8 `Vec4u8` (`32 B`) pixels; when
+/// `STREAM` is `true`, `dst_p` must be 32-byte aligned and the caller must
+/// issue `_mm_sfence` before any subsequent read.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store_8px_bgra_ptr<const STREAM: bool>(dst_p: *mut MaybeUninit<Vec4u8>, v: __m256i) {
+    let p = dst_p.cast::<__m256i>();
+    // SAFETY: Caller guarantees 32 writable bytes at `p` (and 32-byte alignment + fence for `STREAM`).
+    unsafe {
+        if STREAM {
+            _mm256_stream_si256(p, v);
+        } else {
+            _mm256_storeu_si256(p, v);
+        }
+    }
+}
+
 #[target_feature(enable = "avx2")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn unpack_8px_bgr_to_bgra<
-    const STREAM: bool,
-    const CONST_ALPHA: bool,
-    const ADD_BG: bool,
->(
+fn unpack_8px_bgr_to_bgra<const CONST_ALPHA: bool, const ADD_BG: bool>(
     v: __m256i,
     unpack12: __m256i,
     unpack_g: __m256i,
@@ -924,34 +979,22 @@ unsafe fn unpack_8px_bgr_to_bgra<
     shuf_g: __m256i,
     const_alpha_vec: __m256i,
     shuf_a256: __m256i,
-    alpha_p: *const u8,
-    dst_p: *mut MaybeUninit<Vec4u8>,
-    x: usize,
-) {
-    // SAFETY: Caller guarantees AVX2, `x + 8 <= dst.len()`, `x + 8 <= alpha.len()`
-    // when `!CONST_ALPHA`, and 32-byte alignment on `dst_p.add(x)` when `STREAM`.
-    unsafe {
-        let mut sg = _mm256_shuffle_epi8(v, unpack12);
-        let g = if ADD_BG {
-            sg = _mm256_add_epi8(sg, add_sg_vec);
-            _mm256_shuffle_epi8(sg, shuf_g)
-        } else {
-            _mm256_shuffle_epi8(v, unpack_g)
-        };
-        let alpha_vec = if CONST_ALPHA {
-            const_alpha_vec
-        } else {
-            let a256 = _mm256_set1_epi64x(alpha_p.add(x).cast::<i64>().read_unaligned());
-            _mm256_shuffle_epi8(a256, shuf_a256)
-        };
-        let bgra = _mm256_or_si256(_mm256_add_epi8(sg, g), alpha_vec);
-        let p = dst_p.add(x).cast::<__m256i>();
-        if STREAM {
-            _mm256_stream_si256(p, bgra);
-        } else {
-            _mm256_storeu_si256(p, bgra);
-        }
-    }
+    alpha_words: i64,
+) -> __m256i {
+    let mut sg = _mm256_shuffle_epi8(v, unpack12);
+    let g = if ADD_BG {
+        sg = _mm256_add_epi8(sg, add_sg_vec);
+        _mm256_shuffle_epi8(sg, shuf_g)
+    } else {
+        _mm256_shuffle_epi8(v, unpack_g)
+    };
+    let alpha_vec = if CONST_ALPHA {
+        const_alpha_vec
+    } else {
+        let a256 = _mm256_set1_epi64x(alpha_words);
+        _mm256_shuffle_epi8(a256, shuf_a256)
+    };
+    _mm256_or_si256(_mm256_add_epi8(sg, g), alpha_vec)
 }
 
 #[target_feature(enable = "avx2")]
@@ -970,7 +1013,6 @@ unsafe fn subgreen_bgr3_to_bgra_impl<
     let tw = dst.len();
     assert_eq!(src_bgr.len(), tw * 3);
     assert!(CONST_ALPHA || alpha_row.len() == tw);
-    debug_assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(32));
 
     // 16-pixel (48 B -> 64 B full cache line) main loop uses 12-byte-strided
     // 16 B loads matching `row_sub3_inverse` / `row_subup3_inverse` (zero
@@ -981,151 +1023,188 @@ unsafe fn subgreen_bgr3_to_bgra_impl<
     let mut x = 0usize;
     let mut si = 0usize;
 
-    // SAFETY: Caller guarantees AVX2; `si + 52 <= src_bgr.len()` inside
-    // `x < lim16`, `si + 28 <= src_bgr.len()` in 8-px overlapping step,
-    // `si + 24 <= src_bgr.len()` in 8-px exact tail, `si + 12 <= src_bgr.len()`
-    // in 4-px tail, `si + 3 <= src_bgr.len()` in `tw & 3`, `alpha_row.len() == tw`
-    // when `!CONST_ALPHA`, and caller upholds 32-byte alignment on `dst` when
-    // `STREAM` is `true`.
-    unsafe {
-        let unpack12 = _mm256_set_epi8(
-            -1, 11, 10, 9, -1, 8, 7, 6, -1, 5, 4, 3, -1, 2, 1, 0, -1, 11, 10, 9, -1, 8, 7, 6, -1,
-            5, 4, 3, -1, 2, 1, 0,
-        );
-        let unpack_g = _mm256_set_epi8(
-            -1, 10, -1, 10, -1, 7, -1, 7, -1, 4, -1, 4, -1, 1, -1, 1, -1, 10, -1, 10, -1, 7, -1, 7,
-            -1, 4, -1, 4, -1, 1, -1, 1,
-        );
-        let shuf_g = _mm256_setr_epi8(
-            1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1, 1, -1, 1, -1, 5, -1, 5, -1,
-            9, -1, 9, -1, 13, -1, 13, -1,
-        );
-        let add_sg_vec = _mm256_set1_epi32(
-            u32::from_le_bytes([add_sg[0], add_sg[1], add_sg[2], 0]).cast_signed(),
-        );
-        let const_alpha_vec = _mm256_set1_epi32((u32::from(const_alpha) << 24) as i32);
-        let shuf_a256 = _mm256_set_epi8(
-            7, -1, -1, -1, 6, -1, -1, -1, 5, -1, -1, -1, 4, -1, -1, -1, 3, -1, -1, -1, 2, -1, -1,
-            -1, 1, -1, -1, -1, 0, -1, -1, -1,
-        );
-        let src_p = src_bgr.as_ptr();
-        let alpha_p = alpha_row.as_ptr();
-        let dst_p = dst.as_mut_ptr();
+    let unpack12 = _mm256_set_epi8(
+        -1, 11, 10, 9, -1, 8, 7, 6, -1, 5, 4, 3, -1, 2, 1, 0, -1, 11, 10, 9, -1, 8, 7, 6, -1, 5, 4,
+        3, -1, 2, 1, 0,
+    );
+    let unpack_g = _mm256_set_epi8(
+        -1, 10, -1, 10, -1, 7, -1, 7, -1, 4, -1, 4, -1, 1, -1, 1, -1, 10, -1, 10, -1, 7, -1, 7, -1,
+        4, -1, 4, -1, 1, -1, 1,
+    );
+    let shuf_g = _mm256_setr_epi8(
+        1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1, 1, -1, 1, -1, 5, -1, 5, -1, 9,
+        -1, 9, -1, 13, -1, 13, -1,
+    );
+    let add_sg_vec =
+        _mm256_set1_epi32(u32::from_le_bytes([add_sg[0], add_sg[1], add_sg[2], 0]).cast_signed());
+    let const_alpha_vec = _mm256_set1_epi32((u32::from(const_alpha) << 24) as i32);
+    let shuf_a256 = _mm256_set_epi8(
+        7, -1, -1, -1, 6, -1, -1, -1, 5, -1, -1, -1, 4, -1, -1, -1, 3, -1, -1, -1, 2, -1, -1, -1,
+        1, -1, -1, -1, 0, -1, -1, -1,
+    );
+    let src_p = src_bgr.as_ptr();
+    let alpha_p = alpha_row.as_ptr();
+    let dst_p = dst.as_mut_ptr();
 
-        while x < lim16 {
-            let a0 = _mm_loadu_si128(src_p.add(si).cast::<__m128i>());
-            let a1 = _mm_loadu_si128(src_p.add(si + 12).cast::<__m128i>());
-            let b0 = _mm_loadu_si128(src_p.add(si + 24).cast::<__m128i>());
-            let b1 = _mm_loadu_si128(src_p.add(si + 36).cast::<__m128i>());
-            unpack_8px_bgr_to_bgra::<STREAM, CONST_ALPHA, ADD_BG>(
-                _mm256_set_m128i(a1, a0),
-                unpack12,
-                unpack_g,
-                add_sg_vec,
-                shuf_g,
-                const_alpha_vec,
-                shuf_a256,
-                alpha_p,
-                dst_p,
-                x,
-            );
-            unpack_8px_bgr_to_bgra::<STREAM, CONST_ALPHA, ADD_BG>(
-                _mm256_set_m128i(b1, b0),
-                unpack12,
-                unpack_g,
-                add_sg_vec,
-                shuf_g,
-                const_alpha_vec,
-                shuf_a256,
-                alpha_p,
-                dst_p,
-                x + 8,
-            );
-            x += 16;
-            si += 48;
-        }
-        if x + 10 <= tw {
-            let a0 = _mm_loadu_si128(src_p.add(si).cast::<__m128i>());
-            let a1 = _mm_loadu_si128(src_p.add(si + 12).cast::<__m128i>());
-            unpack_8px_bgr_to_bgra::<STREAM, CONST_ALPHA, ADD_BG>(
-                _mm256_set_m128i(a1, a0),
-                unpack12,
-                unpack_g,
-                add_sg_vec,
-                shuf_g,
-                const_alpha_vec,
-                shuf_a256,
-                alpha_p,
-                dst_p,
-                x,
-            );
-            x += 8;
-            si += 24;
-        }
-        if x + 8 <= tw {
-            let (lo, hi) = load_24_lanes(&*src_p.add(si).cast::<[u8; 24]>());
-            unpack_8px_bgr_to_bgra::<STREAM, CONST_ALPHA, ADD_BG>(
-                _mm256_set_m128i(hi, lo),
-                unpack12,
-                unpack_g,
-                add_sg_vec,
-                shuf_g,
-                const_alpha_vec,
-                shuf_a256,
-                alpha_p,
-                dst_p,
-                x,
-            );
-            x += 8;
-            si += 24;
-        }
-        if x < tw {
-            if x + 4 <= tw {
-                let v = load_12(&*src_p.add(si).cast::<[u8; 12]>());
-                let mut sg = _mm_shuffle_epi8(v, _mm256_castsi256_si128(unpack12));
-                let g = if ADD_BG {
-                    sg = _mm_add_epi8(sg, _mm256_castsi256_si128(add_sg_vec));
-                    _mm_shuffle_epi8(sg, _mm256_castsi256_si128(shuf_g))
-                } else {
-                    _mm_shuffle_epi8(v, _mm256_castsi256_si128(unpack_g))
-                };
-                let alpha_vec = if CONST_ALPHA {
-                    _mm256_castsi256_si128(const_alpha_vec)
-                } else {
-                    let a32 = _mm_cvtsi32_si128(alpha_p.add(x).cast::<i32>().read_unaligned());
-                    _mm_shuffle_epi8(a32, _mm256_castsi256_si128(shuf_a256))
-                };
-                let bgra = _mm_or_si128(_mm_add_epi8(sg, g), alpha_vec);
-                // Always use VEX `vmovdqu` on the 4-px tail (`_mm_stream_si128`
-                // emits legacy non-VEX `movntdq` and partial-line WC evictions).
-                _mm_storeu_si128(dst_p.add(x).cast::<__m128i>(), bgra);
-                x += 4;
-                si += 12;
+    while x < lim16 {
+        // SAFETY: `x < lim16` guarantees `si + 52 <= tw * 3 == src_bgr.len()`.
+        let (a0, a1, b0, b1) = unsafe {
+            (
+                _mm_loadu_si128(src_p.add(si).cast::<__m128i>()),
+                _mm_loadu_si128(src_p.add(si + 12).cast::<__m128i>()),
+                _mm_loadu_si128(src_p.add(si + 24).cast::<__m128i>()),
+                _mm_loadu_si128(src_p.add(si + 36).cast::<__m128i>()),
+            )
+        };
+        let (aw0, aw1) = if CONST_ALPHA {
+            (0, 0)
+        } else {
+            // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 16 <= tw`.
+            unsafe {
+                (
+                    alpha_p.add(x).cast::<i64>().read_unaligned(),
+                    alpha_p.add(x + 8).cast::<i64>().read_unaligned(),
+                )
             }
-            for _ in 0..(tw & 3) {
-                let (b_g, g, r_g) = if ADD_BG {
-                    (
-                        (*src_p.add(si)).wrapping_add(add_sg[0]),
-                        (*src_p.add(si + 1)).wrapping_add(add_sg[1]),
-                        (*src_p.add(si + 2)).wrapping_add(add_sg[2]),
-                    )
-                } else {
-                    (*src_p.add(si), *src_p.add(si + 1), *src_p.add(si + 2))
-                };
-                let a = if CONST_ALPHA {
-                    const_alpha
-                } else {
-                    *alpha_p.add(x)
-                };
+        };
+        let bgra0 = unpack_8px_bgr_to_bgra::<CONST_ALPHA, ADD_BG>(
+            _mm256_set_m128i(a1, a0),
+            unpack12,
+            unpack_g,
+            add_sg_vec,
+            shuf_g,
+            const_alpha_vec,
+            shuf_a256,
+            aw0,
+        );
+        let bgra1 = unpack_8px_bgr_to_bgra::<CONST_ALPHA, ADD_BG>(
+            _mm256_set_m128i(b1, b0),
+            unpack12,
+            unpack_g,
+            add_sg_vec,
+            shuf_g,
+            const_alpha_vec,
+            shuf_a256,
+            aw1,
+        );
+        // SAFETY: `x + 16 <= tw == dst.len()`, caller guarantees 32-byte
+        // alignment on `dst` when `STREAM` and fences.
+        unsafe {
+            store_8px_bgra_ptr::<STREAM>(dst_p.add(x), bgra0);
+            store_8px_bgra_ptr::<STREAM>(dst_p.add(x + 8), bgra1);
+        }
+        x += 16;
+        si += 48;
+    }
+    if x + 10 <= tw {
+        // SAFETY: `x + 10 <= tw` guarantees `si + 28 <= tw * 3 == src_bgr.len()`.
+        let (a0, a1) = unsafe {
+            (
+                _mm_loadu_si128(src_p.add(si).cast::<__m128i>()),
+                _mm_loadu_si128(src_p.add(si + 12).cast::<__m128i>()),
+            )
+        };
+        let aw = if CONST_ALPHA {
+            0
+        } else {
+            // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 8 <= tw`.
+            unsafe { alpha_p.add(x).cast::<i64>().read_unaligned() }
+        };
+        let bgra = unpack_8px_bgr_to_bgra::<CONST_ALPHA, ADD_BG>(
+            _mm256_set_m128i(a1, a0),
+            unpack12,
+            unpack_g,
+            add_sg_vec,
+            shuf_g,
+            const_alpha_vec,
+            shuf_a256,
+            aw,
+        );
+        // SAFETY: `x + 8 <= tw == dst.len()`, caller upholds `STREAM` alignment and fence.
+        unsafe { store_8px_bgra_ptr::<STREAM>(dst_p.add(x), bgra) };
+        x += 8;
+        si += 24;
+    }
+    if x + 8 <= tw {
+        // SAFETY: `x + 8 <= tw` guarantees `si + 24 <= tw * 3 == src_bgr.len()`.
+        let (lo, hi) = load_24_lanes(unsafe { &*src_p.add(si).cast::<[u8; 24]>() });
+        let aw = if CONST_ALPHA {
+            0
+        } else {
+            // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 8 <= tw`.
+            unsafe { alpha_p.add(x).cast::<i64>().read_unaligned() }
+        };
+        let bgra = unpack_8px_bgr_to_bgra::<CONST_ALPHA, ADD_BG>(
+            _mm256_set_m128i(hi, lo),
+            unpack12,
+            unpack_g,
+            add_sg_vec,
+            shuf_g,
+            const_alpha_vec,
+            shuf_a256,
+            aw,
+        );
+        // SAFETY: `x + 8 <= tw == dst.len()`, caller upholds `STREAM` alignment and fence.
+        unsafe { store_8px_bgra_ptr::<STREAM>(dst_p.add(x), bgra) };
+        x += 8;
+        si += 24;
+    }
+    if x < tw {
+        if x + 4 <= tw {
+            // SAFETY: `x + 4 <= tw` guarantees `si + 12 <= tw * 3 == src_bgr.len()`.
+            let v = load_12(unsafe { &*src_p.add(si).cast::<[u8; 12]>() });
+            let mut sg = _mm_shuffle_epi8(v, _mm256_castsi256_si128(unpack12));
+            let g = if ADD_BG {
+                sg = _mm_add_epi8(sg, _mm256_castsi256_si128(add_sg_vec));
+                _mm_shuffle_epi8(sg, _mm256_castsi256_si128(shuf_g))
+            } else {
+                _mm_shuffle_epi8(v, _mm256_castsi256_si128(unpack_g))
+            };
+            let alpha_vec = if CONST_ALPHA {
+                _mm256_castsi256_si128(const_alpha_vec)
+            } else {
+                // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 4 <= tw`.
+                let a32 =
+                    _mm_cvtsi32_si128(unsafe { alpha_p.add(x).cast::<i32>().read_unaligned() });
+                _mm_shuffle_epi8(a32, _mm256_castsi256_si128(shuf_a256))
+            };
+            let bgra = _mm_or_si128(_mm_add_epi8(sg, g), alpha_vec);
+            // Always use VEX `vmovdqu` on the 4-px tail (`_mm_stream_si128`
+            // emits legacy non-VEX `movntdq` and partial-line WC evictions).
+            // SAFETY: `x + 4 <= tw == dst.len()`.
+            unsafe { _mm_storeu_si128(dst_p.add(x).cast::<__m128i>(), bgra) };
+            x += 4;
+            si += 12;
+        }
+        for _ in 0..(tw & 3) {
+            // SAFETY: `si + 3 <= tw * 3 == src_bgr.len()`.
+            let (s0, s1, s2) = unsafe { (*src_p.add(si), *src_p.add(si + 1), *src_p.add(si + 2)) };
+            let (b_g, g, r_g) = if ADD_BG {
+                (
+                    s0.wrapping_add(add_sg[0]),
+                    s1.wrapping_add(add_sg[1]),
+                    s2.wrapping_add(add_sg[2]),
+                )
+            } else {
+                (s0, s1, s2)
+            };
+            let a = if CONST_ALPHA {
+                const_alpha
+            } else {
+                // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x < tw`.
+                unsafe { *alpha_p.add(x) }
+            };
+            // SAFETY: `x < tw == dst.len()`.
+            unsafe {
                 dst_p.add(x).write(MaybeUninit::new(Vec4u8(
                     b_g.wrapping_add(g),
                     g,
                     r_g.wrapping_add(g),
                     a,
                 )));
-                x += 1;
-                si += 3;
             }
+            x += 1;
+            si += 3;
         }
     }
 }
@@ -1150,7 +1229,6 @@ unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
     assert_eq!(prev_bgr.len(), row_b);
     assert!(!WRITE_DEC || cur_dec.len() == row_b);
     assert!(CONST_ALPHA || alpha_row.len() == tw);
-    debug_assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(32));
 
     // 16-pixel (48 B = 3 x 16 B non-overlapping -> 64 B full cache line)
     // loop computes `dec = filt + prev` in three 16 B slices, optionally
@@ -1162,157 +1240,198 @@ unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
     let mut x = 0usize;
     let mut si = 0usize;
 
-    // SAFETY: Caller guarantees AVX2; `si + 48 <= row_b` inside `x < lim16`,
-    // `si + 24 <= row_b` in 8-px tail, `si + 12 <= row_b` in 4-px tail,
-    // `si + 3 <= row_b` in `tw & 3`, `cur_dec.len() == row_b` when
-    // `WRITE_DEC`, `alpha_row.len() == tw` when `!CONST_ALPHA`, and caller
-    // upholds 32-byte alignment on `dst` when `STREAM` is `true`.
-    unsafe {
-        let unpack12 = _mm256_set_epi8(
-            -1, 11, 10, 9, -1, 8, 7, 6, -1, 5, 4, 3, -1, 2, 1, 0, -1, 11, 10, 9, -1, 8, 7, 6, -1,
-            5, 4, 3, -1, 2, 1, 0,
-        );
-        let unpack_g = _mm256_set_epi8(
-            -1, 10, -1, 10, -1, 7, -1, 7, -1, 4, -1, 4, -1, 1, -1, 1, -1, 10, -1, 10, -1, 7, -1, 7,
-            -1, 4, -1, 4, -1, 1, -1, 1,
-        );
-        let const_alpha_vec = _mm256_set1_epi32((u32::from(const_alpha) << 24) as i32);
-        let shuf_a256 = _mm256_set_epi8(
-            7, -1, -1, -1, 6, -1, -1, -1, 5, -1, -1, -1, 4, -1, -1, -1, 3, -1, -1, -1, 2, -1, -1,
-            -1, 1, -1, -1, -1, 0, -1, -1, -1,
-        );
-        let filt_p = filt_bgr.as_ptr();
-        let prev_p = prev_bgr.as_ptr();
-        let dec_p = cur_dec.as_mut_ptr();
-        let alpha_p = alpha_row.as_ptr();
-        let dst_p = dst.as_mut_ptr();
+    let unpack12 = _mm256_set_epi8(
+        -1, 11, 10, 9, -1, 8, 7, 6, -1, 5, 4, 3, -1, 2, 1, 0, -1, 11, 10, 9, -1, 8, 7, 6, -1, 5, 4,
+        3, -1, 2, 1, 0,
+    );
+    let unpack_g = _mm256_set_epi8(
+        -1, 10, -1, 10, -1, 7, -1, 7, -1, 4, -1, 4, -1, 1, -1, 1, -1, 10, -1, 10, -1, 7, -1, 7, -1,
+        4, -1, 4, -1, 1, -1, 1,
+    );
+    let const_alpha_vec = _mm256_set1_epi32((u32::from(const_alpha) << 24) as i32);
+    let shuf_a256 = _mm256_set_epi8(
+        7, -1, -1, -1, 6, -1, -1, -1, 5, -1, -1, -1, 4, -1, -1, -1, 3, -1, -1, -1, 2, -1, -1, -1,
+        1, -1, -1, -1, 0, -1, -1, -1,
+    );
+    let zero_bg = _mm256_setzero_si256();
+    let filt_p = filt_bgr.as_ptr();
+    let prev_p = prev_bgr.as_ptr();
+    let dec_p = cur_dec.as_mut_ptr();
+    let alpha_p = alpha_row.as_ptr();
+    let dst_p = dst.as_mut_ptr();
 
-        while x < lim16 {
-            let d0 = _mm_add_epi8(
+    while x < lim16 {
+        // SAFETY: `x + 16 <= lim16 <= tw` guarantees `si + 48 <= row_b`.
+        let (f0, p0, f1, p1, f2, p2) = unsafe {
+            (
                 _mm_loadu_si128(filt_p.add(si).cast::<__m128i>()),
                 _mm_loadu_si128(prev_p.add(si).cast::<__m128i>()),
-            );
-            let d1 = _mm_add_epi8(
                 _mm_loadu_si128(filt_p.add(si + 16).cast::<__m128i>()),
                 _mm_loadu_si128(prev_p.add(si + 16).cast::<__m128i>()),
-            );
-            let d2 = _mm_add_epi8(
                 _mm_loadu_si128(filt_p.add(si + 32).cast::<__m128i>()),
                 _mm_loadu_si128(prev_p.add(si + 32).cast::<__m128i>()),
-            );
-            if WRITE_DEC {
+            )
+        };
+        let d0 = _mm_add_epi8(f0, p0);
+        let d1 = _mm_add_epi8(f1, p1);
+        let d2 = _mm_add_epi8(f2, p2);
+        if WRITE_DEC {
+            // SAFETY: `WRITE_DEC` asserted `cur_dec.len() == row_b` and `si + 48 <= row_b`.
+            unsafe {
                 _mm_storeu_si128(dec_p.add(si).cast::<__m128i>(), d0);
                 _mm_storeu_si128(dec_p.add(si + 16).cast::<__m128i>(), d1);
                 _mm_storeu_si128(dec_p.add(si + 32).cast::<__m128i>(), d2);
             }
-            let q1 = _mm_alignr_epi8::<12>(d1, d0);
-            let q2 = _mm_alignr_epi8::<8>(d2, d1);
-            let q3 = _mm_srli_si128::<4>(d2);
-            let zero_bg = _mm256_setzero_si256();
-            unpack_8px_bgr_to_bgra::<STREAM, CONST_ALPHA, false>(
-                _mm256_set_m128i(q1, d0),
-                unpack12,
-                unpack_g,
-                zero_bg,
-                zero_bg,
-                const_alpha_vec,
-                shuf_a256,
-                alpha_p,
-                dst_p,
-                x,
-            );
-            unpack_8px_bgr_to_bgra::<STREAM, CONST_ALPHA, false>(
-                _mm256_set_m128i(q3, q2),
-                unpack12,
-                unpack_g,
-                zero_bg,
-                zero_bg,
-                const_alpha_vec,
-                shuf_a256,
-                alpha_p,
-                dst_p,
-                x + 8,
-            );
-            x += 16;
-            si += 48;
         }
-        if x < tw {
-            if x + 8 <= tw {
-                let d0_15 = _mm_add_epi8(
+        let q1 = _mm_alignr_epi8::<12>(d1, d0);
+        let q2 = _mm_alignr_epi8::<8>(d2, d1);
+        let q3 = _mm_srli_si128::<4>(d2);
+        let (aw0, aw1) = if CONST_ALPHA {
+            (0, 0)
+        } else {
+            // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 16 <= tw`.
+            unsafe {
+                (
+                    alpha_p.add(x).cast::<i64>().read_unaligned(),
+                    alpha_p.add(x + 8).cast::<i64>().read_unaligned(),
+                )
+            }
+        };
+        let bgra0 = unpack_8px_bgr_to_bgra::<CONST_ALPHA, false>(
+            _mm256_set_m128i(q1, d0),
+            unpack12,
+            unpack_g,
+            zero_bg,
+            zero_bg,
+            const_alpha_vec,
+            shuf_a256,
+            aw0,
+        );
+        let bgra1 = unpack_8px_bgr_to_bgra::<CONST_ALPHA, false>(
+            _mm256_set_m128i(q3, q2),
+            unpack12,
+            unpack_g,
+            zero_bg,
+            zero_bg,
+            const_alpha_vec,
+            shuf_a256,
+            aw1,
+        );
+        // SAFETY: `x + 16 <= tw == dst.len()`, caller upholds `STREAM` alignment and fence.
+        unsafe {
+            store_8px_bgra_ptr::<STREAM>(dst_p.add(x), bgra0);
+            store_8px_bgra_ptr::<STREAM>(dst_p.add(x + 8), bgra1);
+        }
+        x += 16;
+        si += 48;
+    }
+    if x < tw {
+        if x + 8 <= tw {
+            // SAFETY: `x + 8 <= tw` guarantees `si + 24 <= row_b`.
+            let (f0, p0, f1, p1) = unsafe {
+                (
                     _mm_loadu_si128(filt_p.add(si).cast::<__m128i>()),
                     _mm_loadu_si128(prev_p.add(si).cast::<__m128i>()),
-                );
-                let d16_23 = _mm_add_epi8(
                     _mm_loadl_epi64(filt_p.add(si + 16).cast::<__m128i>()),
                     _mm_loadl_epi64(prev_p.add(si + 16).cast::<__m128i>()),
-                );
-                if WRITE_DEC {
+                )
+            };
+            let d0_15 = _mm_add_epi8(f0, p0);
+            let d16_23 = _mm_add_epi8(f1, p1);
+            if WRITE_DEC {
+                // SAFETY: `WRITE_DEC` asserted `cur_dec.len() == row_b` and `si + 24 <= row_b`.
+                unsafe {
                     _mm_storeu_si128(dec_p.add(si).cast::<__m128i>(), d0_15);
                     _mm_storel_epi64(dec_p.add(si + 16).cast::<__m128i>(), d16_23);
                 }
-                let dec_hi = _mm_alignr_epi8::<12>(d16_23, d0_15);
-                let zero_bg = _mm256_setzero_si256();
-                unpack_8px_bgr_to_bgra::<STREAM, CONST_ALPHA, false>(
-                    _mm256_set_m128i(dec_hi, d0_15),
-                    unpack12,
-                    unpack_g,
-                    zero_bg,
-                    zero_bg,
-                    const_alpha_vec,
-                    shuf_a256,
-                    alpha_p,
-                    dst_p,
-                    x,
-                );
-                x += 8;
-                si += 24;
             }
-            if x + 4 <= tw {
-                let dec = _mm_add_epi8(
+            let dec_hi = _mm_alignr_epi8::<12>(d16_23, d0_15);
+            let aw = if CONST_ALPHA {
+                0
+            } else {
+                // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 8 <= tw`.
+                unsafe { alpha_p.add(x).cast::<i64>().read_unaligned() }
+            };
+            let bgra = unpack_8px_bgr_to_bgra::<CONST_ALPHA, false>(
+                _mm256_set_m128i(dec_hi, d0_15),
+                unpack12,
+                unpack_g,
+                zero_bg,
+                zero_bg,
+                const_alpha_vec,
+                shuf_a256,
+                aw,
+            );
+            // SAFETY: `x + 8 <= tw == dst.len()`, caller upholds `STREAM` alignment and fence.
+            unsafe { store_8px_bgra_ptr::<STREAM>(dst_p.add(x), bgra) };
+            x += 8;
+            si += 24;
+        }
+        if x + 4 <= tw {
+            // SAFETY: `x + 4 <= tw` guarantees `si + 12 <= row_b`.
+            let (f, p) = unsafe {
+                (
                     load_12(&*filt_p.add(si).cast::<[u8; 12]>()),
                     load_12(&*prev_p.add(si).cast::<[u8; 12]>()),
-                );
-                if WRITE_DEC {
-                    store_12(&mut *dec_p.add(si).cast::<[u8; 12]>(), dec);
-                }
-                let sg = _mm_shuffle_epi8(dec, _mm256_castsi256_si128(unpack12));
-                let g = _mm_shuffle_epi8(dec, _mm256_castsi256_si128(unpack_g));
-                let alpha_vec = if CONST_ALPHA {
-                    _mm256_castsi256_si128(const_alpha_vec)
-                } else {
-                    let a32 = _mm_cvtsi32_si128(alpha_p.add(x).cast::<i32>().read_unaligned());
-                    _mm_shuffle_epi8(a32, _mm256_castsi256_si128(shuf_a256))
-                };
-                let bgra = _mm_or_si128(_mm_add_epi8(sg, g), alpha_vec);
-                // Always use VEX `vmovdqu` on the 4-px tail (`_mm_stream_si128`
-                // emits legacy non-VEX `movntdq` and partial-line WC evictions).
-                _mm_storeu_si128(dst_p.add(x).cast::<__m128i>(), bgra);
-                x += 4;
-                si += 12;
+                )
+            };
+            let dec = _mm_add_epi8(f, p);
+            if WRITE_DEC {
+                // SAFETY: `WRITE_DEC` asserted `cur_dec.len() == row_b` and `si + 12 <= row_b`.
+                store_12(unsafe { &mut *dec_p.add(si).cast::<[u8; 12]>() }, dec);
             }
-            for _ in 0..(tw & 3) {
-                let db = (*filt_p.add(si)).wrapping_add(*prev_p.add(si));
-                let dg = (*filt_p.add(si + 1)).wrapping_add(*prev_p.add(si + 1));
-                let dr = (*filt_p.add(si + 2)).wrapping_add(*prev_p.add(si + 2));
-                if WRITE_DEC {
+            let sg = _mm_shuffle_epi8(dec, _mm256_castsi256_si128(unpack12));
+            let g = _mm_shuffle_epi8(dec, _mm256_castsi256_si128(unpack_g));
+            let alpha_vec = if CONST_ALPHA {
+                _mm256_castsi256_si128(const_alpha_vec)
+            } else {
+                // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 4 <= tw`.
+                let a32 =
+                    _mm_cvtsi32_si128(unsafe { alpha_p.add(x).cast::<i32>().read_unaligned() });
+                _mm_shuffle_epi8(a32, _mm256_castsi256_si128(shuf_a256))
+            };
+            let bgra = _mm_or_si128(_mm_add_epi8(sg, g), alpha_vec);
+            // Always use VEX `vmovdqu` on the 4-px tail (`_mm_stream_si128`
+            // emits legacy non-VEX `movntdq` and partial-line WC evictions).
+            // SAFETY: `x + 4 <= tw == dst.len()`.
+            unsafe { _mm_storeu_si128(dst_p.add(x).cast::<__m128i>(), bgra) };
+            x += 4;
+            si += 12;
+        }
+        for _ in 0..(tw & 3) {
+            // SAFETY: `si + 3 <= row_b`.
+            let (db, dg, dr) = unsafe {
+                (
+                    (*filt_p.add(si)).wrapping_add(*prev_p.add(si)),
+                    (*filt_p.add(si + 1)).wrapping_add(*prev_p.add(si + 1)),
+                    (*filt_p.add(si + 2)).wrapping_add(*prev_p.add(si + 2)),
+                )
+            };
+            if WRITE_DEC {
+                // SAFETY: `WRITE_DEC` asserted `cur_dec.len() == row_b` and `si + 3 <= row_b`.
+                unsafe {
                     *dec_p.add(si) = db;
                     *dec_p.add(si + 1) = dg;
                     *dec_p.add(si + 2) = dr;
                 }
-                let a = if CONST_ALPHA {
-                    const_alpha
-                } else {
-                    *alpha_p.add(x)
-                };
+            }
+            let a = if CONST_ALPHA {
+                const_alpha
+            } else {
+                // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x < tw`.
+                unsafe { *alpha_p.add(x) }
+            };
+            // SAFETY: `x < tw == dst.len()`.
+            unsafe {
                 dst_p.add(x).write(MaybeUninit::new(Vec4u8(
                     db.wrapping_add(dg),
                     dg,
                     dr.wrapping_add(dg),
                     a,
                 )));
-                x += 1;
-                si += 3;
             }
+            x += 1;
+            si += 3;
         }
     }
 }
@@ -1334,50 +1453,102 @@ unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) 
 
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn merge_bgrx_alpha_row_ptr<const STREAM: bool, const CONST_ALPHA: bool>(
-    src: *const Vec4u8,
-    alpha_p: *const u8,
+fn merge_8px_alpha<const CONST_ALPHA: bool>(
+    v: __m256i,
+    rgb_mask: __m256i,
+    const_alpha_vec: __m256i,
+    alpha_bytes: [u8; 8],
+) -> __m256i {
+    let alpha_vec = if CONST_ALPHA {
+        const_alpha_vec
+    } else {
+        let a64 = _mm_cvtsi64_si128(i64::from_ne_bytes(alpha_bytes));
+        _mm256_slli_epi32::<24>(_mm256_cvtepu8_epi32(a64))
+    };
+    _mm256_or_si256(_mm256_and_si256(v, rgb_mask), alpha_vec)
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn merge_bgrx_alpha_row_impl<const STREAM: bool, const CONST_ALPHA: bool>(
+    src: &[Vec4u8],
+    alpha_row: &[u8],
     const_alpha: u8,
-    dst: *mut MaybeUninit<Vec4u8>,
-    tw: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
 ) {
-    assert!(!STREAM || (dst as usize).is_multiple_of(32));
-    let lim = (tw / 8) * 8;
-    // SAFETY: Caller guarantees AVX2, `src` readable and `dst` writable for
-    // `tw` pixels (identical pointers permitted when `!STREAM`), `alpha_p`
-    // readable for `tw` bytes when `!CONST_ALPHA`, and 32-byte alignment on
-    // `dst` when `STREAM` is `true`.
-    unsafe {
-        let rgb_mask = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
-        let const_alpha_vec = _mm256_set1_epi32((u32::from(const_alpha) << 24) as i32);
-        let mut x = 0usize;
-        while x < lim {
-            let v = _mm256_loadu_si256(src.add(x).cast::<__m256i>());
-            let alpha_vec = if CONST_ALPHA {
-                const_alpha_vec
-            } else {
-                let a64 = _mm_loadl_epi64(alpha_p.add(x).cast::<__m128i>());
-                _mm256_slli_epi32::<24>(_mm256_cvtepu8_epi32(a64))
-            };
-            let out = _mm256_or_si256(_mm256_and_si256(v, rgb_mask), alpha_vec);
-            let p = dst.add(x).cast::<__m256i>();
-            if STREAM {
-                _mm256_stream_si256(p, out);
-            } else {
-                _mm256_storeu_si256(p, out);
-            }
-            x += 8;
+    let tw = dst.len();
+    assert_eq!(src.len(), tw);
+    assert!(CONST_ALPHA || alpha_row.len() == tw);
+    assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(32));
+
+    let rgb_mask = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
+    let const_alpha_vec = _mm256_set1_epi32((u32::from(const_alpha) << 24) as i32);
+    let (src_chunks, src_tail) = src.as_chunks::<8>();
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+    if CONST_ALPHA {
+        for (s_chunk, d_chunk) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let out = merge_8px_alpha::<true>(
+                bytemuck::cast(*s_chunk),
+                rgb_mask,
+                const_alpha_vec,
+                [0; 8],
+            );
+            // SAFETY: Asserted 32-byte alignment on `dst` when `STREAM`, each
+            // 8-pixel chunk advances by 32 bytes, and caller fences.
+            unsafe { store_8px_bgra::<STREAM>(d_chunk, out) };
         }
-        while x < tw {
-            let px = src.add(x).read();
-            let a = if CONST_ALPHA {
-                const_alpha
-            } else {
-                *alpha_p.add(x)
-            };
-            dst.add(x)
-                .write(MaybeUninit::new(Vec4u8(px.0, px.1, px.2, a)));
-            x += 1;
+        for (&px, d) in src_tail.iter().zip(dst_tail.iter_mut()) {
+            d.write(Vec4u8(px.0, px.1, px.2, const_alpha));
+        }
+    } else {
+        let (alpha_chunks, alpha_tail) = alpha_row.as_chunks::<8>();
+        for ((s_chunk, d_chunk), &a_in) in src_chunks
+            .iter()
+            .zip(dst_chunks.iter_mut())
+            .zip(alpha_chunks)
+        {
+            let out =
+                merge_8px_alpha::<false>(bytemuck::cast(*s_chunk), rgb_mask, const_alpha_vec, a_in);
+            // SAFETY: Asserted 32-byte alignment on `dst` when `STREAM`, each
+            // 8-pixel chunk advances by 32 bytes, and caller fences.
+            unsafe { store_8px_bgra::<STREAM>(d_chunk, out) };
+        }
+        for ((&px, d), &a) in src_tail.iter().zip(dst_tail.iter_mut()).zip(alpha_tail) {
+            d.write(Vec4u8(px.0, px.1, px.2, a));
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn merge_bgrx_alpha_row_in_place_impl<const CONST_ALPHA: bool>(
+    pixels: &mut [Vec4u8],
+    alpha_row: &[u8],
+    const_alpha: u8,
+) {
+    assert!(CONST_ALPHA || alpha_row.len() == pixels.len());
+
+    let rgb_mask = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
+    let const_alpha_vec = _mm256_set1_epi32((u32::from(const_alpha) << 24) as i32);
+    let (px_chunks, px_tail) = pixels.as_chunks_mut::<8>();
+    if CONST_ALPHA {
+        for chunk in px_chunks.iter_mut() {
+            let out =
+                merge_8px_alpha::<true>(bytemuck::cast(*chunk), rgb_mask, const_alpha_vec, [0; 8]);
+            *chunk = bytemuck::cast(out);
+        }
+        for px in px_tail.iter_mut() {
+            px.3 = const_alpha;
+        }
+    } else {
+        let (alpha_chunks, alpha_tail) = alpha_row.as_chunks::<8>();
+        for (chunk, &a_in) in px_chunks.iter_mut().zip(alpha_chunks) {
+            let out =
+                merge_8px_alpha::<false>(bytemuck::cast(*chunk), rgb_mask, const_alpha_vec, a_in);
+            *chunk = bytemuck::cast(out);
+        }
+        for (px, &a) in px_tail.iter_mut().zip(alpha_tail) {
+            px.3 = a;
         }
     }
 }
@@ -1903,19 +2074,10 @@ impl AosKernel for Kernel {
         const_alpha: u8,
         dst: &mut [MaybeUninit<Vec4u8>],
     ) {
-        let tw = dst.len();
-        assert_eq!(src.len(), tw);
-        assert!(CONST_ALPHA || alpha_row.len() == tw);
         // SAFETY: `self` witnesses `avx2` support, and caller upholds
-        // 32-byte alignment on `dst` when `STREAM` is `true`.
+        // 32-byte alignment on `dst` when `STREAM` is `true` and fences.
         unsafe {
-            merge_bgrx_alpha_row_ptr::<STREAM, CONST_ALPHA>(
-                src.as_ptr(),
-                alpha_row.as_ptr(),
-                const_alpha,
-                dst.as_mut_ptr(),
-                tw,
-            );
+            merge_bgrx_alpha_row_impl::<STREAM, CONST_ALPHA>(src, alpha_row, const_alpha, dst);
         }
     }
 
@@ -1926,21 +2088,10 @@ impl AosKernel for Kernel {
         alpha_row: &[u8],
         const_alpha: u8,
     ) {
-        let tw = pixels.len();
-        assert!(CONST_ALPHA || alpha_row.len() == tw);
-        let ptr = pixels.as_mut_ptr();
-        // SAFETY: `self` witnesses `avx2` support; both `src` and `dst` derive
-        // from the single mutable pointer `ptr`, and `merge_bgrx_alpha_row_ptr`
-        // loads each vector before storing back.
+        // SAFETY: `self` witnesses `avx2` support.
         unsafe {
-            merge_bgrx_alpha_row_ptr::<false, CONST_ALPHA>(
-                ptr.cast_const(),
-                alpha_row.as_ptr(),
-                const_alpha,
-                ptr.cast::<MaybeUninit<Vec4u8>>(),
-                tw,
-            );
-        }
+            merge_bgrx_alpha_row_in_place_impl::<CONST_ALPHA>(pixels, alpha_row, const_alpha)
+        };
     }
 
     #[inline(always)]
@@ -2375,15 +2526,17 @@ unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
 
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
-    debug_assert!(tw >= 2);
+fn scan_bimodal_row_impl(row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
+    let tw = row.len();
+    assert!(tw >= 2, "scan_bimodal_row requires at least 2 pixels.");
     if tw < 9 {
-        // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
-        return unsafe { scan_bimodal_row_scalar(row_ptr, tw) };
+        return scan_bimodal_row_scalar(row);
     }
-    // SAFETY: Caller guarantees AVX2 and `row_ptr` valid for `tw >= 9`
-    // pixels; every 8-pixel (`32 B`) load at `x - 1` and `x`
-    // (`1 <= x <= tw - 8`) stays strictly inside `[0..tw)`.
+    let row_ptr = row.ptr();
+    // SAFETY: `#[target_feature(enable = "avx2")]` is active, and `row` is
+    // valid for `tw >= 9` pixels so every 8-pixel (`32 B`) load at `x - 1` and
+    // `x` (`1 <= x <= tw - 8`) and tail loads at `tw - 9` and `tw - 8` stay
+    // strictly inside `[0..tw)`.
     unsafe {
         let mask_rgb = _mm256_set1_epi32(0x00FF_FFFF);
         let v_smooth = _mm256_set1_epi8(BIMODAL_SMOOTH_MAX_DELTA.cast_signed());
@@ -2784,9 +2937,9 @@ impl PaletteKernel for Kernel {
     }
 
     #[inline(always)]
-    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
-        // SAFETY: `self` witnesses `avx2` support; caller guarantees `row_ptr` is valid for `tw >= 2`.
-        unsafe { scan_bimodal_row_impl(row_ptr, tw) }
+    fn scan_bimodal_row(self, row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
+        // SAFETY: `self` witnesses `avx2` support.
+        unsafe { scan_bimodal_row_impl(row) }
     }
 
     #[inline(always)]

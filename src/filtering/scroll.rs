@@ -582,7 +582,7 @@ pub(super) unsafe fn copy_strided_rows_temporal(
             let pf_step = step * super::prefetch::SCROLL_DECODE_ROW_LOOKAHEAD as isize;
             let pf_rows = rows.saturating_sub(super::prefetch::SCROLL_DECODE_ROW_LOOKAHEAD);
             for _ in 0..pf_rows {
-                super::prefetch::row_t0(src.offset(pf_step), row_len);
+                super::prefetch::row_t0(src.wrapping_offset(pf_step), row_len);
                 ptr::copy_nonoverlapping(src, dst, row_len);
                 src = src.wrapping_offset(step);
                 dst = dst.wrapping_offset(step);
@@ -625,7 +625,7 @@ unsafe fn copy_strided_rows_stream_with<K: RowDiffKernel, const PREFETCH_SRC: bo
             for i in 0..rows {
                 if i + super::prefetch::SCROLL_DECODE_ROW_LOOKAHEAD < rows {
                     // Never prefetch `dst` on NT streaming stores; only prefetch strided `src`.
-                    super::prefetch::row_t0(src.offset(pf_step), row_len);
+                    super::prefetch::row_t0(src.wrapping_offset(pf_step), row_len);
                 }
                 kernel.copy_bytes_stream(src, dst, row_len);
                 src = src.wrapping_offset(step);
@@ -1524,13 +1524,7 @@ pub fn apply_copy_rects_in_place_parallel(
 
 #[inline(always)]
 fn prefetch_read_t0(ptr: *const Vec4u8) {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    // SAFETY: `_mm_prefetch` is a non-faulting hint instruction valid for any address.
-    unsafe {
-        std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
-    }
-    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
-    let _ = ptr;
+    super::prefetch::read_t0(ptr.cast::<u8>());
 }
 
 /// Fast 8-pixel (`32 B`) non-uniform word hash under `mask64`, returning `None`

@@ -82,7 +82,9 @@ use crate::filtering::tile_cache::region_promote_bit;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::view::DisjointImageMut;
+use crate::filtering::view::EncodeImage;
 use crate::filtering::view::ImagePointer;
+use crate::filtering::view::OwnedImagePointer;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
@@ -705,17 +707,13 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
     for (ry, filt_row) in filt_bgr.chunks_exact_mut(row_b).enumerate() {
         let row_ptr = img.sub_row(y0 + ry, x0, tw);
         if pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-            // SAFETY: `img.assert_rect_in_bounds(rect)` verified `x0 + tw <= img.width()` and
-            // `y0 + th <= img.height()` above, and `ry + PHASE_B_ROW_LOOKAHEAD < th`.
-            unsafe {
-                prefetch::row_t0(
-                    row_ptr
-                        .ptr()
-                        .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                        .cast::<u8>(),
-                    tw * 4,
-                );
-            }
+            prefetch::row_t0(
+                row_ptr
+                    .ptr()
+                    .wrapping_add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                    .cast::<u8>(),
+                tw * 4,
+            );
         }
 
         let (cur_raw, prev_raw): (&mut [u8], &[u8]) = if use_a {
@@ -1137,8 +1135,7 @@ pub(crate) fn filter_lossless_leaf<const HAS_ALPHA: bool>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    img: ImagePointer<'_, Vec4u8>,
-    img_is_owned_shadow: bool,
+    img: EncodeImage<'_>,
     rect: TileRect,
     quality: u8,
     subsamp: JpegSubsamp,
@@ -1146,11 +1143,12 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     fast_link: bool,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
-    let x0 = rect.x as usize;
-    let y0 = rect.y as usize;
-    let tw = rect.w as usize;
-    let th = rect.h as usize;
-    let n_px = img.assert_rect_in_bounds(rect);
+    let (local_img, local_rect) = img.view_rect(rect);
+    let x0 = local_rect.x as usize;
+    let y0 = local_rect.y as usize;
+    let tw = local_rect.w as usize;
+    let th = local_rect.h as usize;
+    let n_px = local_img.assert_rect_in_bounds(local_rect);
     assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
     let quant_mode = if optimize_coding {
@@ -1158,126 +1156,131 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     } else {
         JpegQuantMode::ZeroBias
     };
-    let (data, const_alpha) = if img_is_owned_shadow {
-        let stride_px = img.stride();
-        let effective_subsamp = if subsamp == JpegSubsamp::Sub420 {
-            // SAFETY: `img` points to owned `shadow` memory with `rect` initialized
-            // and exclusively owned by this worker (or globally immutable post-Phase-A),
-            // `x0 + tw <= img.width() <= stride_px` and `y0 + th <= img.height()`.
-            if unsafe {
-                palette::has_chroma_bleed_2x2_raw(tier, img.row_ptr(y0).add(x0), stride_px, tw, th)
-            } {
-                JpegSubsamp::Sub444
+    let (data, const_alpha) = match img {
+        EncodeImage::Owned(_) => {
+            let stride_px = local_img.stride();
+            let effective_subsamp = if subsamp == JpegSubsamp::Sub420 {
+                // SAFETY: `EncodeImage::Owned` guarantees `local_img` points to
+                // initialized, race-free owned shadow memory over `local_rect`,
+                // and `assert_rect_in_bounds` verified `x0 + tw <= stride_px`
+                // and `y0 + th <= local_img.height()`.
+                if unsafe {
+                    palette::has_chroma_bleed_2x2_raw(
+                        tier,
+                        local_img.row_ptr(y0).add(x0),
+                        stride_px,
+                        tw,
+                        th,
+                    )
+                } {
+                    JpegSubsamp::Sub444
+                } else {
+                    subsamp
+                }
             } else {
                 subsamp
+            };
+            // SAFETY: `EncodeImage::Owned` guarantees `local_img` points to
+            // initialized, race-free owned shadow memory over `local_rect`,
+            // and `compress_jpeg_strided_raw` passes `*const u8` directly to
+            // libjpeg/TurboJPEG (no spanning `&[u8]`), which strictly reads
+            // `[0..tw * 4]` per row.
+            let data = unsafe {
+                let src = local_img.row_ptr(y0).add(x0).cast::<u8>();
+                state
+                    .compress_jpeg_strided_raw(
+                        src,
+                        tw,
+                        stride_px * 4,
+                        th,
+                        quality,
+                        effective_subsamp,
+                        optimize_coding,
+                        quant_mode,
+                    )
+                    .expect("turbojpeg compression failed for valid tile")
+            };
+            let const_alpha = if HAS_ALPHA {
+                assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS && stride_px >= tw);
+                // SAFETY: `EncodeImage::Owned` guarantees `local_img` points to
+                // initialized, race-free owned shadow memory over `local_rect`
+                // (single live allocation, non-null, aligned for `Vec4u8`,
+                // `<= isize::MAX` bytes), and bounds were asserted above.
+                unsafe {
+                    filter_alpha_from_bgra(
+                        tier,
+                        local_img.row_ptr(y0).add(x0),
+                        stride_px,
+                        tw,
+                        th,
+                        &mut state.alpha_rows,
+                        &mut state.filt_alpha,
+                    )
+                }
+            } else {
+                Some(0xFF)
+            };
+            (data, const_alpha)
+        },
+        EncodeImage::Shared(_) => {
+            // Stateless / raw `wl_shm` caller: bounce out of shared memory via
+            // `ImagePointer` into lazily allocated owned worker scratch before
+            // calling TurboJPEG (preserves SIGBUS / TOCTOU safety).
+            ensure_len(&mut state.jpeg_pixels, n_px * 4);
+            for ry in 0..th {
+                let row_ptr = local_img.sub_row(y0 + ry, x0, tw);
+                let dst_row: &mut [Vec4u8] = bytemuck::cast_slice_mut(
+                    &mut state.jpeg_pixels[ry * tw * 4..(ry + 1) * tw * 4],
+                );
+                row_ptr.copy_to_nonoverlapping(dst_row);
             }
-        } else {
-            subsamp
-        };
-        // SAFETY: `img` points to owned `shadow` memory with `rect` initialized
-        // and exclusively owned by this worker (or globally immutable post-Phase-A),
-        // `x0 + tw <= img.width() <= stride_px` and `y0 + th <= img.height()`, and
-        // `compress_jpeg_strided_raw` passes `*const u8` directly to libjpeg/TurboJPEG
-        // (no spanning `&[u8]`), which strictly reads `[0..tw * 4]` per row.
-        let data = unsafe {
-            let src = img.row_ptr(y0).add(x0).cast::<u8>();
-            state
-                .compress_jpeg_strided_raw(
-                    src,
+            let effective_subsamp = if subsamp == JpegSubsamp::Sub420 {
+                let jpeg_px: &[Vec4u8] = bytemuck::cast_slice(&state.jpeg_pixels[..n_px * 4]);
+                // SAFETY: `jpeg_px` is a live Rust slice of `tw * th` initialized
+                // `Vec4u8` elements in `state.jpeg_pixels` with contiguous stride `tw`.
+                if unsafe { palette::has_chroma_bleed_2x2_raw(tier, jpeg_px.as_ptr(), tw, tw, th) }
+                {
+                    JpegSubsamp::Sub444
+                } else {
+                    subsamp
+                }
+            } else {
+                subsamp
+            };
+            let data = state
+                .compress_jpeg_from_scratch(
                     tw,
-                    stride_px * 4,
                     th,
                     quality,
                     effective_subsamp,
                     optimize_coding,
                     quant_mode,
                 )
-                .expect("turbojpeg compression failed for valid tile")
-        };
-        let const_alpha = if HAS_ALPHA {
-            assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS && stride_px >= tw);
-            // SAFETY:
-            // - `img.row_ptr(y0).add(x0)` and `filter_alpha_from_bgra`:
-            //   `tw > 0`, `th > 0`, `tw * th <= TILE_PIXELS`, `stride_px >= tw`,
-            //   `x0 + tw <= img.width()`, and `y0 + th <= img.height()` were
-            //   asserted above. `img` points to owned `shadow` memory (single
-            //   live allocation, non-null, aligned for `Vec4u8`, `<= isize::MAX`
-            //   bytes), so each row `ry in 0..th` covers `tw` initialized
-            //   `Vec4u8` elements that are not concurrently mutated during this
-            //   call.
-            unsafe {
-                filter_alpha_from_bgra(
-                    tier,
-                    img.row_ptr(y0).add(x0),
-                    stride_px,
-                    tw,
-                    th,
-                    &mut state.alpha_rows,
-                    &mut state.filt_alpha,
-                )
-            }
-        } else {
-            Some(0xFF)
-        };
-        (data, const_alpha)
-    } else {
-        // Stateless / raw `wl_shm` caller: bounce out of shared memory via
-        // `ImagePointer` into lazily allocated owned worker scratch before
-        // calling TurboJPEG (preserves SIGBUS / TOCTOU safety).
-        ensure_len(&mut state.jpeg_pixels, n_px * 4);
-        for ry in 0..th {
-            let row_ptr = img.sub_row(y0 + ry, x0, tw);
-            let dst_row: &mut [Vec4u8] =
-                bytemuck::cast_slice_mut(&mut state.jpeg_pixels[ry * tw * 4..(ry + 1) * tw * 4]);
-            row_ptr.copy_to_nonoverlapping(dst_row);
-        }
-        let effective_subsamp = if subsamp == JpegSubsamp::Sub420 {
-            let jpeg_px: &[Vec4u8] = bytemuck::cast_slice(&state.jpeg_pixels[..n_px * 4]);
-            // SAFETY: `jpeg_px` is a live Rust slice of `tw * th` initialized
-            // `Vec4u8` elements in `state.jpeg_pixels` with contiguous stride `tw`.
-            if unsafe { palette::has_chroma_bleed_2x2_raw(tier, jpeg_px.as_ptr(), tw, tw, th) } {
-                JpegSubsamp::Sub444
+                .expect("turbojpeg compression failed for valid tile");
+            let const_alpha = if HAS_ALPHA {
+                assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS);
+                let jpeg_px: &[Vec4u8] = bytemuck::cast_slice(&state.jpeg_pixels[..n_px * 4]);
+                // SAFETY: `tw > 0`, `th > 0`, and `tw * th <= TILE_PIXELS` were
+                // asserted above, `stride_px == tw`, and `jpeg_px` is a live Rust
+                // slice of `tw * th` initialized `Vec4u8` elements in
+                // `state.jpeg_pixels` (disjoint from `state.alpha_rows` and
+                // `state.filt_alpha`).
+                unsafe {
+                    filter_alpha_from_bgra(
+                        tier,
+                        jpeg_px.as_ptr(),
+                        tw,
+                        tw,
+                        th,
+                        &mut state.alpha_rows,
+                        &mut state.filt_alpha,
+                    )
+                }
             } else {
-                subsamp
-            }
-        } else {
-            subsamp
-        };
-        let data = state
-            .compress_jpeg_from_scratch(
-                tw,
-                th,
-                quality,
-                effective_subsamp,
-                optimize_coding,
-                quant_mode,
-            )
-            .expect("turbojpeg compression failed for valid tile");
-        let const_alpha = if HAS_ALPHA {
-            assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS);
-            let jpeg_px: &[Vec4u8] = bytemuck::cast_slice(&state.jpeg_pixels[..n_px * 4]);
-            // SAFETY:
-            // - `filter_alpha_from_bgra`: `tw > 0`, `th > 0`, and
-            //   `tw * th <= TILE_PIXELS` were asserted above, and `stride_px == tw`.
-            //   `jpeg_px` is a live Rust slice of `tw * th` initialized `Vec4u8`
-            //   elements in `state.jpeg_pixels` (disjoint from `state.alpha_rows`
-            //   and `state.filt_alpha`), so it is non-null, aligned, within one
-            //   allocation (`<= isize::MAX` bytes), and immutable for this call.
-            unsafe {
-                filter_alpha_from_bgra(
-                    tier,
-                    jpeg_px.as_ptr(),
-                    tw,
-                    tw,
-                    th,
-                    &mut state.alpha_rows,
-                    &mut state.filt_alpha,
-                )
-            }
-        } else {
-            Some(0xFF)
-        };
-        (data, const_alpha)
+                Some(0xFF)
+            };
+            (data, const_alpha)
+        },
     };
 
     let alpha = if HAS_ALPHA {
@@ -1512,8 +1515,7 @@ fn encode_guillotine_lossless_subtile<const HAS_ALPHA: bool>(
 #[allow(clippy::too_many_arguments)]
 fn encode_hybrid_photo_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    img: ImagePointer<'_, Vec4u8>,
-    img_is_owned_shadow: bool,
+    img: EncodeImage<'_>,
     rect: TileRect,
     all_opaque: bool,
     quality: u8,
@@ -1526,7 +1528,6 @@ fn encode_hybrid_photo_leaf<const HAS_ALPHA: bool>(
         encode_jpeg_leaf::<true>(
             tier,
             img,
-            img_is_owned_shadow,
             rect,
             quality,
             subsamp,
@@ -1538,7 +1539,6 @@ fn encode_hybrid_photo_leaf<const HAS_ALPHA: bool>(
         encode_jpeg_leaf::<false>(
             tier,
             img,
-            img_is_owned_shadow,
             rect,
             quality,
             subsamp,
@@ -1552,8 +1552,7 @@ fn encode_hybrid_photo_leaf<const HAS_ALPHA: bool>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    img: ImagePointer<'_, Vec4u8>,
-    img_is_owned_shadow: bool,
+    encode_img: EncodeImage<'_>,
     rect: TileRect,
     quality: u8,
     subsamp: JpegSubsamp,
@@ -1567,14 +1566,22 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
         return TilePayload::Leaf(LeafPayload::Solid(px));
     }
 
-    let tw = rect.w as usize;
-    let th = rect.h as usize;
+    let (ox, oy) = encode_img.origin();
+    let to_frame = |r: TileRect| TileRect {
+        x: r.x + ox,
+        y: r.y + oy,
+        w: r.w,
+        h: r.h,
+    };
+    let (img, local_rect) = encode_img.view_rect(rect);
+    let tw = local_rect.w as usize;
+    let th = local_rect.h as usize;
 
     // Small/thin tiles (`< 16` px in either dimension, including `< 8`-row 1D
     // strips) always stay lossless where JPEG headers would bloat the payload.
     if tw < MIN_JPEG_DIM || th < MIN_JPEG_DIM {
         return TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
-            tier, img, rect, meta.tile, band_dict, false, fast_link, state,
+            tier, img, local_rect, meta.tile, band_dict, false, fast_link, state,
         ));
     }
 
@@ -1593,11 +1600,11 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     // only on `Photo` / `TextSafeNoPalette` rects.
     if tw <= SUBTILE_W && th <= SUBTILE_H {
         let mut scan = if HAS_ALPHA && !meta.tile.all_opaque {
-            state.palette.scan_hybrid_leaf::<true>(img, rect)
+            state.palette.scan_hybrid_leaf::<true>(img, local_rect)
         } else {
-            state.palette.scan_hybrid_leaf::<false>(img, rect)
+            state.palette.scan_hybrid_leaf::<false>(img, local_rect)
         };
-        if scan == HybridScan::Photo && palette::is_bimodal_text_safe(tier, img, rect) {
+        if scan == HybridScan::Photo && palette::is_bimodal_text_safe(tier, img, local_rect) {
             scan = HybridScan::TextSafeNoPalette;
         }
         if matches!(scan, HybridScan::Photo | HybridScan::TextSafeNoPalette) {
@@ -1605,7 +1612,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                 tier,
                 img,
                 0,
-                rect,
+                local_rect,
                 meta.tile.all_opaque,
                 scan,
                 guillotine_grid,
@@ -1640,9 +1647,8 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                     );
                     let ph_payload = encode_hybrid_photo_leaf::<HAS_ALPHA>(
                         tier,
-                        img,
-                        img_is_owned_shadow,
-                        ph_rect,
+                        encode_img,
+                        to_frame(ph_rect),
                         meta.tile.all_opaque,
                         quality,
                         subsamp,
@@ -1657,11 +1663,11 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                     };
                     return TilePayload::Split(vec![
                         SubTile {
-                            rect: first,
+                            rect: to_frame(first),
                             payload: first_payload,
                         },
                         SubTile {
-                            rect: second,
+                            rect: to_frame(second),
                             payload: second_payload,
                         },
                     ]);
@@ -1671,7 +1677,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
         return TilePayload::Leaf(match scan {
             HybridScan::Solid(px) => LeafPayload::Solid(px),
             HybridScan::Palette { n_colors } => {
-                let n_px = img.assert_rect_in_bounds(rect);
+                let n_px = img.assert_rect_in_bounds(local_rect);
                 state.palette.pack_indices_range(tier, 0, n_px, n_colors);
                 let packed = state.palette.packed_indices(0, n_px, n_colors);
                 encode_palette_from_parts::<HAS_ALPHA>(
@@ -1686,18 +1692,17 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
             HybridScan::TextSafeNoPalette | HybridScan::TextSafeHighDomBg => {
                 if HAS_ALPHA && !meta.tile.all_opaque {
                     filter_non_palette_lossless_leaf::<true>(
-                        tier, img, rect, band_dict, false, fast_link, state,
+                        tier, img, local_rect, band_dict, false, fast_link, state,
                     )
                 } else {
                     filter_non_palette_lossless_leaf::<false>(
-                        tier, img, rect, band_dict, false, fast_link, state,
+                        tier, img, local_rect, band_dict, false, fast_link, state,
                     )
                 }
             },
             HybridScan::Photo => encode_hybrid_photo_leaf::<HAS_ALPHA>(
                 tier,
-                img,
-                img_is_owned_shadow,
+                encode_img,
                 rect,
                 meta.tile.all_opaque,
                 quality,
@@ -1712,7 +1717,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     // Splittable (`> 128` wide or tall): fast path if the whole tile fits in
     // `<= 256` unique colors — every quadrant is guaranteed `TextSafe`, so emit
     // the encoded `Solid`/`Palette` leaf directly without re-scanning.
-    let ovf_ry = match state.palette.try_encode_2d::<HAS_ALPHA>(img, rect) {
+    let ovf_ry = match state.palette.try_encode_2d::<HAS_ALPHA>(img, local_rect) {
         Ok(n_colors) => {
             if n_colors == 1 {
                 return TilePayload::Leaf(LeafPayload::Solid(
@@ -1743,7 +1748,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     // guaranteed `<= 256` unique colors (`TextSafe`); skip classifying them so
     // all-`TextSafe` tiles emit `AosZstd` directly without re-scanning the top
     // half, and build their quadrant palettes only if a split occurs.
-    let (quads, n_quads) = tile_quadrants(rect);
+    let (quads, n_quads) = tile_quadrants(local_rect);
     let top_row_known_palette = ovf_ry >= SUBTILE_H;
     let mut scans = [HybridScan::Photo; 4];
     let mut top_deferred = [false; 4];
@@ -1757,7 +1762,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
             text_safe_count += 1;
             continue;
         }
-        if top_row_known_palette && quads[q].y == rect.y {
+        if top_row_known_palette && quads[q].y == local_rect.y {
             top_deferred[q] = true;
             text_safe_count += 1;
             continue;
@@ -1800,18 +1805,17 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     if !any_guillotine_split && text_safe_count == n_quads {
         TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
             filter_non_palette_lossless_leaf::<true>(
-                tier, img, rect, band_dict, false, fast_link, state,
+                tier, img, local_rect, band_dict, false, fast_link, state,
             )
         } else {
             filter_non_palette_lossless_leaf::<false>(
-                tier, img, rect, band_dict, false, fast_link, state,
+                tier, img, local_rect, band_dict, false, fast_link, state,
             )
         })
     } else if !any_guillotine_split && text_safe_count == 0 {
         TilePayload::Leaf(encode_hybrid_photo_leaf::<HAS_ALPHA>(
             tier,
-            img,
-            img_is_owned_shadow,
+            encode_img,
             rect,
             meta.tile.all_opaque,
             quality,
@@ -1855,9 +1859,8 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                 );
                 let ph_payload = encode_hybrid_photo_leaf::<HAS_ALPHA>(
                     tier,
-                    img,
-                    img_is_owned_shadow,
-                    ph_rect,
+                    encode_img,
+                    to_frame(ph_rect),
                     qmeta.all_opaque,
                     quality,
                     subsamp,
@@ -1871,11 +1874,11 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                     (ph_payload, ts_payload)
                 };
                 sub_tiles.push(SubTile {
-                    rect: first,
+                    rect: to_frame(first),
                     payload: first_payload,
                 });
                 sub_tiles.push(SubTile {
-                    rect: second,
+                    rect: to_frame(second),
                     payload: second_payload,
                 });
                 continue;
@@ -1952,9 +1955,8 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                         } else {
                             encode_hybrid_photo_leaf::<HAS_ALPHA>(
                                 tier,
-                                img,
-                                img_is_owned_shadow,
-                                qrect,
+                                encode_img,
+                                to_frame(qrect),
                                 qmeta.all_opaque,
                                 quality,
                                 subsamp,
@@ -1967,7 +1969,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                 }
             };
             sub_tiles.push(SubTile {
-                rect: qrect,
+                rect: to_frame(qrect),
                 payload,
             });
         }
@@ -1978,8 +1980,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
 #[allow(clippy::too_many_arguments)]
 fn filter_tile<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    img: ImagePointer<'_, Vec4u8>,
-    img_is_owned_shadow: bool,
+    img: EncodeImage<'_>,
     rect: TileRect,
     mode: CompressionMode,
     optimize_coding: bool,
@@ -1990,13 +1991,15 @@ fn filter_tile<const HAS_ALPHA: bool>(
     state: &mut CompressorWorkerState,
 ) -> TilePayload {
     match mode {
-        CompressionMode::Lossless => TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
-            tier, img, rect, meta.tile, band_dict, strip_rans, fast_link, state,
-        )),
+        CompressionMode::Lossless => {
+            let (local_img, local_rect) = img.view_rect(rect);
+            TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
+                tier, local_img, local_rect, meta.tile, band_dict, strip_rans, fast_link, state,
+            ))
+        },
         CompressionMode::Hybrid { quality, subsamp } => filter_hybrid_tile::<HAS_ALPHA>(
             tier,
             img,
-            img_is_owned_shadow,
             rect,
             quality,
             subsamp,
@@ -2037,8 +2040,7 @@ fn tile_stateless_band_reprow_wire_bytes(payload: &TilePayload) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn encode_cached_tile(
     tier: arch::Tier,
-    encode_img: ImagePointer<'_, Vec4u8>,
-    encode_img_is_shadow: bool,
+    encode_img: EncodeImage<'_>,
     has_alpha: bool,
     mode: CompressionMode,
     optimize_coding: bool,
@@ -2070,7 +2072,6 @@ fn encode_cached_tile(
                 filter_tile::<true>(
                     tier,
                     encode_img,
-                    encode_img_is_shadow,
                     rect,
                     mode,
                     optimize_coding,
@@ -2084,7 +2085,6 @@ fn encode_cached_tile(
                 filter_tile::<false>(
                     tier,
                     encode_img,
-                    encode_img_is_shadow,
                     rect,
                     mode,
                     optimize_coding,
@@ -2121,7 +2121,6 @@ fn encode_cached_tile(
                 filter_tile::<true>(
                     tier,
                     encode_img,
-                    encode_img_is_shadow,
                     rect,
                     mode,
                     optimize_coding,
@@ -2135,7 +2134,6 @@ fn encode_cached_tile(
                 filter_tile::<false>(
                     tier,
                     encode_img,
-                    encode_img_is_shadow,
                     rect,
                     mode,
                     optimize_coding,
@@ -2434,18 +2432,24 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                             has_alpha,
                             initial_quality,
                         );
-                        let shadow_ptr;
                         let encode_img = if let Some(shadow) = shadow_rows {
-                            shadow_ptr = shadow.as_ptr().cast::<Vec4u8>();
-                            // SAFETY: `shadow` points to `total_pixels * 4` bytes of
-                            // allocated capacity, and this worker holds exclusive access
-                            // to `rect`'s initialized pixels after writing them via
-                            // `copy_and_hash_rect_to_shadow`.
-                            let shadow_aos =
-                                unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
-                            ImagePointer::new(shadow_aos, width, height, stride_px)
+                            // SAFETY: `copy_and_hash_rect_to_shadow` initialized
+                            // every row of `rect` inside `shadow` at stride
+                            // `stride_px`, and this worker holds exclusive access
+                            // to `rect`'s pixels for this closure iteration.
+                            let owned = unsafe {
+                                OwnedImagePointer::from_raw_rect(
+                                    shadow
+                                        .as_ptr()
+                                        .cast::<Vec4u8>()
+                                        .add(rect.y as usize * stride_px + rect.x as usize),
+                                    rect,
+                                    stride_px,
+                                )
+                            };
+                            EncodeImage::Owned(owned)
                         } else {
-                            src_img
+                            EncodeImage::Shared(src_img)
                         };
                         match action {
                             TileCacheAction::Hit(hit_ref) => {
@@ -2467,31 +2471,13 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                             TileCacheAction::Put(put) => {
                                 let payload = if has_alpha {
                                     filter_tile::<true>(
-                                        tier,
-                                        encode_img,
-                                        shadow_rows.is_some(),
-                                        rect,
-                                        mode,
-                                        false,
-                                        false,
-                                        false,
-                                        &enc_meta,
-                                        band_dict,
-                                        state,
+                                        tier, encode_img, rect, mode, false, false, false,
+                                        &enc_meta, band_dict, state,
                                     )
                                 } else {
                                     filter_tile::<false>(
-                                        tier,
-                                        encode_img,
-                                        shadow_rows.is_some(),
-                                        rect,
-                                        mode,
-                                        false,
-                                        false,
-                                        false,
-                                        &enc_meta,
-                                        band_dict,
-                                        state,
+                                        tier, encode_img, rect, mode, false, false, false,
+                                        &enc_meta, band_dict, state,
                                     )
                                 };
                                 let l2_bytes = payload.l2_cached_bytes();
@@ -2530,31 +2516,13 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                             TileCacheAction::Uncached => {
                                 let payload = if has_alpha {
                                     filter_tile::<true>(
-                                        tier,
-                                        encode_img,
-                                        shadow_rows.is_some(),
-                                        rect,
-                                        mode,
-                                        false,
-                                        false,
-                                        false,
-                                        &enc_meta,
-                                        band_dict,
-                                        state,
+                                        tier, encode_img, rect, mode, false, false, false,
+                                        &enc_meta, band_dict, state,
                                     )
                                 } else {
                                     filter_tile::<false>(
-                                        tier,
-                                        encode_img,
-                                        shadow_rows.is_some(),
-                                        rect,
-                                        mode,
-                                        false,
-                                        false,
-                                        false,
-                                        &enc_meta,
-                                        band_dict,
-                                        state,
+                                        tier, encode_img, rect, mode, false, false, false,
+                                        &enc_meta, band_dict, state,
                                     )
                                 };
                                 if track_rent {
@@ -2803,19 +2771,23 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
             .filter(|(_, a)| matches!(a, TileCacheAction::Put(_) | TileCacheAction::Uncached))
             .map(|(r, _)| u64::from(r.w) * u64::from(r.h))
             .sum();
-        let encode_img = if let Some(shadow) = shadow_out.as_deref() {
-            let shadow_aos =
-                BufferPointer::from_slice(&shadow.pixels()[..byte_len]).cast::<Vec4u8>();
-            ImagePointer::new(shadow_aos, width, height, stride_px)
+        let (encode_img, dict_img) = if let Some(shadow) = shadow_out.as_deref() {
+            let owned = OwnedImagePointer::from_bytes(
+                &shadow.pixels()[..byte_len],
+                width,
+                height,
+                stride_px,
+            );
+            (EncodeImage::Owned(owned), owned.as_image_pointer())
         } else {
-            src_img
+            (EncodeImage::Shared(src_img), src_img)
         };
         let mut dict_ops: Vec<BandDictOp> = Vec::new();
         let band_dict_prep = cache.band_dicts_mut().prepare_surface_dict_for_frame(
             client,
             surface,
             miss_pixels,
-            Some(encode_img),
+            Some(dict_img),
             tier,
             &mut dict_ops,
         );
@@ -2839,7 +2811,6 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
             tiles: tiles_rx,
         });
 
-        let encode_img_is_shadow = shadow_out.is_some();
         let is_hybrid = matches!(mode, CompressionMode::Hybrid { .. });
         let put_results: Vec<AtomicU64> = if plan.planned_puts.is_empty() {
             Vec::new()
@@ -2860,7 +2831,6 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                 let tile = encode_cached_tile(
                     tier,
                     encode_img,
-                    encode_img_is_shadow,
                     has_alpha,
                     mode,
                     false,
@@ -2898,7 +2868,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                     client,
                     surface,
                     miss_pixels,
-                    encode_img,
+                    dict_img,
                     tier,
                     Some(compressor),
                 );
@@ -2977,7 +2947,6 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                 break;
             }
             let rect = base_entries[tile_idx].rect();
-            let shadow_ptr;
             let (encode_img, meta) = if let Some(shadow) = shadow_rows {
                 if disconnected {
                     // SAFETY: `base_entries` are pairwise disjoint and in-bounds,
@@ -2999,45 +2968,34 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                     zero_shadow_row_padding(shadow, width_bytes, rect);
                     meta
                 };
-                shadow_ptr = shadow.as_ptr().cast::<Vec4u8>();
-                // SAFETY: `shadow` points to `total_pixels * 4` bytes of
-                // allocated capacity, and this worker holds exclusive access
-                // to `rect`'s initialized pixels after `copy_and_scan_rect_to_shadow`.
-                let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
+                // SAFETY: `copy_and_scan_rect_to_shadow` initialized every row
+                // of `rect` inside `shadow` at stride `stride_px`, and this
+                // worker holds exclusive access to `rect`'s pixels for this
+                // loop iteration.
+                let owned = unsafe {
+                    OwnedImagePointer::from_raw_rect(
+                        shadow
+                            .as_ptr()
+                            .cast::<Vec4u8>()
+                            .add(rect.y as usize * stride_px + rect.x as usize),
+                        rect,
+                        stride_px,
+                    )
+                };
                 (
-                    ImagePointer::new(shadow_aos, width, height, stride_px),
+                    EncodeImage::Owned(owned),
                     TileEncodeMeta::from_rect(scan_meta),
                 )
             } else {
-                (src_img, TileEncodeMeta::UNKNOWN)
+                (EncodeImage::Shared(src_img), TileEncodeMeta::UNKNOWN)
             };
             let payload = if has_alpha {
                 filter_tile::<true>(
-                    tier,
-                    encode_img,
-                    shadow_rows.is_some(),
-                    rect,
-                    mode,
-                    false,
-                    false,
-                    false,
-                    &meta,
-                    band_dict,
-                    state,
+                    tier, encode_img, rect, mode, false, false, false, &meta, band_dict, state,
                 )
             } else {
                 filter_tile::<false>(
-                    tier,
-                    encode_img,
-                    shadow_rows.is_some(),
-                    rect,
-                    mode,
-                    false,
-                    false,
-                    false,
-                    &meta,
-                    band_dict,
-                    state,
+                    tier, encode_img, rect, mode, false, false, false, &meta, band_dict, state,
                 )
             };
             if track_rent {
@@ -3445,7 +3403,7 @@ pub(crate) const STACK_HOME_TILES_CAP: usize = 512;
 fn run_phase_b_exact_affinity(
     compressor: &mut ShardingCompressor,
     tier: arch::Tier,
-    shadow_img: ImagePointer<'_, Vec4u8>,
+    shadow_img: OwnedImagePointer<'_>,
     has_alpha: bool,
     mode: CompressionMode,
     optimize_coding: bool,
@@ -3556,8 +3514,7 @@ fn run_phase_b_exact_affinity(
             let meta = metas.map_or(&TileEncodeMeta::UNKNOWN, |m| &m[tile_idx]);
             let tile = encode_cached_tile(
                 tier,
-                shadow_img,
-                true,
+                EncodeImage::Owned(shadow_img),
                 has_alpha,
                 mode,
                 optimize_coding,
@@ -3631,8 +3588,8 @@ fn encode_prepared_frame_inner(
     let track_rent = band_dict.is_none() && tile_cache.is_some();
 
     let byte_len = total_pixels * 4;
-    let shadow_aos = BufferPointer::from_slice(&shadow.raw_pixels()[..byte_len]).cast::<Vec4u8>();
-    let shadow_img = ImagePointer::new(shadow_aos, width, height, stride_px);
+    let shadow_img =
+        OwnedImagePointer::from_bytes(&shadow.raw_pixels()[..byte_len], width, height, stride_px);
 
     let tiles_slice: &[TileRect] = match &prepared.cache_plan {
         Some(plan) => &plan.tile_rects,
@@ -3717,8 +3674,7 @@ fn encode_prepared_frame_inner(
                     let meta = metas.map_or(&TileEncodeMeta::UNKNOWN, |m| &m[tile_idx]);
                     let tile = encode_cached_tile(
                         tier,
-                        shadow_img,
-                        true,
+                        EncodeImage::Owned(shadow_img),
                         has_alpha,
                         mode,
                         optimize_coding,
@@ -3826,7 +3782,7 @@ fn encode_prepared_frame_inner(
                     prepared.client,
                     prepared.surface,
                     prepared.miss_pixels,
-                    shadow_img,
+                    shadow_img.as_image_pointer(),
                     tier,
                     Some(compressor),
                 );

@@ -62,7 +62,11 @@ impl<'a, T: 'a + Copy> BufferPointer<'a, T> {
     /// valid `T` values (`len * size_of::<T>() <= isize::MAX as usize`), and
     /// remains valid for reads (never deallocated or reallocated) for `'a`.
     #[inline]
-    unsafe fn new_unchecked(ptr: NonNull<T>, len: usize, lifetime: PhantomData<&'a T>) -> Self {
+    pub(crate) unsafe fn new_unchecked(
+        ptr: NonNull<T>,
+        len: usize,
+        lifetime: PhantomData<&'a T>,
+    ) -> Self {
         Self { ptr, len, lifetime }
     }
 
