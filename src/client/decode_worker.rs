@@ -21,11 +21,16 @@
 
 #[cfg(any(feature = "av1", test))]
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::mem;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Instant;
 
@@ -44,6 +49,7 @@ use crate::client::shm_pool::ShmBuffer;
 use crate::client::shm_pool::ShmSlotPool;
 use crate::client_utils::DecodedDamage;
 use crate::control_server::ClientTileCacheSummary;
+use crate::control_server::WireRecordStatus;
 use crate::filtering;
 #[cfg(feature = "av1")]
 use crate::filtering::TileOverlayKind;
@@ -62,6 +68,7 @@ use crate::serialization::framing::TileRect;
 use crate::serialization::load_recv_timestamp_us;
 use crate::serialization::monotonic_clock_us;
 use crate::serialization::wayland::BufferFormat;
+use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::DataRequest;
 use crate::serialization::wayland::Role as WireRole;
@@ -79,6 +86,11 @@ use crate::video::rav1d_dec::Av1Decoder;
 use crate::video::rav1d_dec::choose_rav1d_threads;
 #[cfg(feature = "av1")]
 use crate::video::tile_rects_intersect;
+use crate::wire_trace;
+use crate::wire_trace::WireRecordStatusHandle;
+use crate::wire_trace::WireTraceHeader;
+use crate::wire_trace::WireTraceRecord;
+use crate::wire_trace::WireTraceRecorder;
 
 pub(crate) struct DecodedFrame {
     pub(crate) buffer: RemoteBuffer,
@@ -182,10 +194,66 @@ enum DecodeCommand {
     },
     ClearTileCache,
     ClearVideoDecoders,
+    StartWireRecord {
+        path: PathBuf,
+        reply_tx: Sender<Result<WireRecordStatus>>,
+    },
+    StopWireRecord {
+        reply_tx: Sender<Result<WireRecordStatus>>,
+    },
+    RecordSurfaceDestroyed {
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    },
+    RecordClientSurfacesDestroyed {
+        client_id: ClientId,
+        surface_ids: Vec<WlSurfaceId>,
+    },
     /// Wakes an indefinitely parked worker to recompute SHM pool reclamation deadlines.
     CheckReclaim,
     #[cfg(test)]
     Inspect(Box<dyn FnOnce(&mut ShmSlotPool, &mut filtering::ClientTileCache) + Send>),
+}
+
+struct ActiveWireRecorder {
+    recorder: WireTraceRecorder,
+    seeded_surfaces: HashSet<ClientSurface>,
+    video_synced_surfaces: HashSet<ClientSurface>,
+}
+
+impl ActiveWireRecorder {
+    fn new(recorder: WireTraceRecorder) -> Self {
+        Self {
+            recorder,
+            seeded_surfaces: HashSet::new(),
+            video_synced_surfaces: HashSet::new(),
+        }
+    }
+}
+
+fn snapshot_packed_clean_bgra(
+    buffer: &RemoteBuffer,
+    pool: &mut ShmSlotPool,
+) -> Result<(BufferMetadata, Vec<u8>)> {
+    let width = buffer.metadata.width as usize;
+    let height = buffer.metadata.height as usize;
+    let stride = buffer.active_buffer.stride() as usize;
+    let packed = if let Some(clean) = buffer.clean_pixels.as_deref() {
+        wire_trace::pack_bgra_rows(bytemuck::cast_slice(clean), stride, width, height)
+            .location(loc!())?
+    } else {
+        let raw = pool
+            .raw_data(&buffer.active_buffer)
+            .context(loc!(), "active shm buffer missing from pool")?;
+        wire_trace::pack_bgra_rows(raw, stride, width, height).location(loc!())?
+    };
+    let seed_meta = BufferMetadata {
+        width: buffer.metadata.width,
+        height: buffer.metadata.height,
+        stride: (width * 4) as i32,
+        format: buffer.metadata.format,
+    };
+    Ok((seed_meta, packed))
 }
 
 fn snapshot_active_buffer_clean_pixels(
@@ -284,6 +352,7 @@ fn decode_frame(
     decompressor: &mut ShardingDecompressor,
     tile_cache: &mut filtering::ClientTileCache,
     overlay_enabled: bool,
+    wire_recorder: Option<&mut ActiveWireRecorder>,
 ) -> Result<DecodedFrame> {
     let validated = ValidatedTileStream::new(buffer_stream).location(loc!())?;
     let metadata = validated.metadata();
@@ -318,6 +387,75 @@ fn decode_frame(
             }
         },
     };
+
+    let mut wire_capture = wire_recorder.filter(|rec| !rec.recorder.has_failed());
+    let should_record = if let Some(rec) = wire_capture.as_mut() {
+        if rec.recorder.awaiting_sync() {
+            if validated.header().reset_tile_cache.is_some() {
+                rec.recorder.set_awaiting_sync(false);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+
+    let (rec_header, pending_seed) = if should_record {
+        let header = validated.header().clone();
+        let key = ClientSurface {
+            client: header.client,
+            surface: header.surface,
+        };
+        let is_incremental = header.incremental || !header.copy_rects.is_empty();
+        let rec = wire_capture.as_ref().expect("checked should_record above");
+        let seed = if is_incremental && !rec.seeded_surfaces.contains(&key) {
+            Some(snapshot_packed_clean_bgra(&buffer, pool).location(loc!())?)
+        } else {
+            None
+        };
+        (Some(header), seed)
+    } else {
+        (None, None)
+    };
+
+    let record_completed =
+        |rec_opt: Option<&mut ActiveWireRecorder>,
+         header_opt: Option<crate::serialization::framing::RawBufferHeader>,
+         seed_opt: Option<(BufferMetadata, Vec<u8>)>,
+         tiles: Vec<crate::serialization::framing::CompressedTile>| {
+            if let (Some(rec), Some(header)) = (rec_opt, header_opt) {
+                let key = ClientSurface {
+                    client: header.client,
+                    surface: header.surface,
+                };
+                let ts = rec.recorder.elapsed_ns();
+                let seed_ok = match seed_opt {
+                    Some((seed_meta, packed_bgra)) => rec.recorder.try_record_uncompressed_seed(
+                        ts,
+                        header.client,
+                        header.surface,
+                        seed_meta,
+                        packed_bgra,
+                    ),
+                    None => true,
+                };
+                let wire_bytes = wire_trace::tile_frame_wire_bytes(&header, &tiles);
+                let frame_ok = rec.recorder.try_record(WireTraceRecord::TileFrame {
+                    timestamp_ns: ts,
+                    wire_bytes,
+                    header,
+                    tiles,
+                });
+                if seed_ok && frame_ok {
+                    rec.seeded_surfaces.insert(key);
+                }
+                rec.video_synced_surfaces.remove(&key);
+            }
+        };
 
     if overlay_enabled {
         let stride = buffer.active_buffer.stride() as usize;
@@ -363,14 +501,22 @@ fn decode_frame(
                 decompressor,
             );
         }
-        let spans = filtering::decompress_and_unfilter_streaming_with_stride_and_overlay(
+        let capture = filtering::decompress_and_unfilter_streaming_with_stride_observed(
             validated,
             decompressor,
             clean_bytes,
             stride,
             Some(tile_cache),
+            true,
+            should_record,
         )
         .location(loc!())?;
+        record_completed(
+            wire_capture,
+            rec_header,
+            pending_seed,
+            capture.recorded_tiles,
+        );
 
         let (canvas, canvas_stride) = buffer
             .canvas(None, &[], pool, decompressor)
@@ -387,7 +533,7 @@ fn decode_frame(
             width,
             height,
             metadata.format,
-            &spans,
+            &capture.overlay_spans,
             &copy_rects,
         );
         return Ok(DecodedFrame {
@@ -426,14 +572,33 @@ fn decode_frame(
                 );
             }
         }
-        filtering::decompress_and_unfilter_streaming_with_stride(
-            validated,
-            decompressor,
-            canvas,
-            canvas_stride,
-            Some(tile_cache),
-        )
-        .location(loc!())?;
+        if should_record {
+            let capture = filtering::decompress_and_unfilter_streaming_with_stride_observed(
+                validated,
+                decompressor,
+                canvas,
+                canvas_stride,
+                Some(tile_cache),
+                false,
+                true,
+            )
+            .location(loc!())?;
+            record_completed(
+                wire_capture,
+                rec_header,
+                pending_seed,
+                capture.recorded_tiles,
+            );
+        } else {
+            filtering::decompress_and_unfilter_streaming_with_stride(
+                validated,
+                decompressor,
+                canvas,
+                canvas_stride,
+                Some(tile_cache),
+            )
+            .location(loc!())?;
+        }
         buffer.clear_back_buffer();
         return Ok(DecodedFrame {
             buffer,
@@ -464,14 +629,33 @@ fn decode_frame(
         None => DecodedDamage::full(),
     };
 
-    filtering::decompress_and_unfilter_streaming_with_stride(
-        validated,
-        decompressor,
-        canvas,
-        canvas_stride,
-        Some(tile_cache),
-    )
-    .location(loc!())?;
+    if should_record {
+        let capture = filtering::decompress_and_unfilter_streaming_with_stride_observed(
+            validated,
+            decompressor,
+            canvas,
+            canvas_stride,
+            Some(tile_cache),
+            false,
+            true,
+        )
+        .location(loc!())?;
+        record_completed(
+            wire_capture,
+            rec_header,
+            pending_seed,
+            capture.recorded_tiles,
+        );
+    } else {
+        filtering::decompress_and_unfilter_streaming_with_stride(
+            validated,
+            decompressor,
+            canvas,
+            canvas_stride,
+            Some(tile_cache),
+        )
+        .location(loc!())?;
+    }
 
     Ok(DecodedFrame {
         buffer,
@@ -626,10 +810,10 @@ impl VideoDecoderMap {
         client: ClientId,
         surface: WlSurfaceId,
         header: &RawBufferHeader,
-    ) {
+    ) -> bool {
         let key = ClientSurface { client, surface };
         let Some(entry) = self.decoders.get(&key) else {
-            return;
+            return false;
         };
         let dst = entry.last_dst_rect;
         let overlaps = !header.incremental
@@ -650,7 +834,9 @@ impl VideoDecoderMap {
             });
         if overlaps && self.decoders.remove(&key) {
             release_freed_heap_to_os();
+            return true;
         }
+        false
     }
 
     fn drop_client(&mut self, client: ClientId) {
@@ -682,7 +868,8 @@ impl VideoDecoderMap {
         _client: ClientId,
         _surface: WlSurfaceId,
         _header: &RawBufferHeader,
-    ) {
+    ) -> bool {
+        false
     }
 
     fn drop_client(&mut self, _client: ClientId) {}
@@ -709,7 +896,8 @@ impl VideoDecoderMap {
     level = "debug"
 )]
 fn decode_video_frame(
-    video_frame: VideoFrame,
+    video_frame: &mut VideoFrame,
+    clone_payload: bool,
     mut prev_buffer: Option<RemoteBuffer>,
     pool: &mut ShmSlotPool,
     decompressor: &mut ShardingDecompressor,
@@ -786,8 +974,13 @@ fn decode_video_frame(
                 .get_mut_touch(&key)
                 .expect("video decoder inserted above");
             entry.last_dst_rect = dst_rect;
+            let payload = if clone_payload {
+                video_frame.payload.clone()
+            } else {
+                mem::take(&mut video_frame.payload)
+            };
             match entry.decoder.decode_picture_checked(
-                video_frame.payload,
+                payload,
                 video_frame.encoded_width,
                 video_frame.encoded_height,
                 video_frame.color_space,
@@ -985,7 +1178,8 @@ fn decode_video_frame(
     level = "debug"
 )]
 fn decode_video_frame(
-    video_frame: VideoFrame,
+    video_frame: &mut VideoFrame,
+    _clone_payload: bool,
     _prev_buffer: Option<RemoteBuffer>,
     _pool: &mut ShmSlotPool,
     _decompressor: &mut ShardingDecompressor,
@@ -1057,6 +1251,9 @@ fn decode_worker_loop(
     mut tile_cache: filtering::ClientTileCache,
     tile_cache_snapshot: Arc<Mutex<ClientTileCacheSummary>>,
     mut debug_overlay: bool,
+    mut active_recorder: Option<ActiveWireRecorder>,
+    wire_record_slot: Arc<Mutex<Option<WireRecordStatusHandle>>>,
+    wire_record_active: Arc<AtomicBool>,
 ) {
     let mut video_decoders = VideoDecoderMap::new();
     loop {
@@ -1085,11 +1282,17 @@ fn decode_worker_loop(
                 recv_done_us,
                 overlay_eligible,
             } => {
-                video_decoders.evict_for_speshka_header(
+                let evicted_video = video_decoders.evict_for_speshka_header(
                     client_id,
                     surface_id,
                     &buffer_stream.header,
                 );
+                if evicted_video && let Some(rec) = active_recorder.as_mut() {
+                    rec.video_synced_surfaces.remove(&ClientSurface {
+                        client: client_id,
+                        surface: surface_id,
+                    });
+                }
                 let cache_seq = buffer_stream.header.cache_seq;
                 let had_reset = buffer_stream.header.reset_tile_cache.is_some();
                 let decode_start_us = monotonic_clock_us();
@@ -1100,8 +1303,25 @@ fn decode_worker_loop(
                     &mut decompressor,
                     &mut tile_cache,
                     debug_overlay && overlay_eligible,
+                    active_recorder.as_mut(),
                 )
                 .map_err(DecodeError::Resync);
+                if outcome.is_err()
+                    && let Some(rec) = active_recorder.as_mut()
+                    && !rec.recorder.has_failed()
+                    && tile_cache.occupied_slots() > 0
+                {
+                    // `wprsc` requests a resync on decode failure; wait for the
+                    // resulting in-band `reset_tile_cache` so skipped cache-put
+                    // frames cannot desync the offline trace.
+                    rec.recorder.set_awaiting_sync(true);
+                }
+                if active_recorder
+                    .as_ref()
+                    .is_some_and(|rec| rec.recorder.has_failed())
+                {
+                    wire_record_active.store(false, Ordering::Release);
+                }
                 *tile_cache_snapshot.lock().unwrap() = snapshot_client_tile_cache(&tile_cache);
                 let decode_done_us = monotonic_clock_us();
                 let client_recv_us = recv_done_us
@@ -1164,9 +1384,34 @@ fn decode_worker_loop(
                 recv_done_us,
                 overlay_eligible,
             } => {
+                let mut video_frame = video_frame;
+                let will_record_video = active_recorder.as_ref().is_some_and(|rec| {
+                    !rec.recorder.has_failed()
+                        && !rec.recorder.awaiting_sync()
+                        && (video_frame.is_keyframe
+                            || rec.video_synced_surfaces.contains(&ClientSurface {
+                                client: client_id,
+                                surface: surface_id,
+                            }))
+                });
+                let pending_seed = if will_record_video
+                    && !video_frame.is_full_surface()
+                    && let Some(rec) = active_recorder.as_ref()
+                    && !rec.seeded_surfaces.contains(&ClientSurface {
+                        client: client_id,
+                        surface: surface_id,
+                    })
+                    && let Some(prev) = prev_buffer.as_ref()
+                    && prev.metadata == video_frame.metadata
+                {
+                    snapshot_packed_clean_bgra(prev, &mut pool).ok()
+                } else {
+                    None
+                };
                 let decode_start_us = monotonic_clock_us();
                 let outcome = decode_video_frame(
-                    video_frame,
+                    &mut video_frame,
+                    will_record_video,
                     prev_buffer,
                     &mut pool,
                     &mut decompressor,
@@ -1179,6 +1424,47 @@ fn decode_worker_loop(
                     .and_then(load_recv_timestamp_us)
                     .unwrap_or(decode_start_us);
                 let decode_us = modular_diff_us(decode_done_us, client_recv_us);
+                if outcome.is_ok()
+                    && will_record_video
+                    && let Some(rec) = active_recorder.as_mut()
+                    && !rec.recorder.has_failed()
+                    && !rec.recorder.awaiting_sync()
+                {
+                    let key = ClientSurface {
+                        client: client_id,
+                        surface: surface_id,
+                    };
+                    let ts = rec.recorder.elapsed_ns();
+                    let seed_ok = match pending_seed {
+                        Some((seed_meta, packed_bgra)) => {
+                            rec.recorder.try_record_uncompressed_seed(
+                                ts,
+                                client_id,
+                                surface_id,
+                                seed_meta,
+                                packed_bgra,
+                            )
+                        },
+                        None => true,
+                    };
+                    let wire_bytes = video_frame.wire_bytes();
+                    if seed_ok
+                        && rec.recorder.try_record(WireTraceRecord::VideoFrame {
+                            timestamp_ns: ts,
+                            wire_bytes,
+                            frame: video_frame,
+                        })
+                    {
+                        rec.seeded_surfaces.insert(key);
+                        rec.video_synced_surfaces.insert(key);
+                    }
+                }
+                if active_recorder
+                    .as_ref()
+                    .is_some_and(|rec| rec.recorder.has_failed())
+                {
+                    wire_record_active.store(false, Ordering::Release);
+                }
                 if result_tx
                     .send(DecodeResult {
                         session_gen,
@@ -1218,17 +1504,125 @@ fn decode_worker_loop(
                 surface_id,
             } => {
                 video_decoders.remove(client_id, surface_id);
+                if let Some(rec) = active_recorder.as_mut() {
+                    rec.video_synced_surfaces.remove(&ClientSurface {
+                        client: client_id,
+                        surface: surface_id,
+                    });
+                }
             },
             DecodeCommand::DropClientVideoDecoders { client_id } => {
                 video_decoders.drop_client(client_id);
+                if let Some(rec) = active_recorder.as_mut() {
+                    rec.video_synced_surfaces
+                        .retain(|cs| cs.client != client_id);
+                }
             },
             DecodeCommand::ClearTileCache => {
                 tile_cache.clear_and_trim();
                 video_decoders.clear();
+                if let Some(rec) = active_recorder.as_mut()
+                    && !rec.recorder.has_failed()
+                {
+                    rec.recorder.set_awaiting_sync(false);
+                    rec.video_synced_surfaces.clear();
+                    let ts = rec.recorder.elapsed_ns();
+                    rec.recorder
+                        .try_record(WireTraceRecord::ResetTileCache { timestamp_ns: ts });
+                }
                 *tile_cache_snapshot.lock().unwrap() = snapshot_client_tile_cache(&tile_cache);
             },
             DecodeCommand::ClearVideoDecoders => {
                 video_decoders.clear();
+                if let Some(rec) = active_recorder.as_mut() {
+                    rec.video_synced_surfaces.clear();
+                }
+            },
+            DecodeCommand::StartWireRecord { path, reply_tx } => {
+                let res = if active_recorder
+                    .as_ref()
+                    .is_some_and(|rec| !rec.recorder.has_failed())
+                {
+                    Err(anyhow!("Wire recording is already active."))
+                } else {
+                    // Drop any failed prior recorder before opening a fresh trace.
+                    drop(active_recorder.take());
+                    let header = WireTraceHeader::for_current_process(
+                        tile_cache.configured_l1_bytes() as u64,
+                        tile_cache.configured_l2(),
+                    );
+                    match WireTraceRecorder::start(&path, &header) {
+                        Ok(recorder) => {
+                            if tile_cache.occupied_slots() > 0 {
+                                recorder.set_awaiting_sync(true);
+                            }
+                            let handle = recorder.status_handle();
+                            let status = handle.status();
+                            *wire_record_slot.lock().unwrap() = Some(handle);
+                            wire_record_active.store(true, Ordering::Release);
+                            active_recorder = Some(ActiveWireRecorder::new(recorder));
+                            Ok(status)
+                        },
+                        Err(err) => Err(err),
+                    }
+                };
+                // Control caller may time out before receiving the reply.
+                let _ = reply_tx.send(res);
+            },
+            DecodeCommand::StopWireRecord { reply_tx } => {
+                let res = match active_recorder.take() {
+                    Some(active) => {
+                        wire_record_active.store(false, Ordering::Release);
+                        Ok(active.recorder.stop())
+                    },
+                    None => Err(anyhow!("Wire recording is not active.")),
+                };
+                // Control caller may time out before receiving the reply.
+                let _ = reply_tx.send(res);
+            },
+            DecodeCommand::RecordSurfaceDestroyed {
+                client_id,
+                surface_id,
+            } => {
+                if let Some(rec) = active_recorder.as_mut()
+                    && !rec.recorder.has_failed()
+                {
+                    let key = ClientSurface {
+                        client: client_id,
+                        surface: surface_id,
+                    };
+                    rec.seeded_surfaces.remove(&key);
+                    rec.video_synced_surfaces.remove(&key);
+                    let ts = rec.recorder.elapsed_ns();
+                    rec.recorder.try_record(WireTraceRecord::SurfaceDestroyed {
+                        timestamp_ns: ts,
+                        client: client_id,
+                        surface: surface_id,
+                    });
+                }
+            },
+            DecodeCommand::RecordClientSurfacesDestroyed {
+                client_id,
+                surface_ids,
+            } => {
+                if let Some(rec) = active_recorder.as_mut()
+                    && !rec.recorder.has_failed()
+                {
+                    for surface_id in surface_ids {
+                        let key = ClientSurface {
+                            client: client_id,
+                            surface: surface_id,
+                        };
+                        rec.seeded_surfaces.remove(&key);
+                        rec.video_synced_surfaces.remove(&key);
+                        let ts = rec.recorder.elapsed_ns();
+                        rec.recorder.try_record(WireTraceRecord::SurfaceDestroyed {
+                            timestamp_ns: ts,
+                            client: client_id,
+                            surface: surface_id,
+                        });
+                    }
+                }
             },
             DecodeCommand::CheckReclaim => {},
             #[cfg(test)]
@@ -1237,6 +1631,10 @@ fn decode_worker_loop(
                 *tile_cache_snapshot.lock().unwrap() = snapshot_client_tile_cache(&tile_cache);
             },
         }
+    }
+    if let Some(active) = active_recorder.take() {
+        wire_record_active.store(false, Ordering::Release);
+        let _ = active.recorder.stop();
     }
 }
 
@@ -1305,6 +1703,8 @@ pub(crate) struct DecodePipeline {
     cmd_tx: Option<Arc<Sender<DecodeCommand>>>,
     result_rx: Option<Channel<DecodeResult>>,
     tile_cache_snapshot: Arc<Mutex<ClientTileCacheSummary>>,
+    wire_record_slot: Arc<Mutex<Option<WireRecordStatusHandle>>>,
+    wire_record_active: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -1314,7 +1714,27 @@ impl DecodePipeline {
         decompressor: ShardingDecompressor,
         tile_cache: filtering::ClientTileCache,
         debug_overlay: bool,
+        record_wire: Option<&Path>,
     ) -> Result<Self> {
+        let initial_recorder = match record_wire {
+            Some(path) => {
+                let header = WireTraceHeader::for_current_process(
+                    tile_cache.configured_l1_bytes() as u64,
+                    tile_cache.configured_l2(),
+                );
+                let recorder = WireTraceRecorder::start(path, &header).location(loc!())?;
+                Some(ActiveWireRecorder::new(recorder))
+            },
+            None => None,
+        };
+        let initial_handle = initial_recorder
+            .as_ref()
+            .map(|rec| rec.recorder.status_handle());
+        let wire_record_slot = Arc::new(Mutex::new(initial_handle));
+        let wire_record_active = Arc::new(AtomicBool::new(initial_recorder.is_some()));
+        let worker_record_slot = Arc::clone(&wire_record_slot);
+        let worker_record_active = Arc::clone(&wire_record_active);
+
         let tile_cache_snapshot = Arc::new(Mutex::new(snapshot_client_tile_cache(&tile_cache)));
         let worker_snapshot = Arc::clone(&tile_cache_snapshot);
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
@@ -1338,6 +1758,9 @@ impl DecodePipeline {
                     tile_cache,
                     worker_snapshot,
                     debug_overlay,
+                    initial_recorder,
+                    worker_record_slot,
+                    worker_record_active,
                 );
             })
             .context(loc!(), "failed to spawn wprsc-decode worker thread")?;
@@ -1351,12 +1774,92 @@ impl DecodePipeline {
             cmd_tx: Some(cmd_tx),
             result_rx: Some(result_rx),
             tile_cache_snapshot,
+            wire_record_slot,
+            wire_record_active,
             worker: Some(worker),
         })
     }
 
     pub(crate) fn tile_cache_summary(&self) -> ClientTileCacheSummary {
         *self.tile_cache_snapshot.lock().unwrap()
+    }
+
+    pub(crate) fn wire_record_status(&self) -> Option<WireRecordStatus> {
+        self.wire_record_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(WireRecordStatusHandle::status)
+    }
+
+    pub(crate) fn is_wire_recording_active(&self) -> bool {
+        self.wire_record_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn start_wire_record(&self, path: PathBuf) -> Result<WireRecordStatus> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::StartWireRecord { path, reply_tx })
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("wprsc-decode worker exited before replying"))
+            .location(loc!())?
+    }
+
+    pub(crate) fn stop_wire_record(&self) -> Result<WireRecordStatus> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::StopWireRecord { reply_tx })
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("wprsc-decode worker exited before replying"))
+            .location(loc!())?
+    }
+
+    pub(crate) fn record_surface_destroyed(
+        &self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) -> Result<()> {
+        if !self.is_wire_recording_active() {
+            return Ok(());
+        }
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::RecordSurfaceDestroyed {
+                client_id,
+                surface_id,
+            })
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())
+    }
+
+    pub(crate) fn record_client_surfaces_destroyed(
+        &self,
+        client_id: ClientId,
+        surface_ids: Vec<WlSurfaceId>,
+    ) -> Result<()> {
+        if surface_ids.is_empty() || !self.is_wire_recording_active() {
+            return Ok(());
+        }
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::RecordClientSurfacesDestroyed {
+                client_id,
+                surface_ids,
+            })
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())
     }
 
     pub(crate) fn take_result_channel(&mut self) -> Option<Channel<DecodeResult>> {

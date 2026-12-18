@@ -195,6 +195,9 @@ impl WprsClientState {
             for &surface_id in &surface_ids {
                 self.input.pointer_coalescer.clear_for_surface(surface_id);
             }
+            self.decode_pipeline
+                .record_client_surfaces_destroyed(client, surface_ids.clone())
+                .log_and_ignore(loc!());
             let mut removed_session_keys = Vec::new();
             for surface_id in surface_ids {
                 if let Some(surface) = remote_client.surfaces.get_mut(&surface_id) {

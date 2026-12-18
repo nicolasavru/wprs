@@ -252,6 +252,7 @@ enum TransportPhase {
         attempt_id: u64,
         result_token: RegistrationToken,
         cancelled: Arc<AtomicBool>,
+        warm_cache_resume: bool,
     },
     Stopped,
 }
@@ -492,36 +493,15 @@ impl WprsClientState {
         }
     }
 
-    #[instrument(skip(self), level = "debug")]
-    fn on_backoff_timer_fired(&mut self, expected_backoff_id: u64) {
-        let Some((attempt_id, socket_path, mut connect_options)) =
-            self.transport_driver.as_mut().and_then(|driver| {
-                if !matches!(
-                    driver.phase,
-                    TransportPhase::WaitingBackoff { backoff_id, .. }
-                        if backoff_id == expected_backoff_id
-                ) {
-                    return None;
-                }
-                // Timer callback returns `TimeoutAction::Drop`, so calloop
-                // removes `timer_token` itself.
-                driver.phase = TransportPhase::Stopped;
-                driver.reconnect_attempts = driver
-                    .reconnect_attempts
-                    .checked_add(1)
-                    .expect("reconnect_attempts counter overflowed u64");
-                let attempt_id = driver.next_generation();
-                Some((
-                    attempt_id,
-                    driver.config.socket_path.clone(),
-                    driver.config.connect_options.clone(),
-                ))
-            })
-        else {
-            return;
-        };
+    fn spawn_reconnect_dial(
+        &mut self,
+        attempt_id: u64,
+        socket_path: PathBuf,
+        mut connect_options: ClientConnectOptions,
+    ) {
         connect_options.tile_cache_l2 = self.tile_cache_l2.clamped();
         connect_options.cache_resume = self.tile_cache_resume_token();
+        let warm_cache_resume = !connect_options.cache_resume.is_none();
 
         let (result_tx, result_rx) = channel::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -569,6 +549,7 @@ impl WprsClientState {
                         attempt_id,
                         result_token,
                         cancelled,
+                        warm_cache_resume,
                     };
                 }
             },
@@ -578,6 +559,84 @@ impl WprsClientState {
                 self.stop_transport_driver();
             },
         }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn on_backoff_timer_fired(&mut self, expected_backoff_id: u64) {
+        let Some((attempt_id, socket_path, connect_options)) =
+            self.transport_driver.as_mut().and_then(|driver| {
+                if !matches!(
+                    driver.phase,
+                    TransportPhase::WaitingBackoff { backoff_id, .. }
+                        if backoff_id == expected_backoff_id
+                ) {
+                    return None;
+                }
+                // Timer callback returns `TimeoutAction::Drop`, so calloop
+                // removes `timer_token` itself.
+                driver.phase = TransportPhase::Stopped;
+                driver.reconnect_attempts = driver
+                    .reconnect_attempts
+                    .checked_add(1)
+                    .expect("reconnect_attempts counter overflowed u64");
+                let attempt_id = driver.next_generation();
+                Some((
+                    attempt_id,
+                    driver.config.socket_path.clone(),
+                    driver.config.connect_options.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+        self.spawn_reconnect_dial(attempt_id, socket_path, connect_options);
+    }
+
+    /// Cancels and restarts any in-flight reconnect dial whose connect options
+    /// carried a warm `cache_resume` token so the new session opens with a
+    /// clean in-band `reset_tile_cache` instead of resuming a pre-recording
+    /// tile cache.
+    pub(crate) fn restart_in_flight_warm_dial(&mut self) -> bool {
+        let Some((result_token, cancelled, attempt_id, socket_path, connect_options)) =
+            self.transport_driver.as_mut().and_then(|driver| {
+                if !matches!(
+                    driver.phase,
+                    TransportPhase::Connecting {
+                        warm_cache_resume: true,
+                        ..
+                    }
+                ) {
+                    return None;
+                }
+                let TransportPhase::Connecting {
+                    result_token,
+                    cancelled,
+                    ..
+                } = std::mem::replace(&mut driver.phase, TransportPhase::Stopped)
+                else {
+                    unreachable!("phase matched TransportPhase::Connecting");
+                };
+                driver.reconnect_attempts = driver
+                    .reconnect_attempts
+                    .checked_add(1)
+                    .expect("reconnect_attempts counter overflowed u64");
+                let attempt_id = driver.next_generation();
+                Some((
+                    result_token,
+                    cancelled,
+                    attempt_id,
+                    driver.config.socket_path.clone(),
+                    driver.config.connect_options.clone(),
+                ))
+            })
+        else {
+            return false;
+        };
+        cancelled.store(true, Ordering::Release);
+        self.lh.remove(result_token);
+        info!("Canceling in-flight warm tile-cache reconnect dial and retrying cold.");
+        self.spawn_reconnect_dial(attempt_id, socket_path, connect_options);
+        true
     }
 
     #[instrument(skip(self, outcome, now), level = "debug")]
