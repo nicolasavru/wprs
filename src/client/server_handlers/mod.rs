@@ -425,7 +425,8 @@ impl WprsClientState {
 
         let flush_ctx = crate::client::SurfaceFlushContext::from_globals(&self.globals, &self.qh);
         let mut flushed_playout = false;
-        let prev_buffer = if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+        let (prev_buffer, overlay_eligible) = if let Some(client) =
+            self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
         {
             if !remote_surface.staged_playout.is_empty() {
@@ -438,9 +439,10 @@ impl WprsClientState {
                 remote_surface.playout_pacer.clear_pending();
             }
             remote_surface.decoding = true;
-            remote_surface.buffer.take()
+            let eligible = !matches!(remote_surface.role, Some(Role::Cursor));
+            (remote_surface.buffer.take(), eligible)
         } else {
-            None
+            (None, true)
         };
         if flushed_playout {
             self.flush_committed_pointer_constraints_for_surface(ClientSurface {
@@ -457,6 +459,7 @@ impl WprsClientState {
             buffer_stream,
             prev_buffer,
             recv_done_us.clone(),
+            overlay_eligible,
         ) {
             self.tile_cache_dirty = true;
             if let Some(client) = self.remote_display.clients.get_mut(&client_id)
@@ -500,7 +503,7 @@ impl WprsClientState {
 
         let flush_ctx = crate::client::SurfaceFlushContext::from_globals(&self.globals, &self.qh);
         let mut flushed_playout = false;
-        let (prev_buffer, rearm_playout) = if let Some(client) =
+        let (prev_buffer, rearm_playout, overlay_eligible) = if let Some(client) =
             self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
         {
@@ -542,9 +545,10 @@ impl WprsClientState {
                 remote_surface.buffer.take()
             };
             remote_surface.decoding = true;
-            (prev, rearm)
+            let eligible = !matches!(remote_surface.role, Some(Role::Cursor));
+            (prev, rearm, eligible)
         } else {
-            (None, None)
+            (None, None, true)
         };
         if flushed_playout {
             self.flush_committed_pointer_constraints_for_surface(ClientSurface {
@@ -564,6 +568,7 @@ impl WprsClientState {
             video_frame,
             prev_buffer,
             recv_done_us.clone(),
+            overlay_eligible,
         ) {
             if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                 && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
@@ -1146,6 +1151,10 @@ impl WprsClientState {
                 cache_state_digest,
             }));
 
+        if self.pending_debug_overlay_refresh {
+            self.pending_debug_overlay_refresh = false;
+            self.refresh_debug_overlay_surfaces();
+        }
         self.drain_pending_ordered_requests();
     }
 

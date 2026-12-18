@@ -22,6 +22,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use smithay_client_toolkit::shell::WaylandSurface;
 
 use crate::client::PendingSurfaceAttributes;
+use crate::client::RemoteBuffer;
 use crate::client::RemoteSurface;
 use crate::client::RemoteXdgPopup;
 use crate::client::RemoteXdgToplevel;
@@ -602,7 +603,6 @@ impl WprsClientState {
             remote_surface.add_buffer_delta(surface_state.buffer_delta.take());
         }
 
-        let flush_ctx = SurfaceFlushContext::from_globals(&self.globals, &self.qh);
         let client = self.remote_display.client(&client_id);
         let surfaces = &mut client.surfaces;
 
@@ -625,7 +625,13 @@ impl WprsClientState {
         let mut registered_session_key = None;
         let mut window_geometry_changed = false;
         match &surface_state.role {
-            Some(wayland::Role::Cursor(_)) => {},
+            Some(wayland::Role::Cursor(_)) => {
+                if let Some(remote_surface) = surfaces.get_mut(&surface_id)
+                    && remote_surface.role.is_none()
+                {
+                    remote_surface.role = Some(Role::Cursor);
+                }
+            },
             Some(wayland::Role::SubSurface(subsurface_state)) => {
                 let parent_id = subsurface_state.parent;
                 pause_transitions.extend(
@@ -725,13 +731,22 @@ impl WprsClientState {
                 surface_id, surfaces,
             ));
         }
+        if surfaces.get(&surface_id).is_some_and(|s| {
+            matches!(s.role, Some(Role::Cursor))
+                && s.buffer
+                    .as_ref()
+                    .is_some_and(RemoteBuffer::has_clean_pixels)
+        }) {
+            self.strip_debug_overlay_for_surface(target);
+        }
 
+        let flush_ctx = SurfaceFlushContext::from_globals(&self.globals, &self.qh);
         let border_ctx = self.globals.border_sync_context(
             self.resolved_border_color,
             self.border_width.get(),
             &self.qh,
         );
-
+        let surfaces = &mut self.remote_display.client(&client_id).surfaces;
         // Decouple `wl_surface.commit` from `frame_callback_completed` so new
         // remote frames are published immediately (mailbox semantics) while
         // `draw_buffer_impl` keeps at most one `wl_surface.frame` callback

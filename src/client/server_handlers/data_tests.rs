@@ -16758,6 +16758,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         pool,
         ShardingDecompressor::new(NonZeroUsize::MIN).unwrap(),
         tile_cache,
+        false,
     )
     .unwrap();
 
@@ -16829,6 +16830,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             },
             None,
             None,
+            true,
         )
         .unwrap();
     let res1 = pipeline.recv_result_for_test().unwrap();
@@ -16863,6 +16865,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             make_subrect_vf(2, 64, 48, 64, 64),
             None,
             None,
+            true,
         )
         .unwrap();
     let res_err = pipeline.recv_result_for_test().unwrap();
@@ -16886,6 +16889,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             make_subrect_vf(3, interior.x, interior.y, interior.w, interior.h),
             Some(buf),
             None,
+            true,
         )
         .unwrap();
     let res2 = pipeline.recv_result_for_test().unwrap();
@@ -16930,6 +16934,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             make_subrect_vf(4, top_left.x, top_left.y, top_left.w, top_left.h),
             Some(buf2),
             None,
+            true,
         )
         .unwrap();
     let res3 = pipeline.recv_result_for_test().unwrap();
@@ -16972,6 +16977,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             ),
             Some(buf3),
             None,
+            true,
         )
         .unwrap();
     let res4 = pipeline.recv_result_for_test().unwrap();
@@ -18234,4 +18240,71 @@ fn test_wprsc_set_log_level_scopes_atomicity_cap_and_disconnect() {
             .stderr,
         "error"
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_set_debug_overlay_control_actions_and_info() {
+    use std::thread;
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::channel as calloop_channel;
+
+    use crate::client::ClientControlCommand;
+    use crate::client::handle_wprsc_control_line;
+    use crate::control_server::DebugOverlayAction;
+    use crate::control_server::SetDebugOverlayResponse;
+    use crate::control_server::WprscControlRequest;
+    use crate::control_server::control_reply_channel;
+
+    let mut h = ClientDndHarness::new();
+    assert!(!h.client.debug_overlay_enabled());
+    assert!(!h.client.collect_info().debug_overlay);
+
+    // Direct `ClientControlCommand::SetDebugOverlay` covers On / Off / Toggle.
+    for (action, expected) in [
+        (DebugOverlayAction::On, true),
+        (DebugOverlayAction::On, true),
+        (DebugOverlayAction::Toggle, false),
+        (DebugOverlayAction::Toggle, true),
+        (DebugOverlayAction::Off, false),
+        (DebugOverlayAction::Off, false),
+    ] {
+        let (tx, rx) = control_reply_channel();
+        h.client
+            .handle_control_command(ClientControlCommand::SetDebugOverlay {
+                action,
+                reply_tx: tx,
+            });
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap(),
+            SetDebugOverlayResponse { enabled: expected }
+        );
+        assert_eq!(h.client.debug_overlay_enabled(), expected);
+        assert_eq!(h.client.collect_info().debug_overlay, expected);
+    }
+
+    // `handle_wprsc_control_line` dispatches `set_debug_overlay` cleanly.
+    let (cmd_tx, cmd_rx) = calloop_channel::channel::<ClientControlCommand>();
+    let caps = h.client.capabilities.clone();
+    let line = serde_json::to_string(&WprscControlRequest::SetDebugOverlay {
+        action: DebugOverlayAction::Toggle,
+    })
+    .unwrap();
+    let handle = thread::spawn(move || {
+        handle_wprsc_control_line(&line, &caps, &cmd_tx, Duration::from_secs(2))
+    });
+    let cmd = loop {
+        if let Ok(cmd) = cmd_rx.try_recv() {
+            break cmd;
+        }
+        thread::yield_now();
+    };
+    h.client.handle_control_command(cmd);
+    let reply_json = handle.join().unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<SetDebugOverlayResponse>(&reply_json).unwrap(),
+        SetDebugOverlayResponse { enabled: true }
+    );
+    assert!(h.client.collect_info().debug_overlay);
 }
