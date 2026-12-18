@@ -2100,6 +2100,8 @@ pub enum SurfaceEventPayload {
     /// dropping the surface's shadow buffer.
     VideoKeyframeRequested,
     PreferredFractionalScale(u32),
+    PreferredBufferScale(i32),
+    PreferredBufferTransform(Transform),
     Paused(bool),
 }
 

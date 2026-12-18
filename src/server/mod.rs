@@ -942,6 +942,10 @@ pub(crate) struct SessionSurfaceState {
     /// Latest host `wp_fractional_scale_v1.preferred_scale` numerator
     /// (`scale120 / 120`) received from the active `wprsc` connection.
     pub(crate) preferred_fractional_scale: Option<NonZeroU32>,
+    /// Latest host `wl_surface.preferred_buffer_scale` (v6, `>= 1`).
+    pub(crate) preferred_buffer_scale: Option<i32>,
+    /// Latest host `wl_surface.preferred_buffer_transform` (v6).
+    pub(crate) preferred_buffer_transform: Option<crate::serialization::wayland::Transform>,
     /// Whether this toplevel's committed `xdg_toplevel_icon_v1` changed since
     /// the last `SurfaceRequestPayload::Commit` sent to the active `wprsc`.
     pub(crate) toplevel_icon_dirty: bool,
@@ -983,6 +987,8 @@ impl SessionSurfaceState {
             && !self.committed
             && self.held_frame_callbacks.is_none()
             && self.preferred_fractional_scale.is_none()
+            && self.preferred_buffer_scale.is_none()
+            && self.preferred_buffer_transform.is_none()
             && !self.toplevel_icon_dirty
             && !self.paused
             && video_empty
@@ -1477,6 +1483,31 @@ impl ClientSession {
             .preferred_fractional_scale = Some(scale120);
     }
 
+    pub(crate) fn set_preferred_buffer_scale(
+        &mut self,
+        surface_id: WlSurfaceId,
+        scale: i32,
+    ) -> (i32, crate::serialization::wayland::Transform) {
+        let entry = self.surfaces.entry(surface_id).or_default();
+        entry.preferred_buffer_scale = Some(scale);
+        (
+            scale,
+            entry
+                .preferred_buffer_transform
+                .unwrap_or(crate::serialization::wayland::Transform::Normal),
+        )
+    }
+
+    pub(crate) fn set_preferred_buffer_transform(
+        &mut self,
+        surface_id: WlSurfaceId,
+        transform: crate::serialization::wayland::Transform,
+    ) -> (i32, crate::serialization::wayland::Transform) {
+        let entry = self.surfaces.entry(surface_id).or_default();
+        entry.preferred_buffer_transform = Some(transform);
+        (entry.preferred_buffer_scale.unwrap_or(1), transform)
+    }
+
     #[inline]
     pub(crate) fn is_toplevel_icon_dirty(&self, surface_id: WlSurfaceId) -> bool {
         self.surfaces
@@ -1517,20 +1548,18 @@ impl ClientSession {
     }
 }
 
-/// Computes the fallback integer output scale (`>= 1.0`) for a surface when no
-/// host `wp_fractional_scale_v1` preference has been received in the active
-/// session.
+/// Computes the fallback output scale (`>= 1.0`) for a surface when no host
+/// `wp_fractional_scale_v1` preference has been received in the active session.
 pub(crate) fn fallback_fractional_scale(
     output_ids: &[u32],
     outputs: &HashMap<u32, (Output, GlobalId)>,
 ) -> f64 {
-    let max_scale = output_ids
+    output_ids
         .iter()
         .filter_map(|id| outputs.get(id))
-        .map(|(output, _)| output.current_scale().integer_scale().max(1))
-        .max()
-        .unwrap_or(1);
-    f64::from(max_scale)
+        .map(|(output, _)| output.current_scale().fractional_scale())
+        .filter(|scale| scale.is_finite())
+        .fold(1.0_f64, f64::max)
 }
 
 fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface) {
@@ -1931,7 +1960,7 @@ impl WprsServerState {
         Ok(Self {
             dh: dh.clone(),
             lh,
-            compositor_state: CompositorState::new::<Self>(&dh),
+            compositor_state: CompositorState::new_v6::<Self>(&dh),
             start_time,
             presentation_pacer: PresentationPacer::new(start_time),
             frame_interval,

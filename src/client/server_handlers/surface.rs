@@ -123,7 +123,13 @@ impl WprsClientState {
     }
 
     fn replay_rebound_surface_host_state(&mut self, target: ClientSurface) {
-        let Some((wl_surface, fractional_scale, toplevel_replay)) = self
+        let Some((
+            wl_surface,
+            fractional_scale,
+            preferred_buffer_scale,
+            preferred_buffer_transform,
+            toplevel_replay,
+        )) = self
             .remote_display
             .clients
             .get_mut(&target.client)
@@ -131,6 +137,8 @@ impl WprsClientState {
             .map(|surface| {
                 let wl_surface = surface.wl_surface().clone();
                 let fractional_scale = surface.fractional_scale_tracker.last_sent_scale120();
+                let preferred_buffer_scale = surface.last_preferred_buffer_scale;
+                let preferred_buffer_transform = surface.last_preferred_buffer_transform;
                 let toplevel_replay = if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
                     let last_configure = toplevel.last_host_configure;
                     let last_suspended = toplevel.last_host_suspended;
@@ -140,7 +148,13 @@ impl WprsClientState {
                 } else {
                     None
                 };
-                (wl_surface, fractional_scale, toplevel_replay)
+                (
+                    wl_surface,
+                    fractional_scale,
+                    preferred_buffer_scale,
+                    preferred_buffer_transform,
+                    toplevel_replay,
+                )
             })
         else {
             return;
@@ -154,6 +168,22 @@ impl WprsClientState {
                 .send(SendType::Object(Event::Surface(SurfaceEvent {
                     surface_id: target.surface,
                     payload: SurfaceEventPayload::PreferredFractionalScale(scale120),
+                })));
+        }
+        if let Some(scale) = preferred_buffer_scale {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::Surface(SurfaceEvent {
+                    surface_id: target.surface,
+                    payload: SurfaceEventPayload::PreferredBufferScale(scale),
+                })));
+        }
+        if let Some(transform) = preferred_buffer_transform {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::Surface(SurfaceEvent {
+                    surface_id: target.surface,
+                    payload: SurfaceEventPayload::PreferredBufferTransform(transform),
                 })));
         }
 
@@ -394,6 +424,7 @@ impl WprsClientState {
             }
         }
 
+        let mut was_mapped = false;
         {
             let client = self.remote_display.client(&client_id);
             let mut pause_transition = None;
@@ -435,6 +466,7 @@ impl WprsClientState {
                         remote_surface.playout_pacer.reset();
                     }
 
+                    was_mapped = remote_surface.has_committed_buffer;
                     pause_transition = remote_surface
                         .apply_buffer(
                             buffer_assignment.clone(),
@@ -655,7 +687,10 @@ impl WprsClientState {
             self.selection
                 .apply_pending_toplevel_drag_attach(target, toplevel.local_window.xdg_toplevel());
         }
-        if buffer_removed && let Some(remote_surface) = surfaces.get_mut(&surface_id) {
+        if buffer_removed
+            && was_mapped
+            && let Some(remote_surface) = surfaces.get_mut(&surface_id)
+        {
             match &mut remote_surface.role {
                 Some(Role::XdgToplevel(toplevel)) => toplevel.reset_on_unmap(),
                 Some(Role::XdgPopup(popup)) => popup.reset_on_unmap(),
