@@ -20,6 +20,7 @@ use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
+use smithay_client_toolkit::reexports::client::protocol::wl_surface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 
 use crate::constants;
@@ -170,6 +171,12 @@ impl FrameDamage {
         match std::mem::replace(self, Self::Empty) {
             Self::Empty => {},
             Self::Rects(damage_rects) => {
+                if wl_surface.version() < wl_surface::REQ_DAMAGE_BUFFER_SINCE {
+                    if !damage_rects.is_empty() {
+                        wl_surface.damage(0, 0, i32::MAX, i32::MAX);
+                    }
+                    return;
+                }
                 for damage_rect in damage_rects {
                     wl_surface.damage_buffer(
                         damage_rect.loc.x,
@@ -180,9 +187,26 @@ impl FrameDamage {
                 }
             },
             Self::Full => {
-                wl_surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+                damage_surface_buffer(wl_surface, 0, 0, i32::MAX, i32::MAX);
             },
         }
+    }
+}
+
+/// Submits buffer-space damage on `wl_surface` v4+, or falls back to a full
+/// surface-space `wl_surface.damage` on older compositor versions so scaled or
+/// transformed buffers are never under-damaged.
+pub(crate) fn damage_surface_buffer(
+    wl_surface: &WlSurface,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) {
+    if wl_surface.version() >= wl_surface::REQ_DAMAGE_BUFFER_SINCE {
+        wl_surface.damage_buffer(x, y, width, height);
+    } else {
+        wl_surface.damage(0, 0, i32::MAX, i32::MAX);
     }
 }
 

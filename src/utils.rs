@@ -281,6 +281,16 @@ pub fn bind_user_socket<P: AsRef<Path>>(sock_path: P) -> Result<UnixListener> {
     Ok(listener)
 }
 
+/// Retries an I/O operation while it fails with [`io::ErrorKind::Interrupted`].
+pub fn retry_eintr<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match f() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
 // https://github.com/nvzqz/static-assertions/issues/21
 /// Rebases 32-bit wrapping host input millisecond timestamps onto the server's
 /// local clock epoch while preserving exact inter-event deltas.

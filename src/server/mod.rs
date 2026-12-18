@@ -54,6 +54,7 @@ use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::dmabuf::DmabufFeedback;
+use smithay::wayland::dmabuf::DmabufGlobal;
 use smithay::wayland::dmabuf::DmabufState;
 use smithay::wayland::fixes::FixesState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
@@ -1572,7 +1573,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     // parents before entering `with_states` (avoiding nested surface locks) and
     // before emitting `SurfaceRequestPayload::Destroyed`.
     state.on_xdg_foreign_surface_destroyed(WlSurfaceId::from_surface(surface));
-    let (surface_id, was_deferred) = compositor::with_states(surface, |surface_data| {
+    let (surface_id, was_deferred, output_ids) = compositor::with_states(surface, |surface_data| {
         let mut tracked = surface_data
             .data_map
             .get::<LockedSurfaceState>()
@@ -1582,6 +1583,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .unwrap();
         tracked.set_committed_wl_buffer(None);
         tracked.dmabuf.clear();
+        let output_ids = mem::take(&mut tracked.state.output_ids);
         let surface_state = &tracked.state;
 
         state.cancel_dmabuf_fence_blockers_for_surface(surface_state.id);
@@ -1613,8 +1615,16 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .is_some_and(|session| session.remove_surface(surface_state.id).was_deferred);
         state.retire_surface_band_dict(surface_state.client, surface_state.id);
         state.discard_in_flight_shadow_for(surface_state.id);
-        (surface_state.id, was_deferred)
+        (surface_state.id, was_deferred, output_ids)
     });
+    for output_id in output_ids {
+        if let Some((output, _)) = state.outputs.get(&output_id) {
+            output.leave(surface);
+        }
+    }
+    for (output, _) in state.outputs.values() {
+        output.cleanup();
+    }
     if was_deferred {
         state.flush_ready_deferred_sync_ancestors();
     }
@@ -1691,6 +1701,20 @@ impl InFlightEncode {
             self.discard_video_encoder = true;
         }
     }
+}
+
+/// Default per-client Wayland outbound buffer cap (256 KiB) bounding memory
+/// usage when a slow client stops draining its socket.
+pub const DEFAULT_CLIENT_MAX_BUFFER_SIZE: usize = 256 * 1024;
+
+/// Grace period to retain a disabled Wayland global before destroying it so
+/// clients with in-flight `wl_registry.bind` requests are not disconnected.
+pub(crate) const RETIRED_GLOBAL_GRACE: Duration = Duration::from_secs(5);
+
+pub(crate) enum RetiredGlobal {
+    Output { id: GlobalId, _output: Output },
+    Global(GlobalId),
+    Dmabuf(DmabufGlobal),
 }
 
 pub struct WprsServerState {
@@ -1822,6 +1846,8 @@ pub struct WprsServerState {
     /// kept in sync with `xdg_shell_state` via `XdgShellHandler`.
     pub(crate) popup_surfaces: HashMap<ObjectId, PopupSurface>,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
+    pub(crate) retired_globals: VecDeque<(Instant, RetiredGlobal)>,
+    retired_globals_timer_armed: bool,
     pub(crate) session: Option<ClientSession>,
     /// Optional systemd `sd_notify` handle for live `STATUS=...` updates on
     /// client attach/detach.
@@ -1883,6 +1909,7 @@ impl WprsServerState {
         state_dir: Option<PathBuf>,
         dmabuf_config: DmabufConfig,
     ) -> Result<Self> {
+        dh.set_default_max_buffer_size(DEFAULT_CLIENT_MAX_BUFFER_SIZE);
         let dmabuf_mode = dmabuf_config.mode;
         #[cfg(feature = "dmabuf")]
         let dmabuf_render_node = dmabuf_config.drm_render_node.clone();
@@ -2061,9 +2088,82 @@ impl WprsServerState {
             toplevel_surfaces: HashMap::new(),
             popup_surfaces: HashMap::new(),
             outputs: HashMap::new(),
+            retired_globals: VecDeque::new(),
+            retired_globals_timer_armed: false,
             session: None,
             systemd_notifier: None,
         })
+    }
+
+    pub(crate) fn retire_output_global(&mut self, output: Output, id: GlobalId) {
+        self.dh.disable_global::<Self>(id.clone());
+        self.retire_global_entry(RetiredGlobal::Output {
+            id,
+            _output: output,
+        });
+    }
+
+    pub(crate) fn retire_global(&mut self, id: GlobalId) {
+        self.dh.disable_global::<Self>(id.clone());
+        self.retire_global_entry(RetiredGlobal::Global(id));
+    }
+
+    pub(crate) fn retire_dmabuf_global(&mut self, global: DmabufGlobal) {
+        self.dmabuf_state.disable_global::<Self>(&self.dh, &global);
+        self.retire_global_entry(RetiredGlobal::Dmabuf(global));
+    }
+
+    fn retire_global_entry(&mut self, entry: RetiredGlobal) {
+        let now = Instant::now();
+        self.retired_globals
+            .push_back((now + RETIRED_GLOBAL_GRACE, entry));
+        self.arm_retired_globals_timer(now);
+    }
+
+    fn arm_retired_globals_timer(&mut self, now: Instant) {
+        if self.retired_globals_timer_armed {
+            return;
+        }
+        let Some(&(deadline, _)) = self.retired_globals.front() else {
+            return;
+        };
+        self.retired_globals_timer_armed = true;
+        let delay = deadline.saturating_duration_since(now);
+        self.lh
+            .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                state.retired_globals_timer_armed = false;
+                state.flush_expired_retired_globals(Instant::now());
+                TimeoutAction::Drop
+            })
+            .expect("retired-global timer registration should never fail");
+    }
+
+    pub(crate) fn flush_expired_retired_globals(&mut self, now: Instant) -> usize {
+        let mut removed = 0;
+        while let Some((deadline, _)) = self.retired_globals.front() {
+            if *deadline > now {
+                break;
+            }
+            let (_, entry) = self.retired_globals.pop_front().unwrap();
+            match entry {
+                RetiredGlobal::Output {
+                    id,
+                    _output: output,
+                } => {
+                    self.dh.remove_global::<Self>(id);
+                    drop(output);
+                },
+                RetiredGlobal::Global(id) => {
+                    self.dh.remove_global::<Self>(id);
+                },
+                RetiredGlobal::Dmabuf(global) => {
+                    self.dmabuf_state.destroy_global::<Self>(&self.dh, global);
+                },
+            }
+            removed += 1;
+        }
+        self.arm_retired_globals_timer(now);
+        removed
     }
 
     /// Returns the process-lifetime 128-bit server identity minted once in

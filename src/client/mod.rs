@@ -105,6 +105,7 @@ use crate::client_utils::SeatObject;
 use crate::client_utils::SwapchainStep;
 use crate::client_utils::advance_two_slot_swapchain;
 use crate::client_utils::combine_rect_history;
+use crate::client_utils::damage_surface_buffer;
 use crate::client_utils::rect_covered_by;
 use crate::client_utils::rects_complement;
 use crate::client_utils::rects_complement_bounded;
@@ -6660,7 +6661,7 @@ impl RemoteSurface {
             };
             spb_buf.attach_to(wl_surface, dx, dy).location(loc!())?;
             self.frame_damage = FrameDamage::Empty;
-            wl_surface.damage_buffer(0, 0, 1, 1);
+            damage_surface_buffer(wl_surface, 0, 0, 1, 1);
             spb_buf.dirty = false;
             true
         } else {
@@ -6704,13 +6705,19 @@ impl RemoteSurface {
     }
 
     pub fn set_transformation(&mut self, scale: i32, transform: Option<Transform>) {
+        use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+
         if self.buffer_scale != scale {
-            self.wl_surface().set_buffer_scale(scale);
+            if self.wl_surface().version() >= wl_surface::REQ_SET_BUFFER_SCALE_SINCE {
+                self.wl_surface().set_buffer_scale(scale);
+            }
             self.buffer_scale = scale;
         }
         let transform = transform.unwrap_or(Transform::Normal);
         if self.buffer_transform != transform {
-            self.wl_surface().set_buffer_transform(transform);
+            if self.wl_surface().version() >= wl_surface::REQ_SET_BUFFER_TRANSFORM_SINCE {
+                self.wl_surface().set_buffer_transform(transform);
+            }
             self.buffer_transform = transform;
         }
     }

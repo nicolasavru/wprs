@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
 use std::env;
 use std::fs;
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use bpaf::Parser;
 use smithay::reexports::calloop::EventLoop;
@@ -27,9 +30,11 @@ use smithay::reexports::calloop::Mode;
 use smithay::reexports::calloop::PostAction;
 use smithay::reexports::calloop::channel::Event;
 use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::ping::make_ping;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_server::Display;
+use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
 use smithay::wayland::socket::ListeningSocketSource;
 use wprs::args;
 use wprs::args::AdaptiveHybridConfig;
@@ -123,6 +128,11 @@ fn init_wayland_listener(
 ) -> Result<()> {
     let writer = state.serializer.writer();
     let mut dh = display.handle();
+    let poll_fd = display.backend().poll_fd().try_clone_to_owned().unwrap();
+    let display = Rc::new(RefCell::new(display));
+    let dead_clients: Arc<Mutex<Vec<BackendClientId>>> = Arc::new(Mutex::new(Vec::new()));
+    let (dead_ping, dead_ping_source) = make_ping().location(loc!())?;
+    let dead_clients_listener = dead_clients.clone();
 
     match inherited_listener {
         Some(listener) => {
@@ -130,9 +140,12 @@ fn init_wayland_listener(
             event_loop
                 .handle()
                 .insert_source(listening_socket, move |stream, _, _| {
-                    if let Err(err) =
-                        dh.insert_client(stream, Arc::new(ClientState::new(writer.clone())))
-                    {
+                    let client_state = Arc::new(ClientState::new_with_dead_client_queue(
+                        writer.clone(),
+                        dead_clients_listener.clone(),
+                        dead_ping.clone(),
+                    ));
+                    if let Err(err) = dh.insert_client(stream, client_state) {
                         warn!("Failed to insert Wayland client from inherited socket: {err}");
                     }
                 })
@@ -144,9 +157,12 @@ fn init_wayland_listener(
             event_loop
                 .handle()
                 .insert_source(listening_socket, move |stream, _, _| {
-                    if let Err(err) =
-                        dh.insert_client(stream, Arc::new(ClientState::new(writer.clone())))
-                    {
+                    let client_state = Arc::new(ClientState::new_with_dead_client_queue(
+                        writer.clone(),
+                        dead_clients_listener.clone(),
+                        dead_ping.clone(),
+                    ));
+                    if let Err(err) = dh.insert_client(stream, client_state) {
                         warn!("Failed to insert Wayland client: {err}");
                     }
                 })
@@ -154,19 +170,36 @@ fn init_wayland_listener(
         },
     }
 
+    let display_dispatch = display.clone();
     event_loop
         .handle()
         .insert_source(
-            Generic::new(
-                display.backend().poll_fd().try_clone_to_owned().unwrap(),
-                Interest::READ,
-                Mode::Level,
-            ),
+            Generic::new(poll_fd, Interest::READ, Mode::Level),
             move |_, _, state| {
-                display.dispatch_clients(state).unwrap();
+                if let Err(err) =
+                    utils::retry_eintr(|| display_dispatch.borrow_mut().dispatch_clients(state))
+                {
+                    error!(?err, "Failed to dispatch Wayland clients.");
+                }
                 Ok(PostAction::Continue)
             },
         )
+        .location(loc!())?;
+
+    // Run `dispatch_single_client` for clients disconnected/killed outside
+    // `dispatch_clients` so `wayland-backend` executes `State::cleanup()`
+    // promptly instead of waiting for another readable client event.
+    event_loop
+        .handle()
+        .insert_source(dead_ping_source, move |_, _, state| {
+            let pending: Vec<BackendClientId> = std::mem::take(&mut *dead_clients.lock().unwrap());
+            let mut display = display.borrow_mut();
+            let backend = display.backend();
+            for client_id in pending {
+                let _ =
+                    utils::retry_eintr(|| backend.dispatch_single_client(state, client_id.clone()));
+            }
+        })
         .location(loc!())?;
 
     Ok(())
@@ -373,7 +406,9 @@ pub fn main() -> Result<()> {
 
     event_loop
         .run(None, &mut state, move |state| {
-            state.dh.flush_clients().unwrap();
+            if let Err(err) = utils::retry_eintr(|| state.dh.flush_clients()) {
+                error!(?err, "Failed to flush Wayland clients.");
+            }
         })
         .location(loc!())?;
 

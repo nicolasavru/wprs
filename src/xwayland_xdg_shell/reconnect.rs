@@ -427,7 +427,7 @@ pub fn connector_for_socket_path(socket_path: PathBuf) -> OuterWaylandConnector 
 
 /// Event yielded by [`ReconnectableWaylandSource`].
 #[derive(Debug)]
-pub(crate) enum OuterWaylandEvent {
+pub enum OuterWaylandEvent {
     Dispatch,
     Disconnected(String),
 }
@@ -438,7 +438,7 @@ pub(crate) enum OuterWaylandEvent {
 /// aborting the event loop, while dynamically toggling [`Interest::WRITE`] on
 /// `WouldBlock` flushes so buffered requests drain without busy-spinning.
 #[derive(Debug)]
-pub(crate) struct ReconnectableWaylandSource<D> {
+pub struct ReconnectableWaylandSource<D> {
     queue: EventQueue<D>,
     connection_source: Generic<Connection>,
     read_guard: Option<ReadEventsGuard>,
@@ -450,7 +450,7 @@ pub(crate) struct ReconnectableWaylandSource<D> {
 }
 
 impl<D> ReconnectableWaylandSource<D> {
-    pub(crate) fn new(conn: Connection, queue: EventQueue<D>) -> Self {
+    pub fn new(conn: Connection, queue: EventQueue<D>) -> Self {
         Self {
             queue,
             connection_source: Generic::new(conn, Interest::READ, Mode::Level),

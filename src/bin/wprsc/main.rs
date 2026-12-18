@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::channel::Event;
-use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::ConnectError;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
@@ -48,6 +49,8 @@ use wprs::state_dir;
 use wprs::systemd::TerminationSignalSource;
 use wprs::time::BootTime;
 use wprs::utils;
+use wprs::xwayland_xdg_shell::reconnect::OuterWaylandEvent;
+use wprs::xwayland_xdg_shell::reconnect::ReconnectableWaylandSource;
 
 wprs::define_bin_config! {
     bin_name = "wprsc",
@@ -240,12 +243,32 @@ fn main() -> Result<()> {
         .location(loc!())?;
     }
 
-    WaylandSource::new(conn, event_queue)
-        .insert(event_loop.handle())
+    let host_wayland_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let host_wayland_error_cb = host_wayland_error.clone();
+    let wayland_loop_signal = event_loop.get_signal();
+    event_loop
+        .handle()
+        .insert_source(
+            ReconnectableWaylandSource::new(conn, event_queue),
+            move |event, queue, state: &mut WprsClientState| match event {
+                OuterWaylandEvent::Dispatch => queue.dispatch_pending(state),
+                OuterWaylandEvent::Disconnected(reason) => {
+                    error!(%reason, "Host Wayland connection disconnected.");
+                    *host_wayland_error_cb.borrow_mut() = Some(reason);
+                    state.stop_for_shutdown();
+                    wayland_loop_signal.stop();
+                    Ok(0)
+                },
+            },
+        )
         .location(loc!())?;
 
     event_loop.run(None, &mut state, |_| {}).location(loc!())?;
     drop(session_lock_monitor);
+
+    if let Some(reason) = host_wayland_error.borrow_mut().take() {
+        return Err(anyhow!("Host Wayland connection disconnected: {reason}"));
+    }
 
     match state.disconnect_reason() {
         Some(DisconnectReason::Displaced) => {

@@ -1808,8 +1808,9 @@ impl WprsServerState {
                     output.id,
                     removed.as_ref().map(|(local_output, _)| local_output),
                 );
-                if let Some((_, global_id)) = removed {
-                    self.dh.remove_global::<Self>(global_id);
+                if let Some((output, global_id)) = removed {
+                    output.cleanup();
+                    self.retire_output_global(output, global_id);
                 }
             },
             OutputEvent::SyncComplete => {
@@ -1858,15 +1859,10 @@ impl WprsServerState {
             self.update_all_surface_dmabuf_feedback(&hardware_feedback, false);
         }
         if let Some(local_global) = self.local_passthrough_dmabuf_global.take() {
-            self.dmabuf_state
-                .disable_global::<Self>(&self.dh, &local_global.global);
-            self.dmabuf_state
-                .destroy_global::<Self>(&self.dh, local_global.global);
+            self.retire_dmabuf_global(local_global.global);
         }
         if let Some(local_syncobj) = self.local_passthrough_syncobj_state.take() {
-            let global_id = local_syncobj.into_global();
-            self.dh.disable_global::<Self>(global_id.clone());
-            self.dh.remove_global::<Self>(global_id);
+            self.retire_global(local_syncobj.into_global());
         }
     }
 
@@ -1974,10 +1970,7 @@ impl WprsServerState {
                 }
             } else {
                 if let Some(old) = self.local_passthrough_dmabuf_global.take() {
-                    self.dmabuf_state
-                        .disable_global::<Self>(&self.dh, &old.global);
-                    self.dmabuf_state
-                        .destroy_global::<Self>(&self.dh, old.global);
+                    self.retire_dmabuf_global(old.global);
                 }
                 let created = if let Some(dev_u64) = sanitized.main_device {
                     let (planned, fallback) = plan_local_dmabuf_feedback_tranches(
@@ -2055,9 +2048,7 @@ impl WprsServerState {
                     );
                 }
             } else if let Some(old_syncobj) = self.local_passthrough_syncobj_state.take() {
-                let global_id = old_syncobj.into_global();
-                self.dh.disable_global::<Self>(global_id.clone());
-                self.dh.remove_global::<Self>(global_id);
+                self.retire_global(old_syncobj.into_global());
             }
             sanitized.supports_explicit_sync && self.local_passthrough_syncobj_state.is_some()
         };
@@ -2290,6 +2281,9 @@ impl WprsServerState {
                     held.ready_at,
                 );
             }
+        }
+        for (output, _) in self.outputs.values() {
+            output.cleanup();
         }
         // On a genuine detach (not immediate displacement handover), answer any
         // committed xdg-shell surface that never received its initial configure
@@ -4053,8 +4047,9 @@ impl WprsServerState {
                 popup_state.grab_serial = None;
             }
         });
-        for (_, (_, global_id)) in old_outputs {
-            self.dh.remove_global::<Self>(global_id);
+        for (_, (output, global_id)) in old_outputs {
+            output.cleanup();
+            self.retire_output_global(output, global_id);
         }
         self.refresh_target_framerate();
         if self.session.is_some() {
