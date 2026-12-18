@@ -454,7 +454,7 @@ impl XwaylandClientState {
     ) -> Result<Self> {
         let shm_state = Shm::bind(globals, &qh).context(loc!(), "wl_shm is not available")?;
         let pool =
-            Some(SlotPool::new(3840 * 2160, &shm_state).context(loc!(), "failed to create pool")?);
+            Some(SlotPool::new(256 * 1024, &shm_state).context(loc!(), "failed to create pool")?);
         let compositor_state = Arc::new(
             CompositorState::bind(globals, &qh)
                 .context(loc!(), "wl_compositor is not available")?,

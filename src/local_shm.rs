@@ -760,7 +760,8 @@ fn create_anonymous_unlinked_shm_file_in_dirs(dirs: &[PathBuf]) -> io::Result<Ow
 ///
 /// Returns `(fd, allow_sealing)`.
 #[cfg(target_os = "linux")]
-fn create_backing_shm_fd_with(
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn create_backing_shm_fd_with(
     create_memfd: impl Fn(MFdFlags) -> nix::Result<OwnedFd>,
     fallback_dirs: &[PathBuf],
 ) -> io::Result<(OwnedFd, bool)> {
@@ -781,7 +782,7 @@ fn create_backing_shm_fd_with(
 }
 
 #[cfg(target_os = "linux")]
-fn create_backing_shm_fd(name: &CStr) -> io::Result<(OwnedFd, bool)> {
+pub(crate) fn create_backing_shm_fd(name: &CStr) -> io::Result<(OwnedFd, bool)> {
     let dirs = shm_fallback_candidate_dirs();
     create_backing_shm_fd_with(|flags| memfd::memfd_create(name, flags), &dirs)
 }
@@ -1015,7 +1016,7 @@ pub(crate) fn run_client_local_shm_probe(_stream: &mut UnixStream) -> Result<Opt
 
 /// Minimum pool mapping size eligible for best-effort `MADV_HUGEPAGE` (2 MiB).
 #[cfg(target_os = "linux")]
-const HUGE_PAGE_MIN_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const HUGE_PAGE_MIN_BYTES: usize = 2 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 fn system_page_size() -> usize {
@@ -1027,20 +1028,26 @@ fn system_page_size() -> usize {
         .unwrap_or(4096)
 }
 
+/// Applies a best-effort `MADV_HUGEPAGE` hint to a dedicated `mmap(2)` /
+/// `mremap(2)` mapping when `len >= HUGE_PAGE_MIN_BYTES`.
+///
+/// # Safety
+///
+/// `ptr..ptr + len` must be a live, page-aligned virtual memory mapping owned
+/// by the caller for the duration of this call.
 #[cfg(target_os = "linux")]
-fn advise_hugepage_best_effort(ptr: NonNull<u8>, len: usize) {
+pub(crate) unsafe fn advise_hugepage_best_effort(ptr: NonNull<u8>, len: usize) {
     if len < HUGE_PAGE_MIN_BYTES {
         return;
     }
     // SAFETY:
     // Operation: `mman::madvise(ptr.cast(), len, MmapAdvise::MADV_HUGEPAGE)`.
     // Required contract (`madvise(2)`): `ptr..ptr + len` is a live page-aligned
-    // virtual memory mapping owned by `SharedMemfdMap`, and `MADV_HUGEPAGE` is
-    // an advisory kernel page-size hint that does not alter mapping contents,
+    // virtual memory mapping owned by the caller, and `MADV_HUGEPAGE` is an
+    // advisory kernel page-size hint that does not alter mapping contents,
     // protection, or lifetime.
     // Evidence:
-    // - Called only from `SharedMemfdMap` immediately after `mmap(2)` or
-    //   `mremap(2)` establishes a live `[ptr..ptr + len)` `MAP_SHARED` region.
+    // - Guaranteed by this function's `# Safety` precondition.
     // - Errors (`EINVAL`/`ENOMEM` when shmem THP is disabled) are ignored.
     if let Err(err) = unsafe { mman::madvise(ptr.cast(), len, MmapAdvise::MADV_HUGEPAGE) } {
         debug!(len, "Ignoring best-effort MADV_HUGEPAGE hint: {err}");
@@ -1126,7 +1133,11 @@ impl SharedMemfdMap {
         }
         .map_err(io::Error::from)?;
         let ptr = raw.cast::<u8>();
-        advise_hugepage_best_effort(ptr, initial_len);
+        // SAFETY: `ptr..ptr + initial_len` is the live page-aligned `mmap(2)`
+        // region created immediately above and uniquely owned here.
+        unsafe {
+            advise_hugepage_best_effort(ptr, initial_len);
+        }
         Ok(Self {
             fd,
             ptr,
@@ -1232,7 +1243,11 @@ impl SharedMemfdMap {
                 self.ptr = new_raw.cast::<u8>();
                 self.len = new_len;
                 if old_len < HUGE_PAGE_MIN_BYTES && new_len >= HUGE_PAGE_MIN_BYTES {
-                    advise_hugepage_best_effort(self.ptr, self.len);
+                    // SAFETY: `self.ptr..self.ptr + self.len` is the live
+                    // page-aligned `mremap(2)` region updated immediately above.
+                    unsafe {
+                        advise_hugepage_best_effort(self.ptr, self.len);
+                    }
                 }
                 return Ok(());
             },
@@ -1271,7 +1286,11 @@ impl SharedMemfdMap {
 
         self.ptr = new_raw.cast::<u8>();
         self.len = new_len;
-        advise_hugepage_best_effort(self.ptr, self.len);
+        // SAFETY: `self.ptr..self.ptr + self.len` is the live page-aligned
+        // `mmap(2)` region installed immediately above.
+        unsafe {
+            advise_hugepage_best_effort(self.ptr, self.len);
+        }
 
         // SAFETY:
         // Operation: `mman::munmap(old_ptr.cast(), old_len)`.
