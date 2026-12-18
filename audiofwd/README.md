@@ -116,6 +116,16 @@ audiofwd --socket "${XDG_RUNTIME_DIR:-/tmp}/audiofwd.sock"
 - `--frame-ms <10|20>`: default Opus frame duration in milliseconds (default
   `20`).
 - `--dtx <BOOL>`: enable DTX silence suppression by default (default `true`).
+- `--allow-mic <BOOL>`: allow clients to opt into reverse mono microphone
+  forwarding (default `true`; clients still disable mic capture by default).
+- `--mic-source-name <NAME>`: persistent virtual microphone source name created
+  lazily on first mic-enabled attach (default `audiofwd_mic`, env
+  `AUDIOFWD_MIC_SOURCE_NAME`).
+- `--mic-source-description <DESC>`: `device.description` for the virtual
+  microphone source (default `audiofwd-mic`).
+- `--set-default-mic-source <BOOL>`: mark a newly created virtual mic as the
+  default source (default `true`).
+- `--no-create-mic-source`: skip creating the virtual mic modules.
 - `--log-level <LEVEL>`: log filter (`error`, `warn`, `info`, `debug`, `trace`).
 
 ### `audiofwd` (local)
@@ -135,4 +145,10 @@ audiofwd --socket "${XDG_RUNTIME_DIR:-/tmp}/audiofwd.sock"
   for AV lip-sync telemetry.
 - `--reconnect <BOOL>`: reconnect with bounded backoff (`200ms..5s`) on
   disconnect (default `true`).
+- `--mic [BOOL]`: opt into reverse mono VoIP (`Signal::Voice`, `media.role=phone`)
+  microphone capture (`false` by default, env `AUDIOFWD_MIC`).
+- `--mic-device <SOURCE>`: optional local PulseAudio/PipeWire microphone source.
+- `--mic-bitrate-kbps <16..=510>`: reverse mono mic Opus bitrate (default `30`).
+- `--mic-dtx <BOOL>`: enable reverse mic DTX silence suppression (default
+  `true`).
 - `--log-level <LEVEL>`: log filter (`error`, `warn`, `info`, `debug`, `trace`).

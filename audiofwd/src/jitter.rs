@@ -28,13 +28,13 @@ use tracing::debug;
 use tracing::warn;
 
 use crate::codec::AudioDecoder;
+use crate::codec::ChannelLayout;
 use crate::codec::DEFAULT_RESUME_FADE_SAMPLES_PER_CH;
 use crate::codec::MAX_PLC_FRAMES;
 use crate::codec::apply_plc_fade_out;
 use crate::codec::apply_resume_fade_in;
 use crate::protocol::FRAME_DURATION_MS;
 use crate::protocol::FrameDuration;
-use crate::protocol::STEREO_CHANNELS;
 use crate::pulse::AudioPlayback;
 use crate::time::BootTime;
 
@@ -987,8 +987,15 @@ impl<D: AudioDecoder, P: AudioPlayback> PlayoutDriver<D, P> {
         idle_pause_frames: u32,
         label: &'static str,
     ) -> Self {
-        let channels = usize::from(STEREO_CHANNELS);
-        let frame_samples = frame_duration.interleaved_samples(channels);
+        let layout: ChannelLayout = decoder.layout();
+        assert_eq!(
+            layout,
+            playback.layout(),
+            "PlayoutDriver decoder layout ({layout:?}) must match playback layout ({:?}).",
+            playback.layout(),
+        );
+        let channels = usize::from(layout.channels());
+        let frame_samples = layout.frame_samples(frame_duration);
         Self {
             jitter,
             decoder,

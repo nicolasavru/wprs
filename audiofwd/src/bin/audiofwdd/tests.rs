@@ -25,7 +25,16 @@ fn cli_args_parse_defaults_and_overrides() {
     assert_eq!(defaults.bitrate_kbps, DEFAULT_BITRATE_KBPS);
     assert_eq!(defaults.frame_ms, FrameDuration::Ms20);
     assert!(defaults.dtx);
+    assert!(defaults.allow_mic);
+    assert_eq!(defaults.mic_source_name, DEFAULT_MIC_SOURCE_NAME);
+    assert_eq!(
+        defaults.mic_source_description,
+        DEFAULT_MIC_SOURCE_DESCRIPTION,
+    );
+    assert!(defaults.set_default_mic_source);
+    assert!(!defaults.no_create_mic_source);
     assert_eq!(defaults.log_level, "info");
+    assert!(validate_args(&defaults).is_ok());
 
     let custom = Args::try_parse_from([
         "audiofwdd",
@@ -42,6 +51,13 @@ fn cli_args_parse_defaults_and_overrides() {
         "--frame-ms",
         "10",
         "--dtx=false",
+        "--allow-mic=false",
+        "--mic-source-name",
+        "custom_mic",
+        "--mic-source-description",
+        "CustomMic",
+        "--set-default-mic-source=false",
+        "--no-create-mic-source",
         "--log-level",
         "debug",
     ])
@@ -54,16 +70,40 @@ fn cli_args_parse_defaults_and_overrides() {
     assert_eq!(custom.bitrate_kbps, 256);
     assert_eq!(custom.frame_ms, FrameDuration::Ms10);
     assert!(!custom.dtx);
+    assert!(!custom.allow_mic);
+    assert_eq!(custom.mic_source_name, "custom_mic");
+    assert_eq!(custom.mic_source_description, "CustomMic");
+    assert!(!custom.set_default_mic_source);
+    assert!(custom.no_create_mic_source);
     assert_eq!(custom.log_level, "debug");
+    assert!(validate_args(&custom).is_ok());
+
+    // Colliding playback sink and virtual mic backing sink must be rejected.
+    let colliding = Args::try_parse_from([
+        "audiofwdd",
+        "--sink-name",
+        "audiofwd_mic_sink",
+        "--mic-source-name",
+        "audiofwd_mic",
+    ])
+    .unwrap();
+    assert!(validate_args(&colliding).is_err());
 
     // Space-separated booleans and bare flags also parse cleanly.
-    let space_bools =
-        Args::try_parse_from(["audiofwdd", "--set-default-sink", "false", "--dtx", "false"])
-            .unwrap();
+    let space_bools = Args::try_parse_from([
+        "audiofwdd",
+        "--set-default-sink",
+        "false",
+        "--dtx",
+        "false",
+        "--allow-mic",
+        "false",
+    ])
+    .unwrap();
     assert!(!space_bools.set_default_sink);
     assert!(!space_bools.dtx);
+    assert!(!space_bools.allow_mic);
 
-    // Out-of-range bitrate and unsupported frame duration are rejected.
     assert!(Args::try_parse_from(["audiofwdd", "--bitrate-kbps", "8"]).is_err());
     assert!(Args::try_parse_from(["audiofwdd", "--bitrate-kbps", "600"]).is_err());
     assert!(Args::try_parse_from(["audiofwdd", "--frame-ms", "5"]).is_err());

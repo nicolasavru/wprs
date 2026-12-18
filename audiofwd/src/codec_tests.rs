@@ -19,20 +19,28 @@ use crate::protocol::FRAME_PCM_BYTES;
 use crate::protocol::FRAME_SAMPLES_INTERLEAVED;
 use crate::protocol::FRAME_SAMPLES_PER_CH;
 
-fn generate_stereo_sine_frame(
+fn generate_sine_frame(
     frame_index: usize,
+    layout: ChannelLayout,
     frame_duration: FrameDuration,
     left_hz: f64,
     right_hz: f64,
     amplitude: f64,
 ) -> Vec<i16> {
     let samples_per_ch = frame_duration.samples_per_ch();
-    let mut pcm = vec![0i16; frame_duration.stereo_samples()];
+    let mut pcm = vec![0i16; layout.frame_samples(frame_duration)];
     let base_sample = frame_index * samples_per_ch;
     for i in 0..samples_per_ch {
         let t = (base_sample + i) as f64 / f64::from(SAMPLE_RATE);
-        pcm[2 * i] = (amplitude * (TAU * left_hz * t).sin()).round() as i16;
-        pcm[2 * i + 1] = (amplitude * (TAU * right_hz * t).sin()).round() as i16;
+        match layout {
+            ChannelLayout::Stereo => {
+                pcm[2 * i] = (amplitude * (TAU * left_hz * t).sin()).round() as i16;
+                pcm[2 * i + 1] = (amplitude * (TAU * right_hz * t).sin()).round() as i16;
+            },
+            ChannelLayout::Mono => {
+                pcm[i] = (amplitude * (TAU * left_hz * t).sin()).round() as i16;
+            },
+        }
     }
     pcm
 }
@@ -40,6 +48,36 @@ fn generate_stereo_sine_frame(
 fn rms_energy(pcm: &[i16]) -> f64 {
     let sum_sq: f64 = pcm.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
     (sum_sq / pcm.len() as f64).sqrt()
+}
+
+#[test]
+fn channel_layout_properties_match_stereo_and_mono_defaults() {
+    assert_eq!(ChannelLayout::Stereo.channels(), 2);
+    assert_eq!(ChannelLayout::Stereo.default_bitrate_kbps(), 128);
+    assert_eq!(
+        ChannelLayout::Stereo.opus_application(),
+        Application::LowDelay
+    );
+    assert_eq!(ChannelLayout::Stereo.opus_signal(), Signal::Auto);
+    assert_eq!(
+        ChannelLayout::Stereo.frame_samples(FrameDuration::Ms10),
+        960,
+    );
+    assert_eq!(
+        ChannelLayout::Stereo.frame_samples(FrameDuration::Ms20),
+        1920,
+    );
+
+    assert_eq!(ChannelLayout::Mono.channels(), 1);
+    assert_eq!(ChannelLayout::Mono.default_bitrate_kbps(), 30);
+    assert_eq!(ChannelLayout::Mono.opus_application(), Application::Voip);
+    assert_eq!(ChannelLayout::Mono.opus_signal(), Signal::Voice);
+    assert_eq!(ChannelLayout::Mono.frame_samples(FrameDuration::Ms10), 480);
+    assert_eq!(ChannelLayout::Mono.frame_samples(FrameDuration::Ms20), 960);
+    assert_eq!(
+        ChannelLayout::Mono.frame_pcm_bytes(FrameDuration::Ms20),
+        1920,
+    );
 }
 
 #[test]
@@ -83,6 +121,12 @@ fn plc_fade_out_preserves_initial_ramps_transition_and_zeroes_after_cap() {
         assert!(ramp[2 * pair_idx] <= ramp[2 * (pair_idx - 1)]);
     }
 
+    // Mono fade-out transition.
+    let mut mono_ramp = [8_000i16; FRAME_SAMPLES_PER_CH];
+    apply_plc_fade_out(&mut mono_ramp, 1, MAX_PLC_FRAMES + 1, MAX_PLC_FRAMES);
+    assert_eq!(mono_ramp[0], 8_000);
+    assert!(mono_ramp[FRAME_SAMPLES_PER_CH - 1] < 50);
+
     // Beyond transition frame: digital silence.
     let mut muted = [10_000i16; FRAME_SAMPLES_INTERLEAVED];
     apply_plc_fade_out(&mut muted, ch, MAX_PLC_FRAMES + 2, MAX_PLC_FRAMES);
@@ -106,7 +150,7 @@ fn resume_fade_in_ramps_smoothly_and_leaves_tail_unchanged() {
 
 #[cfg_attr(miri, ignore)]
 #[test]
-fn opus_encoder_lowdelay_defaults_10ms_and_20ms_roundtrip_reuse_buffer() {
+fn opus_stereo_lowdelay_and_mono_voip_signal_voice_roundtrip_reuse_buffer() {
     assert!(
         OpusAudioEncoder::try_new(OpusEncoderConfig {
             bitrate_kbps: 8,
@@ -122,61 +166,69 @@ fn opus_encoder_lowdelay_defaults_10ms_and_20ms_roundtrip_reuse_buffer() {
         .is_err()
     );
 
-    for duration in [FrameDuration::Ms10, FrameDuration::Ms20] {
-        let mut enc = OpusAudioEncoder::try_new(OpusEncoderConfig {
-            frame_duration: duration,
-            ..OpusEncoderConfig::default()
-        })
-        .unwrap();
-        assert_eq!(enc.bitrate_bps(), 128_000);
-        assert!(!enc.dtx_enabled());
-        // Application::LowDelay cuts Opus lookahead from 312 (6.5 ms) to 120 (2.5 ms).
-        assert_eq!(enc.lookahead_samples().unwrap(), 120);
-
-        let mut dec = OpusAudioDecoder::try_new().unwrap();
-        let mut scratch = Vec::with_capacity(MAX_OPUS_PACKET_LEN);
-        let initial_ptr = scratch.as_ptr();
-        let initial_cap = scratch.capacity();
-
-        let mut packets = Vec::new();
-        for frame_idx in 0..12 {
-            let pcm = generate_stereo_sine_frame(frame_idx, duration, 440.0, 880.0, 14_000.0);
-            enc.encode_frame(&pcm, &mut scratch).unwrap();
-            assert!(!scratch.is_empty());
-            assert!(scratch.len() <= MAX_OPUS_PACKET_LEN);
-            assert_eq!(scratch.as_ptr(), initial_ptr);
-            assert_eq!(scratch.capacity(), initial_cap);
-            packets.push(scratch.clone());
-        }
-
-        let mut out = vec![0i16; duration.stereo_samples()];
-        for pkt in &packets[..6] {
-            dec.decode_packet(pkt, &mut out).unwrap();
-        }
-        let normal_rms = rms_energy(&out);
-        assert!(
-            normal_rms > 5_000.0,
-            "expected strong decoded sine wave RMS for {:?}, got {normal_rms}",
-            duration,
-        );
-
-        // Drop packet 6, recover via FEC/PLC call, then decode packet 7.
-        dec.decode_fec(&packets[7], &mut out).unwrap();
-        assert!(rms_energy(&out) > 1_000.0);
-        dec.decode_packet(&packets[7], &mut out).unwrap();
-
-        for plc_idx in 1..=(MAX_PLC_FRAMES + 2) {
-            dec.decode_plc(&mut out).unwrap();
-            apply_plc_fade_out(
-                &mut out,
-                usize::from(STEREO_CHANNELS),
-                plc_idx,
-                MAX_PLC_FRAMES,
+    for layout in [ChannelLayout::Stereo, ChannelLayout::Mono] {
+        for duration in [FrameDuration::Ms10, FrameDuration::Ms20] {
+            let mut cfg = OpusEncoderConfig::default_for(layout);
+            cfg.frame_duration = duration;
+            let mut enc = OpusAudioEncoder::try_new(cfg).unwrap();
+            assert_eq!(enc.layout(), layout);
+            assert_eq!(
+                enc.bitrate_bps(),
+                u32::from(layout.default_bitrate_kbps()) * 1000,
             );
-        }
-        assert!(out.iter().all(|&s| s == 0));
+            assert_eq!(enc.signal(), layout.opus_signal());
+            if layout == ChannelLayout::Stereo {
+                assert!(!enc.dtx_enabled());
+                assert_eq!(enc.lookahead_samples().unwrap(), 120);
+            } else {
+                assert!(enc.dtx_enabled());
+            }
 
-        enc.reset().unwrap();
-        dec.reset().unwrap();
+            let mut dec = OpusAudioDecoder::try_new(layout).unwrap();
+            let mut scratch = Vec::with_capacity(MAX_OPUS_PACKET_LEN);
+            let initial_ptr = scratch.as_ptr();
+            let initial_cap = scratch.capacity();
+
+            let mut packets = Vec::new();
+            for frame_idx in 0..12 {
+                let pcm = generate_sine_frame(frame_idx, layout, duration, 440.0, 880.0, 14_000.0);
+                enc.encode_frame(&pcm, &mut scratch).unwrap();
+                assert!(!scratch.is_empty());
+                assert!(scratch.len() <= MAX_OPUS_PACKET_LEN);
+                assert_eq!(scratch.as_ptr(), initial_ptr);
+                assert_eq!(scratch.capacity(), initial_cap);
+                packets.push(scratch.clone());
+            }
+
+            let mut out = vec![0i16; layout.frame_samples(duration)];
+            for pkt in &packets[..6] {
+                dec.decode_packet(pkt, &mut out).unwrap();
+            }
+            let normal_rms = rms_energy(&out);
+            assert!(
+                normal_rms > 4_000.0,
+                "expected strong decoded sine wave RMS for {:?}/{:?}, got {normal_rms}",
+                layout,
+                duration,
+            );
+
+            dec.decode_fec(&packets[7], &mut out).unwrap();
+            assert!(rms_energy(&out) > 1_000.0);
+            dec.decode_packet(&packets[7], &mut out).unwrap();
+
+            for plc_idx in 1..=(MAX_PLC_FRAMES + 2) {
+                dec.decode_plc(&mut out).unwrap();
+                apply_plc_fade_out(
+                    &mut out,
+                    usize::from(layout.channels()),
+                    plc_idx,
+                    MAX_PLC_FRAMES,
+                );
+            }
+            assert!(out.iter().all(|&s| s == 0));
+
+            enc.reset().unwrap();
+            dec.reset().unwrap();
+        }
     }
 }

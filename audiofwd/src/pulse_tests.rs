@@ -18,19 +18,26 @@ use std::time::Instant;
 use super::*;
 use crate::protocol::FRAME_PCM_BYTES;
 use crate::protocol::FRAME_SAMPLES_INTERLEAVED;
+use crate::protocol::MONO_FRAME_SAMPLES;
 
 #[test]
 fn pulse_identifier_description_and_device_validation() {
     assert!(validate_pulse_identifier("audiofwd_sink", "sink_name").is_ok());
     assert!(validate_pulse_identifier("sink-1.prod", "sink_name").is_ok());
     assert!(validate_pulse_identifier("", "sink_name").is_err());
-    // Leading hyphen must be rejected to prevent pactl option injection.
     assert!(validate_pulse_identifier("-sink", "sink_name").is_err());
     assert!(validate_pulse_identifier("--server=evil", "sink_name").is_err());
     assert!(validate_pulse_identifier("bad sink", "sink_name").is_err());
     assert!(validate_pulse_identifier("bad=sink", "sink_name").is_err());
     assert!(validate_pulse_identifier("bad\nsink", "sink_name").is_err());
     assert!(validate_pulse_identifier(&"a".repeat(129), "sink_name").is_err());
+
+    assert_eq!(
+        mic_backing_sink_name("audiofwd_mic").unwrap(),
+        "audiofwd_mic_sink",
+    );
+    assert!(mic_backing_sink_name("-bad").is_err());
+    assert!(mic_backing_sink_name(&"a".repeat(124)).is_err());
 
     assert!(validate_pulse_description("audiofwd").is_ok());
     assert!(validate_pulse_description("audiofwd-virtual:sink").is_ok());
@@ -48,13 +55,13 @@ fn pulse_identifier_description_and_device_validation() {
 }
 
 #[test]
-fn parse_short_sinks_extracts_column_one_names() {
+fn parse_short_devices_extracts_column_one_names() {
     let sample = "\
 0\talsa_output.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tIDLE\n\
 54\taudiofwd_sink\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n\
 \n";
     assert_eq!(
-        parse_short_sinks(sample),
+        parse_short_devices(sample),
         vec![
             "alsa_output.pci-0000_00_1f.3.analog-stereo",
             "audiofwd_sink"
@@ -117,7 +124,6 @@ fn ensure_persistent_null_sink_creates_with_priority_session_zero_and_double_das
         ],
     );
 
-    // When set_default is false, set-default-sink must not be invoked.
     let no_default_calls: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let outcome2 = ensure_persistent_null_sink_with("custom_sink", "custom", false, |args| {
         no_default_calls.borrow_mut().push(args[0].to_string());
@@ -136,7 +142,6 @@ fn ensure_persistent_null_sink_creates_with_priority_session_zero_and_double_das
     );
     assert_eq!(*no_default_calls.borrow(), vec!["list", "load-module"]);
 
-    // Invalid sink name (including leading '-') must fail before calling pactl.
     let mut called = false;
     assert!(
         ensure_persistent_null_sink_with("-bad-sink", "audiofwd", true, |_| {
@@ -149,9 +154,127 @@ fn ensure_persistent_null_sink_creates_with_priority_session_zero_and_double_das
 }
 
 #[test]
-fn pipewire_latency_env_matches_frame_duration() {
+fn ensure_persistent_virtual_mic_sets_priority_session_zero_restores_sink_and_uses_double_dash() {
+    let calls: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
+    let outcome = ensure_persistent_virtual_mic_with(
+        "audiofwd_mic",
+        "audiofwd-mic",
+        "audiofwd_mic_sink",
+        true,
+        Some("audiofwd_sink"),
+        |args| {
+            calls
+                .borrow_mut()
+                .push(args.iter().map(|s| (*s).to_string()).collect());
+            match (args[0], args.get(1).copied()) {
+                ("list", Some("short")) => Ok("0\taudiofwd_sink\tPipeWire\n".to_string()),
+                ("get-default-sink", None) => Ok("audiofwd_sink\n".to_string()),
+                ("load-module", Some("module-null-sink")) => Ok("101\n".to_string()),
+                ("set-default-sink", Some("--")) => Ok(String::new()),
+                ("load-module", Some("module-remap-source")) => Ok("102\n".to_string()),
+                ("set-default-source", Some("--")) => Ok(String::new()),
+                other => panic!("unexpected pactl call {other:?}"),
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        outcome,
+        VirtualMicOutcome::Created {
+            sink_module_id: Some(101),
+            source_module_id: Some(102),
+        },
+    );
+    assert_eq!(
+        *calls.borrow(),
+        vec![
+            vec!["list", "short", "sources"],
+            vec!["list", "short", "sinks"],
+            vec!["get-default-sink"],
+            vec![
+                "load-module",
+                "module-null-sink",
+                "sink_name=audiofwd_mic_sink",
+                "rate=48000",
+                "channels=1",
+                "channel_map=mono",
+                "sink_properties=device.description=audiofwd_mic_sink priority.session=0 node.passive=true",
+            ],
+            vec!["set-default-sink", "--", "audiofwd_sink"],
+            vec![
+                "load-module",
+                "module-remap-source",
+                "master=audiofwd_mic_sink.monitor",
+                "source_name=audiofwd_mic",
+                "rate=48000",
+                "channels=1",
+                "channel_map=mono",
+                "source_properties=device.description=audiofwd-mic",
+            ],
+            vec!["set-default-source", "--", "audiofwd_mic"],
+        ],
+    );
+
+    // Reuses cleanly when both source and backing sink already exist.
+    let reuse_calls: RefCell<usize> = RefCell::new(0);
+    let reused = ensure_persistent_virtual_mic_with(
+        "audiofwd_mic",
+        "audiofwd-mic",
+        "audiofwd_mic_sink",
+        true,
+        None,
+        |args| {
+            *reuse_calls.borrow_mut() += 1;
+            match args[2] {
+                "sources" => Ok("1\taudiofwd_mic\tPipeWire\n".to_string()),
+                "sinks" => Ok("2\taudiofwd_mic_sink\tPipeWire\n".to_string()),
+                other => panic!("unexpected list {other}"),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(reused, VirtualMicOutcome::Reused);
+    assert_eq!(*reuse_calls.borrow(), 2);
+}
+
+#[test]
+fn mono_mic_capture_args_include_phone_role_echo_cancel_and_pipewire_latency() {
     assert_eq!(pipewire_latency_env(FrameDuration::Ms10), "480/48000");
     assert_eq!(pipewire_latency_env(FrameDuration::Ms20), "960/48000");
+
+    let mic_args = build_capture_args(
+        Some("alsa_input.usb"),
+        ChannelLayout::Mono,
+        FrameDuration::Ms10,
+        "audiofwd-mic-capture",
+    );
+    assert!(mic_args.iter().any(|arg| arg == "--channels=1"));
+    assert!(mic_args.iter().any(|arg| arg == "--latency-msec=10"));
+    assert!(
+        mic_args
+            .iter()
+            .any(|arg| arg == "--property=media.role=phone")
+    );
+    assert!(
+        mic_args
+            .iter()
+            .any(|arg| arg == "--property=filter.want=echo-cancel")
+    );
+    assert!(mic_args.iter().any(|arg| arg == "--device=alsa_input.usb"));
+
+    let stereo_args = build_capture_args(
+        Some("audiofwd_sink.monitor"),
+        ChannelLayout::Stereo,
+        FrameDuration::Ms20,
+        "audiofwd-capture",
+    );
+    assert!(stereo_args.iter().any(|arg| arg == "--channels=2"));
+    assert!(
+        !stereo_args
+            .iter()
+            .any(|arg| arg == "--property=media.role=phone")
+    );
 }
 
 #[cfg_attr(miri, ignore)]
@@ -175,10 +298,10 @@ fn configure_child_process_scrubs_systemd_env_vars() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn pulse_cli_capture_reads_exact_frame_and_drops_nonblocking() {
-    // 1. Capture reading exact 3840-byte frame from a child process.
     let mut cmd = Command::new("sh");
     cmd.args(["-c", "head -c 3840 /dev/zero | tr '\\0' '\\1'"]);
-    let mut cap = PulseCliCapture::spawn_command(cmd, FRAME_PCM_BYTES).unwrap();
+    let mut cap =
+        PulseCliCapture::spawn_command(cmd, ChannelLayout::Stereo, FRAME_PCM_BYTES).unwrap();
     let mut out = [0i16; FRAME_SAMPLES_INTERLEAVED];
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -194,11 +317,10 @@ fn pulse_cli_capture_reads_exact_frame_and_drops_nonblocking() {
     }
     assert!(out.iter().all(|&s| s == 0x0101));
 
-    // 2. Suspended child (ignores stdin/stdout, sleeps 30 s) must drop without
-    // blocking the event loop for 200-400 ms.
     let mut sleep_cmd = Command::new("sleep");
     sleep_cmd.arg("30");
-    let suspended = PulseCliCapture::spawn_command(sleep_cmd, FRAME_PCM_BYTES).unwrap();
+    let suspended =
+        PulseCliCapture::spawn_command(sleep_cmd, ChannelLayout::Stereo, FRAME_PCM_BYTES).unwrap();
     let start = Instant::now();
     drop(suspended);
     assert!(
@@ -211,8 +333,8 @@ fn pulse_cli_capture_reads_exact_frame_and_drops_nonblocking() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn pulse_cli_playback_lazy_starts_pauses_nonblocking_and_backs_off_on_exit() {
-    // 1. Normal playback helper (`cat`) starts lazily, writes, and pauses non-blockingly.
-    let mut playback = PulseCliPlayback::from_command_spec("cat".to_string(), Vec::new());
+    let mut playback =
+        PulseCliPlayback::from_command_spec("cat".to_string(), Vec::new(), ChannelLayout::Stereo);
     assert!(!playback.is_active());
 
     let frame = [42i16; FRAME_SAMPLES_INTERLEAVED];
@@ -228,26 +350,28 @@ fn pulse_cli_playback_lazy_starts_pauses_nonblocking_and_backs_off_on_exit() {
         start.elapsed(),
     );
 
-    // 2. Child ignoring stdin EOF (`sleep 30`) must NOT block pause_idle for 200-400 ms!
-    let mut sluggish =
-        PulseCliPlayback::from_command_spec("sleep".to_string(), vec!["30".to_string()]);
-    sluggish.write_frame(&frame).unwrap();
+    // Mono virtual-mic playback also pauses non-blockingly!
+    let mut mono_sluggish = PulseCliPlayback::from_command_spec(
+        "sleep".to_string(),
+        vec!["30".to_string()],
+        ChannelLayout::Mono,
+    );
+    let mono_frame = [7i16; MONO_FRAME_SAMPLES];
+    mono_sluggish.write_frame(&mono_frame).unwrap();
     let start = Instant::now();
-    sluggish.pause_idle().unwrap();
+    mono_sluggish.pause_idle().unwrap();
     assert!(
         start.elapsed() < Duration::from_millis(100),
-        "pause_idle on sluggish child blocked event loop: {:?}",
+        "pause_idle on sluggish mono child blocked event loop: {:?}",
         start.elapsed(),
     );
 
-    // 3. Failing helper (`sh -c 'echo boom >&2; exit 1'`) backs off instead of
-    // spinning at 50 fork+exec/sec.
+    // Failing helper backs off instead of spinning at 50 fork+exec/sec.
     let mut failing = PulseCliPlayback::from_command_spec(
         "sh".to_string(),
         vec!["-c".to_string(), "echo boom >&2; exit 1".to_string()],
+        ChannelLayout::Stereo,
     );
-    // First write may succeed into the fresh pipe buffer before `sh` exits;
-    // keep writing briefly until BrokenPipe triggers backoff.
     let mut hit_err = false;
     for _ in 0..20 {
         if failing.write_frame(&frame).is_err() {
@@ -260,7 +384,6 @@ fn pulse_cli_playback_lazy_starts_pauses_nonblocking_and_backs_off_on_exit() {
     assert!(!failing.is_active());
     assert!(failing.next_spawn_allowed_at.is_some());
 
-    // Subsequent writes during backoff must NOT spawn a new child immediately.
     for _ in 0..5 {
         failing.write_frame(&frame).unwrap();
         assert!(!failing.is_active());

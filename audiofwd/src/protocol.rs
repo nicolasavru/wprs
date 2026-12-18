@@ -52,6 +52,9 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// Channel count for stereo playback forwarding.
 pub const STEREO_CHANNELS: u8 = 2;
 
+/// Channel count for mono microphone forwarding.
+pub const MONO_CHANNELS: u8 = 1;
+
 /// Default Opus frame duration in milliseconds (`20 ms`).
 pub const FRAME_DURATION_MS: u32 = 20;
 
@@ -70,8 +73,17 @@ pub const FRAME_SAMPLES_INTERLEAVED: usize = FRAME_SAMPLES_PER_CH * STEREO_CHANN
 /// Byte length of one 20 ms stereo `s16le` PCM frame (`1920 * 2`).
 pub const FRAME_PCM_BYTES: usize = FRAME_SAMPLES_INTERLEAVED * 2;
 
-/// Default Opus target bitrate in kbps.
+/// `i16` PCM samples in one 20 ms mono frame (`960`).
+pub const MONO_FRAME_SAMPLES: usize = FRAME_SAMPLES_PER_CH;
+
+/// Byte length of one 20 ms mono `s16le` PCM frame (`960 * 2`).
+pub const MONO_FRAME_PCM_BYTES: usize = MONO_FRAME_SAMPLES * 2;
+
+/// Default Opus target bitrate in kbps for stereo playback forwarding.
 pub const DEFAULT_BITRATE_KBPS: u16 = 128;
+
+/// Default Opus target bitrate in kbps for mono VoIP microphone forwarding.
+pub const DEFAULT_MIC_BITRATE_KBPS: u16 = 30;
 
 /// Minimum allowed Opus target bitrate in kbps.
 pub const MIN_BITRATE_KBPS: u16 = 16;
@@ -81,6 +93,14 @@ pub const MAX_BITRATE_KBPS: u16 = 510;
 
 /// Stream identifier for remote-to-local playback audio.
 pub const STREAM_PLAYBACK: u8 = 0;
+
+/// Stream identifier for local-to-remote microphone audio.
+pub const STREAM_MIC: u8 = 1;
+
+/// Handshake flag bit in [`Frame::ClientHello::flags`] and
+/// [`Frame::ServerHello::flags`] negotiating optional reverse mono microphone
+/// forwarding on [`STREAM_MIC`].
+pub const HELLO_FLAG_MIC_ENABLED: u16 = 0x0001;
 
 /// Handshake flag bit in [`Frame::ClientHello::flags`] and
 /// [`Frame::ServerHello::flags`] requesting low-latency `10 ms` (`480`
@@ -192,6 +212,16 @@ impl FrameDuration {
     /// Returns raw `s16le` byte length for stereo playback (`1920` or `3840`).
     pub const fn stereo_pcm_bytes(self) -> usize {
         self.pcm_bytes(STEREO_CHANNELS as usize)
+    }
+
+    /// Returns `i16` samples for mono microphone capture (`480` or `960`).
+    pub const fn mono_samples(self) -> usize {
+        self.interleaved_samples(MONO_CHANNELS as usize)
+    }
+
+    /// Returns raw `s16le` byte length for mono microphone capture (`960` or `1920`).
+    pub const fn mono_pcm_bytes(self) -> usize {
+        self.pcm_bytes(MONO_CHANNELS as usize)
     }
 
     /// Returns the `ClientHello`/`ServerHello` flag bit for this frame duration.
@@ -1015,6 +1045,21 @@ impl WriteQueue {
             droppable_audio: true,
         });
         dropped
+    }
+
+    /// Encodes and enqueues a droppable media frame (`AudioPacket` or
+    /// `Silence`) while enforcing `max_audio_frames` and `max_bytes`.
+    pub fn enqueue_audio_frame_bounded(
+        &mut self,
+        frame: &Frame,
+        max_audio_frames: usize,
+    ) -> Result<usize, ProtocolError> {
+        assert!(
+            frame.is_droppable_audio(),
+            "enqueue_audio_frame_bounded called with non-media frame {frame:?}",
+        );
+        let encoded = encode_frame_vec(frame)?;
+        Ok(self.enqueue_audio_bounded(encoded, max_audio_frames))
     }
 
     /// Drops any unsent droppable audio frames still queued (never touching a

@@ -70,10 +70,15 @@ fn frame_duration_conversions_cover_10ms_and_20ms() {
 
     assert_eq!(FrameDuration::Ms10.stereo_samples(), 960);
     assert_eq!(FrameDuration::Ms10.stereo_pcm_bytes(), 1920);
+    assert_eq!(FrameDuration::Ms10.mono_samples(), 480);
+    assert_eq!(FrameDuration::Ms10.mono_pcm_bytes(), 960);
     assert_eq!(FrameDuration::Ms10.hello_flag(), HELLO_FLAG_FRAME_10MS);
     assert_eq!(FrameDuration::Ms20.stereo_samples(), 1920);
     assert_eq!(FrameDuration::Ms20.stereo_pcm_bytes(), 3840);
+    assert_eq!(FrameDuration::Ms20.mono_samples(), 960);
+    assert_eq!(FrameDuration::Ms20.mono_pcm_bytes(), 1920);
     assert_eq!(FrameDuration::Ms20.hello_flag(), 0);
+    assert_ne!(HELLO_FLAG_MIC_ENABLED, HELLO_FLAG_FRAME_10MS);
 }
 
 #[test]
@@ -131,10 +136,15 @@ fn all_frame_variants_roundtrip_via_incremental_decoder() {
             opus_data: vec![0xFC, 0xAA, 0xBB, 0xCC],
         },
         Frame::AudioPacket {
-            stream_id: 1,
+            stream_id: STREAM_MIC,
             seq: u32::MAX,
             timestamp_samples: u64::MAX - 959,
             opus_data: vec![0x55; MAX_OPUS_PACKET_LEN],
+        },
+        Frame::Silence {
+            stream_id: STREAM_MIC,
+            seq: 44,
+            timestamp_samples: 44 * MONO_FRAME_SAMPLES as u64,
         },
         Frame::Silence {
             stream_id: STREAM_PLAYBACK,

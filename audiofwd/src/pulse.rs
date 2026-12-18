@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Persistent PulseAudio/PipeWire null sink management and non-blocking
-//! `parec`/`pacat` capture & playback backends with zero C `-dev` library
-//! dependencies.
+//! Persistent PulseAudio/PipeWire null sink & virtual microphone management and
+//! non-blocking `parec`/`pacat` stereo & mono capture/playback backends with
+//! zero C `-dev` library dependencies.
 
 use std::io;
 use std::io::Read;
@@ -49,11 +49,11 @@ use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
+use crate::codec::ChannelLayout;
 use crate::codec::pcm_i16_to_s16le_bytes;
 use crate::codec::s16le_bytes_to_pcm_i16;
 use crate::protocol::FrameDuration;
 use crate::protocol::SAMPLE_RATE;
-use crate::protocol::STEREO_CHANNELS;
 use crate::protocol::sanitize_error_message;
 use crate::time::BootTime;
 
@@ -67,13 +67,19 @@ pub const DEFAULT_SINK_NAME: &str = "audiofwd_sink";
 /// Default human-readable description attached to the virtual null sink.
 pub const DEFAULT_SINK_DESCRIPTION: &str = "audiofwd";
 
+/// Default persistent remote virtual microphone source name.
+pub const DEFAULT_MIC_SOURCE_NAME: &str = "audiofwd_mic";
+
+/// Default human-readable description attached to the virtual microphone source.
+pub const DEFAULT_MIC_SOURCE_DESCRIPTION: &str = "audiofwd-mic";
+
 const MAX_PULSE_IDENTIFIER_LEN: usize = 128;
 const MAX_PULSE_DEVICE_LEN: usize = 256;
 const PACTL_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILD_GRACEFUL_EOF_TIMEOUT: Duration = Duration::from_millis(200);
 const CHILD_SIGTERM_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_PLAYBACK_WRITE_TIMEOUT: Duration = Duration::from_millis(40);
-const PLAYBACK_PIPE_BYTES: i32 = 8 * 1024; // ~42 ms at 48 kHz stereo s16le (down from 341 ms 64 KiB)
+const PLAYBACK_PIPE_BYTES: i32 = 8 * 1024;
 const PLAYBACK_RESPAWN_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const PLAYBACK_RESPAWN_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const PLAYBACK_HEALTHY_RESET_DURATION: Duration = Duration::from_secs(5);
@@ -89,6 +95,20 @@ pub enum NullSinkOutcome {
     Created { module_id: Option<u32> },
 }
 
+/// Result of [`ensure_persistent_virtual_mic`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum VirtualMicOutcome {
+    /// Existing virtual microphone source and backing sink were found and
+    /// reused untouched.
+    Reused,
+    /// One or both backing modules (`module-null-sink` / `module-remap-source`)
+    /// were loaded.
+    Created {
+        sink_module_id: Option<u32>,
+        source_module_id: Option<u32>,
+    },
+}
+
 /// Non-blocking result returned by [`AudioCapture::try_read_frame`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum CaptureRead {
@@ -101,8 +121,11 @@ pub enum CaptureRead {
 }
 
 /// Non-blocking PCM audio capture stream yielding exact `10 ms` or `20 ms`
-/// `48 kHz` `s16le` frames.
+/// `48 kHz` `s16le` frames in stereo or mono layout.
 pub trait AudioCapture: Send {
+    /// Channel layout produced by this capture stream.
+    fn layout(&self) -> ChannelLayout;
+
     /// Pollable file descriptor that becomes readable when PCM bytes or EOF
     /// are available.
     fn poll_fd(&self) -> BorrowedFd<'_>;
@@ -124,6 +147,9 @@ pub trait AudioCaptureFactory: Send + Sync {
 /// PCM audio playback sink consuming `10 ms` or `20 ms` `48 kHz` `s16le`
 /// frames, with explicit idle pause/drain support for DTX silence.
 pub trait AudioPlayback: Send {
+    /// Channel layout consumed by this playback sink.
+    fn layout(&self) -> ChannelLayout;
+
     /// Configures the active frame duration negotiated during handshake.
     fn configure_frame_duration(&mut self, _frame_duration: FrameDuration) {}
 
@@ -160,8 +186,18 @@ pub fn validate_pulse_identifier(value: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates a `device.description` value for `module-null-sink` strictly
-/// against whitespace, control characters, quotes, `=`, and backslashes.
+/// Derives and validates the backing null-sink identifier `<source_name>_sink`
+/// for a persistent virtual microphone source.
+pub fn mic_backing_sink_name(source_name: &str) -> Result<String> {
+    validate_pulse_identifier(source_name, "mic_source_name")?;
+    let sink_name = format!("{source_name}_sink");
+    validate_pulse_identifier(&sink_name, "mic_backing_sink_name")?;
+    Ok(sink_name)
+}
+
+/// Validates a `device.description` value for `module-null-sink` /
+/// `module-remap-source` strictly against whitespace, control characters,
+/// quotes, `=`, and backslashes.
 pub fn validate_pulse_description(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > MAX_PULSE_IDENTIFIER_LEN {
         bail!(
@@ -179,8 +215,8 @@ pub fn validate_pulse_description(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates an optional local PulseAudio/PipeWire `--device` sink name against
-/// whitespace and control characters.
+/// Validates an optional local PulseAudio/PipeWire `--device` sink/source name
+/// against whitespace and control characters.
 pub fn validate_pulse_device(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > MAX_PULSE_DEVICE_LEN {
         bail!(
@@ -195,8 +231,8 @@ pub fn validate_pulse_device(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parses sink names from `pactl list short sinks` output.
-pub fn parse_short_sinks(stdout: &str) -> Vec<&str> {
+/// Parses sink or source names from `pactl list short {sinks,sources}` output.
+pub fn parse_short_devices(stdout: &str) -> Vec<&str> {
     stdout
         .lines()
         .filter_map(|line| {
@@ -360,8 +396,6 @@ fn reap_child_nonblocking(mut child: Child, graceful_eof_timeout: Duration) {
         return;
     }
     if graceful_eof_timeout.is_zero() {
-        // Signal termination immediately so suspended helpers start exiting
-        // right away even while reaping completes off-thread.
         send_sigterm(&child);
         if let Ok(Some(_)) = child.try_wait() {
             return;
@@ -405,6 +439,35 @@ fn drain_stderr_tail(stderr: &mut Option<ChildStderr>) -> String {
 
 fn pipewire_latency_env(frame_duration: FrameDuration) -> String {
     format!("{}/{SAMPLE_RATE}", frame_duration.samples_per_ch())
+}
+
+fn build_capture_args(
+    device: Option<&str>,
+    layout: ChannelLayout,
+    frame_duration: FrameDuration,
+    stream_name: &str,
+) -> Vec<String> {
+    let ms = frame_duration.duration_ms();
+    let mut args = vec![
+        "--raw".to_string(),
+        format!("--rate={SAMPLE_RATE}"),
+        format!("--channels={}", layout.channels()),
+        "--format=s16le".to_string(),
+        format!("--latency-msec={ms}"),
+        format!("--process-time-msec={ms}"),
+        "--client-name=audiofwd".to_string(),
+        format!("--stream-name={stream_name}"),
+    ];
+    if layout == ChannelLayout::Mono {
+        // Signal PipeWire/PulseAudio voice-call role so laptops can route
+        // through acoustic echo cancellation when configured.
+        args.push("--property=media.role=phone".to_string());
+        args.push("--property=filter.want=echo-cancel".to_string());
+    }
+    if let Some(dev) = device {
+        args.push(format!("--device={dev}"));
+    }
+    args
 }
 
 fn run_pactl_command(args: &[&str]) -> Result<String> {
@@ -529,15 +592,12 @@ where
     validate_pulse_description(description)?;
 
     let list_stdout = run_pactl(&["list", "short", "sinks"])?;
-    if parse_short_sinks(&list_stdout).contains(&sink_name) {
+    if parse_short_devices(&list_stdout).contains(&sink_name) {
         info!(sink = sink_name, "Reusing existing persistent null sink.");
         return Ok(NullSinkOutcome::Reused);
     }
 
     let sink_arg = format!("sink_name={sink_name}");
-    // Set WirePlumber `priority.session=0` so automatic policy scoring never
-    // silently hijacks default routing; explicit `set-default-sink` below still
-    // sets the configured default when `set_default` is requested.
     let prop_arg = format!("sink_properties=device.description={description} priority.session=0");
     let load_stdout = run_pactl(&[
         "load-module",
@@ -568,12 +628,6 @@ where
 
 /// Ensures that a persistent `48 kHz` stereo `s16le` PulseAudio/PipeWire null
 /// sink named `sink_name` exists.
-///
-/// If a sink with `sink_name` already exists, it is reused untouched so running
-/// remote applications are never interrupted across client detach/reattach or
-/// `audiofwdd` restarts. Otherwise loads `module-null-sink` via `pactl` (with
-/// WirePlumber `priority.session=0`) and, when `set_default` is `true`, marks
-/// it as the default sink.
 pub fn ensure_persistent_null_sink(
     sink_name: &str,
     description: &str,
@@ -582,12 +636,184 @@ pub fn ensure_persistent_null_sink(
     ensure_persistent_null_sink_with(sink_name, description, set_default, run_pactl_command)
 }
 
-/// Non-blocking `parec` capture stream reading from `<sink_name>.monitor`.
+fn ensure_persistent_virtual_mic_with<F>(
+    source_name: &str,
+    description: &str,
+    backing_sink_name: &str,
+    set_default_source: bool,
+    preferred_default_sink: Option<&str>,
+    mut run_pactl: F,
+) -> Result<VirtualMicOutcome>
+where
+    F: FnMut(&[&str]) -> Result<String>,
+{
+    validate_pulse_identifier(source_name, "mic_source_name")?;
+    validate_pulse_description(description)?;
+    validate_pulse_identifier(backing_sink_name, "mic_backing_sink_name")?;
+    if backing_sink_name == source_name {
+        bail!(
+            "Invalid virtual mic config: backing sink {backing_sink_name:?} must differ from source {source_name:?}.",
+        );
+    }
+    if let Some(pref) = preferred_default_sink {
+        validate_pulse_identifier(pref, "preferred_default_sink")?;
+    }
+
+    let sources_stdout = run_pactl(&["list", "short", "sources"])?;
+    let sinks_stdout = run_pactl(&["list", "short", "sinks"])?;
+    let source_exists = parse_short_devices(&sources_stdout).contains(&source_name);
+    let sink_exists = parse_short_devices(&sinks_stdout).contains(&backing_sink_name);
+    if source_exists && sink_exists {
+        info!(
+            source = source_name,
+            backing_sink = backing_sink_name,
+            "Reusing existing persistent virtual microphone source.",
+        );
+        return Ok(VirtualMicOutcome::Reused);
+    }
+
+    let mut sink_module_id = None;
+    if !sink_exists {
+        let prev_default_sink = match run_pactl(&["get-default-sink"]) {
+            Ok(out) => {
+                let trimmed = out.trim();
+                (!trimmed.is_empty()
+                    && !trimmed.starts_with('@')
+                    && !trimmed.starts_with('-')
+                    && trimmed != backing_sink_name)
+                    .then(|| trimmed.to_string())
+            },
+            Err(err) => {
+                debug!("Failed to query default sink before loading virtual mic sink: {err:#}");
+                None
+            },
+        };
+
+        let sink_arg = format!("sink_name={backing_sink_name}");
+        // Set WirePlumber `priority.session=0 node.passive=true` so WirePlumber's
+        // async default-node hook never hijacks desktop playback routing onto
+        // the virtual mic's backing sink.
+        let sink_prop_arg = format!(
+            "sink_properties=device.description={backing_sink_name} priority.session=0 node.passive=true",
+        );
+        let load_sink_stdout = run_pactl(&[
+            "load-module",
+            "module-null-sink",
+            &sink_arg,
+            "rate=48000",
+            "channels=1",
+            "channel_map=mono",
+            &sink_prop_arg,
+        ])?;
+        sink_module_id = load_sink_stdout.trim().parse::<u32>().ok();
+        info!(
+            backing_sink = backing_sink_name,
+            module_id = ?sink_module_id,
+            "Created persistent virtual microphone backing null sink.",
+        );
+
+        let preferred_valid = preferred_default_sink.filter(|&s| s != backing_sink_name);
+        let restore_sink = prev_default_sink.as_deref().or(preferred_valid);
+        if let Some(sink) = restore_sink {
+            if let Err(err) = run_pactl(&["set-default-sink", "--", sink]) {
+                if let Some(fallback) = preferred_valid
+                    && fallback != sink
+                {
+                    if let Err(fb_err) = run_pactl(&["set-default-sink", "--", fallback]) {
+                        warn!(
+                            sink,
+                            fallback,
+                            "Failed to restore default sink after creating virtual mic sink ({err:#}); fallback failed: {fb_err:#}",
+                        );
+                    } else {
+                        debug!(
+                            sink = fallback,
+                            "Restored preferred default sink after creating virtual mic sink.",
+                        );
+                    }
+                } else {
+                    warn!(
+                        sink,
+                        "Failed to restore default sink after creating virtual mic sink: {err:#}",
+                    );
+                }
+            } else {
+                debug!(
+                    sink,
+                    "Restored default sink after creating virtual mic sink."
+                );
+            }
+        }
+    }
+
+    let mut source_module_id = None;
+    if !source_exists {
+        let master_arg = format!("master={backing_sink_name}.monitor");
+        let source_arg = format!("source_name={source_name}");
+        let source_prop_arg = format!("source_properties=device.description={description}");
+        let load_source_stdout = run_pactl(&[
+            "load-module",
+            "module-remap-source",
+            &master_arg,
+            &source_arg,
+            "rate=48000",
+            "channels=1",
+            "channel_map=mono",
+            &source_prop_arg,
+        ])?;
+        source_module_id = load_source_stdout.trim().parse::<u32>().ok();
+        info!(
+            source = source_name,
+            description,
+            backing_sink = backing_sink_name,
+            module_id = ?source_module_id,
+            "Created persistent virtual microphone remap source.",
+        );
+    }
+
+    if set_default_source {
+        run_pactl(&["set-default-source", "--", source_name])?;
+        info!(
+            source = source_name,
+            "Set persistent virtual microphone as default source.",
+        );
+    }
+
+    Ok(VirtualMicOutcome::Created {
+        sink_module_id,
+        source_module_id,
+    })
+}
+
+/// Ensures that a persistent `48 kHz` mono PulseAudio/PipeWire virtual
+/// microphone source (`source_name`) backed by a low-priority mono
+/// `module-null-sink` (`backing_sink_name`, `priority.session=0`) exists
+/// without hijacking desktop playback routing.
+pub fn ensure_persistent_virtual_mic(
+    source_name: &str,
+    description: &str,
+    backing_sink_name: &str,
+    set_default_source: bool,
+    preferred_default_sink: Option<&str>,
+) -> Result<VirtualMicOutcome> {
+    ensure_persistent_virtual_mic_with(
+        source_name,
+        description,
+        backing_sink_name,
+        set_default_source,
+        preferred_default_sink,
+        run_pactl_command,
+    )
+}
+
+/// Non-blocking `parec` capture stream reading `10 ms` or `20 ms` `48 kHz`
+/// `s16le` frames in stereo or mono layout.
 ///
 /// Must be created on the thread that owns and drives it (so Linux
 /// `PR_SET_PDEATHSIG` tracks the owning thread's lifetime).
 #[derive(Debug)]
 pub struct PulseCliCapture {
+    layout: ChannelLayout,
     child: Option<Child>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
@@ -596,7 +822,11 @@ pub struct PulseCliCapture {
 }
 
 impl PulseCliCapture {
-    fn spawn_command(mut cmd: Command, frame_pcm_bytes: usize) -> Result<Self> {
+    fn spawn_command(
+        mut cmd: Command,
+        layout: ChannelLayout,
+        frame_pcm_bytes: usize,
+    ) -> Result<Self> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -620,6 +850,7 @@ impl PulseCliCapture {
             let _ = set_nonblocking_fd(stderr_pipe.as_fd());
         }
         Ok(Self {
+            layout,
             child: Some(child),
             stdout: Some(stdout),
             stderr,
@@ -628,31 +859,54 @@ impl PulseCliCapture {
         })
     }
 
-    /// Spawns `parec` capturing `frame_duration` `48 kHz` stereo `s16le` frames
-    /// from `<sink_name>.monitor`.
-    pub fn spawn(sink_name: &str, frame_duration: FrameDuration) -> Result<Self> {
-        validate_pulse_identifier(sink_name, "sink_name")?;
-        let monitor_device = format!("{sink_name}.monitor");
-        let ms = frame_duration.duration_ms();
+    /// Spawns `parec` capturing `frame_duration` `48 kHz` `s16le` frames in
+    /// `layout` from `device` (or the default PulseAudio/PipeWire capture
+    /// source when `None`). Mono microphone capture sets
+    /// `media.role=phone` and `filter.want=echo-cancel`.
+    pub fn spawn(
+        device: Option<&str>,
+        layout: ChannelLayout,
+        frame_duration: FrameDuration,
+        stream_name: &str,
+    ) -> Result<Self> {
+        if let Some(dev) = device {
+            validate_pulse_device(dev)?;
+        }
         let mut cmd = Command::new("parec");
         cmd.env("PIPEWIRE_LATENCY", pipewire_latency_env(frame_duration))
-            .args([
-                "--raw",
-                "--rate=48000",
-                "--channels=2",
-                "--format=s16le",
-                &format!("--latency-msec={ms}"),
-                &format!("--process-time-msec={ms}"),
-                "--client-name=audiofwd",
-                "--stream-name=audiofwd-capture",
-            ])
-            .arg(format!("--device={monitor_device}"));
-        Self::spawn_command(cmd, frame_duration.stereo_pcm_bytes())
-            .with_context(|| format!("Failed to spawn `parec` for monitor {monitor_device:?}."))
+            .args(build_capture_args(
+                device,
+                layout,
+                frame_duration,
+                stream_name,
+            ));
+        Self::spawn_command(cmd, layout, layout.frame_pcm_bytes(frame_duration)).with_context(
+            || match device {
+                Some(dev) => format!("Failed to spawn `parec` ({layout:?}) for device {dev:?}."),
+                None => format!("Failed to spawn `parec` ({layout:?}) for default capture source."),
+            },
+        )
+    }
+
+    /// Spawns `parec` capturing `frame_duration` `48 kHz` stereo `s16le` frames
+    /// from `<sink_name>.monitor`.
+    pub fn spawn_monitor(sink_name: &str, frame_duration: FrameDuration) -> Result<Self> {
+        validate_pulse_identifier(sink_name, "sink_name")?;
+        let monitor_device = format!("{sink_name}.monitor");
+        Self::spawn(
+            Some(&monitor_device),
+            ChannelLayout::Stereo,
+            frame_duration,
+            "audiofwd-capture",
+        )
     }
 }
 
 impl AudioCapture for PulseCliCapture {
+    fn layout(&self) -> ChannelLayout {
+        self.layout
+    }
+
     fn poll_fd(&self) -> BorrowedFd<'_> {
         self.stdout
             .as_ref()
@@ -704,8 +958,6 @@ impl AudioCapture for PulseCliCapture {
 
 impl Drop for PulseCliCapture {
     fn drop(&mut self) {
-        // Close pipes first so parec receives EPIPE, then hand reaping to the
-        // background reaper so the event loop never stalls for 200-400 ms.
         self.stdout.take();
         self.stderr.take();
         if let Some(child) = self.child.take() {
@@ -714,34 +966,48 @@ impl Drop for PulseCliCapture {
     }
 }
 
-/// [`AudioCaptureFactory`] spawning [`PulseCliCapture`] for a configured sink
-/// and optionally re-ensuring the persistent null sink on every client attach
-/// so remote PipeWire/PulseAudio restarts recover automatically.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum CaptureTarget {
+    Monitor {
+        sink_name: String,
+        sink_description: String,
+        set_default_sink: bool,
+        ensure_sink_on_open: bool,
+    },
+    Source {
+        device: Option<String>,
+        layout: ChannelLayout,
+        stream_name: &'static str,
+    },
+}
+
+/// [`AudioCaptureFactory`] spawning [`PulseCliCapture`] for either a remote
+/// null-sink monitor (optionally re-ensuring the sink on attach) or a local
+/// microphone capture source.
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PulseCliCaptureFactory {
-    sink_name: String,
-    sink_description: String,
-    set_default_sink: bool,
-    ensure_sink_on_open: bool,
+    target: CaptureTarget,
 }
 
 impl PulseCliCaptureFactory {
-    /// Creates a factory capturing from `<sink_name>.monitor` without
-    /// managing sink creation (`--no-create-sink` mode).
-    pub fn try_new(sink_name: impl Into<String>) -> Result<Self> {
+    /// Creates a factory capturing stereo PCM from `<sink_name>.monitor`
+    /// without managing sink creation (`--no-create-sink` mode).
+    pub fn try_new_monitor(sink_name: impl Into<String>) -> Result<Self> {
         let sink_name = sink_name.into();
         validate_pulse_identifier(&sink_name, "sink_name")?;
         Ok(Self {
-            sink_name,
-            sink_description: DEFAULT_SINK_DESCRIPTION.to_string(),
-            set_default_sink: false,
-            ensure_sink_on_open: false,
+            target: CaptureTarget::Monitor {
+                sink_name,
+                sink_description: DEFAULT_SINK_DESCRIPTION.to_string(),
+                set_default_sink: false,
+                ensure_sink_on_open: false,
+            },
         })
     }
 
-    /// Creates a factory that re-verifies / recreates the persistent null sink
-    /// on each client attach before spawning `parec`, preventing permanent
-    /// capture failure after a remote PipeWire/PulseAudio restart.
+    /// Creates a monitor capture factory that re-verifies / recreates the
+    /// persistent null sink on each client attach so remote PipeWire/PulseAudio
+    /// restarts recover automatically.
     pub fn with_ensure_sink(
         sink_name: impl Into<String>,
         sink_description: impl Into<String>,
@@ -752,10 +1018,31 @@ impl PulseCliCaptureFactory {
         validate_pulse_identifier(&sink_name, "sink_name")?;
         validate_pulse_description(&sink_description)?;
         Ok(Self {
-            sink_name,
-            sink_description,
-            set_default_sink,
-            ensure_sink_on_open: true,
+            target: CaptureTarget::Monitor {
+                sink_name,
+                sink_description,
+                set_default_sink,
+                ensure_sink_on_open: true,
+            },
+        })
+    }
+
+    /// Creates a factory capturing from an optional PulseAudio/PipeWire source
+    /// `device` (default system source when `None`) in `layout`.
+    pub fn try_new_source(device: Option<String>, layout: ChannelLayout) -> Result<Self> {
+        if let Some(dev) = &device {
+            validate_pulse_device(dev)?;
+        }
+        let stream_name = match layout {
+            ChannelLayout::Stereo => "audiofwd-capture",
+            ChannelLayout::Mono => "audiofwd-mic-capture",
+        };
+        Ok(Self {
+            target: CaptureTarget::Source {
+                device,
+                layout,
+                stream_name,
+            },
         })
     }
 }
@@ -764,14 +1051,24 @@ impl AudioCaptureFactory for PulseCliCaptureFactory {
     type Capture = PulseCliCapture;
 
     fn open_capture(&self, frame_duration: FrameDuration) -> Result<Self::Capture> {
-        if self.ensure_sink_on_open {
-            ensure_persistent_null_sink(
-                &self.sink_name,
-                &self.sink_description,
-                self.set_default_sink,
-            )?;
+        match &self.target {
+            CaptureTarget::Monitor {
+                sink_name,
+                sink_description,
+                set_default_sink,
+                ensure_sink_on_open,
+            } => {
+                if *ensure_sink_on_open {
+                    ensure_persistent_null_sink(sink_name, sink_description, *set_default_sink)?;
+                }
+                PulseCliCapture::spawn_monitor(sink_name, frame_duration)
+            },
+            CaptureTarget::Source {
+                device,
+                layout,
+                stream_name,
+            } => PulseCliCapture::spawn(device.as_deref(), *layout, frame_duration, stream_name),
         }
-        PulseCliCapture::spawn(&self.sink_name, frame_duration)
     }
 }
 
@@ -785,8 +1082,6 @@ struct ActivePlaybackChild {
 
 impl ActivePlaybackChild {
     fn drain_and_close_nonblocking(mut self) {
-        // Closing stdin sends EOF so pacat drains cleanly before exiting;
-        // background reaping prevents 200-400 ms event-loop stalls.
         self.stdin.take();
         self.stderr.take();
         if let Some(child) = self.child.take() {
@@ -809,16 +1104,16 @@ impl Drop for ActivePlaybackChild {
     }
 }
 
-/// Non-blocking `pacat` playback backend with lazy start, non-blocking idle
-/// drain on extended DTX silence, shrunk OS pipe queue ceiling, exponential
-/// respawn backoff, and bounded stderr diagnostics.
-///
-/// Must be driven on the thread that spawns it (so Linux `PR_SET_PDEATHSIG`
-/// tracks the owning thread's lifetime).
+/// Non-blocking `pacat` playback backend supporting both stereo local desktop
+/// playback and mono remote virtual-microphone playback, with lazy start,
+/// non-blocking idle drain, shrunk OS pipe queue ceiling, exponential respawn
+/// backoff, and bounded stderr diagnostics.
 #[derive(Debug)]
 pub struct PulseCliPlayback {
+    layout: ChannelLayout,
     program: String,
     device: Option<String>,
+    stream_name: String,
     custom_args: Option<Vec<String>>,
     frame_duration: FrameDuration,
     active: Option<ActivePlaybackChild>,
@@ -830,15 +1125,17 @@ pub struct PulseCliPlayback {
 
 impl PulseCliPlayback {
     #[cfg(test)]
-    fn from_command_spec(program: String, args: Vec<String>) -> Self {
+    fn from_command_spec(program: String, args: Vec<String>, layout: ChannelLayout) -> Self {
         let frame_duration = FrameDuration::Ms20;
         Self {
+            layout,
             program,
             device: None,
+            stream_name: "audiofwd-test".to_string(),
             custom_args: Some(args),
             frame_duration,
             active: None,
-            write_buf: vec![0u8; frame_duration.stereo_pcm_bytes()],
+            write_buf: vec![0u8; layout.frame_pcm_bytes(frame_duration)],
             respawn_backoff: PLAYBACK_RESPAWN_INITIAL_BACKOFF,
             next_spawn_allowed_at: None,
             consecutive_write_timeouts: 0,
@@ -846,19 +1143,25 @@ impl PulseCliPlayback {
     }
 
     /// Creates a lazy `pacat` playback sink targeting `device` (or the default
-    /// local output sink when `None`).
-    pub fn try_new(device: Option<String>) -> Result<Self> {
+    /// output sink when `None`) in `layout`.
+    pub fn try_new(device: Option<String>, layout: ChannelLayout) -> Result<Self> {
         if let Some(dev) = &device {
             validate_pulse_device(dev)?;
         }
         let frame_duration = FrameDuration::Ms20;
+        let stream_name = match layout {
+            ChannelLayout::Stereo => "audiofwd-playback",
+            ChannelLayout::Mono => "audiofwd-mic-playback",
+        };
         Ok(Self {
+            layout,
             program: "pacat".to_string(),
             device,
+            stream_name: stream_name.to_string(),
             custom_args: None,
             frame_duration,
             active: None,
-            write_buf: vec![0u8; frame_duration.stereo_pcm_bytes()],
+            write_buf: vec![0u8; layout.frame_pcm_bytes(frame_duration)],
             respawn_backoff: PLAYBACK_RESPAWN_INITIAL_BACKOFF,
             next_spawn_allowed_at: None,
             consecutive_write_timeouts: 0,
@@ -874,12 +1177,12 @@ impl PulseCliPlayback {
             "--playback".to_string(),
             "--raw".to_string(),
             format!("--rate={SAMPLE_RATE}"),
-            format!("--channels={STEREO_CHANNELS}"),
+            format!("--channels={}", self.layout.channels()),
             "--format=s16le".to_string(),
             format!("--latency-msec={ms}"),
             format!("--process-time-msec={ms}"),
             "--client-name=audiofwd".to_string(),
-            "--stream-name=audiofwd-playback".to_string(),
+            format!("--stream-name={}", self.stream_name),
         ];
         if let Some(dev) = &self.device {
             args.push(format!("--device={dev}"));
@@ -904,15 +1207,17 @@ impl PulseCliPlayback {
         if stderr_tail.is_empty() {
             warn!(
                 program = %self.program,
+                stream = %self.stream_name,
                 retry_ms = delay.as_millis(),
-                "Local playback helper failed ({reason}); backing off before respawn.",
+                "Audio playback helper failed ({reason}); backing off before respawn.",
             );
         } else {
             warn!(
                 program = %self.program,
+                stream = %self.stream_name,
                 retry_ms = delay.as_millis(),
                 stderr = %stderr_tail,
-                "Local playback helper failed ({reason}); backing off before respawn.",
+                "Audio playback helper failed ({reason}); backing off before respawn.",
             );
         }
     }
@@ -962,8 +1267,6 @@ impl PulseCliPlayback {
         if let Some(stderr_pipe) = &stderr {
             let _ = set_nonblocking_fd(stderr_pipe.as_fd());
         }
-        // Cap kernel pipe queue near Moonlight's 30-50 ms ceiling so host sleep
-        // or DAC stalls never accumulate 341 ms of hidden pipe lag.
         try_shrink_pipe_capacity(stdin.as_fd(), PLAYBACK_PIPE_BYTES);
 
         self.active = Some(ActivePlaybackChild {
@@ -976,8 +1279,9 @@ impl PulseCliPlayback {
         self.consecutive_write_timeouts = 0;
         debug!(
             program = %self.program,
+            stream = %self.stream_name,
             frame_ms = self.frame_duration.duration_ms(),
-            "Started local audio playback helper.",
+            "Started audio playback helper.",
         );
         Ok(true)
     }
@@ -1035,6 +1339,10 @@ impl PulseCliPlayback {
 }
 
 impl AudioPlayback for PulseCliPlayback {
+    fn layout(&self) -> ChannelLayout {
+        self.layout
+    }
+
     fn configure_frame_duration(&mut self, frame_duration: FrameDuration) {
         if self.frame_duration == frame_duration {
             return;
@@ -1043,14 +1351,16 @@ impl AudioPlayback for PulseCliPlayback {
             active.drain_and_close_nonblocking();
         }
         self.frame_duration = frame_duration;
-        self.write_buf.resize(frame_duration.stereo_pcm_bytes(), 0);
+        self.write_buf
+            .resize(self.layout.frame_pcm_bytes(frame_duration), 0);
     }
 
     fn write_frame(&mut self, pcm: &[i16]) -> Result<()> {
-        let expected_samples = self.frame_duration.stereo_samples();
+        let expected_samples = self.layout.frame_samples(self.frame_duration);
         if pcm.len() != expected_samples {
             bail!(
-                "Playback PCM length {} does not match expected {expected_samples} samples.",
+                "Playback {:?} PCM length {} does not match expected {expected_samples} samples.",
+                self.layout,
                 pcm.len(),
             );
         }
@@ -1072,8 +1382,6 @@ impl AudioPlayback for PulseCliPlayback {
             },
             Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                 self.consecutive_write_timeouts = self.consecutive_write_timeouts.saturating_add(1);
-                // Drop stalled frames at the OS-queue ceiling; restart only
-                // after sustained stall so transient DAC jitter doesn't thrash.
                 if self.consecutive_write_timeouts >= 3 {
                     let stderr_tail = self
                         .active
@@ -1084,7 +1392,7 @@ impl AudioPlayback for PulseCliPlayback {
                     return Err(err)
                         .context("Playback helper remained stalled past queue ceiling.");
                 }
-                debug!("Local playback OS pipe at ceiling; dropping frame to cap latency.");
+                debug!("Audio playback OS pipe at ceiling; dropping frame to cap latency.");
                 Ok(())
             },
             Err(err) => {
@@ -1094,14 +1402,18 @@ impl AudioPlayback for PulseCliPlayback {
                     .map_or_else(String::new, ActivePlaybackChild::take_stderr_tail);
                 self.record_failure_backoff(&err.to_string(), &stderr_tail);
                 self.active.take();
-                Err(err).context("Failed writing PCM frame to local playback helper.")
+                Err(err).context("Failed writing PCM frame to audio playback helper.")
             },
         }
     }
 
     fn pause_idle(&mut self) -> Result<()> {
         if let Some(active) = self.active.take() {
-            debug!(program = %self.program, "Pausing local playback helper on extended silence.");
+            debug!(
+                program = %self.program,
+                stream = %self.stream_name,
+                "Pausing audio playback helper on extended silence.",
+            );
             active.drain_and_close_nonblocking();
         }
         self.next_spawn_allowed_at = None;
