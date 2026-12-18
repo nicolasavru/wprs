@@ -288,6 +288,10 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
             seq: u64::MAX,
             uplink_congested: false,
         },
+        Request::LocalShmPoolResize {
+            pool_id: 1,
+            new_size: 8 * 1024 * 1024,
+        },
         Request::InitialSyncComplete,
     ];
     for req in &requests {
@@ -321,6 +325,10 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
         Event::Heartbeat {
             seq: u64::MAX,
             last_rtt_us: Some(42_500),
+        },
+        Event::LocalShmSlotReleased {
+            pool_id: 1,
+            slot_id: 7,
         },
     ];
     for ev in &events {
@@ -2106,6 +2114,7 @@ fn test_capabilities_wire_roundtrip() {
             tile_cache_session_id: [0xAB; 16],
             tile_cache_resumed: true,
             supported_video_codecs: vec![VideoCodec::Av1],
+            local_shm: true,
         }),
     ];
     for req in &requests {
@@ -2427,6 +2436,7 @@ fn test_no_force_and_server_policy_reject_without_disrupting_active_client() {
             &sock_path,
             ServerOptions {
                 allow_force_disconnect: false,
+                ..ServerOptions::default()
             },
         )
         .unwrap();
@@ -2513,6 +2523,7 @@ fn test_invalid_and_stalled_probes_never_displace_active_client() {
         .unwrap();
     ClientHandshake::new(
         true,
+        false,
         "0.0.0-incompatible",
         TileCacheResumeToken::NONE,
         TileCacheConfig::DISABLED,
@@ -2948,6 +2959,7 @@ fn test_client_handshake_delivers_tile_cache_resume_and_config_to_server() {
             tile_cache_l2,
             cache_resume: resume,
             supported_video_codecs: vec![VideoCodec::Av1],
+            ..ClientConnectOptions::default()
         },
     )
     .unwrap();
