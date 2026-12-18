@@ -80,6 +80,8 @@ struct FakeSurface {
     local_surface: Option<FakeWlSurface>,
     role: Option<FakeRole>,
     z_ordered_children: Vec<SubsurfacePosition>,
+    frame_callback_completed: bool,
+    paused_withheld: bool,
 }
 
 impl FakeSurface {
@@ -92,6 +94,8 @@ impl FakeSurface {
             }),
             role: None,
             z_ordered_children: vec![pos(id)],
+            frame_callback_completed: true,
+            paused_withheld: false,
         }
     }
 
@@ -121,7 +125,17 @@ impl SubSurfaceNode for FakeSurface {
         &mut self.z_ordered_children
     }
 
-    fn detach_local_subsurface(&mut self) -> Option<WlSurfaceId> {
+    fn reset_unmapped_subsurface_pause(&mut self) -> Option<bool> {
+        self.frame_callback_completed = true;
+        if self.paused_withheld {
+            self.paused_withheld = false;
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn detach_local_subsurface(&mut self) -> Option<(WlSurfaceId, Option<bool>)> {
         if !matches!(self.role, Some(FakeRole::SubSurface(_))) {
             return None;
         }
@@ -130,7 +144,8 @@ impl SubSurfaceNode for FakeSurface {
         };
         let parent = sub.parent;
         self.local_surface = Some(sub.into_surface());
-        Some(parent)
+        let pause_transition = self.reset_unmapped_subsurface_pause();
+        Some((parent, pause_transition))
     }
 }
 
@@ -462,32 +477,97 @@ fn test_commit_sync_children_bottom_up_and_stops_at_desync() {
     ]);
 
     let mut drawn = Vec::new();
-    let committed_sync = commit_sync_children_in(
+    let outcome_sync = commit_sync_children_in(
         c1,
         false,
         false,
         &mut |id| Ok(tree[&id].clone()),
         &mut |id| {
             drawn.push(id);
-            Ok(())
+            Ok(id == c3)
         },
     )
     .unwrap();
-    assert!(committed_sync);
+    assert!(outcome_sync.any_committed);
+    assert!(outcome_sync.any_attached);
     assert_eq!(drawn, vec![c3, c2, c1]);
 
     drawn.clear();
-    let committed_desync = commit_sync_children_in(
+    let outcome_desync = commit_sync_children_in(
         d1,
         false,
         false,
         &mut |id| Ok(tree[&id].clone()),
         &mut |id| {
             drawn.push(id);
-            Ok(())
+            Ok(true)
         },
     )
     .unwrap();
-    assert!(!committed_desync);
+    assert!(!outcome_desync.any_committed);
+    assert!(!outcome_desync.any_attached);
     assert!(drawn.is_empty());
+}
+
+#[test]
+fn test_subsurface_detach_and_parent_unmap_reset_frame_and_emit_unpause() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut surfaces = HashMap::new();
+    let parent = WlSurfaceId(1);
+    let child = WlSurfaceId(2);
+    let grandchild = WlSurfaceId(3);
+
+    let mut p = FakeSurface::new(parent, &log);
+    p.set_toplevel();
+    surfaces.insert(parent, p);
+    surfaces.insert(child, FakeSurface::new(child, &log));
+    surfaces.insert(grandchild, FakeSurface::new(grandchild, &log));
+
+    set_subsurface_role_in(
+        parent,
+        child,
+        &mut surfaces,
+        &mut |id| Ok(FakeSurface::new(id, &log)),
+        &mut |s, pr, ch| attach_fake(&log, s, pr, ch),
+    )
+    .unwrap();
+    set_subsurface_role_in(
+        child,
+        grandchild,
+        &mut surfaces,
+        &mut |id| Ok(FakeSurface::new(id, &log)),
+        &mut |s, pr, ch| attach_fake(&log, s, pr, ch),
+    )
+    .unwrap();
+
+    // Simulate both child and grandchild having an in-flight frame callback and
+    // being marked withheld-paused before the parent unmaps.
+    for id in [child, grandchild] {
+        let s = surfaces.get_mut(&id).unwrap();
+        s.frame_callback_completed = false;
+        s.paused_withheld = true;
+    }
+
+    let unmap_transitions = reset_descendant_subsurfaces_on_parent_unmap_in(parent, &mut surfaces);
+    assert_eq!(unmap_transitions, vec![(child, false), (grandchild, false)]);
+    for id in [child, grandchild] {
+        assert!(surfaces[&id].frame_callback_completed);
+        assert!(!surfaces[&id].paused_withheld);
+    }
+
+    // Detaching `child` also resets both `child` and its `grandchild` subtree.
+    for id in [child, grandchild] {
+        let s = surfaces.get_mut(&id).unwrap();
+        s.frame_callback_completed = false;
+        s.paused_withheld = true;
+    }
+    let detach_transitions = detach_subsurface_in(child, &mut surfaces);
+    assert_eq!(
+        detach_transitions,
+        vec![(child, false), (grandchild, false)]
+    );
+    for id in [child, grandchild] {
+        assert!(surfaces[&id].frame_callback_completed);
+        assert!(!surfaces[&id].paused_withheld);
+    }
 }

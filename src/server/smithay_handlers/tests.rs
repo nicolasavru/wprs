@@ -11923,3 +11923,477 @@ fn test_toplevel_paused_propagates_to_subsurfaces_and_idle_frame_wake_wire() {
 
     drop((child_sub, child, parent, buf, pool));
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_detach_suspends_mapped_toplevel_subsurface_destroy_and_popup_focus_transfer_wire() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_device;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_offer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_source;
+    use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::client::proto_conv::ToplevelConfigureExt;
+    use crate::serialization::ClientAttachInfo;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::KeyInner;
+    use crate::serialization::wayland::KeyState;
+    use crate::serialization::wayland::KeyboardEvent;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::SelectionMessage;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
+
+    #[derive(Default)]
+    struct LifecycleClientData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        subcompositor: Option<WlSubcompositor>,
+        shm: Option<wl_shm::WlShm>,
+        xdg_wm_base: Option<XdgWmBase>,
+        seat: Option<wl_seat::WlSeat>,
+        ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
+        toplevel_states: Vec<Vec<xdg_toplevel::State>>,
+        source_cancelled: bool,
+        kbd_entered_surfaces: Vec<u32>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for LifecycleClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    "wl_subcompositor" => {
+                        state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    "wl_seat" => {
+                        state.seat = Some(registry.bind(name, version.min(8), qh, ()));
+                    },
+                    "wl_data_device_manager" => {
+                        state.ddm = Some(registry.bind(name, version.min(3), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for LifecycleClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for LifecycleClientData {
+        fn event(
+            _state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for LifecycleClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_toplevel::Event::Configure { states, .. } = event {
+                let parsed: Vec<xdg_toplevel::State> = states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter_map(|&c| xdg_toplevel::State::try_from(u32::from_ne_bytes(c)).ok())
+                    .collect();
+                state.toplevel_states.push(parsed);
+            }
+        }
+    }
+
+    impl Dispatch<wl_keyboard::WlKeyboard, ()> for LifecycleClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_keyboard::WlKeyboard,
+            event: wl_keyboard::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let wl_keyboard::Event::Enter { surface, .. } = event {
+                state.kbd_entered_surfaces.push(surface.id().protocol_id());
+            }
+        }
+    }
+
+    impl Dispatch<wl_data_source::WlDataSource, ()> for LifecycleClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_data_source::WlDataSource,
+            event: wl_data_source::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_data_source::Event::Cancelled) {
+                state.source_cancelled = true;
+            }
+        }
+    }
+
+    impl Dispatch<wl_data_device::WlDataDevice, ()> for LifecycleClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_data_device::WlDataDevice,
+            _event: wl_data_device::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+
+        smithay_client_toolkit::reexports::client::event_created_child!(LifecycleClientData, wl_data_device::WlDataDevice, [
+            wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+        ]);
+    }
+
+    delegate_noop!(LifecycleClientData: ignore wl_compositor::WlCompositor);
+    delegate_noop!(LifecycleClientData: ignore WlSubcompositor);
+    delegate_noop!(LifecycleClientData: ignore WlSubsurface);
+    delegate_noop!(LifecycleClientData: ignore ClientWlSurface);
+    delegate_noop!(LifecycleClientData: ignore wl_shm::WlShm);
+    delegate_noop!(LifecycleClientData: ignore WlShmPool);
+    delegate_noop!(LifecycleClientData: ignore WlBuffer);
+    delegate_noop!(LifecycleClientData: ignore XdgWmBase);
+    delegate_noop!(LifecycleClientData: ignore XdgPositioner);
+    delegate_noop!(LifecycleClientData: ignore xdg_popup::XdgPopup);
+    delegate_noop!(LifecycleClientData: ignore wl_seat::WlSeat);
+    delegate_noop!(LifecycleClientData: ignore wl_data_device_manager::WlDataDeviceManager);
+    delegate_noop!(LifecycleClientData: ignore wl_data_offer::WlDataOffer);
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq: EventQueue<LifecycleClientData> = conn.new_event_queue();
+    let qh = eq.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut cd = LifecycleClientData::default();
+
+    let sync = |display: &mut Display<WprsServerState>,
+                state: &mut WprsServerState,
+                conn: &Connection,
+                eq: &mut EventQueue<LifecycleClientData>,
+                cd: &mut LifecycleClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+        for _ in 0..64 {
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            state.reconcile_destroyed_subsurfaces();
+            display.flush_clients().unwrap();
+            if let Some(guard) = eq.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+            if done.load(Ordering::Acquire) {
+                return;
+            }
+        }
+        panic!("sync did not complete");
+    };
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let compositor = cd.compositor.clone().unwrap();
+    let subcompositor = cd.subcompositor.clone().unwrap();
+    let shm = cd.shm.clone().unwrap();
+    let wm_base = cd.xdg_wm_base.clone().unwrap();
+    let seat = cd.seat.clone().unwrap();
+    let ddm = cd.ddm.clone().unwrap();
+    let _kbd = seat.get_keyboard(&qh, ());
+    let data_device = ddm.get_data_device(&seat, &qh, ());
+
+    let shm_path = std::env::temp_dir().join(format!(
+        "wprs_commit3_wire_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut shm_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&shm_path)
+        .unwrap();
+    shm_file.write_all(&[0x77; 16]).unwrap();
+    _ = std::fs::remove_file(&shm_path);
+    let pool = shm.create_pool(shm_file.as_fd(), 16, &qh, ());
+    let buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &qh, ());
+
+    // Map toplevel surface.
+    let tl_surf = compositor.create_surface(&qh, ());
+    let tl_xdg = wm_base.get_xdg_surface(&tl_surf, &qh, ());
+    let tl = tl_xdg.get_toplevel(&qh, ());
+    tl_surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let find_sid = |state: &WprsServerState, surf: &ClientWlSurface| -> WlSurfaceId {
+        let pid = surf.id().protocol_id();
+        *state
+            .object_map
+            .iter()
+            .find_map(|(sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+            .expect("surface must be in object_map")
+    };
+    let tl_sid = find_sid(&state, &tl_surf);
+
+    let mut host_cfg = smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
+    host_cfg.state = smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure::from_sctk_configure(&tl_sid, host_cfg.clone(), 1),
+        ))),
+    );
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    tl_surf.attach(Some(&buf), 0, 0);
+    tl_surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    // 1. FF2: `wl_subsurface.destroy()` without parent/child commit emits
+    //    detach `Commit(role: None)` immediately after `reconcile_destroyed_subsurfaces`.
+    let child_surf = compositor.create_surface(&qh, ());
+    let child_sub = subcompositor.get_subsurface(&child_surf, &tl_surf, &qh, ());
+    child_surf.attach(Some(&buf), 0, 0);
+    child_surf.commit();
+    tl_surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let child_sid = find_sid(&state, &child_surf);
+    while rx.try_recv().is_ok() {}
+
+    child_sub.destroy();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let mut detach_reqs = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        detach_reqs.push(msg);
+    }
+    assert!(
+        detach_reqs.iter().any(|m| matches!(
+            m,
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(s),
+            })) if surface.surface == child_sid && s.role.is_none()
+        )),
+        "wl_subsurface.destroy() without commit must emit detach Commit(role: None): {detach_reqs:?}",
+    );
+
+    // 2. FF7: Destroying a keyboard-focused `xdg_popup` transfers keyboard &
+    //    selection focus immediately to live same-client parent toplevel without
+    //    clearing `pressed_keys`, so a same-flush `set_selection` succeeds.
+    let pos = wm_base.create_positioner(&qh, ());
+    pos.set_size(100, 60);
+    pos.set_anchor_rect(0, 0, 10, 10);
+    let popup_surf = compositor.create_surface(&qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surf, &qh, ());
+    let popup = popup_xdg.get_popup(Some(&tl_xdg), &pos, &qh, ());
+    popup_surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let popup_sid = find_sid(&state, &popup_surf);
+
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
+            serial: 50,
+            surface_id: popup_sid,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        })),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            serial: 51,
+            time: 100,
+            raw_code: 29,
+            state: KeyState::Pressed,
+        }))),
+    );
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert!(
+        !state.active_session().unwrap().pressed_keys.is_empty(),
+        "pressed_keys must contain the held key before popup teardown.",
+    );
+    while rx.try_recv().is_ok() {}
+
+    // In ONE client flush: tear down the grabbed popup AND call `set_selection`.
+    let copy_source = ddm.create_data_source(&qh, ());
+    copy_source.offer("text/plain;charset=utf-8".to_string());
+    popup.destroy();
+    popup_xdg.destroy();
+    popup_surf.destroy();
+    data_device.set_selection(Some(&copy_source), 51);
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let current_focus = state
+        .seat
+        .get_keyboard()
+        .unwrap()
+        .current_focus()
+        .expect("keyboard focus must transfer immediately to parent toplevel");
+    assert_eq!(
+        WlSurfaceId::from_surface(&current_focus),
+        tl_sid,
+        "Destroyed popup must transfer keyboard focus to live same-client parent toplevel.",
+    );
+    assert!(
+        state.active_session().unwrap().pressed_keys.contains(&29),
+        "Transferring popup focus to parent must not release pressed_keys.",
+    );
+    assert!(
+        !cd.source_cancelled,
+        "Same-flush set_selection after popup destroy must not be cancelled.",
+    );
+    let mut sel_reqs = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        sel_reqs.push(msg);
+    }
+    assert!(
+        sel_reqs.iter().any(|m| matches!(
+            m,
+            SendType::Object(Request::Selection(SelectionMessage::Offer { mime_types, .. }))
+                if mime_types.iter().any(|mt| mt == "text/plain;charset=utf-8")
+        )),
+        "Same-flush set_selection must propagate Offer to wprsc: {sel_reqs:?}",
+    );
+
+    // 3. G2: Genuine detach sends `State::Suspended` (and clears `Activated`)
+    //    on mapped toplevels; reattach configure clears `Suspended`.
+    cd.toplevel_states.clear();
+    state.handle_event(conn_id, RecvType::Disconnected);
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert!(
+        cd.toplevel_states.iter().any(|states| {
+            states.contains(&xdg_toplevel::State::Suspended)
+                && !states.contains(&xdg_toplevel::State::Activated)
+        }),
+        "Detach must send Suspended and clear Activated on mapped toplevel: {:?}",
+        cd.toplevel_states,
+    );
+
+    cd.toplevel_states.clear();
+    let (conn2, _rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn2,
+        RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure::from_sctk_configure(&tl_sid, host_cfg, 2),
+        ))),
+    );
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert!(
+        cd.toplevel_states.iter().any(|states| {
+            states.contains(&xdg_toplevel::State::Activated)
+                && !states.contains(&xdg_toplevel::State::Suspended)
+        }),
+        "Reconnect host configure must clear Suspended and restore Activated: {:?}",
+        cd.toplevel_states,
+    );
+
+    drop((
+        copy_source,
+        data_device,
+        child_surf,
+        pos,
+        tl,
+        tl_xdg,
+        tl_surf,
+        buf,
+        pool,
+    ));
+}

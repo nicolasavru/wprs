@@ -17,13 +17,16 @@
 use std::mem;
 use std::time::Instant;
 
+use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use smithay_client_toolkit::shell::WaylandSurface;
 
+use crate::client::PendingSurfaceAttributes;
 use crate::client::RemoteSurface;
 use crate::client::RemoteXdgPopup;
 use crate::client::RemoteXdgToplevel;
 use crate::client::Role;
 use crate::client::StagedPlayoutFrame;
+use crate::client::SurfaceFlushContext;
 use crate::client::WprsClientState;
 use crate::client::playout_pacer::MAX_STAGED_PLAYOUT_FRAMES;
 use crate::client::playout_pacer::PlayoutDecision;
@@ -32,6 +35,7 @@ use crate::client::subsurface;
 use crate::client::subsurface::RemoteSubSurface;
 use crate::client::xdg_session::HostXdgToplevelSession;
 use crate::client::xdg_shell;
+use crate::client::xdg_shell::ResizeCommitOutcome;
 use crate::client_utils::FrameDamage;
 use crate::fallible_entry::FallibleEntryExt;
 use crate::local_dmabuf::LocalDmabufSurfaceBuffer;
@@ -434,7 +438,10 @@ impl WprsClientState {
         }
 
         let mut was_mapped = false;
+        let viewport_changed;
+        let mut pause_transitions: Vec<(WlSurfaceId, bool)> = Vec::new();
         {
+            let flush_ctx = SurfaceFlushContext::from_globals(&self.globals, &self.qh);
             let client = self.remote_display.client(&client_id);
             let mut pause_transition = None;
             let remote_surface = match client
@@ -465,7 +472,7 @@ impl WprsClientState {
                             && !matches!(&remote_surface.role, Some(Role::XdgPopup(p)) if !p.configured);
                         let flush_at = keep_queued.then(Instant::now);
                         let next = remote_surface
-                            .flush_staged_playout_preserving_incoming(&self.qh, flush_at)
+                            .flush_staged_playout_preserving_incoming(flush_ctx, flush_at)
                             .location(loc!())?;
                         if next.is_none() {
                             remote_surface.playout_pacer.clear_pending();
@@ -540,63 +547,33 @@ impl WprsClientState {
                     }));
             }
             if let Some(paused) = pause_transition {
-                self.serializer
-                    .writer()
-                    .send(SendType::Object(Event::Surface(SurfaceEvent {
-                        surface_id,
-                        payload: SurfaceEventPayload::Paused(paused),
-                    })));
+                pause_transitions.push((surface_id, paused));
             }
 
-            remote_surface.set_transformation(
-                surface_state.buffer_scale,
-                surface_state.buffer_transform.map(IntoSctk::into_sctk),
-            );
-
-            remote_surface.set_viewport_state(
-                surface_state.viewport_state,
-                &self.globals.wp_viewporter,
-                &self.qh,
-            );
-            remote_surface.set_content_type(
-                surface_state.content_type,
-                &self.globals.wp_content_type_manager,
-                &self.qh,
-            );
             if was_preserved {
                 remote_surface.reconnecting_dimmed = false;
             }
-            remote_surface.set_alpha_multiplier(
-                surface_state.alpha_multiplier,
-                self.globals.alpha_modifier_manager.as_ref(),
-                &self.qh,
-            );
-            remote_surface.set_presentation_hint(
-                surface_state.presentation_hint,
-                self.globals.tearing_control_manager.as_ref(),
-                &self.qh,
-            );
-            remote_surface
-                .set_blur_region(
-                    surface_state.blur_region.take(),
-                    self.globals.background_effect_manager.as_ref(),
-                    &self.globals.compositor_state,
-                    &self.qh,
-                )
-                .location(loc!())?;
-
-            remote_surface
-                .set_input_region(
-                    surface_state.input_region.take(),
-                    &self.globals.compositor_state,
-                )
-                .location(loc!())?;
-            remote_surface
-                .set_opaque_region(
-                    surface_state.opaque_region.take(),
-                    &self.globals.compositor_state,
-                )
-                .location(loc!())?;
+            // Stage double-buffered surface attributes instead of emitting
+            // host requests eagerly so `draw_buffer_impl` commits them
+            // atomically alongside the matching buffer attachment, and
+            // `prepare_for_reconnect_preserve` can discard them cleanly if
+            // a decode or disconnect interrupts the commit.
+            viewport_changed = remote_surface.stage_surface_attributes(PendingSurfaceAttributes {
+                buffer_scale: Some(surface_state.buffer_scale),
+                buffer_transform: Some(
+                    surface_state
+                        .buffer_transform
+                        .map(IntoSctk::into_sctk)
+                        .unwrap_or(Transform::Normal),
+                ),
+                viewport_state: Some(surface_state.viewport_state.unwrap_or_default()),
+                content_type: Some(surface_state.content_type),
+                alpha_multiplier: Some(surface_state.alpha_multiplier),
+                presentation_hint: Some(surface_state.presentation_hint),
+                blur_region: Some(surface_state.blur_region.take()),
+                input_region: Some(surface_state.input_region.take()),
+                opaque_region: Some(surface_state.opaque_region.take()),
+            });
 
             let app_damage = surface_state.damage.take();
             if had_new_buffer
@@ -613,30 +590,15 @@ impl WprsClientState {
             remote_surface.add_buffer_delta(surface_state.buffer_delta.take());
         }
 
+        let flush_ctx = SurfaceFlushContext::from_globals(&self.globals, &self.qh);
         let client = self.remote_display.client(&client_id);
         let surfaces = &mut client.surfaces;
 
-        subsurface::populate_subsurfaces(
-            client.id,
-            surface_id,
-            &surface_state.z_ordered_children,
-            surfaces,
-            &self.globals.compositor_state,
-            &self.globals.subcompositor,
-            self.globals.fractional_scale_manager(),
-            &self.qh,
-            &mut self.object_bimap,
-        )
-        .location(loc!())?;
-        subsurface::reorder_subsurfaces(surface_id, &surface_state, surfaces).location(loc!())?;
-
-        let mut registered_session_key = None;
-        match &surface_state.role {
-            Some(wayland::Role::Cursor(_)) => {},
-            Some(wayland::Role::SubSurface(_)) => RemoteSubSurface::apply(
+        pause_transitions.extend(
+            subsurface::populate_subsurfaces(
                 client.id,
-                surface_state,
                 surface_id,
+                &surface_state.z_ordered_children,
                 surfaces,
                 &self.globals.compositor_state,
                 &self.globals.subcompositor,
@@ -645,8 +607,31 @@ impl WprsClientState {
                 &mut self.object_bimap,
             )
             .location(loc!())?,
+        );
+        subsurface::reorder_subsurfaces(surface_id, &surface_state, surfaces).location(loc!())?;
+
+        let mut registered_session_key = None;
+        let mut window_geometry_changed = false;
+        match &surface_state.role {
+            Some(wayland::Role::Cursor(_)) => {},
+            Some(wayland::Role::SubSurface(_)) => {
+                pause_transitions.extend(
+                    RemoteSubSurface::apply(
+                        client.id,
+                        surface_state,
+                        surface_id,
+                        surfaces,
+                        &self.globals.compositor_state,
+                        &self.globals.subcompositor,
+                        self.globals.fractional_scale_manager(),
+                        &self.qh,
+                        &mut self.object_bimap,
+                    )
+                    .location(loc!())?,
+                );
+            },
             Some(wayland::Role::XdgToplevel(_)) => {
-                let (_, session_key) = RemoteXdgToplevel::apply(
+                let (geom_changed, session_key) = RemoteXdgToplevel::apply(
                     client.id,
                     surface_state,
                     surface_id,
@@ -667,6 +652,7 @@ impl WprsClientState {
                 )
                 .location(loc!())?;
                 registered_session_key = session_key;
+                window_geometry_changed = geom_changed;
             },
             Some(wayland::Role::XdgPopup(_)) => RemoteXdgPopup::apply(
                 surface_state,
@@ -678,7 +664,7 @@ impl WprsClientState {
             )
             .location(loc!())?,
             None => {
-                subsurface::detach_subsurface(surface_id, surfaces);
+                pause_transitions.extend(subsurface::detach_subsurface(surface_id, surfaces));
             },
         }
 
@@ -706,12 +692,18 @@ impl WprsClientState {
                 _ => {},
             }
         }
+        if buffer_removed {
+            pause_transitions.extend(subsurface::reset_descendant_subsurfaces_on_parent_unmap(
+                surface_id, surfaces,
+            ));
+        }
 
         // Decouple `wl_surface.commit` from `frame_callback_completed` so new
         // remote frames are published immediately (mailbox semantics) while
         // `draw_buffer_impl` keeps at most one `wl_surface.frame` callback
         // in flight for pause detection.
-        subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
+        let any_child_attached =
+            subsurface::commit_sync_children(surface_id, surfaces, flush_ctx).location(loc!())?;
         let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
         let video_timing = remote_surface.pending_video_timing.take();
         let mut playout_timer_to_arm = None;
@@ -719,11 +711,21 @@ impl WprsClientState {
         match &remote_surface.role {
             Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
             Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
-                toplevel.commit();
+                remote_surface
+                    .flush_pending_non_buffer_attributes(flush_ctx)
+                    .location(loc!())?;
+                if let Some(Role::XdgToplevel(toplevel)) = &remote_surface.role {
+                    toplevel.commit();
+                }
                 committed_host_tree = true;
             },
             Some(Role::XdgPopup(popup)) if !popup.configured => {
-                popup.commit();
+                remote_surface
+                    .flush_pending_non_buffer_attributes(flush_ctx)
+                    .location(loc!())?;
+                if let Some(Role::XdgPopup(popup)) = &remote_surface.role {
+                    popup.commit();
+                }
                 committed_host_tree = true;
             },
             _ => {
@@ -734,7 +736,7 @@ impl WprsClientState {
                     && timing.is_full_surface
                     && let PlayoutDecision::DelayUntil { deadline, .. } =
                         remote_surface.playout_pacer.schedule(
-                            remote_surface.current_content_type,
+                            remote_surface.effective_content_type(),
                             timing.capture_ts_us,
                             timing.is_keyframe,
                             commit_now,
@@ -752,7 +754,7 @@ impl WprsClientState {
                     });
                     while remote_surface.staged_playout.len() > MAX_STAGED_PLAYOUT_FRAMES {
                         remote_surface
-                            .flush_oldest_staged_playout(&self.qh)
+                            .flush_oldest_staged_playout(flush_ctx)
                             .location(loc!())?;
                         committed_host_tree = true;
                     }
@@ -769,8 +771,8 @@ impl WprsClientState {
                         remote_surface.playout_pacer.clear_pending();
                         remote_surface.frame_damage = FrameDamage::Full;
                     }
-                    remote_surface
-                        .draw_buffer_send_frame(&self.qh)
+                    let _ = remote_surface
+                        .draw_buffer_send_frame_with_child_attached(flush_ctx, any_child_attached)
                         .location(loc!())?;
                     committed_host_tree = true;
                 }
@@ -784,15 +786,15 @@ impl WprsClientState {
         let withheld_transition = surfaces
             .get_mut(&surface_id)
             .and_then(|remote_surface| remote_surface.pause_tracker.check_frame_withheld(now));
+        let resize_outcome = ResizeCommitOutcome::from_commit(
+            buffer_assignment.as_ref(),
+            any_child_attached || viewport_changed || window_geometry_changed,
+        );
         let next_configure = surfaces
             .get_mut(&surface_id)
             .and_then(|remote_surface| remote_surface.role.as_mut())
             .and_then(Role::as_xdg_toplevel_mut)
-            .and_then(|toplevel| {
-                toplevel
-                    .resize_pacer
-                    .on_commit(buffer_assignment.as_ref(), now)
-            });
+            .and_then(|toplevel| toplevel.resize_pacer.on_commit(resize_outcome, now));
         if let Some((timer_gen, deadline, now)) = playout_timer_to_arm {
             self.arm_playout_timer(client_id, surface_id, timer_gen, deadline, now);
         }
@@ -827,6 +829,9 @@ impl WprsClientState {
                     incoming_session_binding,
                 );
             }
+        }
+        for (paused_surface_id, paused) in pause_transitions {
+            self.send_surface_paused(paused_surface_id, paused);
         }
         if let Some(paused) = withheld_transition {
             self.send_surface_paused(surface_id, paused);
@@ -932,8 +937,14 @@ impl WprsClientState {
             self.on_remote_toplevel_session_detached(&[name]);
         }
         self.object_bimap.remove_by_left(&surface);
-        if let Some(client) = self.remote_display.clients.get_mut(&surface.client) {
-            subsurface::destroy_surface(surface.surface, &mut client.surfaces);
+        let pause_transitions =
+            if let Some(client) = self.remote_display.clients.get_mut(&surface.client) {
+                subsurface::destroy_surface(surface.surface, &mut client.surfaces)
+            } else {
+                Vec::new()
+            };
+        for (paused_surface_id, paused) in pause_transitions {
+            self.send_surface_paused(paused_surface_id, paused);
         }
     }
 

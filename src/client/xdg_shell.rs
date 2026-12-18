@@ -73,6 +73,8 @@ use crate::serialization::xdg_shell::FullscreenState;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelSessionBinding;
 use crate::serialization::xdg_shell::ToplevelSessionMode;
+use crate::serialization::xdg_shell::WindowState;
+use crate::serialization::xdg_shell::WmCapabilities;
 use crate::serialization::xdg_shell::XdgPositioner;
 use crate::serialization::xdg_shell::normalize_toplevel_tag_string;
 
@@ -81,19 +83,80 @@ use crate::serialization::xdg_shell::normalize_toplevel_tag_string;
 /// fixed-size apps whose identical-pixel commit is elided by `wprsd`).
 pub(crate) const RESIZE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Commit signal passed to [`DragResizePacer::on_commit`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum ResizeCommitOutcome {
+    /// The surface presented a visual or geometry update (new buffer on the
+    /// toplevel or a synchronized child subsurface, or changed viewport /
+    /// window geometry), completing any in-flight resize step.
+    Presented,
+    /// The surface unmapped (`BufferAssignment::Removed`), cancelling any
+    /// queued resize configure.
+    Unmapped,
+    /// No buffer or geometry progress occurred (e.g. title-only update).
+    NoVisualChange,
+}
+
+impl ResizeCommitOutcome {
+    pub(crate) fn from_commit(
+        buffer: Option<&BufferAssignment>,
+        presented_without_own_buffer: bool,
+    ) -> Self {
+        match buffer {
+            Some(
+                BufferAssignment::New(_)
+                | BufferAssignment::LocalShm(_)
+                | BufferAssignment::LocalDmabuf(_)
+                | BufferAssignment::SinglePixel(_),
+            ) => Self::Presented,
+            Some(BufferAssignment::Removed) => Self::Unmapped,
+            None if presented_without_own_buffer => Self::Presented,
+            None => Self::NoVisualChange,
+        }
+    }
+}
+
+/// Non-size configure fields that must bypass drag-resize coalescing whenever
+/// they change so state transitions (`SUSPENDED`, `ACTIVATED`, `MAXIMIZED`,
+/// `FULLSCREEN`, `TILED_*`, decoration mode, bounds, capabilities, or session
+/// restore) are never swallowed behind an in-flight resize step.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+struct NonSizeConfigureKey {
+    states_without_resizing: WindowState,
+    decoration_mode: DecorationMode,
+    suggested_bounds: Option<Size<u32>>,
+    capabilities: WmCapabilities,
+    session_restored: bool,
+}
+
+impl NonSizeConfigureKey {
+    fn from_configure(configure: &ToplevelConfigure) -> Self {
+        Self {
+            states_without_resizing: WindowState::from_bits_truncate(
+                configure.state.bits() & !WindowState::RESIZING.bits(),
+            ),
+            decoration_mode: configure.decoration_mode,
+            suggested_bounds: configure.suggested_bounds,
+            capabilities: configure.capabilities,
+            session_restored: configure.session_restored,
+        }
+    }
+}
+
 /// Paces host drag-resize `xdg_toplevel.configure` events to at most one
 /// resize round-trip in flight per toplevel.
 ///
 /// While `WindowState::RESIZING` is active and a resize configure is already in
-/// flight, newer resizing configures coalesce to the latest configure and flush
-/// once the remote surface commits a new buffer (or once
-/// [`RESIZE_IN_FLIGHT_TIMEOUT`] elapses). Initial configures and non-resizing
-/// configures (e.g., drag release, activation, maximize/fullscreen, decoration
-/// change) bypass pacing and drop any queued resize immediately.
+/// flight, newer pure-size resizing configures coalesce to the latest configure
+/// and flush once the remote surface commits a visual/geometry update (or once
+/// [`RESIZE_IN_FLIGHT_TIMEOUT`] elapses). Initial configures, non-resizing
+/// configures, and configures changing any non-size state bypass pacing and
+/// drop any queued resize immediately.
 #[derive(Debug, Default)]
 pub(crate) struct DragResizePacer {
     in_flight_since: Option<Instant>,
     pending: Option<ToplevelConfigure>,
+    last_sent_non_size: Option<NonSizeConfigureKey>,
     generation: u64,
 }
 
@@ -105,13 +168,19 @@ impl DragResizePacer {
         is_initial: bool,
         now: Instant,
     ) -> Option<ToplevelConfigure> {
+        let non_size_key = NonSizeConfigureKey::from_configure(&configure);
+        let non_size_changed = self
+            .last_sent_non_size
+            .is_some_and(|prev| prev != non_size_key);
         let send_now = is_initial
             || !is_resizing
+            || non_size_changed
             || self.in_flight_since.is_none_or(|sent_at| {
                 now.saturating_duration_since(sent_at) >= RESIZE_IN_FLIGHT_TIMEOUT
             });
         if send_now {
             self.in_flight_since = is_resizing.then_some(now);
+            self.last_sent_non_size = Some(non_size_key);
             if self.pending.take().is_some() {
                 self.generation = self.generation.wrapping_add(1);
             }
@@ -127,18 +196,14 @@ impl DragResizePacer {
 
     pub(crate) fn on_commit(
         &mut self,
-        buffer: Option<&BufferAssignment>,
+        outcome: ResizeCommitOutcome,
         now: Instant,
     ) -> Option<ToplevelConfigure> {
-        match buffer {
-            Some(
-                BufferAssignment::New(_)
-                | BufferAssignment::LocalShm(_)
-                | BufferAssignment::LocalDmabuf(_)
-                | BufferAssignment::SinglePixel(_),
-            ) => match self.pending.take() {
+        match outcome {
+            ResizeCommitOutcome::Presented => match self.pending.take() {
                 Some(next) => {
                     self.in_flight_since = Some(now);
+                    self.last_sent_non_size = Some(NonSizeConfigureKey::from_configure(&next));
                     self.generation = self.generation.wrapping_add(1);
                     Some(next)
                 },
@@ -147,14 +212,14 @@ impl DragResizePacer {
                     None
                 },
             },
-            Some(BufferAssignment::Removed) => {
+            ResizeCommitOutcome::Unmapped => {
                 self.in_flight_since = None;
                 if self.pending.take().is_some() {
                     self.generation = self.generation.wrapping_add(1);
                 }
                 None
             },
-            None => None,
+            ResizeCommitOutcome::NoVisualChange => None,
         }
     }
 
@@ -181,6 +246,7 @@ impl DragResizePacer {
         }
         let next = self.pending.take()?;
         self.in_flight_since = Some(now);
+        self.last_sent_non_size = Some(NonSizeConfigureKey::from_configure(&next));
         self.generation = self.generation.wrapping_add(1);
         Some(next)
     }
@@ -202,12 +268,15 @@ struct WindowGeometryTracker {
 }
 
 impl WindowGeometryTracker {
-    fn stage(&mut self, geometry: Rectangle<i32>) {
+    fn stage(&mut self, geometry: Rectangle<i32>) -> bool {
+        let effective = self.pending.or(self.applied);
+        let changed = effective != Some(geometry);
         if self.applied == Some(geometry) {
             self.pending = None;
         } else {
             self.pending = Some(geometry);
         }
+        changed
     }
 
     fn flush(&mut self, xdg_surface: &xdg_surface::XdgSurface) {
@@ -977,9 +1046,10 @@ impl RemoteXdgToplevel {
             );
         }
 
+        let mut window_geometry_changed = false;
         if let Some(xdg_surface_state) = &surface_state.xdg_surface_state {
             if let Some(window_geometry) = xdg_surface_state.window_geometry {
-                remote_toplevel.window_geometry.stage(window_geometry);
+                window_geometry_changed = remote_toplevel.window_geometry.stage(window_geometry);
             }
             remote_toplevel.set_max_size(xdg_surface_state.max_size);
             remote_toplevel.set_min_size(xdg_surface_state.min_size);
@@ -1002,12 +1072,12 @@ impl RemoteXdgToplevel {
             },
             qh,
         );
-        let icon_updated = remote_toplevel
+        let _icon_updated = remote_toplevel
             .set_icon(toplevel_state.icon, icon_manager, shm_state, qh)
             .warn(loc!())
             .unwrap_or(false);
 
-        Ok(icon_updated)
+        Ok(window_geometry_changed)
     }
 
     pub(crate) fn apply(
@@ -1049,7 +1119,7 @@ impl RemoteXdgToplevel {
                 xdg_shell_state,
             )
             .ok();
-        let icon_updated = Self::update(
+        let window_geometry_changed = Self::update(
             client_id,
             surface_state,
             surface_id,
@@ -1065,7 +1135,7 @@ impl RemoteXdgToplevel {
             qh,
             rebound_from_preserve,
         )?;
-        Ok((icon_updated, registered_session_key))
+        Ok((window_geometry_changed, registered_session_key))
     }
 }
 

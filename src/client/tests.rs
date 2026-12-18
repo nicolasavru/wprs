@@ -557,8 +557,10 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
     use crate::client::proto_conv::ToplevelConfigureExt;
     use crate::client::xdg_shell::DragResizePacer;
     use crate::client::xdg_shell::RESIZE_IN_FLIGHT_TIMEOUT;
-    use crate::serialization::wayland::BufferFormat;
+    use crate::client::xdg_shell::ResizeCommitOutcome;
+    use crate::serialization::xdg_shell::DecorationMode;
     use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::WindowState;
 
     let surface_id = WlSurfaceId(7);
     let make_cfg = |w: u32, h: u32, resizing: bool| -> ToplevelConfigure {
@@ -571,14 +573,6 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
         cfg.decoration_mode = SctkDecorationMode::Server;
         cfg.state = state;
         ToplevelConfigure::from_sctk_configure(&surface_id, cfg, 1)
-    };
-    let new_buf = |w: i32, h: i32| {
-        BufferAssignment::New(BufferMetadata {
-            width: w,
-            height: h,
-            stride: w * 4,
-            format: BufferFormat::Argb8888,
-        })
     };
 
     let t0 = Instant::now();
@@ -612,17 +606,28 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
         None,
     );
 
-    // 3. Bufferless commit (`None`) leaves both in-flight and queued pending state untouched.
-    assert_eq!(pacer.on_commit(None, t0 + Duration::from_millis(40)), None);
-
-    // 4. `BufferAssignment::New` flushes the coalesced latest resize (`r5`) and marks it in flight.
-    let t_flush = t0 + Duration::from_millis(50);
-    let buf_r1 = new_buf(360, 260);
-    assert_eq!(pacer.on_commit(Some(&buf_r1), t_flush), Some(r5));
-
-    // Bufferless commit while `r5` is in flight (with empty pending) does not clear `in_flight`.
+    // 3. No-visual-change commit leaves both in-flight and queued pending state untouched.
     assert_eq!(
-        pacer.on_commit(None, t_flush + Duration::from_millis(5)),
+        pacer.on_commit(
+            ResizeCommitOutcome::NoVisualChange,
+            t0 + Duration::from_millis(40),
+        ),
+        None,
+    );
+
+    // 4. Presented visual update flushes the coalesced latest resize (`r5`) and marks it in flight.
+    let t_flush = t0 + Duration::from_millis(50);
+    assert_eq!(
+        pacer.on_commit(ResizeCommitOutcome::Presented, t_flush),
+        Some(r5),
+    );
+
+    // No-visual-change commit while `r5` is in flight (with empty pending) does not clear `in_flight`.
+    assert_eq!(
+        pacer.on_commit(
+            ResizeCommitOutcome::NoVisualChange,
+            t_flush + Duration::from_millis(5),
+        ),
         None,
     );
     let r5_held = make_cfg(530, 345, true);
@@ -633,11 +638,15 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
 
     // Flush `r5_held` on commit, then clear `in_flight` on the following commit when no resize is pending.
     let t_flush2 = t_flush + Duration::from_millis(20);
-    let buf_r5 = new_buf(520, 340);
-    assert_eq!(pacer.on_commit(Some(&buf_r5), t_flush2), Some(r5_held));
-    let buf_r5_held = new_buf(530, 345);
     assert_eq!(
-        pacer.on_commit(Some(&buf_r5_held), t_flush2 + Duration::from_millis(15)),
+        pacer.on_commit(ResizeCommitOutcome::Presented, t_flush2),
+        Some(r5_held),
+    );
+    assert_eq!(
+        pacer.on_commit(
+            ResizeCommitOutcome::Presented,
+            t_flush2 + Duration::from_millis(15),
+        ),
         None,
     );
 
@@ -659,7 +668,10 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
     );
     // A subsequent buffer commit must NOT resurrect `r7`, and a new drag starts immediately.
     assert_eq!(
-        pacer.on_commit(Some(&buf_r5_held), t_next + Duration::from_millis(24)),
+        pacer.on_commit(
+            ResizeCommitOutcome::Presented,
+            t_next + Duration::from_millis(24),
+        ),
         None,
     );
 
@@ -692,16 +704,19 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
         None,
     );
 
-    // 8. Surface unmap (`BufferAssignment::Removed`) clears both in-flight and queued state.
+    // 8. Surface unmap (`ResizeCommitOutcome::Unmapped`) clears both in-flight and queued state.
     assert_eq!(
         pacer.on_commit(
-            Some(&BufferAssignment::Removed),
+            ResizeCommitOutcome::Unmapped,
             t_unblock + Duration::from_millis(10),
         ),
         None,
     );
     assert_eq!(
-        pacer.on_commit(Some(&buf_r1), t_unblock + Duration::from_millis(20)),
+        pacer.on_commit(
+            ResizeCommitOutcome::Presented,
+            t_unblock + Duration::from_millis(20),
+        ),
         None,
     );
     assert_eq!(pacer.pending_deadline(), None);
@@ -731,7 +746,7 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
     assert_eq!(pacer.pending_deadline(), None);
     assert_eq!(pacer.flush_if_timed_out(gen1, dl1), None);
 
-    // 9. Initial configure with `is_resizing == true` still sends immediately and arms pacing.
+    // 10. Initial configure with `is_resizing == true` still sends immediately and arms pacing.
     let t_remap = t_unblock + Duration::from_millis(30);
     let remap_init = make_cfg(400, 300, true);
     let remap_next = make_cfg(420, 310, true);
@@ -744,38 +759,91 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
         None,
     );
     assert_eq!(
-        pacer.on_commit(Some(&buf_r1), t_remap + Duration::from_millis(15)),
+        pacer.on_commit(
+            ResizeCommitOutcome::Presented,
+            t_remap + Duration::from_millis(15),
+        ),
         Some(remap_next),
     );
 
-    // 10. `BufferAssignment::SinglePixel` acts as a rendered commit just like `New`:
-    //     flushes a queued resize and clears `in_flight` when no resize is pending.
-    let spb = BufferAssignment::SinglePixel(SinglePixelBuffer {
-        r: 0,
-        g: 0,
-        b: 0,
-        a: u32::MAX,
-    });
-    let spb_queued = make_cfg(460, 330, true);
+    // 11. Non-size state transitions (e.g. `MAXIMIZED`, `SUSPENDED`,
+    //     `decoration_mode`, `suggested_bounds`) bypass coalescing even while resizing.
+    let mut active_resize = make_cfg(460, 330, true);
+    active_resize.state =
+        WindowState::from_bits_truncate(active_resize.state.bits() | WindowState::MAXIMIZED.bits());
     assert_eq!(
-        pacer.on_configure(spb_queued, true, false, t_remap + Duration::from_millis(20)),
+        pacer.on_configure(
+            active_resize,
+            true,
+            false,
+            t_remap + Duration::from_millis(20)
+        ),
+        Some(active_resize),
+    );
+    // A pure size-only delta with identical non-size state is still coalesced.
+    let mut size_only_resize = active_resize;
+    size_only_resize.new_size = (NonZeroU32::new(480), NonZeroU32::new(340)).into();
+    assert_eq!(
+        pacer.on_configure(
+            size_only_resize,
+            true,
+            false,
+            t_remap + Duration::from_millis(25),
+        ),
         None,
     );
-    assert_eq!(
-        pacer.on_commit(Some(&spb), t_remap + Duration::from_millis(30)),
-        Some(spb_queued),
+    // Toggling `SUSPENDED` while resizing bypasses coalescing immediately.
+    let mut suspended_resize = size_only_resize;
+    suspended_resize.state = WindowState::from_bits_truncate(
+        suspended_resize.state.bits() | WindowState::SUSPENDED.bits(),
     );
     assert_eq!(
-        pacer.on_commit(Some(&spb), t_remap + Duration::from_millis(40)),
+        pacer.on_configure(
+            suspended_resize,
+            true,
+            false,
+            t_remap + Duration::from_millis(30),
+        ),
+        Some(suspended_resize),
+    );
+    // Changing `decoration_mode` or `suggested_bounds` while resizing also bypasses coalescing.
+    let mut deco_resize = suspended_resize;
+    deco_resize.decoration_mode = DecorationMode::Client;
+    assert_eq!(
+        pacer.on_configure(
+            deco_resize,
+            true,
+            false,
+            t_remap + Duration::from_millis(35)
+        ),
+        Some(deco_resize),
+    );
+    let mut bounds_resize = deco_resize;
+    bounds_resize.suggested_bounds = Some((1920, 1080).into());
+    assert_eq!(
+        pacer.on_configure(
+            bounds_resize,
+            true,
+            false,
+            t_remap + Duration::from_millis(40),
+        ),
+        Some(bounds_resize),
+    );
+    // Clear in-flight state after visual commit.
+    assert_eq!(
+        pacer.on_commit(
+            ResizeCommitOutcome::Presented,
+            t_remap + Duration::from_millis(45),
+        ),
         None,
     );
-    let spb_after_clear = make_cfg(480, 350, true);
+    let spb_after_clear = bounds_resize;
     assert_eq!(
         pacer.on_configure(
             spb_after_clear,
             true,
             false,
-            t_remap + Duration::from_millis(45),
+            t_remap + Duration::from_millis(50),
         ),
         Some(spb_after_clear),
     );

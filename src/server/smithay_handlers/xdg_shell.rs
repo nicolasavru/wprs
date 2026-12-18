@@ -557,6 +557,11 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn popup_destroyed(&mut self, popup: PopupSurface) {
+        // Transfer keyboard and selection focus from a destroyed grabbed popup
+        // to its live same-client ancestor immediately before Smithay clears
+        // `XdgPopupSurfaceData.parent` so same-flush `set_selection` requests
+        // (e.g. context-menu Copy) are not dropped during the 1-RTT host round-trip.
+        self.transfer_keyboard_focus_to_parent_if_focused(popup.wl_surface());
         let surface_obj_id = popup.wl_surface().id();
         if self
             .popup_surfaces

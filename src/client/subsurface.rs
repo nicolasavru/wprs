@@ -28,6 +28,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use crate::client::ObjectBimap;
 use crate::client::RemoteSurface;
 use crate::client::Role;
+use crate::client::SurfaceFlushContext;
 use crate::client::WprsClientState;
 use crate::client::ZOrderMove;
 use crate::client::smithay_handlers::SubSurfaceData;
@@ -46,8 +47,12 @@ trait SubSurfaceNode {
     fn z_ordered_children(&self) -> &[SubsurfacePosition];
     fn z_ordered_children_mut(&mut self) -> &mut Vec<SubsurfacePosition>;
     /// Destroys the active `wl_subsurface` while keeping the underlying
-    /// `wl_surface` alive. Returns the previous parent ID if detached.
-    fn detach_local_subsurface(&mut self) -> Option<WlSurfaceId>;
+    /// `wl_surface` alive. Returns `(previous_parent_id, pause_transition)` if
+    /// detached.
+    fn detach_local_subsurface(&mut self) -> Option<(WlSurfaceId, Option<bool>)>;
+    /// Resets frame-callback and pause-tracker state when an ancestor unmaps,
+    /// returning any `Paused(false)` transition to emit.
+    fn reset_unmapped_subsurface_pause(&mut self) -> Option<bool>;
 }
 
 impl SubSurfaceNode for RemoteSurface {
@@ -72,7 +77,7 @@ impl SubSurfaceNode for RemoteSurface {
         &mut self.z_ordered_children
     }
 
-    fn detach_local_subsurface(&mut self) -> Option<WlSurfaceId> {
+    fn detach_local_subsurface(&mut self) -> Option<(WlSurfaceId, Option<bool>)> {
         if !matches!(self.role, Some(Role::SubSurface(_))) {
             return None;
         }
@@ -81,7 +86,16 @@ impl SubSurfaceNode for RemoteSurface {
         };
         let parent_id = subsurface.parent;
         self.local_surface = Some(subsurface.into_surface());
-        Some(parent_id)
+        // Detaching a subsurface immediately unmaps it on the host compositor
+        // so any outstanding `wl_surface.frame` callback may never fire.
+        self.frame_callback_completed = true;
+        let pause_transition = self.pause_tracker.on_unmap();
+        Some((parent_id, pause_transition))
+    }
+
+    fn reset_unmapped_subsurface_pause(&mut self) -> Option<bool> {
+        self.frame_callback_completed = true;
+        self.pause_tracker.on_unmap()
     }
 }
 
@@ -108,31 +122,75 @@ fn is_subsurface_ancestor<S: SubSurfaceNode>(
 fn detach_subsurface_in<S: SubSurfaceNode>(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, S>,
-) {
-    let Some(old_parent_id) = surfaces
+) -> Vec<(WlSurfaceId, bool)> {
+    let Some((old_parent_id, pause_transition)) = surfaces
         .get_mut(&surface_id)
         .and_then(SubSurfaceNode::detach_local_subsurface)
     else {
-        return;
+        return Vec::new();
     };
     if let Some(parent) = surfaces.get_mut(&old_parent_id) {
         parent
             .z_ordered_children_mut()
             .retain(|child| child.id != surface_id);
     }
+    let mut transitions = Vec::new();
+    if let Some(paused) = pause_transition {
+        transitions.push((surface_id, paused));
+    }
+    // Detaching `surface_id` also unmaps its entire subsurface subtree.
+    transitions.extend(reset_descendant_subsurfaces_on_parent_unmap_in(
+        surface_id, surfaces,
+    ));
+    transitions
+}
+
+fn reset_descendant_subsurfaces_on_parent_unmap_in<S: SubSurfaceNode>(
+    parent_id: WlSurfaceId,
+    surfaces: &mut HashMap<WlSurfaceId, S>,
+) -> Vec<(WlSurfaceId, bool)> {
+    let mut visited = HashSet::new();
+    visited.insert(parent_id);
+    let mut stack = vec![parent_id];
+    let mut descendants = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let mut child_ids: Vec<WlSurfaceId> = surfaces
+            .iter()
+            .filter_map(|(&id, s)| (s.subsurface_parent() == Some(cur)).then_some(id))
+            .collect();
+        child_ids.sort_unstable_by_key(|id| id.0);
+        for child_id in child_ids {
+            if visited.insert(child_id) {
+                descendants.push(child_id);
+                stack.push(child_id);
+            }
+        }
+    }
+    let mut transitions = Vec::new();
+    for desc_id in descendants {
+        if let Some(surface) = surfaces.get_mut(&desc_id)
+            && let Some(paused) = surface.reset_unmapped_subsurface_pause()
+        {
+            transitions.push((desc_id, paused));
+        }
+    }
+    transitions
 }
 
 fn detach_children_of_in<S: SubSurfaceNode>(
     parent_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, S>,
-) {
-    let child_ids: Vec<WlSurfaceId> = surfaces
+) -> Vec<(WlSurfaceId, bool)> {
+    let mut child_ids: Vec<WlSurfaceId> = surfaces
         .iter()
         .filter_map(|(&id, surface)| (surface.subsurface_parent() == Some(parent_id)).then_some(id))
         .collect();
+    child_ids.sort_unstable_by_key(|id| id.0);
+    let mut transitions = Vec::new();
     for child_id in child_ids {
-        detach_subsurface_in(child_id, surfaces);
+        transitions.extend(detach_subsurface_in(child_id, surfaces));
     }
+    transitions
 }
 
 fn subsurface_chain_depth_in<S: SubSurfaceNode>(
@@ -166,21 +224,21 @@ fn detach_all_subsurfaces_in<S: SubSurfaceNode>(surfaces: &mut HashMap<WlSurface
         .collect();
     subsurface_ids.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
     for (_, surface_id) in subsurface_ids {
-        detach_subsurface_in(surface_id, surfaces);
+        let _ = detach_subsurface_in(surface_id, surfaces);
     }
 }
 
 fn destroy_surface_in<S: SubSurfaceNode>(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, S>,
-) {
+) -> Vec<(WlSurfaceId, bool)> {
     let Some(surface) = surfaces.remove(&surface_id) else {
-        return;
+        return Vec::new();
     };
     // Detach child subsurfaces while `surface` (and its `wl_surface`) is still
     // alive so every child `wl_subsurface.destroy()` precedes parent
     // `wl_surface.destroy()`.
-    detach_children_of_in(surface_id, surfaces);
+    let transitions = detach_children_of_in(surface_id, surfaces);
     if let Some(parent_id) = surface.subsurface_parent()
         && let Some(parent) = surfaces.get_mut(&parent_id)
     {
@@ -189,6 +247,7 @@ fn destroy_surface_in<S: SubSurfaceNode>(
             .retain(|child| child.id != surface_id);
     }
     drop(surface);
+    transitions
 }
 
 fn set_subsurface_role_in<S: SubSurfaceNode>(
@@ -201,7 +260,7 @@ fn set_subsurface_role_in<S: SubSurfaceNode>(
         WlSurfaceId,
         WlSurfaceId,
     ) -> Result<()>,
-) -> Result<()> {
+) -> Result<Vec<(WlSurfaceId, bool)>> {
     if parent_id == surface_id || is_subsurface_ancestor(surface_id, parent_id, surfaces) {
         bail!("refusing to create cyclic subsurface {surface_id:?} -> {parent_id:?}");
     }
@@ -228,14 +287,16 @@ fn set_subsurface_role_in<S: SubSurfaceNode>(
                 position: (0, 0).into(),
             });
         }
-        return Ok(());
+        return Ok(Vec::new());
     }
-    if current_parent.is_some() {
+    let transitions = if current_parent.is_some() {
         // Destroy the old `wl_subsurface` before creating a new one for the new
         // parent; Wayland forbids calling `get_subsurface` while an existing
         // `wl_subsurface` object is still attached.
-        detach_subsurface_in(surface_id, surfaces);
-    }
+        detach_subsurface_in(surface_id, surfaces)
+    } else {
+        Vec::new()
+    };
 
     // It's possible that on initial sync or before the parent commits, the
     // server sent over a subsurface before the parent surface, so insert a
@@ -257,7 +318,8 @@ fn set_subsurface_role_in<S: SubSurfaceNode>(
             });
     }
 
-    attach_subsurface(surfaces, parent_id, surface_id).location(loc!())
+    attach_subsurface(surfaces, parent_id, surface_id).location(loc!())?;
+    Ok(transitions)
 }
 
 fn populate_subsurfaces_in<S: SubSurfaceNode>(
@@ -270,7 +332,7 @@ fn populate_subsurfaces_in<S: SubSurfaceNode>(
         WlSurfaceId,
         WlSurfaceId,
     ) -> Result<()>,
-) -> Result<()> {
+) -> Result<Vec<(WlSurfaceId, bool)>> {
     let new_child_ids: HashSet<WlSurfaceId> = new_children
         .iter()
         .filter(|c| c.id != parent_id)
@@ -290,13 +352,14 @@ fn populate_subsurfaces_in<S: SubSurfaceNode>(
             .retain(|c| c.id == parent_id || new_child_ids.contains(&c.id));
         stale
     };
+    let mut transitions = Vec::new();
     for stale_id in stale_child_ids {
         if surfaces
             .get(&stale_id)
             .and_then(SubSurfaceNode::subsurface_parent)
             == Some(parent_id)
         {
-            detach_subsurface_in(stale_id, surfaces);
+            transitions.extend(detach_subsurface_in(stale_id, surfaces));
         }
     }
 
@@ -306,23 +369,32 @@ fn populate_subsurfaces_in<S: SubSurfaceNode>(
             .or_insert_with_result(|| create_surface(child.id))
             .location(loc!())?;
 
-        set_subsurface_role_in(
-            parent_id,
-            child.id,
-            surfaces,
-            create_surface,
-            attach_subsurface,
-        )
-        .location(loc!())?;
+        transitions.extend(
+            set_subsurface_role_in(
+                parent_id,
+                child.id,
+                surfaces,
+                create_surface,
+                attach_subsurface,
+            )
+            .location(loc!())?,
+        );
     }
-    Ok(())
+    Ok(transitions)
 }
 
 pub(crate) fn detach_subsurface(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
-) {
-    detach_subsurface_in(surface_id, surfaces);
+) -> Vec<(WlSurfaceId, bool)> {
+    detach_subsurface_in(surface_id, surfaces)
+}
+
+pub(crate) fn reset_descendant_subsurfaces_on_parent_unmap(
+    parent_id: WlSurfaceId,
+    surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
+) -> Vec<(WlSurfaceId, bool)> {
+    reset_descendant_subsurfaces_on_parent_unmap_in(parent_id, surfaces)
 }
 
 pub(crate) fn detach_all_subsurfaces(surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>) {
@@ -332,10 +404,11 @@ pub(crate) fn detach_all_subsurfaces(surfaces: &mut HashMap<WlSurfaceId, RemoteS
 pub(crate) fn destroy_surface(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
-) {
-    destroy_surface_in(surface_id, surfaces);
+) -> Vec<(WlSurfaceId, bool)> {
+    destroy_surface_in(surface_id, surfaces)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_subsurfaces(
     client_id: ClientId,
     parent_id: WlSurfaceId,
@@ -346,7 +419,7 @@ pub(crate) fn populate_subsurfaces(
     wp_fractional_scale_manager: Option<&WpFractionalScaleManagerV1>,
     qh: &QueueHandle<WprsClientState>,
     object_bimap: &mut ObjectBimap,
-) -> Result<()> {
+) -> Result<Vec<(WlSurfaceId, bool)>> {
     populate_subsurfaces_in(
         parent_id,
         new_children,
@@ -367,34 +440,49 @@ pub(crate) fn populate_subsurfaces(
     )
 }
 
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct SyncCommitOutcome {
+    pub(crate) any_committed: bool,
+    pub(crate) any_attached: bool,
+}
+
+impl SyncCommitOutcome {
+    fn merge(&mut self, other: Self) {
+        self.any_committed |= other.any_committed;
+        self.any_attached |= other.any_attached;
+    }
+}
+
 fn commit_sync_children_in<FInspect, FDraw>(
     surface_id: WlSurfaceId,
     parent_is_sync: bool,
     only_dirty: bool,
     inspect: &mut FInspect,
     draw: &mut FDraw,
-) -> Result<bool>
+) -> Result<SyncCommitOutcome>
 where
     FInspect: FnMut(WlSurfaceId) -> Result<(bool, bool, Vec<WlSurfaceId>)>,
-    FDraw: FnMut(WlSurfaceId) -> Result<()>,
+    FDraw: FnMut(WlSurfaceId) -> Result<bool>,
 {
     let (surface_is_sync, is_dirty, children) = inspect(surface_id)?;
     let is_sync = parent_is_sync || surface_is_sync;
     if !is_sync {
-        return Ok(false);
+        return Ok(SyncCommitOutcome::default());
     }
 
-    let mut committed = false;
+    let mut outcome = SyncCommitOutcome::default();
     for child in children.into_iter().filter(|&id| id != surface_id) {
-        committed |=
-            commit_sync_children_in(child, is_sync, only_dirty, inspect, draw).location(loc!())?;
+        outcome.merge(
+            commit_sync_children_in(child, is_sync, only_dirty, inspect, draw).location(loc!())?,
+        );
     }
 
     if !only_dirty || is_dirty {
-        draw(surface_id)?;
-        committed = true;
+        let attached = draw(surface_id)?;
+        outcome.any_committed = true;
+        outcome.any_attached |= attached;
     }
-    Ok(committed)
+    Ok(outcome)
 }
 
 fn commit_sync_children_impl(
@@ -402,7 +490,8 @@ fn commit_sync_children_impl(
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
     parent_is_sync: bool,
     only_dirty: bool,
-) -> Result<bool> {
+    flush_ctx: SurfaceFlushContext<'_>,
+) -> Result<SyncCommitOutcome> {
     let surfaces_cell = std::cell::RefCell::new(surfaces);
     commit_sync_children_in(
         surface_id,
@@ -418,7 +507,7 @@ fn commit_sync_children_impl(
                 .as_sub_surface()
                 .location(loc!())?
                 .sync;
-            let is_dirty = remote_surface.has_dirty_buffer();
+            let is_dirty = remote_surface.has_dirty_buffer() || remote_surface.has_pending_attrs();
             let children = remote_surface
                 .z_ordered_children
                 .iter()
@@ -429,7 +518,7 @@ fn commit_sync_children_impl(
         &mut |id| {
             let mut surfaces = surfaces_cell.borrow_mut();
             let remote_surface = surfaces.get_mut(&id).location(loc!())?;
-            remote_surface.draw_buffer()
+            remote_surface.draw_buffer(flush_ctx)
         },
     )
 }
@@ -487,9 +576,10 @@ fn walk_sync_children(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
     only_dirty: bool,
-) -> Result<bool> {
+    flush_ctx: SurfaceFlushContext<'_>,
+) -> Result<SyncCommitOutcome> {
     let Some(surface) = surfaces.get(&surface_id) else {
-        return Ok(false);
+        return Ok(SyncCommitOutcome::default());
     };
 
     // If the current surface is a sync subsurface, then don't process its
@@ -498,30 +588,33 @@ fn walk_sync_children(
     if let Some(Role::SubSurface(subsurface)) = &surface.role
         && subsurface.sync
     {
-        return Ok(false);
+        return Ok(SyncCommitOutcome::default());
     }
 
-    let mut committed = false;
+    let mut outcome = SyncCommitOutcome::default();
     let children = surface.z_ordered_children.clone();
     for child in children.into_iter().filter(|c| c.id != surface_id) {
-        committed |= commit_sync_children_impl(child.id, surfaces, false, only_dirty)?;
+        outcome.merge(commit_sync_children_impl(
+            child.id, surfaces, false, only_dirty, flush_ctx,
+        )?);
     }
-    Ok(committed)
+    Ok(outcome)
 }
 
 pub(crate) fn commit_sync_children(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
-) -> Result<()> {
-    let _ = walk_sync_children(surface_id, surfaces, false)?;
-    Ok(())
+    flush_ctx: SurfaceFlushContext<'_>,
+) -> Result<bool> {
+    Ok(walk_sync_children(surface_id, surfaces, false, flush_ctx)?.any_attached)
 }
 
 pub(crate) fn commit_dirty_sync_children(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
-) -> Result<bool> {
-    walk_sync_children(surface_id, surfaces, true)
+    flush_ctx: SurfaceFlushContext<'_>,
+) -> Result<SyncCommitOutcome> {
+    walk_sync_children(surface_id, surfaces, true, flush_ctx)
 }
 
 pub(crate) fn reorder_subsurfaces(
@@ -668,6 +761,7 @@ impl RemoteSubSurface {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_role(
         client_id: ClientId,
         parent_id: WlSurfaceId,
@@ -678,7 +772,7 @@ impl RemoteSubSurface {
         wp_fractional_scale_manager: Option<&WpFractionalScaleManagerV1>,
         qh: &QueueHandle<WprsClientState>,
         object_bimap: &mut ObjectBimap,
-    ) -> Result<()> {
+    ) -> Result<Vec<(WlSurfaceId, bool)>> {
         set_subsurface_role_in(
             parent_id,
             surface_id,
@@ -724,6 +818,7 @@ impl RemoteSubSurface {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         client_id: ClientId,
         surface_state: SurfaceState,
@@ -734,14 +829,14 @@ impl RemoteSubSurface {
         wp_fractional_scale_manager: Option<&WpFractionalScaleManagerV1>,
         qh: &QueueHandle<WprsClientState>,
         object_bimap: &mut ObjectBimap,
-    ) -> Result<()> {
+    ) -> Result<Vec<(WlSurfaceId, bool)>> {
         let subsurface_state = surface_state
             .role
             .as_ref()
             .location(loc!())?
             .as_sub_surface()
             .location(loc!())?;
-        Self::set_role(
+        let transitions = Self::set_role(
             client_id,
             subsurface_state.parent,
             surface_id,
@@ -755,7 +850,7 @@ impl RemoteSubSurface {
         .location(loc!())?;
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
         Self::update(subsurface_state, surface).location(loc!())?;
-        Ok(())
+        Ok(transitions)
     }
 }
 

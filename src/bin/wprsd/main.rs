@@ -181,6 +181,7 @@ fn init_wayland_listener(
                 {
                     error!(?err, "Failed to dispatch Wayland clients.");
                 }
+                state.reconcile_destroyed_subsurfaces();
                 Ok(PostAction::Continue)
             },
         )
