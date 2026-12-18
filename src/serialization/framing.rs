@@ -1450,7 +1450,9 @@ pub const COMPACT_TILE_RECT_MAX_DIM: u32 = u16::MAX as u32 + 1;
 
 const TILE_RECT_COMPACT_LEN: usize = 8;
 const TILE_RECT_WIDE_LEN: usize = 16;
-pub(crate) const SUBTILE_RECT_WIRE_LEN: usize = 4;
+/// Serialized byte length of a compact relative sub-tile [`TileRect`] entry
+/// (`dx`, `dy`, `w - 1`, `h - 1` as 4 `u8`s).
+pub const SUBTILE_RECT_WIRE_LEN: usize = 4;
 
 impl TileRect {
     /// Returns `true` when every in-bounds non-empty `TileRect` in a

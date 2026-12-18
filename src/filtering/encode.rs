@@ -3141,8 +3141,10 @@ const fn alpha_channel_wire_len(alpha: &AlphaChannel) -> u64 {
     }
 }
 
+/// Returns the serialized wire body byte length of a [`LeafPayload`] excluding
+/// its 1-byte leaf discriminant tag.
 #[inline]
-pub(crate) const fn leaf_payload_wire_body_bytes(leaf: &LeafPayload) -> u64 {
+pub const fn leaf_payload_wire_body_bytes(leaf: &LeafPayload) -> u64 {
     match leaf {
         LeafPayload::Solid(px) => {
             if px[3] == 0xFF {

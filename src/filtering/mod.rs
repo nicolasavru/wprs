@@ -197,7 +197,7 @@ pub use encode::filter_and_compress_full_streaming;
 pub use encode::filter_and_compress_incremental_streaming;
 pub use encode::filter_and_compress_incremental_streaming_with_hints;
 pub use encode::header_wire_bytes;
-pub(crate) use encode::leaf_payload_wire_body_bytes;
+pub use encode::leaf_payload_wire_body_bytes;
 pub use encode::tile_wire_bytes;
 pub use phase_a::FullSnapshot;
 pub use phase_a::IncrementalSnapshot;
