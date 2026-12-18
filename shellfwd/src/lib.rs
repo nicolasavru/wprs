@@ -16,28 +16,36 @@
 //!
 //! `shellfwdd` runs on a remote Linux host (standalone or under user systemd
 //! socket activation), claims `org.freedesktop.Notifications` (and optionally
-//! `org.kde.StatusNotifierWatcher`) on the remote session D-Bus, allocates
+//! `org.kde.StatusNotifierWatcher` and `org.freedesktop.portal.Desktop` /
+//! `org.freedesktop.portal.Settings`) on the remote session D-Bus, allocates
 //! non-zero notification IDs immediately without stalling remote applications
 //! on WAN RTT (or closes detached notifications immediately with reason `4`),
 //! caches live remote `org.kde.StatusNotifierItem` / `com.canonical.dbusmenu`
-//! state for instant reconnect replay, and relays notifications and tray
-//! interactions to a single active `shellfwd` client with clean client
-//! displacement and 0% idle CPU while detached.
+//! state for instant reconnect replay, caches the last synced desktop
+//! appearance, interface, and font-rendering settings across transient
+//! disconnects (optionally updating an atomic per-session `FONTCONFIG_FILE`
+//! overlay), and relays notifications, tray interactions, and theme updates to
+//! a single active `shellfwd` client with clean client displacement and 0% idle
+//! CPU while detached.
 //!
 //! `shellfwd` runs on the local workstation, connects over a forwarded Unix
 //! socket (for example via SSH `-L`) with bounded exponential reconnect
 //! backoff, queries the local `org.freedesktop.Notifications` daemon's
 //! capabilities, translates remote notification IDs to local IDs, optionally
 //! prepends a configured host prefix, optionally proxies remote tray items and
-//! DBusMenus locally (`--tray`), and relays interactions and signals back to
-//! `shellfwdd`.
+//! DBusMenus locally (`--tray`), optionally syncs local
+//! `org.freedesktop.portal.Settings` desktop appearance and font rendering
+//! (`--theme`), and relays interactions and signals back to `shellfwdd`.
 
 pub mod client;
 pub mod dbus;
+pub mod fontconfig;
 pub mod notifications;
 pub mod protocol;
 pub mod server;
 pub mod systemd;
+pub mod theme;
+pub mod theme_dbus;
 pub mod time;
 pub mod tray;
 pub mod tray_dbus;

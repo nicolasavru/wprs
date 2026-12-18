@@ -50,6 +50,27 @@ pub const CAP_NOTIFICATIONS: u32 = 0x0001;
 /// `com.canonical.dbusmenu` system-tray proxying.
 pub const CAP_TRAY: u32 = 0x0002;
 
+/// Capability bit negotiated in [`Frame::ClientHello`] and
+/// [`Frame::ServerHello`] for `org.freedesktop.portal.Settings` desktop
+/// appearance, interface, and font-rendering sync.
+pub const CAP_THEME: u32 = 0x0004;
+
+/// Maximum UTF-8 byte length of synced portal string settings (`font-name`,
+/// `cursor-theme`, `button-layout`).
+pub const MAX_PORTAL_STR_LEN: usize = 128;
+
+/// Minimum allowed `org.gnome.desktop.interface` `text-scaling-factor`.
+pub const MIN_TEXT_SCALING_FACTOR: f64 = 0.25;
+
+/// Maximum allowed `org.gnome.desktop.interface` `text-scaling-factor`.
+pub const MAX_TEXT_SCALING_FACTOR: f64 = 4.0;
+
+/// Minimum allowed `org.gnome.desktop.interface` `cursor-size` in pixels.
+pub const MIN_CURSOR_SIZE: i32 = 1;
+
+/// Maximum allowed `org.gnome.desktop.interface` `cursor-size` in pixels.
+pub const MAX_CURSOR_SIZE: i32 = 256;
+
 /// Maximum width or height in pixels for [`TrayPixmap`].
 pub const MAX_TRAY_PIXMAP_DIM: i32 = 256;
 
@@ -601,8 +622,364 @@ pub struct TrayMenuEvent {
     pub timestamp: u32,
 }
 
+/// Closed enum for `org.gnome.desktop.interface` `font-hinting`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontHinting {
+    /// Disable font hinting (`"none"` / Fontconfig `hintnone`).
+    None,
+    /// Slight hinting (`"slight"` / Fontconfig `hintslight`).
+    Slight,
+    /// Medium hinting (`"medium"` / Fontconfig `hintmedium`).
+    Medium,
+    /// Full hinting (`"full"` / Fontconfig `hintfull`).
+    Full,
+}
+
+impl FontHinting {
+    /// Parses a portal or Fontconfig hinting string into a closed enum variant.
+    pub fn from_portal_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "hintnone" => Some(Self::None),
+            "slight" | "hintslight" => Some(Self::Slight),
+            "medium" | "hintmedium" => Some(Self::Medium),
+            "full" | "hintfull" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `org.gnome.desktop.interface` string value.
+    pub const fn as_portal_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Slight => "slight",
+            Self::Medium => "medium",
+            Self::Full => "full",
+        }
+    }
+
+    /// Returns the closed Fontconfig `hintstyle` `<const>` name.
+    pub const fn as_fontconfig_const(self) -> &'static str {
+        match self {
+            Self::None => "hintnone",
+            Self::Slight => "hintslight",
+            Self::Medium => "hintmedium",
+            Self::Full => "hintfull",
+        }
+    }
+}
+
+/// Closed enum for `org.gnome.desktop.interface` `font-antialiasing`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontAntialiasing {
+    /// Disable font antialiasing (`"none"`).
+    None,
+    /// Grayscale antialiasing (`"grayscale"`).
+    Grayscale,
+    /// Subpixel RGBA antialiasing (`"rgba"`).
+    Rgba,
+}
+
+impl FontAntialiasing {
+    /// Parses a portal `font-antialiasing` string into a closed enum variant.
+    pub fn from_portal_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "grayscale" => Some(Self::Grayscale),
+            "rgba" => Some(Self::Rgba),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `org.gnome.desktop.interface` string value.
+    pub const fn as_portal_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Grayscale => "grayscale",
+            Self::Rgba => "rgba",
+        }
+    }
+}
+
+/// Closed enum for `org.gnome.desktop.interface` `font-rgba-order`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontRgbaOrder {
+    /// Horizontal RGB subpixel layout (`"rgb"`).
+    Rgb,
+    /// Horizontal BGR subpixel layout (`"bgr"`).
+    Bgr,
+    /// Vertical RGB subpixel layout (`"vrgb"`).
+    Vrgb,
+    /// Vertical BGR subpixel layout (`"vbgr"`).
+    Vbgr,
+}
+
+impl FontRgbaOrder {
+    /// Parses a portal `font-rgba-order` string into a closed enum variant.
+    pub fn from_portal_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rgb" => Some(Self::Rgb),
+            "bgr" => Some(Self::Bgr),
+            "vrgb" => Some(Self::Vrgb),
+            "vbgr" => Some(Self::Vbgr),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `org.gnome.desktop.interface` string value.
+    pub const fn as_portal_str(self) -> &'static str {
+        match self {
+            Self::Rgb => "rgb",
+            Self::Bgr => "bgr",
+            Self::Vrgb => "vrgb",
+            Self::Vbgr => "vbgr",
+        }
+    }
+
+    /// Returns the closed Fontconfig `rgba` `<const>` name.
+    pub const fn as_fontconfig_const(self) -> &'static str {
+        self.as_portal_str()
+    }
+}
+
+/// Closed enum for synced subpixel LCD filter preference.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontLcdFilter {
+    /// No LCD filter (`"none"` / Fontconfig `lcdnone`).
+    None,
+    /// Default balanced LCD filter (`"default"` / Fontconfig `lcddefault`).
+    Default,
+    /// Light LCD filter (`"light"` / Fontconfig `lcdlight`).
+    Light,
+    /// Legacy intra-pixel LCD filter (`"legacy"` / Fontconfig `lcdlegacy`).
+    Legacy,
+}
+
+impl FontLcdFilter {
+    /// Parses a portal or Fontconfig `lcdfilter` string into a closed enum
+    /// variant.
+    pub fn from_portal_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "lcdnone" => Some(Self::None),
+            "default" | "lcddefault" => Some(Self::Default),
+            "light" | "lcdlight" => Some(Self::Light),
+            "legacy" | "lcdlegacy" => Some(Self::Legacy),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `org.gnome.desktop.interface` `lcdfilter` string.
+    pub const fn as_portal_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Default => "default",
+            Self::Light => "light",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    /// Returns the closed Fontconfig `lcdfilter` `<const>` name.
+    pub const fn as_fontconfig_const(self) -> &'static str {
+        match self {
+            Self::None => "lcdnone",
+            Self::Default => "lcddefault",
+            Self::Light => "lcdlight",
+            Self::Legacy => "lcdlegacy",
+        }
+    }
+}
+
+/// Returns `true` when `raw` is a safe non-empty portal font description string
+/// within [`MAX_PORTAL_STR_LEN`] containing no control characters.
+pub fn is_safe_font_name(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= MAX_PORTAL_STR_LEN && !raw.chars().any(char::is_control)
+}
+
+/// Returns `true` when `raw` is a safe non-empty cursor theme identifier
+/// within [`MAX_PORTAL_STR_LEN`] containing no path separators, `..`, or
+/// control characters.
+pub fn is_safe_cursor_theme(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_PORTAL_STR_LEN {
+        return false;
+    }
+    if raw == "." || raw == ".." || raw.contains("..") {
+        return false;
+    }
+    !raw.chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch == ':' || ch.is_control())
+}
+
+/// Returns `true` when `raw` is a safe GNOME/desktop window manager
+/// `button-layout` value within [`MAX_PORTAL_STR_LEN`].
+pub fn is_safe_button_layout(raw: &str) -> bool {
+    raw.len() <= MAX_PORTAL_STR_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b',' | b':' | b'_' | b'-'))
+}
+
+/// Serializes `f64` fields as exact IEEE-754 `u64` bit patterns on the CBOR
+/// wire so values roundtrip bit-for-bit without CBOR float narrowing (`f16`).
+mod cbor_f64_bits {
+    pub(crate) mod opt_f64 {
+        use serde::Deserialize;
+        use serde::Deserializer;
+        use serde::Serialize;
+        use serde::Serializer;
+
+        pub(crate) fn serialize<S: Serializer>(
+            val: &Option<f64>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            val.map(f64::to_bits).serialize(serializer)
+        }
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<f64>, D::Error> {
+            Option::<u64>::deserialize(deserializer).map(|opt| opt.map(f64::from_bits))
+        }
+    }
+
+    pub(crate) mod opt_rgb3 {
+        use serde::Deserialize;
+        use serde::Deserializer;
+        use serde::Serialize;
+        use serde::Serializer;
+
+        pub(crate) fn serialize<S: Serializer>(
+            val: &Option<[f64; 3]>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            val.map(|[r, g, b]| [r.to_bits(), g.to_bits(), b.to_bits()])
+                .serialize(serializer)
+        }
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<[f64; 3]>, D::Error> {
+            Option::<[u64; 3]>::deserialize(deserializer).map(|opt| {
+                opt.map(|[r, g, b]| [f64::from_bits(r), f64::from_bits(g), f64::from_bits(b)])
+            })
+        }
+    }
+}
+
+/// Desktop appearance, interface, and font-rendering settings synced via
+/// `org.freedesktop.portal.Settings`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AppearanceSettings {
+    /// `org.freedesktop.appearance` `color-scheme`: `0` = no preference,
+    /// `1` = prefer dark, `2` = prefer light.
+    pub color_scheme: u32,
+    /// `org.freedesktop.appearance` `contrast`: `0` = normal, `1` = high.
+    pub contrast: u32,
+    /// Optional `org.freedesktop.appearance` `accent-color` as sRGB `(r, g, b)`
+    /// components in `0.0..=1.0`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "cbor_f64_bits::opt_rgb3"
+    )]
+    pub accent_color: Option<[f64; 3]>,
+    /// `org.freedesktop.appearance` `reduced-motion`: `0` = no preference,
+    /// `1` = reduced motion.
+    #[serde(default)]
+    pub reduced_motion: u32,
+    /// Optional `org.gnome.desktop.interface` `font-name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_name: Option<String>,
+    /// Optional `org.gnome.desktop.interface` `text-scaling-factor`
+    /// (`0.25..=4.0`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "cbor_f64_bits::opt_f64"
+    )]
+    pub text_scaling_factor: Option<f64>,
+    /// Optional `org.gnome.desktop.interface` `cursor-theme`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_theme: Option<String>,
+    /// Optional `org.gnome.desktop.interface` `cursor-size` (`1..=256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_size: Option<i32>,
+    /// Optional `org.gnome.desktop.interface` `enable-animations`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_animations: Option<bool>,
+    /// Optional `org.gnome.desktop.interface` `overlay-scrolling`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_scrolling: Option<bool>,
+    /// Optional `org.gnome.desktop.interface` `font-hinting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_hinting: Option<FontHinting>,
+    /// Optional `org.gnome.desktop.interface` `font-antialiasing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_antialiasing: Option<FontAntialiasing>,
+    /// Optional `org.gnome.desktop.interface` `font-rgba-order`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_rgba_order: Option<FontRgbaOrder>,
+    /// Optional `org.gnome.desktop.interface` `lcdfilter`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lcdfilter: Option<FontLcdFilter>,
+    /// Optional `org.gnome.desktop.wm.preferences` `button-layout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button_layout: Option<String>,
+}
+
+impl AppearanceSettings {
+    /// Validates all appearance, interface, and font-rendering bounds.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.color_scheme > 2 {
+            return Err("AppearanceSettings color_scheme must be 0, 1, or 2");
+        }
+        if self.contrast > 1 {
+            return Err("AppearanceSettings contrast must be 0 or 1");
+        }
+        if let Some(rgb) = self.accent_color
+            && rgb
+                .iter()
+                .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
+        {
+            return Err("AppearanceSettings accent_color components must be finite in 0.0..=1.0");
+        }
+        if self.reduced_motion > 1 {
+            return Err("AppearanceSettings reduced_motion must be 0 or 1");
+        }
+        if let Some(font_name) = &self.font_name
+            && !is_safe_font_name(font_name)
+        {
+            return Err("AppearanceSettings font_name is empty, oversized, or control");
+        }
+        if let Some(scale) = self.text_scaling_factor
+            && (!scale.is_finite()
+                || !(MIN_TEXT_SCALING_FACTOR..=MAX_TEXT_SCALING_FACTOR).contains(&scale))
+        {
+            return Err("AppearanceSettings text_scaling_factor must be finite in 0.25..=4.0");
+        }
+        if let Some(cursor_theme) = &self.cursor_theme
+            && !is_safe_cursor_theme(cursor_theme)
+        {
+            return Err("AppearanceSettings cursor_theme must be a safe identifier");
+        }
+        if let Some(cursor_size) = self.cursor_size
+            && !(MIN_CURSOR_SIZE..=MAX_CURSOR_SIZE).contains(&cursor_size)
+        {
+            return Err("AppearanceSettings cursor_size must be in 1..=256");
+        }
+        if let Some(button_layout) = &self.button_layout
+            && !is_safe_button_layout(button_layout)
+        {
+            return Err("AppearanceSettings button_layout contains invalid characters or length");
+        }
+        Ok(())
+    }
+}
+
 /// One framed CBOR message on a `shellfwd` Unix stream connection.
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Frame {
     /// Initial client handshake advertising supported capability bits.
     ClientHello { capabilities: u32 },
@@ -639,6 +1016,8 @@ pub enum Frame {
     },
     /// Local user triggered a `com.canonical.dbusmenu.Event` on a menu item.
     TrayMenuEvent(TrayMenuEvent),
+    /// Local desktop appearance, interface, and font-rendering settings update.
+    ThemeUpdate(AppearanceSettings),
     /// Liveness ping.
     Ping,
     /// Liveness pong.
@@ -990,6 +1369,7 @@ pub fn validate_frame(frame: &Frame) -> Result<(), &'static str> {
             }
             Ok(())
         },
+        Frame::ThemeUpdate(settings) => settings.validate(),
         Frame::Error(msg) => {
             if msg.len() > MAX_ERROR_MESSAGE_LEN {
                 return Err("Error message exceeds 256 bytes");

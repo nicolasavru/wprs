@@ -775,6 +775,7 @@ class SessionRecord:
   shellfwd_proc_starttime: str | None = None
   shellfwd_cmd: list[str] | None = None
   shellfwd_tray: bool | None = None
+  shellfwd_theme: bool | None = None
 
   def __post_init__(self) -> None:
     if self.transport not in _VALID_TRANSPORTS:
@@ -846,6 +847,7 @@ class SessionRecord:
         ),
         shellfwd_cmd=_require_optional_str_list(data, 'shellfwd_cmd'),
         shellfwd_tray=_require_optional_bool(data, 'shellfwd_tray'),
+        shellfwd_theme=_require_optional_bool(data, 'shellfwd_theme'),
     )
 
 
@@ -2241,6 +2243,10 @@ _SHELLFWD_INSTALL_HINT = (
 )
 
 
+def _remote_fontconfig_overlay_path(remote_dir: str) -> str:
+  return f'{remote_dir}/fontconfig-overlay.conf'
+
+
 def _build_shellfwd_cmd(
     args: argparse.Namespace, shellfwd_socket: str
 ) -> list[str]:
@@ -2248,12 +2254,16 @@ def _build_shellfwd_cmd(
   if getattr(args, 'shell_tray', False):
     cmd.append('--tray')
 
+  if not getattr(args, 'shell_theme', True):
+    cmd.append('--theme=false')
+
   cmd.extend(args.shellfwd_args)
   return cmd
 
 
 def _clear_shellfwd_extra(record: SessionRecord) -> None:
   record.shellfwd_tray = None
+  record.shellfwd_theme = None
 
 
 def maybe_start_shellfwd(args: argparse.Namespace) -> None:
@@ -2261,12 +2271,14 @@ def maybe_start_shellfwd(args: argparse.Namespace) -> None:
     return
 
   shell_tray = bool(getattr(args, 'shell_tray', False))
+  shell_theme = bool(getattr(args, 'shell_theme', True))
   dest_hash = get_hashed_destination_params(args)
   shellfwd_socket = _shellfwd_socket_path_for_hash(dest_hash)
   cmd = _build_shellfwd_cmd(args, shellfwd_socket)
 
   def _set_extra(record: SessionRecord) -> None:
     record.shellfwd_tray = shell_tray
+    record.shellfwd_theme = shell_theme
 
   _maybe_start_helper(
       args,
@@ -2278,7 +2290,10 @@ def maybe_start_shellfwd(args: argparse.Namespace) -> None:
       install_hint=_SHELLFWD_INSTALL_HINT,
       is_alive_fn=is_shellfwd_alive,
       stop_fn=stop_session_shellfwd,
-      extra_matches_fn=lambda rec: bool(rec.shellfwd_tray) == shell_tray,
+      extra_matches_fn=lambda rec: (
+          bool(rec.shellfwd_tray) == shell_tray
+          and (rec.shellfwd_theme is not False) == shell_theme
+      ),
       clear_extra_fn=_clear_shellfwd_extra,
       set_extra_fn=_set_extra,
   )
@@ -2924,6 +2939,18 @@ def start_remote_command(
           'Warning: xwayland requested, but wprsd has xwayland disabled.',
           file=sys.stderr,
       )
+
+  if getattr(args, 'shell_forwarding', False) and getattr(
+      args, 'shell_theme', True
+  ):
+    extra_tokens = (
+        shlex.split(args.additional_command_env_vars)
+        if args.additional_command_env_vars
+        else []
+    )
+    _, trailing_env, _ = _split_env_tokens(extra_tokens)
+    if not any(tok.startswith('FONTCONFIG_FILE=') for tok in trailing_env):
+      env['FONTCONFIG_FILE'] = _remote_fontconfig_overlay_path(remote_dir)
 
   pidfile = f'{remote_dir}/wprs-cmd-{secrets.token_hex(8)}.pid'
   remote_argv = (
@@ -4609,6 +4636,9 @@ def _session_record_summary(record: SessionRecord) -> dict[str, Any]:
     if record.shellfwd_tray is not None:
       shellfwd_summary['tray'] = record.shellfwd_tray
 
+    if record.shellfwd_theme is not None:
+      shellfwd_summary['theme'] = record.shellfwd_theme
+
     summary['shellfwd'] = shellfwd_summary
 
   return summary
@@ -5085,10 +5115,20 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
           feature_suffix = (
               f'  mic={"enabled" if helper["mic_forwarding"] else "disabled"}'
           )
-        elif helper_name == 'shellfwd' and isinstance(helper.get('tray'), bool):
-          feature_suffix = (
-              f'  tray={"enabled" if helper["tray"] else "disabled"}'
-          )
+        elif helper_name == 'shellfwd':
+          shell_features: list[str] = []
+          if isinstance(helper.get('tray'), bool):
+            shell_features.append(
+                f'tray={"enabled" if helper["tray"] else "disabled"}'
+            )
+
+          if isinstance(helper.get('theme'), bool):
+            shell_features.append(
+                f'theme={"enabled" if helper["theme"] else "disabled"}'
+            )
+
+          if shell_features:
+            feature_suffix = '  ' + '  '.join(shell_features)
 
         lines.append(
             f'  {helper_name + ":":<10} {helper_status}'
@@ -5127,8 +5167,12 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
             helper_st = 'active' if helper.get('alive') else 'stopped'
             if name == 'audiofwd' and helper.get('mic_forwarding') is True:
               helper_st = f'{helper_st}+mic'
-            elif name == 'shellfwd' and helper.get('tray') is True:
-              helper_st = f'{helper_st}+tray'
+            elif name == 'shellfwd':
+              if helper.get('tray') is True:
+                helper_st = f'{helper_st}+tray'
+
+              if helper.get('theme') is True:
+                helper_st = f'{helper_st}+theme'
 
             helper_parts.append(f'{name}={helper_st}')
 
@@ -7620,6 +7664,7 @@ _LAUNCHER_CONFIG_SPECS: Mapping[str, _LauncherOptionSpec] = {
     ),
     'shellfwd_args': _LauncherOptionSpec('shellfwd_args', 'args_list', ()),
     'shell_tray': _LauncherOptionSpec('shell_tray', 'bool', False),
+    'shell_theme': _LauncherOptionSpec('shell_theme', 'bool', True),
     'wprsc_path': _LauncherOptionSpec('wprsc_path', 'non_empty_str', 'wprsc'),
     'wprsc_wayland_debug': _LauncherOptionSpec(
         'wprsc_wayland_debug', 'bool', False
@@ -8299,6 +8344,18 @@ def build_parser() -> argparse.ArgumentParser:
           'Opt in to org.kde.StatusNotifierItem / com.canonical.dbusmenu'
           ' system-tray proxying over the shellfwd tunnel (default False;'
           ' requires --shell-forwarding=True).'
+      ),
+  )
+  parser.add_argument(
+      '--shell-theme',
+      type=boolean,
+      choices=[True, False],
+      default=argparse.SUPPRESS,
+      help=(
+          'Sync local desktop appearance, interface, and font-rendering'
+          ' settings (org.freedesktop.portal.Settings and per-session'
+          ' FONTCONFIG_FILE overlay) over the shellfwd tunnel when'
+          ' --shell-forwarding=True (default True).'
       ),
   )
   parser.add_argument(

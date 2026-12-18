@@ -205,6 +205,23 @@ fn all_frame_variants_roundtrip() {
             event_id: "clicked".to_string(),
             timestamp: 99,
         }),
+        Frame::ThemeUpdate(AppearanceSettings {
+            color_scheme: 1,
+            contrast: 1,
+            accent_color: Some([0.2, 0.4, 0.8]),
+            reduced_motion: 1,
+            font_name: Some("Cantarell 11".to_string()),
+            text_scaling_factor: Some(1.25),
+            cursor_theme: Some("Adwaita".to_string()),
+            cursor_size: Some(24),
+            enable_animations: Some(false),
+            overlay_scrolling: Some(true),
+            font_hinting: Some(FontHinting::Slight),
+            font_antialiasing: Some(FontAntialiasing::Rgba),
+            font_rgba_order: Some(FontRgbaOrder::Rgb),
+            lcdfilter: Some(FontLcdFilter::Default),
+            button_layout: Some("appmenu:minimize,maximize,close".to_string()),
+        }),
         Frame::Ping,
         Frame::Pong,
         Frame::Error("Something went wrong".to_string()),
@@ -697,6 +714,141 @@ fn tray_frame_validation_rejects_oversized_depth_nodes_paths_and_zero_ids() {
     let mut bad_toggle = sample_tray_menu_snapshot(1);
     bad_toggle.root.children[0].toggle_state = 2;
     assert!(validate_frame(&Frame::TrayMenuUpdate(bad_toggle)).is_err());
+}
+
+#[test]
+fn theme_update_validation_rejects_out_of_range_and_unsafe_fields() {
+    let valid = AppearanceSettings {
+        color_scheme: 2,
+        contrast: 1,
+        accent_color: Some([0.0, 0.5, 1.0]),
+        reduced_motion: 1,
+        font_name: Some("Noto Sans 10".to_string()),
+        text_scaling_factor: Some(1.25),
+        cursor_theme: Some("Adwaita".to_string()),
+        cursor_size: Some(24),
+        enable_animations: Some(true),
+        overlay_scrolling: Some(false),
+        font_hinting: Some(FontHinting::Medium),
+        font_antialiasing: Some(FontAntialiasing::Rgba),
+        font_rgba_order: Some(FontRgbaOrder::Vrgb),
+        lcdfilter: Some(FontLcdFilter::Light),
+        button_layout: Some(":minimize,maximize,close".to_string()),
+    };
+    validate_frame(&Frame::ThemeUpdate(valid.clone())).unwrap();
+    let encoded = encode_frame_vec(&Frame::ThemeUpdate(valid.clone())).unwrap();
+    assert_eq!(
+        read_frame(&mut Cursor::new(&encoded)).unwrap(),
+        Frame::ThemeUpdate(valid),
+    );
+
+    // Closed font enum parsers handle portal and Fontconfig names and reject invalid inputs.
+    assert_eq!(
+        FontHinting::from_portal_str("slight"),
+        Some(FontHinting::Slight)
+    );
+    assert_eq!(
+        FontHinting::from_portal_str("hintfull"),
+        Some(FontHinting::Full)
+    );
+    assert_eq!(FontHinting::from_portal_str("bogus"), None);
+    assert_eq!(
+        FontAntialiasing::from_portal_str("rgba"),
+        Some(FontAntialiasing::Rgba)
+    );
+    assert_eq!(FontAntialiasing::from_portal_str("subpixel"), None);
+    assert_eq!(
+        FontRgbaOrder::from_portal_str("vbgr"),
+        Some(FontRgbaOrder::Vbgr)
+    );
+    assert_eq!(FontRgbaOrder::from_portal_str("xyz"), None);
+    assert_eq!(
+        FontLcdFilter::from_portal_str("lcddefault"),
+        Some(FontLcdFilter::Default)
+    );
+    assert_eq!(
+        FontLcdFilter::from_portal_str("light"),
+        Some(FontLcdFilter::Light)
+    );
+    assert_eq!(FontLcdFilter::from_portal_str("other"), None);
+
+    // Reject out-of-range scalars, non-finite floats, and unsafe strings.
+    let invalid_cases = [
+        AppearanceSettings {
+            color_scheme: 3,
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            contrast: 2,
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            reduced_motion: 2,
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            accent_color: Some([-0.01, 0.5, 0.5]),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            accent_color: Some([0.5, 1.01, 0.5]),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            accent_color: Some([f64::NAN, 0.5, 0.5]),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            accent_color: Some([0.5, f64::INFINITY, 0.5]),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            text_scaling_factor: Some(0.1),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            text_scaling_factor: Some(4.5),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            text_scaling_factor: Some(f64::NAN),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            font_name: Some(String::new()),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            font_name: Some("Cantarell\n11".to_string()),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            cursor_theme: Some("../escape".to_string()),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            cursor_theme: Some("/usr/share/icons/x".to_string()),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            cursor_size: Some(0),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            cursor_size: Some(257),
+            ..AppearanceSettings::default()
+        },
+        AppearanceSettings {
+            button_layout: Some("close;evil".to_string()),
+            ..AppearanceSettings::default()
+        },
+    ];
+    for bad in invalid_cases {
+        assert!(
+            validate_frame(&Frame::ThemeUpdate(bad.clone())).is_err(),
+            "expected validation failure for {bad:?}",
+        );
+    }
 }
 
 #[test]

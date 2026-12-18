@@ -13,8 +13,10 @@
 // limitations under the License.
 
 //! Remote desktop shell forwarding daemon (`shellfwdd`) claiming
-//! `org.freedesktop.Notifications` and `org.kde.StatusNotifierWatcher` on the
-//! remote session D-Bus and relaying notifications and system-tray state over
+//! `org.freedesktop.Notifications` (and optionally
+//! `org.kde.StatusNotifierWatcher` and `org.freedesktop.portal.Desktop` /
+//! `org.freedesktop.portal.Settings`) on the remote session D-Bus and relaying
+//! notifications, system-tray state, and desktop appearance/font settings over
 //! a Unix stream socket with 0% idle CPU while detached.
 
 use std::os::fd::AsFd;
@@ -29,6 +31,8 @@ use nix::sys::signal::Signal;
 use nix::sys::signalfd::SfdFlags;
 use nix::sys::signalfd::SignalFd;
 use shellfwd::dbus::ZbusRemoteNotifications;
+use shellfwd::fontconfig::FontconfigOverlayWriter;
+use shellfwd::protocol::CAP_THEME;
 use shellfwd::protocol::CAP_TRAY;
 use shellfwd::server::ServerConfig;
 use shellfwd::server::run_server;
@@ -38,6 +42,8 @@ use shellfwd::systemd::default_socket_path;
 use shellfwd::systemd::ensure_private_dir_0700;
 use shellfwd::systemd::notify_ready;
 use shellfwd::systemd::notify_stopping;
+use shellfwd::theme_dbus::CompositeRemoteTheme;
+use shellfwd::theme_dbus::ZbusRemoteTheme;
 use shellfwd::tray_dbus::ZbusRemoteTray;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -51,7 +57,7 @@ const SOCKET_MODE: u32 = 0o600;
 #[command(
     name = "shellfwdd",
     version,
-    about = "Remote desktop shell forwarding daemon (notifications and StatusNotifierItem tray) over Unix stream sockets"
+    about = "Remote desktop shell forwarding daemon (notifications, StatusNotifierItem tray, and desktop theme/font sync) over Unix stream sockets"
 )]
 struct Args {
     /// Unix socket path to bind when not running under systemd socket
@@ -75,6 +81,26 @@ struct Args {
         action = ArgAction::Set,
     )]
     tray: bool,
+
+    /// Claim `org.freedesktop.portal.Desktop` and serve
+    /// `org.freedesktop.portal.Settings` for synced desktop appearance,
+    /// interface, and font settings (`true` by default; degrades cleanly if an
+    /// existing or activatable `xdg-desktop-portal` is present).
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+    )]
+    theme: bool,
+
+    /// Optional path inside a private `0700` session directory where
+    /// `shellfwdd` atomically writes a per-session `FONTCONFIG_FILE` XML
+    /// overlay reflecting synced font hinting, antialiasing, RGBA order, and
+    /// LCD filter preferences.
+    #[arg(long, env = "SHELLFWD_FONTCONFIG_OVERLAY")]
+    fontconfig_overlay: Option<PathBuf>,
 
     /// Log level filter (error, warn, info, debug, trace).
     #[arg(long, default_value = "info")]
@@ -150,14 +176,45 @@ fn main() -> Result<()> {
         None
     };
 
+    let portal_theme = if args.theme {
+        ZbusRemoteTheme::try_connect(args.dbus_address.as_deref())
+    } else {
+        info!("Desktop theme portal service disabled (--theme=false).");
+        None
+    };
+
+    let fontconfig_overlay = match args.fontconfig_overlay {
+        Some(path) => {
+            let writer = FontconfigOverlayWriter::new(path)?;
+            info!(
+                overlay = %writer.path().display(),
+                "Initialized per-session Fontconfig overlay.",
+            );
+            Some(writer)
+        },
+        None => None,
+    };
+
+    let mut theme = CompositeRemoteTheme::new(portal_theme, fontconfig_overlay);
+
     let mut config = ServerConfig::default();
     if tray.is_some() {
         config.supported_capabilities |= CAP_TRAY;
     }
+    if theme.is_active() {
+        config.supported_capabilities |= CAP_THEME;
+    }
 
     notify_ready();
 
-    let res = run_server(listener, config, &mut bus, &mut tray, signal_fd.as_fd());
+    let res = run_server(
+        listener,
+        config,
+        &mut bus,
+        &mut tray,
+        &mut theme,
+        signal_fd.as_fd(),
+    );
     notify_stopping();
     res
 }

@@ -23,6 +23,7 @@ fn parses_default_args() {
     assert!(args.dbus_address.is_none());
     assert!(args.prefix.is_none());
     assert!(!args.tray);
+    assert!(args.theme);
     assert!(args.reconnect);
     assert_eq!(args.log_level, "info");
 
@@ -34,6 +35,16 @@ fn parses_default_args() {
     assert_eq!(
         tray_arg.get_env().and_then(|v| v.to_str()),
         Some("SHELLFWD_TRAY"),
+    );
+
+    let theme_arg = Args::command()
+        .get_arguments()
+        .find(|arg| arg.get_id() == "theme")
+        .expect("theme argument exists")
+        .clone();
+    assert_eq!(
+        theme_arg.get_env().and_then(|v| v.to_str()),
+        Some("SHELLFWD_THEME"),
     );
 }
 
@@ -48,6 +59,7 @@ fn parses_explicit_flags_and_rejects_invalid_prefix() {
         "--prefix",
         "[dev] ",
         "--tray",
+        "--theme=false",
         "--reconnect=false",
         "--log-level=debug",
     ])
@@ -62,6 +74,7 @@ fn parses_explicit_flags_and_rejects_invalid_prefix() {
     );
     assert_eq!(args.prefix.as_deref(), Some("[dev] "));
     assert!(args.tray);
+    assert!(!args.theme);
     assert!(!args.reconnect);
     assert_eq!(args.log_level, "debug");
 
@@ -69,6 +82,10 @@ fn parses_explicit_flags_and_rejects_invalid_prefix() {
     assert!(!tray_false.tray);
     let tray_true = Args::try_parse_from(["shellfwd", "--tray=true"]).unwrap();
     assert!(tray_true.tray);
+    let theme_bare = Args::try_parse_from(["shellfwd", "--theme"]).unwrap();
+    assert!(theme_bare.theme);
+    let theme_true = Args::try_parse_from(["shellfwd", "--theme=true"]).unwrap();
+    assert!(theme_true.theme);
 
     assert!(Args::try_parse_from(["shellfwd", "--prefix", "bad\nprefix"]).is_err());
     assert!(Args::try_parse_from(["shellfwd", "--prefix", &"x".repeat(65)]).is_err());

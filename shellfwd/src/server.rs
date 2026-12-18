@@ -42,6 +42,7 @@ use crate::dbus::RemoteBusEvent;
 use crate::dbus::RemoteNotificationBus;
 use crate::notifications::CLOSE_REASON_UNDEFINED;
 use crate::protocol::CAP_NOTIFICATIONS;
+use crate::protocol::CAP_THEME;
 use crate::protocol::CAP_TRAY;
 use crate::protocol::Frame;
 use crate::protocol::FrameDecoder;
@@ -50,6 +51,7 @@ use crate::protocol::MAX_DECODER_BUFFER_BYTES;
 use crate::protocol::ProtocolError;
 use crate::protocol::WriteQueue;
 use crate::protocol::encode_frame_vec;
+use crate::theme_dbus::RemoteThemeBus;
 use crate::time::BootTime;
 use crate::tray_dbus::RemoteTrayBus;
 use crate::tray_dbus::RemoteTrayEvent;
@@ -225,12 +227,13 @@ impl PendingHandshake {
     }
 }
 
-fn dispatch_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus>(
+fn dispatch_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     frame: Frame,
     negotiated_capabilities: u32,
     write_queue: &mut WriteQueue,
     bus: &mut B,
     tray: &mut T,
+    theme: &mut H,
 ) -> bool {
     match frame {
         Frame::CapabilitiesUpdate { capabilities } => {
@@ -330,6 +333,21 @@ fn dispatch_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus>(
             }
             true
         },
+        Frame::ThemeUpdate(settings) => {
+            if negotiated_capabilities & CAP_THEME == 0 {
+                warn!("Ignoring ThemeUpdate because CAP_THEME was not negotiated.");
+                return true;
+            }
+            let color_scheme = settings.color_scheme;
+            let contrast = settings.contrast;
+            if let Err(err) = theme.apply_theme(settings) {
+                warn!(
+                    color_scheme,
+                    contrast, "Failed applying remote theme update: {err:#}",
+                );
+            }
+            true
+        },
         Frame::Ping => match write_queue.enqueue_frame(&Frame::Pong) {
             Ok(true) => true,
             Ok(false) => {
@@ -387,11 +405,12 @@ struct ActiveClient {
 }
 
 impl ActiveClient {
-    fn handle_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus>(
+    fn handle_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
         &mut self,
         frame: Frame,
         bus: &mut B,
         tray: &mut T,
+        theme: &mut H,
     ) -> bool {
         dispatch_client_frame(
             frame,
@@ -399,6 +418,7 @@ impl ActiveClient {
             &mut self.write_queue,
             bus,
             tray,
+            theme,
         )
     }
 
@@ -406,10 +426,11 @@ impl ActiveClient {
         enqueue_remote_tray_event(event, self.negotiated_capabilities, &mut self.write_queue)
     }
 
-    fn drain_decoded_frames<B: RemoteNotificationBus, T: RemoteTrayBus>(
+    fn drain_decoded_frames<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
         &mut self,
         bus: &mut B,
         tray: &mut T,
+        theme: &mut H,
         frames_processed: &mut usize,
         enqueued_output: &mut bool,
     ) -> bool {
@@ -418,7 +439,7 @@ impl ActiveClient {
                 Ok(Some(frame)) => {
                     *frames_processed += 1;
                     let prev_bytes = self.write_queue.queued_bytes();
-                    if !self.handle_client_frame(frame, bus, tray) {
+                    if !self.handle_client_frame(frame, bus, tray, theme) {
                         return false;
                     }
                     if self.write_queue.queued_bytes() > prev_bytes {
@@ -435,16 +456,17 @@ impl ActiveClient {
         true
     }
 
-    fn read_and_process_bounded<B: RemoteNotificationBus, T: RemoteTrayBus>(
+    fn read_and_process_bounded<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
         &mut self,
         bus: &mut B,
         tray: &mut T,
+        theme: &mut H,
         read_buf: &mut [u8],
         socket_readable: bool,
         enqueued_output: &mut bool,
     ) -> bool {
         let mut frames_processed = 0usize;
-        if !self.drain_decoded_frames(bus, tray, &mut frames_processed, enqueued_output) {
+        if !self.drain_decoded_frames(bus, tray, theme, &mut frames_processed, enqueued_output) {
             return false;
         }
         if !socket_readable {
@@ -463,8 +485,13 @@ impl ActiveClient {
                         warn!("Client exceeded inbound buffer limit: {err}");
                         return false;
                     }
-                    if !self.drain_decoded_frames(bus, tray, &mut frames_processed, enqueued_output)
-                    {
+                    if !self.drain_decoded_frames(
+                        bus,
+                        tray,
+                        theme,
+                        &mut frames_processed,
+                        enqueued_output,
+                    ) {
                         return false;
                     }
                 },
@@ -561,13 +588,14 @@ impl ActiveClient {
     }
 }
 
-fn promote_pending_client<B: RemoteNotificationBus, T: RemoteTrayBus>(
+fn promote_pending_client<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     mut pending: PendingHandshake,
     client_caps: u32,
     config: &ServerConfig,
     active: &mut Option<ActiveClient>,
     bus: &mut B,
     tray: &mut T,
+    theme: &mut H,
 ) {
     let negotiated_capabilities = client_caps & config.supported_capabilities;
     let mut write_queue = WriteQueue::default();
@@ -625,7 +653,7 @@ fn promote_pending_client<B: RemoteNotificationBus, T: RemoteTrayBus>(
     // budget (any remaining buffered frames run on the next zero-timeout tick).
     let mut frames_processed = 0usize;
     let mut enqueued = false;
-    if !client.drain_decoded_frames(bus, tray, &mut frames_processed, &mut enqueued) {
+    if !client.drain_decoded_frames(bus, tray, theme, &mut frames_processed, &mut enqueued) {
         bus.set_client_connected(false);
         let _ = tray.set_tray_client_connected(false);
         return;
@@ -677,13 +705,14 @@ fn accept_pending_clients(
     }
 }
 
-fn advance_pending_handshakes<B: RemoteNotificationBus, T: RemoteTrayBus>(
+fn advance_pending_handshakes<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     pending: &mut VecDeque<PendingHandshake>,
     ready_flags: &[bool],
     config: &ServerConfig,
     active: &mut Option<ActiveClient>,
     bus: &mut B,
     tray: &mut T,
+    theme: &mut H,
 ) {
     let now = BootTime::now();
     let count = pending.len();
@@ -699,7 +728,7 @@ fn advance_pending_handshakes<B: RemoteNotificationBus, T: RemoteTrayBus>(
         match entry.step(now) {
             HandshakeStep::InProgress => pending.push_back(entry),
             HandshakeStep::Ready { capabilities } => {
-                promote_pending_client(entry, capabilities, config, active, bus, tray);
+                promote_pending_client(entry, capabilities, config, active, bus, tray, theme);
             },
             HandshakeStep::Rejected(reason) => {
                 warn!("Rejected shellfwd client handshake: {reason}");
@@ -756,11 +785,12 @@ fn compute_poll_timeout(
 /// handshakes), `poll(2)` sleeps indefinitely with 0% idle CPU. Incoming
 /// connections complete `MAGIC_HEADER` + `ClientHello` asynchronously without
 /// blocking the event loop or displacing the active client until authenticated.
-pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus>(
+pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     listener: UnixListener,
     config: ServerConfig,
     bus: &mut B,
     tray: &mut T,
+    theme: &mut H,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<()> {
     listener
@@ -831,6 +861,7 @@ pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus>(
                 &mut active,
                 bus,
                 tray,
+                theme,
             );
         }
 
@@ -841,7 +872,15 @@ pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus>(
                 // Step newly accepted clients once immediately so fast clients
                 // complete handshake without waiting an extra poll cycle, while
                 // silent peers return WouldBlock immediately.
-                advance_pending_handshakes(&mut pending, &[], &config, &mut active, bus, tray);
+                advance_pending_handshakes(
+                    &mut pending,
+                    &[],
+                    &config,
+                    &mut active,
+                    bus,
+                    tray,
+                    theme,
+                );
             }
         }
 
@@ -854,6 +893,7 @@ pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus>(
                 && !client.read_and_process_bounded(
                     bus,
                     tray,
+                    theme,
                     &mut read_buf,
                     socket_readable,
                     &mut enqueued_output,
