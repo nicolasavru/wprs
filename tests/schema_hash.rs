@@ -190,6 +190,7 @@ version = ""
         for expected_wire_type in [
             "mod.rs::ClientId",
             "mod.rs::Capabilities",
+            "mod.rs::LogTarget",
             "mod.rs::OpenUrlRequest",
             "mod.rs::OpenUrlResult",
             "mod.rs::Request",
