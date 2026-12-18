@@ -31,7 +31,10 @@ use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use wprs::args;
 use wprs::args::Config;
+#[cfg(not(feature = "tracy"))]
+use wprs::compositor_utils;
 use wprs::prelude::*;
+use wprs::state_dir;
 use wprs::systemd;
 use wprs::systemd::SystemdNotifier;
 use wprs::systemd::TerminationSignalSource;
@@ -116,26 +119,53 @@ pub fn main() -> Result<()> {
     let config = args::init_config::<XwaylandXdgShellConfig, OptionalXwaylandXdgShellConfig>()
         .location(loc!())?;
 
+    let fallback_runtime_dir = state_dir::ensure_runtime_dir();
+
     #[cfg(not(feature = "tracy"))]
     // SAFETY:
-    // Operation: `systemd::take_systemd_env()`.
-    // Contract from `take_systemd_env`: no other threads may exist or
-    // concurrently access the process environment while systemd variables are
-    // scrubbed via `std::env::remove_var`.
+    // Operation: `systemd::take_systemd_env()` and
+    // `compositor_utils::prepare_fallback_xkb_config_root_if_needed`.
+    // Contract from both helpers: no other threads may exist or concurrently
+    // access the process environment while variables are removed or set via
+    // `std::env::remove_var` / `std::env::set_var`.
     // Evidence: `tracy` is disabled in this build (so no C++ constructor
     // threads exist), and `main()` has not yet spawned any threads.
-    let systemd_env = unsafe { systemd::take_systemd_env() };
+    let (systemd_env, xkb_fallback_result) = unsafe {
+        let env = systemd::take_systemd_env();
+        let xkb_res = match &fallback_runtime_dir {
+            Ok(dir) => compositor_utils::prepare_fallback_xkb_config_root_if_needed(dir),
+            Err(err) => Err(std::io::Error::new(err.kind(), err.to_string())),
+        };
+        (env, xkb_res)
+    };
     #[cfg(feature = "tracy")]
     let systemd_env = systemd::capture_systemd_env();
     let notifier = SystemdNotifier::from_env(&systemd_env, process::id());
 
     let _log_guard = config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
+    utils::raise_nofile_soft_limit(utils::DEFAULT_NOFILE_SOFT_LIMIT);
+
+    #[cfg(not(feature = "tracy"))]
+    match xkb_fallback_result {
+        Ok(true) => warn!(
+            "System xkeyboard-config unavailable; activated built-in minimal XKB fallback until a client attaches.",
+        ),
+        Ok(false) => {},
+        Err(err) => warn!("Failed to prepare minimal XKB fallback ruleset: {err}"),
+    }
 
     let termination_signals = TerminationSignalSource::install().location(loc!())?;
 
     let env_wayland_display = env::var_os("WAYLAND_DISPLAY");
-    let xdg_runtime_dir = env::var_os("XDG_RUNTIME_DIR");
+    let xdg_runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .or_else(|| {
+            fallback_runtime_dir
+                .as_ref()
+                .ok()
+                .map(|dir| dir.as_os_str().to_os_string())
+        });
     let use_wayland_socket_fd = !config.auto_reconnect
         && config.outer_wayland_display.is_none()
         && env::var_os("WAYLAND_SOCKET").is_some();

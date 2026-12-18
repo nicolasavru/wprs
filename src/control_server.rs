@@ -28,6 +28,7 @@ use std::thread;
 
 use crate::prelude::*;
 use crate::utils;
+use crate::utils::OwnedSocketPath;
 
 #[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
 enum Status {
@@ -81,19 +82,20 @@ fn control_handler<F: Fn(&str) -> Result<String>>(stream: UnixStream, handler: F
     }
 }
 
-/// Starts a control server with a handler function.
+/// Starts a control server with a handler function, returning an inode-safe
+/// [`OwnedSocketPath`] guard that unlinks `sock_path` when dropped.
 ///
 /// The handler function should accept a single command and return a
 /// `Result<String>` for the response. The input commands will not contain the
 /// terminated newline (it will be automatically stripped) and the returned
 /// response does not need to contain the terminated newline (it will be
 /// automatically appended).
-pub fn start<P, F>(sock_path: P, handler: F) -> Result<()>
+pub fn start<P, F>(sock_path: P, handler: F) -> Result<OwnedSocketPath>
 where
     P: AsRef<Path>,
     F: Fn(&str) -> Result<String> + Send + Sync + Clone + 'static,
 {
-    let listener = utils::bind_user_socket(sock_path).location(loc!())?;
+    let (listener, socket_guard) = utils::bind_user_socket_owned(sock_path).location(loc!())?;
 
     thread::spawn(move || -> Result<()> {
         loop {
@@ -105,5 +107,5 @@ where
             });
         }
     });
-    Ok(())
+    Ok(socket_guard)
 }

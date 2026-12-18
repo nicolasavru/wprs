@@ -14,29 +14,38 @@
 
 use std::cell::RefCell;
 use std::env;
-use std::fs;
+use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::thread;
+use std::time::Duration;
 
 use bpaf::Parser;
+use smithay::reexports::calloop;
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::calloop::EventSource;
 use smithay::reexports::calloop::Interest;
+use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::Mode;
+use smithay::reexports::calloop::Poll;
 use smithay::reexports::calloop::PostAction;
+use smithay::reexports::calloop::Readiness;
+use smithay::reexports::calloop::Token;
+use smithay::reexports::calloop::TokenFactory;
 use smithay::reexports::calloop::channel::Event;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::ping::make_ping;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_server::Display;
+use smithay::reexports::wayland_server::ListeningSocket;
 use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
-use smithay::wayland::socket::ListeningSocketSource;
 use wprs::args;
 use wprs::args::AdaptiveHybridConfig;
 use wprs::args::Config;
@@ -46,6 +55,10 @@ use wprs::args::DmabufMode;
 use wprs::args::FramerateSetting;
 use wprs::args::VideoModeConfig;
 use wprs::args::XwaylandBackend;
+use wprs::child_supervisor::ChildExitMonitor;
+use wprs::child_supervisor::SupervisedChild;
+#[cfg(not(feature = "tracy"))]
+use wprs::compositor_utils;
 use wprs::prelude::*;
 use wprs::serialization::Serializer;
 use wprs::serialization::ServerOptions;
@@ -119,8 +132,82 @@ wprs::define_bin_config! {
     }
 }
 
+/// Calloop [`EventSource`] wrapping [`ListeningSocket::bind_absolute`] so
+/// `wprsd` can bind its Wayland socket inside a verified fallback runtime
+/// directory even when `XDG_RUNTIME_DIR` is unset.
+struct WaylandListeningSocketSource {
+    socket: Generic<ListeningSocket>,
+}
+
+impl WaylandListeningSocketSource {
+    fn bind(runtime_dir: &Path, wayland_display: &str) -> Result<Self> {
+        let display_path = Path::new(wayland_display);
+        let socket_path = if display_path.is_absolute() {
+            display_path.to_path_buf()
+        } else {
+            runtime_dir.join(display_path)
+        };
+        let socket =
+            ListeningSocket::bind_absolute(socket_path.clone()).with_context(loc!(), || {
+                format!(
+                    "Failed to bind Wayland listening socket at {}.",
+                    socket_path.display(),
+                )
+            })?;
+        info!(path = %socket_path.display(), "Created Wayland listening socket.");
+        Ok(Self {
+            socket: Generic::new(socket, Interest::READ, Mode::Level),
+        })
+    }
+}
+
+impl EventSource for WaylandListeningSocketSource {
+    type Event = UnixStream;
+    type Metadata = ();
+    type Ret = ();
+    type Error = io::Error;
+
+    fn process_events<F>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        mut callback: F,
+    ) -> io::Result<PostAction>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        self.socket.process_events(readiness, token, |_, socket| {
+            while let Some(client) = socket.accept()? {
+                callback(client, &mut ());
+            }
+            Ok(PostAction::Continue)
+        })
+    }
+
+    fn register(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.socket.register(poll, token_factory)
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.socket.reregister(poll, token_factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.socket.unregister(poll)
+    }
+}
+
 #[instrument(skip(inherited_listener, display, state, event_loop), level = "debug")]
 fn init_wayland_listener(
+    runtime_dir: &Path,
     wayland_display: &str,
     inherited_listener: Option<UnixListener>,
     mut display: Display<WprsServerState>,
@@ -153,8 +240,8 @@ fn init_wayland_listener(
                 .location(loc!())?;
         },
         None => {
-            let listening_socket =
-                ListeningSocketSource::with_name(wayland_display).location(loc!())?;
+            let listening_socket = WaylandListeningSocketSource::bind(runtime_dir, wayland_display)
+                .location(loc!())?;
             event_loop
                 .handle()
                 .insert_source(listening_socket, move |stream, _, _| {
@@ -207,18 +294,43 @@ fn init_wayland_listener(
     Ok(())
 }
 
-fn build_xwayland_command(config: &WprsdConfig) -> Option<Command> {
+fn resolve_xwayland_program(
+    explicit_path: Option<&str>,
+    default_binary: &str,
+    current_exe: Option<&Path>,
+) -> PathBuf {
+    if let Some(path) = explicit_path {
+        return PathBuf::from(path);
+    }
+    if let Some(sibling) = current_exe
+        .and_then(Path::parent)
+        .map(|dir| dir.join(default_binary))
+        && sibling.is_file()
+    {
+        return sibling;
+    }
+    PathBuf::from(default_binary)
+}
+
+fn build_xwayland_command_with_exe(
+    config: &WprsdConfig,
+    runtime_dir: &Path,
+    current_exe: Option<&Path>,
+) -> Option<Command> {
     let default_binary = config.xwayland.default_binary()?;
-    let program = config.xwayland_path.as_deref().unwrap_or(default_binary);
+    let program =
+        resolve_xwayland_program(config.xwayland_path.as_deref(), default_binary, current_exe);
     let mut cmd = Command::new(program);
-    cmd.env("WAYLAND_DISPLAY", &config.wayland_display).env(
-        "WAYLAND_DEBUG",
-        if config.xwayland_wayland_debug {
-            "1"
-        } else {
-            "0"
-        },
-    );
+    cmd.env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("WAYLAND_DISPLAY", &config.wayland_display)
+        .env(
+            "WAYLAND_DEBUG",
+            if config.xwayland_wayland_debug {
+                "1"
+            } else {
+                "0"
+            },
+        );
     match config.xwayland {
         XwaylandBackend::Disabled => unreachable!("default_binary returned Some"),
         XwaylandBackend::XwaylandXdgShell => {
@@ -232,32 +344,70 @@ fn build_xwayland_command(config: &WprsdConfig) -> Option<Command> {
     Some(cmd)
 }
 
-fn start_xwayland(config: &WprsdConfig) {
-    let Some(mut cmd) = build_xwayland_command(config) else {
-        return;
+fn build_xwayland_command(config: &WprsdConfig, runtime_dir: &Path) -> Option<Command> {
+    build_xwayland_command_with_exe(config, runtime_dir, env::current_exe().ok().as_deref())
+}
+
+fn should_degrade_xwayland_spawn_error(xwayland_explicit: bool, err: &io::Error) -> bool {
+    !xwayland_explicit && err.kind() == io::ErrorKind::NotFound
+}
+
+fn start_xwayland(
+    config: &WprsdConfig,
+    runtime_dir: &Path,
+    xwayland_explicit: bool,
+    state: &mut WprsServerState,
+    loop_handle: &LoopHandle<'static, WprsServerState>,
+) -> Result<Option<ChildExitMonitor<'static, WprsServerState>>> {
+    let Some(mut cmd) = build_xwayland_command(config, runtime_dir) else {
+        return Ok(None);
     };
     systemd::scrub_child_command_env(&mut cmd);
     let backend = config.xwayland;
     let xwayland_display = config.xwayland_display;
-    let mut child = cmd
-        .spawn()
-        .unwrap_or_else(|err| panic!("Failed executing {backend} on :{xwayland_display}: {err}"));
-
-    thread::spawn(move || {
-        let status = child.wait().unwrap_or_else(|err| {
-            panic!("Failed waiting for {backend} on :{xwayland_display}: {err}")
-        });
-        if !status.success() {
+    let program = cmd.get_program().to_os_string();
+    let child = match SupervisedChild::spawn(cmd) {
+        Ok(child) => child,
+        Err(err) if should_degrade_xwayland_spawn_error(xwayland_explicit, &err) => {
+            warn!(
+                program = ?program,
+                "XWayland backend {backend} not found; running Wayland-only (pass --xwayland=disabled to silence).",
+            );
+            state.clear_xwayland_display();
+            return Ok(None);
+        },
+        Err(err) => {
+            return Err(err).with_context(loc!(), || {
+                format!("Failed executing {backend} on :{xwayland_display}.")
+            });
+        },
+    };
+    let pid = child.id();
+    let monitor = ChildExitMonitor::register(child, loop_handle, move |status, state| {
+        if status.success() {
+            info!(
+                pid,
+                "XWayland backend {backend} on :{xwayland_display} exited cleanly with status {status}.",
+            );
+        } else {
             error!(
-                "XWayland backend {backend} on :{xwayland_display} exited with status {status}."
+                pid,
+                "XWayland backend {backend} on :{xwayland_display} exited with status {status}.",
             );
         }
-    });
+        state.clear_xwayland_display();
+    })
+    .with_context(loc!(), || {
+        format!("Failed registering exit monitor for {backend} on :{xwayland_display}.")
+    })?;
+    Ok(Some(monitor))
 }
 
 #[allow(clippy::missing_panics_doc)]
 pub fn main() -> Result<()> {
-    let mut config = args::init_config::<WprsdConfig, OptionalWprsdConfig>().location(loc!())?;
+    let (mut config, overrides) =
+        args::init_config_with_overrides::<WprsdConfig, OptionalWprsdConfig>().location(loc!())?;
+    let xwayland_explicit = overrides.xwayland.is_some() || overrides.xwayland_path.is_some();
     if !config.content_type_rules.is_empty() {
         let mut merged = config.content_type_rules.clone();
         merged.append(&mut config.video_mode.content_type_rules);
@@ -266,24 +416,43 @@ pub fn main() -> Result<()> {
     config.adaptive_hybrid.validate().location(loc!())?;
     config.video_mode.validate().location(loc!())?;
 
+    let runtime_dir = state_dir::ensure_runtime_dir().location(loc!())?;
+
     #[cfg(not(feature = "tracy"))]
     // SAFETY:
-    // Operation: `systemd::take_systemd_env()`.
-    // Contract from `take_systemd_env`: no other threads may exist or
-    // concurrently access the process environment while systemd variables are
-    // scrubbed via `std::env::remove_var`.
+    // Operation: `systemd::take_systemd_env()` and
+    // `compositor_utils::prepare_fallback_xkb_config_root_if_needed`.
+    // Contract from both helpers: no other threads may exist or concurrently
+    // access the process environment while variables are removed or set via
+    // `std::env::remove_var` / `std::env::set_var`.
     // Evidence: `tracy` is disabled in this build (so no C++ constructor
     // threads exist), and `main()` has not yet spawned any threads.
-    let systemd_env = unsafe { systemd::take_systemd_env() };
+    let (systemd_env, xkb_fallback_result) = unsafe {
+        (
+            systemd::take_systemd_env(),
+            compositor_utils::prepare_fallback_xkb_config_root_if_needed(&runtime_dir),
+        )
+    };
     #[cfg(feature = "tracy")]
     // `tracy-client-sys` spawns C++ background threads in `init_priority`
-    // constructors before `main()` starts, so calling `env::remove_var` here
-    // would race with Tracy's `getenv` calls; capture read-only and scrub child
-    // environments explicitly in `start_xwayland`.
+    // constructors before `main()` starts, so calling `env::remove_var` or
+    // `env::set_var` here would race with Tracy's `getenv` calls; capture
+    // read-only and scrub child environments explicitly in `start_xwayland`.
     let systemd_env = systemd::capture_systemd_env();
 
     let _log_guard = config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
+    utils::raise_nofile_soft_limit(utils::DEFAULT_NOFILE_SOFT_LIMIT);
+
+    #[cfg(not(feature = "tracy"))]
+    match xkb_fallback_result {
+        Ok(true) => warn!(
+            path = %runtime_dir.join("xkb-fallback").display(),
+            "System xkeyboard-config unavailable; activated built-in minimal XKB fallback until a client attaches.",
+        ),
+        Ok(false) => {},
+        Err(err) => warn!("Failed to prepare minimal XKB fallback ruleset: {err}"),
+    }
 
     let termination_signals = TerminationSignalSource::install().location(loc!())?;
 
@@ -301,28 +470,33 @@ pub fn main() -> Result<()> {
         allow_force_disconnect: config.allow_force_disconnect,
         ..ServerOptions::default()
     };
-    let mut serializer = match activation.transport_listener {
+    let (mut serializer, transport_socket_guard) = match activation.transport_listener {
         Some(transport) => {
             info!(
                 path = ?transport.bound_path,
                 "Adopted socket-activated wprsd transport listener.",
             );
-            Serializer::new_server_from_listener(transport.listener, server_options)
-                .location(loc!())?
+            let serializer =
+                Serializer::new_server_from_listener(transport.listener, server_options)
+                    .location(loc!())?;
+            (serializer, None)
         },
         None => {
-            fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;
-            Serializer::new_server_with_options(&config.socket, server_options).location(loc!())?
+            state_dir::ensure_socket_parent_dir(&config.socket, &runtime_dir).location(loc!())?;
+            let (listener, socket_guard) =
+                utils::bind_user_socket_owned(&config.socket).location(loc!())?;
+            let serializer =
+                Serializer::new_server_from_listener(listener, server_options).location(loc!())?;
+            (serializer, Some(socket_guard))
         },
     };
     let reader = serializer.reader().location(loc!())?;
 
     let inherited_wayland_listener = match activation.wayland_listener {
         Some(wayland) => {
-            let runtime_dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
             config.wayland_display = systemd::derive_wayland_display(
                 wayland.bound_path.as_deref(),
-                runtime_dir.as_deref(),
+                Some(runtime_dir.as_path()),
                 &config.wayland_display,
             );
             info!(
@@ -392,6 +566,7 @@ pub fn main() -> Result<()> {
     }
 
     init_wayland_listener(
+        &runtime_dir,
         &config.wayland_display,
         inherited_wayland_listener,
         display,
@@ -399,8 +574,6 @@ pub fn main() -> Result<()> {
         &event_loop,
     )
     .location(loc!())?;
-
-    start_xwayland(&config);
 
     event_loop
         .handle()
@@ -413,22 +586,41 @@ pub fn main() -> Result<()> {
             }
         }).unwrap();
 
+    let xwayland = start_xwayland(
+        &config,
+        &runtime_dir,
+        xwayland_explicit,
+        &mut state,
+        &event_loop.handle(),
+    )
+    .location(loc!())?;
+
     activation.notifier.notify_ready(systemd::STATUS_DETACHED);
 
-    event_loop
+    let run_result = event_loop
         .run(None, &mut state, move |state| {
             if let Err(err) = utils::retry_eintr(|| state.dh.flush_clients()) {
                 error!(?err, "Failed to flush Wayland clients.");
             }
         })
-        .location(loc!())?;
+        .location(loc!());
 
-    // Drop the calloop loop (owning the Wayland listener, display, and reader
-    // channel) before tearing down `WprsServerState` and its `Serializer`.
+    const XWAYLAND_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+    // Drop the calloop loop (owning the Wayland listener, display, pidfd
+    // monitor, and reader channel) before tearing down `WprsServerState`,
+    // shutting down XWayland, and unlinking our self-bound transport socket.
+    // `_log_guard` drops last at scope exit so all shutdown logs flush.
     drop(event_loop);
     drop(state);
+    if let Some(xwayland) = xwayland
+        && let Err(err) = xwayland.shutdown(XWAYLAND_SHUTDOWN_TIMEOUT)
+    {
+        warn!("Failed shutting down XWayland backend cleanly: {err}");
+    }
+    drop(transport_socket_guard);
 
-    Ok(())
+    run_result
 }
 
 #[cfg(test)]

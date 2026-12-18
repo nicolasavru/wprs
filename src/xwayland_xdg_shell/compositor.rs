@@ -373,13 +373,12 @@ impl WprsCompositorState {
     ) -> Result<Self> {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "wprs");
-        let _keyboard = seat
-            .add_keyboard(
-                Default::default(),
-                compositor_utils::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
-                compositor_utils::DEFAULT_KEYBOARD_REPEAT_RATE_HZ,
-            )
-            .location(loc!())?;
+        let _keyboard = compositor_utils::add_default_seat_keyboard(
+            &mut seat,
+            compositor_utils::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
+            compositor_utils::DEFAULT_KEYBOARD_REPEAT_RATE_HZ,
+        )
+        .location(loc!())?;
         let _pointer = seat.add_pointer();
         Ok(Self {
             dh: dh.clone(),

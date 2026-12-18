@@ -20,25 +20,34 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fmt::Display;
 use std::fs;
+use std::fs::DirBuilder;
 use std::fs::File;
 use std::io;
 use std::io::BufWriter;
 use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
 use std::panic;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::TryLockError;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::ScopedJoinHandle;
 
-use nix::sys::stat;
-use nix::sys::stat::Mode;
+use nix::sys::resource;
+use nix::sys::resource::Resource;
+use nix::unistd::Uid;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use tracing::Level;
@@ -483,26 +492,263 @@ impl Default for SerialMap {
     }
 }
 
-pub fn bind_user_socket<P: AsRef<Path>>(sock_path: P) -> Result<UnixListener> {
-    let sock_path = sock_path.as_ref();
-    if sock_path.try_exists().location(loc!())? {
-        fs::remove_file(sock_path).location(loc!())?;
+/// RAII guard that unlinks a bound Unix domain socket path on drop only if the
+/// directory entry still refers to the exact `(dev, ino)` created when the
+/// socket was bound.
+///
+/// Checking device and inode before unlinking ensures graceful shutdown never
+/// deletes a newer instance's socket that replaced the same filesystem path.
+#[must_use = "dropping `OwnedSocketPath` immediately unlinks the bound socket path"]
+#[derive(Debug)]
+pub struct OwnedSocketPath {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl OwnedSocketPath {
+    /// Records the filesystem device and inode of an already-bound socket at
+    /// `path` (via `lstat`, without following symlinks) so it can be safely
+    /// unlinked on drop.
+    pub fn for_bound_path<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let meta = fs::symlink_metadata(&path).location(loc!())?;
+        Ok(Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
     }
 
-    static UMASK_LOCK: Mutex<()> = Mutex::new(());
-    let listener = {
-        let _guard = UMASK_LOCK.lock().expect("UMASK_LOCK mutex poisoned");
-        // Mask group and other bits (0o077) while keeping S_IXUSR intact so
-        // the socket is never group- or world-accessible before chmod and
-        // concurrent mkdir calls in other threads keep owner search
-        // permission.
-        let old_umask = stat::umask(Mode::S_IRWXG | Mode::S_IRWXO);
-        let listener = UnixListener::bind(sock_path);
-        stat::umask(old_umask);
-        listener.location(loc!())?
-    };
-    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)).location(loc!())?;
+    /// Returns the guarded socket path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
 
+impl Drop for OwnedSocketPath {
+    fn drop(&mut self) {
+        let meta = match fs::symlink_metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!(
+                    path = %self.path.display(),
+                    "Failed to stat owned socket path before cleanup: {err}",
+                );
+                return;
+            },
+        };
+        if (meta.dev(), meta.ino()) != (self.dev, self.ino) {
+            debug!(
+                path = %self.path.display(),
+                expected_dev = self.dev,
+                expected_ino = self.ino,
+                found_dev = meta.dev(),
+                found_ino = meta.ino(),
+                "Skipping socket cleanup because path now refers to a different inode.",
+            );
+            return;
+        }
+        match fs::remove_file(&self.path) {
+            Ok(()) => {
+                debug!(path = %self.path.display(), "Removed owned socket path.");
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+            Err(err) => {
+                warn!(
+                    path = %self.path.display(),
+                    "Failed to remove owned socket path: {err}",
+                );
+            },
+        }
+    }
+}
+
+fn validate_socket_bind_target(sock_path: &Path) -> Result<()> {
+    match fs::symlink_metadata(sock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "Refusing to bind Unix socket over symlink {}.",
+                    sock_path.display(),
+                );
+            }
+            if !meta.file_type().is_socket() {
+                bail!(
+                    "Refusing to bind Unix socket over non-socket path {}.",
+                    sock_path.display(),
+                );
+            }
+            match UnixStream::connect(sock_path) {
+                Ok(_stream) => bail!(
+                    "Unix socket {} is already in use by an active listener.",
+                    sock_path.display(),
+                ),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    Ok(())
+                },
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.raw_os_error() == Some(nix::libc::EAGAIN) =>
+                {
+                    bail!(
+                        "Unix socket {} is already in use by an active listener.",
+                        sock_path.display(),
+                    );
+                },
+                Err(err) => Err(err).with_context(loc!(), || {
+                    format!(
+                        "Failed to probe existing Unix socket {}.",
+                        sock_path.display(),
+                    )
+                }),
+            }
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(loc!(), || {
+            format!("Failed to stat socket path {}.", sock_path.display())
+        }),
+    }
+}
+
+fn is_private_owned_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let euid = Uid::effective().as_raw();
+    meta.file_type().is_dir()
+        && !meta.file_type().is_symlink()
+        && meta.uid() == euid
+        && (meta.mode() & 0o077) == 0
+}
+
+struct SocketStageCleanup {
+    stage_sock: Option<PathBuf>,
+    stage_dir: Option<PathBuf>,
+}
+
+impl Drop for SocketStageCleanup {
+    fn drop(&mut self) {
+        if let Some(sock) = &self.stage_sock {
+            let _ = fs::remove_file(sock);
+        }
+        if let Some(dir) = &self.stage_dir {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn bind_user_socket_inner(sock_path: &Path) -> Result<(UnixListener, u64, u64)> {
+    static NEXT_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let parent = match sock_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => bail!(
+            "Socket path {} has no parent directory.",
+            sock_path.display()
+        ),
+    };
+    if sock_path.file_name().is_none() {
+        bail!("Socket path {} has no file name.", sock_path.display());
+    }
+
+    validate_socket_bind_target(sock_path).location(loc!())?;
+
+    let pid = process::id();
+    let mut cleanup = SocketStageCleanup {
+        stage_sock: None,
+        stage_dir: None,
+    };
+
+    // Bind without mutating process-global `umask`: when `parent` is already a
+    // private directory owned by our euid with no group/other bits, bind a
+    // short sibling temp socket directly inside it; otherwise create a private
+    // `0o700` staging subdirectory first so the socket is never reachable by
+    // other users before `chmod(0o600)` + atomic `rename`.
+    let (listener, stage_sock) = if is_private_owned_dir(parent) {
+        loop {
+            let seq = NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".w{seq:x}"));
+            match UnixListener::bind(&candidate) {
+                Ok(listener) => {
+                    cleanup.stage_sock = Some(candidate.clone());
+                    break (listener, candidate);
+                },
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(loc!(), || {
+                        format!(
+                            "Failed to bind temporary socket {} for {}.",
+                            candidate.display(),
+                            sock_path.display(),
+                        )
+                    });
+                },
+            }
+        }
+    } else {
+        let stage_dir = loop {
+            let seq = NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".w{pid:x}_{seq:x}"));
+            match DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    cleanup.stage_dir = Some(candidate.clone());
+                    break candidate;
+                },
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(loc!(), || {
+                        format!(
+                            "Failed to create private socket staging directory in {}.",
+                            parent.display(),
+                        )
+                    });
+                },
+            }
+        };
+        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).location(loc!())?;
+        let candidate = stage_dir.join("s");
+        let listener = UnixListener::bind(&candidate).with_context(loc!(), || {
+            format!(
+                "Failed to bind staged socket {} for {}.",
+                candidate.display(),
+                sock_path.display(),
+            )
+        })?;
+        cleanup.stage_sock = Some(candidate.clone());
+        (listener, candidate)
+    };
+
+    fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600)).location(loc!())?;
+    let meta = fs::symlink_metadata(&stage_sock).location(loc!())?;
+    let (dev, ino) = (meta.dev(), meta.ino());
+    fs::rename(&stage_sock, sock_path).with_context(loc!(), || {
+        format!(
+            "Failed to atomically publish socket {} from {}.",
+            sock_path.display(),
+            stage_sock.display(),
+        )
+    })?;
+    cleanup.stage_sock = None;
+    drop(cleanup);
+
+    Ok((listener, dev, ino))
+}
+
+/// Binds a user-only (`0o600`) Unix domain socket at `sock_path` without
+/// mutating process-global `umask`.
+///
+/// Refuses symlinks, non-socket paths, and actively listening sockets; replaces
+/// stale sockets atomically via `rename`.
+pub fn bind_user_socket<P: AsRef<Path>>(sock_path: P) -> Result<UnixListener> {
+    let (listener, _, _) = bind_user_socket_inner(sock_path.as_ref()).location(loc!())?;
     Ok(listener)
 }
 
@@ -513,6 +759,64 @@ pub fn retry_eintr<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             other => return other,
         }
+    }
+}
+
+/// Binds a user-only (`0o600`) Unix domain socket at `sock_path` and returns
+/// both the listening socket and an inode-safe [`OwnedSocketPath`] guard that
+/// unlinks the path on drop.
+pub fn bind_user_socket_owned<P: AsRef<Path>>(
+    sock_path: P,
+) -> Result<(UnixListener, OwnedSocketPath)> {
+    let path = sock_path.as_ref();
+    let (listener, dev, ino) = bind_user_socket_inner(path).location(loc!())?;
+    let guard = OwnedSocketPath {
+        path: path.to_path_buf(),
+        dev,
+        ino,
+    };
+    Ok((listener, guard))
+}
+
+/// Target soft `RLIMIT_NOFILE` limit raised on daemon startup to avoid hitting
+/// legacy 1024-FD `EMFILE` / `MSG_CTRUNC` limits under systemd 240+ while
+/// keeping child FD-closing loops fast.
+pub const DEFAULT_NOFILE_SOFT_LIMIT: u64 = 65_536;
+
+/// Raises the process `RLIMIT_NOFILE` soft limit up to `min(rlim_max, target)`
+/// without lowering an already-higher soft limit.
+///
+/// Returns the resulting soft limit on success, or logs a warning and returns
+/// `None` if `getrlimit` / `setrlimit` fails.
+pub fn raise_nofile_soft_limit(target: u64) -> Option<u64> {
+    let (soft, hard) = match resource::getrlimit(Resource::RLIMIT_NOFILE) {
+        Ok(limits) => limits,
+        Err(err) => {
+            warn!("Failed to read RLIMIT_NOFILE: {err}");
+            return None;
+        },
+    };
+    let desired = hard.min(target);
+    if soft >= desired {
+        return Some(soft);
+    }
+    match resource::setrlimit(Resource::RLIMIT_NOFILE, desired, hard) {
+        Ok(()) => {
+            debug!(
+                old_soft = soft,
+                new_soft = desired,
+                hard,
+                "Raised RLIMIT_NOFILE soft limit.",
+            );
+            Some(desired)
+        },
+        Err(err) => {
+            warn!(
+                soft,
+                hard, desired, "Failed to raise RLIMIT_NOFILE soft limit: {err}",
+            );
+            None
+        },
     }
 }
 

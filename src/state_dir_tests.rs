@@ -17,6 +17,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -289,4 +290,69 @@ fn test_app_session_key_formatting_and_validation() {
     );
     let too_long = "x".repeat(max_name_len + 1);
     assert!(!is_valid_app_toplevel_name(sid, &too_long));
+}
+
+#[test]
+fn test_resolve_runtime_dir_uses_absolute_xdg_or_private_uid_fallback() {
+    let tmp = Path::new("/tmp");
+    assert_eq!(
+        resolve_runtime_dir(Some(OsStr::new("/run/user/1000")), tmp, 1000),
+        PathBuf::from("/run/user/1000"),
+    );
+    // Relative or empty XDG_RUNTIME_DIR must fall back to private UID-scoped dir.
+    assert_eq!(
+        resolve_runtime_dir(Some(OsStr::new("relative/runtime")), tmp, 1000),
+        PathBuf::from("/tmp/wprs-1000"),
+    );
+    assert_eq!(
+        resolve_runtime_dir(Some(OsStr::new("")), tmp, 42),
+        PathBuf::from("/tmp/wprs-42"),
+    );
+    assert_eq!(
+        resolve_runtime_dir(None, tmp, 42),
+        PathBuf::from("/tmp/wprs-42"),
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_ensure_private_dir_0700_enforces_mode_and_rejects_symlinks_and_files() {
+    let root = TempTestDir::new("priv-dir");
+
+    // 1. Creates missing nested directory with mode 0o700.
+    let nested = root.path().join("sub/wprs-runtime");
+    ensure_private_dir_0700(&nested).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&nested).unwrap().permissions().mode() & 0o777,
+        0o700,
+    );
+
+    // 2. Tightens an overly permissive existing directory owned by euid.
+    let loose = root.path().join("loose");
+    fs::create_dir(&loose).unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_private_dir_0700(&loose).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&loose).unwrap().permissions().mode() & 0o777,
+        0o700,
+    );
+
+    // 3. Refuses a symlink pointing to a directory without modifying the target.
+    let target = root.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = root.path().join("link-dir");
+    symlink(&target, &link).unwrap();
+    let err = ensure_private_dir_0700(&link).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755,
+    );
+
+    // 4. Refuses a regular file.
+    let file = root.path().join("not-a-dir");
+    fs::write(&file, b"x").unwrap();
+    let err = ensure_private_dir_0700(&file).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 }

@@ -14,6 +14,7 @@
 
 pub mod args;
 pub mod buffer_pointer;
+pub mod child_supervisor;
 pub mod client;
 pub mod client_utils;
 pub mod compositor_utils;

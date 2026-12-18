@@ -148,24 +148,30 @@ fn test_wprsd_config_xwayland_ron_and_cli() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_build_xwayland_command_all_backends() {
+    let runtime_dir = Path::new("/run/user/1000");
+
     // Disabled -> None (no child process, Capabilities.xwayland == false).
     let disabled = WprsdConfig {
         xwayland: XwaylandBackend::Disabled,
         ..WprsdConfig::default()
     };
     assert!(!disabled.xwayland.is_enabled());
-    assert!(build_xwayland_command(&disabled).is_none());
+    assert!(build_xwayland_command_with_exe(&disabled, runtime_dir, None).is_none());
 
     // Default XwaylandXdgShell.
     let xdg_default = WprsdConfig::default();
     assert!(xdg_default.xwayland.is_enabled());
-    let cmd = build_xwayland_command(&xdg_default).unwrap();
+    let cmd = build_xwayland_command_with_exe(&xdg_default, runtime_dir, None).unwrap();
     assert_eq!(cmd.get_program(), OsStr::new("xwayland-xdg-shell"));
     assert_eq!(
         command_envs(&cmd),
         vec![
             (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("0"))),
             (OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-0"))),
+            (
+                OsStr::new("XDG_RUNTIME_DIR"),
+                Some(OsStr::new("/run/user/1000"))
+            ),
         ]
     );
     assert_eq!(
@@ -186,7 +192,7 @@ fn test_build_xwayland_command_all_backends() {
         ],
         ..WprsdConfig::default()
     };
-    let cmd = build_xwayland_command(&xdg_custom).unwrap();
+    let cmd = build_xwayland_command_with_exe(&xdg_custom, runtime_dir, None).unwrap();
     assert_eq!(cmd.get_program(), OsStr::new("/custom/xwayland-xdg-shell"));
     assert_eq!(
         command_envs(&cmd),
@@ -195,6 +201,10 @@ fn test_build_xwayland_command_all_backends() {
             (
                 OsStr::new("WAYLAND_DISPLAY"),
                 Some(OsStr::new("wprs-custom"))
+            ),
+            (
+                OsStr::new("XDG_RUNTIME_DIR"),
+                Some(OsStr::new("/run/user/1000"))
             ),
         ]
     );
@@ -214,13 +224,17 @@ fn test_build_xwayland_command_all_backends() {
         ..WprsdConfig::default()
     };
     assert!(sat_default.xwayland.is_enabled());
-    let cmd = build_xwayland_command(&sat_default).unwrap();
+    let cmd = build_xwayland_command_with_exe(&sat_default, runtime_dir, None).unwrap();
     assert_eq!(cmd.get_program(), OsStr::new("xwayland-satellite"));
     assert_eq!(
         command_envs(&cmd),
         vec![
             (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("0"))),
             (OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-0"))),
+            (
+                OsStr::new("XDG_RUNTIME_DIR"),
+                Some(OsStr::new("/run/user/1000"))
+            ),
         ]
     );
     assert_eq!(command_args(&cmd), vec![OsStr::new(":100")]);
@@ -235,19 +249,89 @@ fn test_build_xwayland_command_all_backends() {
         xwayland_args: vec!["--extra-flag".to_string()],
         ..WprsdConfig::default()
     };
-    let cmd = build_xwayland_command(&sat_custom).unwrap();
+    let cmd = build_xwayland_command_with_exe(&sat_custom, runtime_dir, None).unwrap();
     assert_eq!(cmd.get_program(), OsStr::new("/opt/xwayland-satellite"));
     assert_eq!(
         command_envs(&cmd),
         vec![
             (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("1"))),
             (OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-1"))),
+            (
+                OsStr::new("XDG_RUNTIME_DIR"),
+                Some(OsStr::new("/run/user/1000"))
+            ),
         ]
     );
     assert_eq!(
         command_args(&cmd),
         vec![OsStr::new(":103"), OsStr::new("--extra-flag")]
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_resolve_xwayland_program_and_not_found_degradation_policy() {
+    use std::fs;
+    use std::process;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let dir = TempDir(env::temp_dir().join(format!(
+        "wprsd-xwayland-res-{}-{}",
+        process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+    )));
+    fs::create_dir(&dir.0).unwrap();
+    let fake_exe = dir.0.join("wprsd");
+    fs::write(&fake_exe, b"").unwrap();
+
+    // 1. Without a sibling binary, falls back to bare PATH name.
+    assert_eq!(
+        resolve_xwayland_program(None, "xwayland-xdg-shell", Some(&fake_exe)),
+        PathBuf::from("xwayland-xdg-shell"),
+    );
+
+    // 2. A directory with the binary name is ignored (must be a file).
+    let sibling = dir.0.join("xwayland-xdg-shell");
+    fs::create_dir(&sibling).unwrap();
+    assert_eq!(
+        resolve_xwayland_program(None, "xwayland-xdg-shell", Some(&fake_exe)),
+        PathBuf::from("xwayland-xdg-shell"),
+    );
+    fs::remove_dir(&sibling).unwrap();
+
+    // 3. A sibling file next to `current_exe()` is preferred over PATH.
+    fs::write(&sibling, b"#!/bin/sh\n").unwrap();
+    assert_eq!(
+        resolve_xwayland_program(None, "xwayland-xdg-shell", Some(&fake_exe)),
+        sibling,
+    );
+
+    // 4. Explicit `--xwayland-path` overrides the sibling probe.
+    assert_eq!(
+        resolve_xwayland_program(
+            Some("/custom/xwayland-xdg-shell"),
+            "xwayland-xdg-shell",
+            Some(&fake_exe),
+        ),
+        PathBuf::from("/custom/xwayland-xdg-shell"),
+    );
+
+    // 5. Only implicit default + NotFound degrades to Wayland-only.
+    let not_found = io::Error::new(io::ErrorKind::NotFound, "missing");
+    let perm_denied = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+    assert!(should_degrade_xwayland_spawn_error(false, &not_found));
+    assert!(!should_degrade_xwayland_spawn_error(true, &not_found));
+    assert!(!should_degrade_xwayland_spawn_error(false, &perm_denied));
+    assert!(!should_degrade_xwayland_spawn_error(true, &perm_denied));
 }
 
 #[test]

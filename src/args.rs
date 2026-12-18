@@ -46,6 +46,7 @@ use crate::serialization::framing::MAX_TILE_CACHE_L1_MIB;
 use crate::serialization::framing::MAX_TILE_CACHE_L2_MIB;
 use crate::serialization::framing::MIN_JPEG_QUALITY;
 use crate::serialization::wayland::ContentType;
+use crate::state_dir;
 use crate::systemd::SD_LISTEN_FDS_START;
 use crate::utils;
 use crate::utils::LogFlushGuard;
@@ -172,17 +173,32 @@ pub trait OptionalConfig<Conf: Config>:
 }
 
 /// Resolves the final configuration by merging any RON file overrides on top of
-/// `Conf::default()`, followed by CLI overrides in `args`.
-pub fn resolve_config<Conf: Config, OptConf: OptionalConfig<Conf>>(args: OptConf) -> Result<Conf> {
+/// `Conf::default()`, followed by CLI overrides in `args`, and also returns the
+/// combined optional overrides so callers can distinguish explicit user
+/// settings from defaults.
+pub fn resolve_config_with_overrides<Conf: Config, OptConf: OptionalConfig<Conf> + Clone>(
+    args: OptConf,
+) -> Result<(Conf, OptConf)> {
     let mut config = Conf::default();
+    let mut overrides = OptConf::default();
     if let Some(config_from_file) = args.read_from_file().location(loc!())? {
-        config_from_file.apply_to(&mut config);
+        config_from_file.apply_to_opt(&mut overrides);
     }
-    args.apply_to(&mut config);
-    Ok(config)
+    args.apply_to_opt(&mut overrides);
+    overrides.clone().apply_to(&mut config);
+    Ok((config, overrides))
 }
 
-pub fn init_config<Conf: Config, OptConf: OptionalConfig<Conf>>() -> Result<Conf> {
+/// Resolves the final configuration by merging any RON file overrides on top of
+/// `Conf::default()`, followed by CLI overrides in `args`.
+pub fn resolve_config<Conf: Config, OptConf: OptionalConfig<Conf> + Clone>(
+    args: OptConf,
+) -> Result<Conf> {
+    resolve_config_with_overrides(args).map(|(config, _)| config)
+}
+
+pub fn init_config_with_overrides<Conf: Config, OptConf: OptionalConfig<Conf> + Clone>()
+-> Result<(Conf, OptConf)> {
     let args = OptConf::parse_args();
     eprintln!("Config from args: {args:#?}");
 
@@ -192,9 +208,13 @@ pub fn init_config<Conf: Config, OptConf: OptionalConfig<Conf>>() -> Result<Conf
         Conf::print_default_and_exit().location(loc!())?;
     }
 
-    let config = resolve_config(args).location(loc!())?;
+    let (config, overrides) = resolve_config_with_overrides(args).location(loc!())?;
     eprintln!("Running config: {config:#?}");
-    Ok(config)
+    Ok((config, overrides))
+}
+
+pub fn init_config<Conf: Config, OptConf: OptionalConfig<Conf> + Clone>() -> Result<Conf> {
+    init_config_with_overrides::<Conf, OptConf>().map(|(config, _)| config)
 }
 
 /// Defines a binary's concrete and optional RON/CLI configuration structs along
@@ -461,15 +481,7 @@ pub fn wayland_fd() -> impl Parser<Option<Option<RawFd>>> {
 }
 
 fn socket_dir() -> PathBuf {
-    env::var_os("XDG_RUNTIME_DIR")
-        .map(Into::into)
-        .unwrap_or_else(|| {
-            // Fall back to the numeric UID when `getpwuid` has no entry so
-            // `Conf::default()` never panics before CLI `--socket` overrides apply.
-            let user =
-                whoami::username().unwrap_or_else(|_| nix::unistd::Uid::effective().to_string());
-            Path::join(&env::temp_dir(), user)
-        })
+    state_dir::default_runtime_dir()
 }
 
 pub fn default_socket_path() -> PathBuf {
