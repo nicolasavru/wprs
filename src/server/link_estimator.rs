@@ -712,7 +712,9 @@ pub struct AdaptiveHybridStatus {
     pub tier_count: usize,
     pub optimize_jpeg_coding: bool,
     pub fast_link: bool,
+    pub samples: u64,
     pub min_rtt: Option<Duration>,
+    pub ewma_rtt: Option<Duration>,
     pub last_rtt: Option<Duration>,
     pub last_queue_delay: Duration,
     pub last_wire_bytes: Option<u64>,
@@ -817,6 +819,8 @@ pub struct LinkEstimator {
     fast_link_streak: u32,
     origin: Option<Instant>,
     min_rtt: MinRttFilter,
+    samples: u64,
+    ewma_rtt: Option<Duration>,
     last_rtt: Option<Duration>,
     last_queue_delay: Duration,
     last_wire_bytes: Option<u64>,
@@ -866,6 +870,8 @@ impl LinkEstimator {
             fast_link_streak: 0,
             origin: None,
             min_rtt: MinRttFilter::default(),
+            samples: 0,
+            ewma_rtt: None,
             last_rtt: None,
             last_queue_delay: Duration::ZERO,
             last_wire_bytes: None,
@@ -1666,6 +1672,13 @@ impl LinkEstimator {
         let overusing = usage == BandwidthUsage::Overusing;
         let prev_queue_delay = self.last_queue_delay;
 
+        self.samples = self.samples.saturating_add(1);
+        self.ewma_rtt = Some(match self.ewma_rtt {
+            None => net_rtt,
+            Some(prev) => {
+                Duration::from_secs_f64(prev.as_secs_f64() * 0.75 + net_rtt.as_secs_f64() * 0.25)
+            },
+        });
         self.last_rtt = Some(net_rtt);
         self.last_queue_delay = queue_delay;
         self.last_bandwidth_usage = usage;
@@ -1838,7 +1851,9 @@ impl LinkEstimator {
             tier_count: self.tiers.len().max(1),
             optimize_jpeg_coding: params.optimize_jpeg_coding,
             fast_link: self.fast_link_active,
+            samples: self.samples,
             min_rtt: self.min_rtt.min_rtt(),
+            ewma_rtt: self.ewma_rtt,
             last_rtt: self.last_rtt,
             last_queue_delay: self.last_queue_delay,
             last_wire_bytes: self.last_wire_bytes,

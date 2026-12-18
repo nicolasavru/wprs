@@ -17,10 +17,10 @@ use std::env;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
 
 use bpaf::Parser;
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::calloop::channel as calloop_channel;
 use smithay::reexports::calloop::channel::Event;
 use smithay_client_toolkit::reexports::client::ConnectError;
 use smithay_client_toolkit::reexports::client::Connection;
@@ -33,9 +33,12 @@ use wprs::args::HostColor;
 use wprs::args::JpegQuality;
 use wprs::args::TileCacheL1MiB;
 use wprs::args::TileCacheL2MiB;
+use wprs::client;
+use wprs::client::ClientControlCommand;
 use wprs::client::ClientOptions;
 use wprs::client::ReconnectConfig;
 use wprs::client::SessionLockMonitor;
+use wprs::client::SessionMonitorEvent;
 use wprs::client::WprsClientState;
 use wprs::client::connect_via_security_context;
 use wprs::client::should_retry_disconnect;
@@ -266,7 +269,12 @@ fn main() -> Result<()> {
         .insert_source(
             session_lock_rx,
             move |event, _metadata, state: &mut WprsClientState| match event {
-                Event::Msg(locked) => state.set_session_locked(locked),
+                Event::Msg(SessionMonitorEvent::LockChanged(locked)) => {
+                    state.set_session_locked(locked);
+                },
+                Event::Msg(SessionMonitorEvent::ResumedFromSleep) => {
+                    state.on_system_resumed(BootTime::now());
+                },
                 Event::Closed => {
                     debug!("Session lock monitor channel closed.");
                 },
@@ -276,17 +284,29 @@ fn main() -> Result<()> {
 
     state_dir::ensure_socket_parent_dir(&config.control_socket, &default_runtime_dir)
         .location(loc!())?;
+    let (control_tx, control_rx) = calloop_channel::channel::<ClientControlCommand>();
+    event_loop
+        .handle()
+        .insert_source(
+            control_rx,
+            move |event, _metadata, state: &mut WprsClientState| match event {
+                Event::Msg(cmd) => state.handle_control_command(cmd),
+                Event::Closed => {
+                    debug!("wprsc control command channel closed.");
+                },
+            },
+        )
+        .map_err(|err| anyhow!("{err}"))
+        .location(loc!())?;
     let control_socket_guard = {
         let capabilities = state.capabilities.clone();
         control_server::start(config.control_socket, move |input: &str| {
-            Ok(match input {
-                // TODO: make the input use json when we have more commands
-                "caps" => serde_json::to_string(&capabilities.get(Duration::from_secs(5)))
-                    .expect("a map with non-string keys was added to Capabilities"),
-                _ => {
-                    bail!("Unknown command: {input:?}")
-                },
-            })
+            client::handle_wprsc_control_line(
+                input,
+                &capabilities,
+                &control_tx,
+                client::CLIENT_CONTROL_REQUEST_TIMEOUT,
+            )
         })
         .location(loc!())?
     };

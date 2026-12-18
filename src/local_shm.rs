@@ -1952,7 +1952,9 @@ enum SlotState {
 
 /// Read-only diagnostics snapshot for `wprsd`'s same-kernel `SCM_RIGHTS` SHM
 /// passthrough pool.
-#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+#[derive(
+    Debug, Copy, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
 pub struct LocalShmServerStats {
     pub active: bool,
     pub pool_id: u32,
@@ -3192,6 +3194,10 @@ impl LocalShmClientState {
 
     pub(crate) fn clear(&mut self) {
         self.pools.clear();
+    }
+
+    pub(crate) fn pool_count(&self) -> usize {
+        self.pools.len()
     }
 
     #[cfg(target_os = "linux")]

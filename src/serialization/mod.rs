@@ -144,7 +144,16 @@ impl ClientId {
 }
 
 #[derive(
-    Debug, Default, Clone, Eq, PartialEq, Archive, Deserialize, Serialize, serde_derive::Serialize,
+    Debug,
+    Default,
+    Clone,
+    Eq,
+    PartialEq,
+    Archive,
+    Deserialize,
+    Serialize,
+    serde_derive::Deserialize,
+    serde_derive::Serialize,
 )]
 pub struct Capabilities {
     pub xwayland: bool,
@@ -331,6 +340,12 @@ pub enum Request {
         conn_id: u64,
         write_eof: bool,
     },
+    /// Reply to a prior [`Event::QueryServerInfo`] carrying a JSON-encoded
+    /// `WprsdInfo` snapshot from `wprsd`.
+    ServerInfo {
+        request_id: u64,
+        payload_json: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -425,6 +440,11 @@ pub enum Event {
     LoopbackClose {
         conn_id: u64,
         write_eof: bool,
+    },
+    /// Requests a read-only JSON telemetry snapshot ([`Request::ServerInfo`])
+    /// from `wprsd`.
+    QueryServerInfo {
+        request_id: u64,
     },
 }
 
@@ -1285,6 +1305,13 @@ fn validate_archived_request(archived: &ArchivedRequest) -> Result<()> {
             }
         },
         ArchivedRequest::LoopbackClose { .. } => {},
+        ArchivedRequest::ServerInfo { payload_json, .. } => {
+            validate_wire_str(
+                "Request::ServerInfo.payload_json",
+                payload_json.as_str(),
+                crate::control_server::MAX_SERVER_INFO_JSON_BYTES,
+            )?;
+        },
         ArchivedRequest::CursorImage(_)
         | ArchivedRequest::Popup(_)
         | ArchivedRequest::IdleInhibit(_)
@@ -1554,7 +1581,8 @@ fn validate_archived_event(archived: &ArchivedEvent) -> Result<()> {
         | ArchivedEvent::SetFileDndEnabled(_)
         | ArchivedEvent::SetCompressionMode(_)
         | ArchivedEvent::SetTileCacheConfig(_)
-        | ArchivedEvent::HostProtocolCaps(_) => {},
+        | ArchivedEvent::HostProtocolCaps(_)
+        | ArchivedEvent::QueryServerInfo { .. } => {},
     }
     Ok(())
 }
@@ -1674,7 +1702,8 @@ impl Serializable for Request {
             | Self::LocalShmPoolResize { .. }
             | Self::LocalDmabufDestroyBuffer { .. }
             | Self::LocalDmabufDestroyTimeline { .. }
-            | Self::OpenUrl(_) => OutboundPriority::Normal,
+            | Self::OpenUrl(_)
+            | Self::ServerInfo { .. } => OutboundPriority::Normal,
         }
     }
 }
@@ -1742,7 +1771,8 @@ impl Serializable for Event {
             | Self::SessionLocked(_)
             | Self::SetCompressionMode(_)
             | Self::SetTileCacheConfig(_)
-            | Self::OpenUrlResult(_) => OutboundPriority::Normal,
+            | Self::OpenUrlResult(_)
+            | Self::QueryServerInfo { .. } => OutboundPriority::Normal,
         }
     }
 
@@ -1848,7 +1878,8 @@ fn enlarge_socket_buffer<F: AsFd>(fd: &F) {
     socket::setsockopt(fd, SndBuf, &wmem_max).warn_and_ignore(loc!());
 }
 
-pub(crate) fn serialization_version() -> &'static str {
+/// Returns the build-time schema hash covering all wire serialization types.
+pub fn serialization_version() -> &'static str {
     env!("SERIALIZATION_TREE_HASH")
 }
 
@@ -4458,6 +4489,25 @@ where
                 local_fd_channel: None,
             },
             rx,
+        )
+    }
+
+    pub(crate) fn new_test_client_with_reader() -> (
+        Self,
+        PriorityReceiver<SendType<ST>>,
+        channel::SyncSender<(u64, RecvType<RT>)>,
+    ) {
+        let (tx, rx) = priority_channel();
+        let (read_tx, read_rx) = channel::sync_channel(CHANNEL_SIZE);
+        (
+            Self {
+                read_handle: Some(read_rx),
+                slot: ConnectionSlot::new_client(tx, None),
+                server_shutdown: None,
+                local_fd_channel: None,
+            },
+            rx,
+            read_tx,
         )
     }
 

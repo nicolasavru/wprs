@@ -67,6 +67,58 @@ fn test_session_lock_state_logind_screensaver_combined_and_dedup() {
     assert!(state.is_locked());
     assert_eq!(state.set_logind_locked(false), Some(false));
     assert!(!state.is_locked());
+
+    // 5. `PrepareForSleep` sleeping bit ORs with lock signals cleanly.
+    assert_eq!(state.set_sleeping(true), Some(true));
+    assert!(state.is_locked());
+    assert_eq!(state.set_sleeping(true), None);
+    assert_eq!(state.set_logind_locked(true), None);
+    assert_eq!(state.set_sleeping(false), None);
+    assert!(state.is_locked());
+    assert_eq!(state.set_logind_locked(false), Some(false));
+    assert!(!state.is_locked());
+}
+
+#[test]
+fn test_dbus_reconnect_backoff_exponential_and_stability_reset() {
+    let mut backoff = DbusReconnectBackoff::new(
+        Duration::from_secs(1),
+        Duration::from_secs(8),
+        Duration::from_secs(5),
+    );
+    let t0 = BootTime::from_duration(Duration::from_secs(100));
+
+    // Short-lived / unavailable attempts double up to max.
+    assert_eq!(
+        backoff.on_disconnect(t0, t0 + Duration::from_secs(1), false),
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        backoff.on_disconnect(t0, t0 + Duration::from_secs(10), false),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        backoff.on_disconnect(t0, t0 + Duration::from_secs(2), true),
+        Duration::from_secs(4),
+    );
+    assert_eq!(
+        backoff.on_disconnect(t0, t0 + Duration::from_secs(2), true),
+        Duration::from_secs(8),
+    );
+    assert_eq!(
+        backoff.on_disconnect(t0, t0 + Duration::from_secs(2), true),
+        Duration::from_secs(8),
+    );
+
+    // A connected session surviving >= stability_window resets delay back to initial.
+    assert_eq!(
+        backoff.on_disconnect(t0, t0 + Duration::from_secs(5), true),
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        backoff.on_disconnect(t0, t0 + Duration::from_secs(1), true),
+        Duration::from_secs(2),
+    );
 }
 
 #[cfg(feature = "dbus")]
@@ -125,20 +177,41 @@ fn test_parse_logind_and_screensaver_dbus_signals() {
         .build(&())
         .unwrap();
     assert_eq!(
-        parse_logind_signal(&lock_msg, session_path),
+        parse_logind_signal(&lock_msg, Some(session_path)),
         Some(LogindSignal::Locked(true))
     );
     assert_eq!(
-        parse_logind_signal(&lock_msg, "/org/freedesktop/login1/session/_99"),
+        parse_logind_signal(&lock_msg, Some("/org/freedesktop/login1/session/_99")),
         None
     );
+    assert_eq!(parse_logind_signal(&lock_msg, None), None);
 
     let unlock_msg = Message::signal(session_path, LOGIND_SESSION_IFACE, "Unlock")
         .build(&())
         .unwrap();
     assert_eq!(
-        parse_logind_signal(&unlock_msg, session_path),
+        parse_logind_signal(&unlock_msg, Some(session_path)),
         Some(LogindSignal::Locked(false))
+    );
+
+    let sleep_msg = Message::signal(LOGIND_PATH, LOGIND_MANAGER_IFACE, "PrepareForSleep")
+        .build(&(true,))
+        .unwrap();
+    assert_eq!(
+        parse_logind_signal(&sleep_msg, Some(session_path)),
+        Some(LogindSignal::PrepareForSleep(true))
+    );
+    // `PrepareForSleep` must parse even when no session object path was resolved.
+    assert_eq!(
+        parse_logind_signal(&sleep_msg, None),
+        Some(LogindSignal::PrepareForSleep(true))
+    );
+    let resume_msg = Message::signal(LOGIND_PATH, LOGIND_MANAGER_IFACE, "PrepareForSleep")
+        .build(&(false,))
+        .unwrap();
+    assert_eq!(
+        parse_logind_signal(&resume_msg, None),
+        Some(LogindSignal::PrepareForSleep(false))
     );
 
     let mut changed = HashMap::new();
@@ -147,7 +220,7 @@ fn test_parse_logind_and_screensaver_dbus_signals() {
         .build(&(LOGIND_SESSION_IFACE, changed, Vec::<&str>::new()))
         .unwrap();
     assert_eq!(
-        parse_logind_signal(&props_msg, session_path),
+        parse_logind_signal(&props_msg, Some(session_path)),
         Some(LogindSignal::Locked(true))
     );
 
@@ -190,5 +263,27 @@ fn test_session_lock_monitor_start_and_drop_cleanly() {
     assert!(
         start.elapsed() < Duration::from_secs(5),
         "SessionLockMonitor::drop must wake and join D-Bus listener threads promptly.",
+    );
+}
+
+#[cfg(feature = "dbus")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_session_lock_monitor_drop_wakes_immediately_from_reconnect_backoff() {
+    use std::thread;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    let bogus_addr = "unix:path=/nonexistent/wprs-dbus-backoff-test.sock".to_string();
+    let (monitor, _rx) =
+        SessionLockMonitor::start_with_addresses(Some(bogus_addr.clone()), Some(bogus_addr));
+    // Give both threads time to fail initial connect and enter backoff sleep.
+    thread::sleep(Duration::from_millis(80));
+    let start = Instant::now();
+    drop(monitor);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "SessionLockMonitor::drop must interrupt backoff sleep immediately, took {:?}",
+        start.elapsed(),
     );
 }

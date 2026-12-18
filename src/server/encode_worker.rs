@@ -197,6 +197,7 @@ pub(crate) enum EncodeJobOutcome {
         #[cfg(feature = "av1")]
         next_motion_probe: Option<MotionProbeSnapshot>,
         cache_hits: u32,
+        cache_misses: u32,
         cache_puts: u32,
     },
     #[cfg(feature = "av1")]
@@ -402,6 +403,7 @@ fn run_encode_job(
                     #[cfg(feature = "av1")]
                     next_motion_probe,
                     cache_hits: stats.cache_hits,
+                    cache_misses: stats.cache_misses,
                     cache_puts: stats.cache_puts,
                 },
             }
