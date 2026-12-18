@@ -1624,6 +1624,7 @@ pub struct ServerTileCache {
     hash_key: TileHashKey,
     used_bytes: usize,
     occupied_count: usize,
+    evictions: u64,
     reset_pending: bool,
     band_dicts: ServerBandDictTable,
     state_digest: u64,
@@ -1661,6 +1662,7 @@ impl ServerTileCache {
             hash_key: TileHashKey::new_random(),
             used_bytes: 0,
             occupied_count: 0,
+            evictions: 0,
             reset_pending: false,
             band_dicts: ServerBandDictTable::new(),
             state_digest: 0,
@@ -1757,6 +1759,7 @@ impl ServerTileCache {
         self.band_dicts.clear();
         self.state_digest = 0;
         self.wal.clear_all(drop_backing);
+        self.evictions = 0;
     }
 
     /// Clears all directory and ghost entries (call on disconnect, reconfigure,
@@ -1859,6 +1862,11 @@ impl ServerTileCache {
     #[inline]
     pub fn ghost_len(&self) -> usize {
         self.ghost.len()
+    }
+
+    #[inline]
+    pub fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     /// O(1) incremental XOR digest over all occupied L2 slots
@@ -2106,6 +2114,7 @@ impl ServerTileCache {
         let bytes = slot.bytes as usize;
         self.state_digest ^=
             slot_digest_term(slot_id, bytes, slot.freq, slot.is_in_main(), prev_dict_id);
+        self.evictions = self.evictions.saturating_add(1);
         self.used_bytes -= bytes;
         self.occupied_count -= 1;
         self.slots[idx] = ServerSlot::EMPTY;

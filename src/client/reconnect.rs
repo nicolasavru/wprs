@@ -179,6 +179,13 @@ impl ReconnectBackoff {
         delay
     }
 
+    /// Resets reconnect backoff back to the initial delay (used on host resume
+    /// from suspend so reconnection begins immediately).
+    pub fn reset(&mut self) {
+        self.current_delay = self.initial;
+        self.attempts = 0;
+    }
+
     /// Returns the number of consecutive retry attempts since the last stable
     /// session.
     pub const fn attempts(&self) -> u32 {
@@ -832,6 +839,57 @@ impl WprsClientState {
         } else {
             self.serializer.disconnect_with_reason(reason.clone());
             _ = self.reset_for_disconnect(reason);
+        }
+    }
+
+    /// Handles host resume from suspend/hibernation (`PrepareForSleep(false)`).
+    ///
+    /// When connected, immediately drives a `BootTime` heartbeat/liveness probe
+    /// (disconnecting immediately if sleep exceeded `STALL_TIMEOUT`, or sending
+    /// a fresh heartbeat probe right away for short sleeps). When waiting in
+    /// reconnect backoff, cancels the pending timer and dials immediately.
+    pub fn on_system_resumed(&mut self, now: BootTime) {
+        enum ResumeAction {
+            ProbeConnected,
+            DialNow {
+                backoff_id: u64,
+                timer_token: RegistrationToken,
+            },
+            Noop,
+        }
+
+        let action = match self.transport_driver.as_mut() {
+            Some(driver) => match driver.phase {
+                TransportPhase::Connected { .. } => ResumeAction::ProbeConnected,
+                TransportPhase::WaitingBackoff {
+                    backoff_id,
+                    timer_token,
+                } => {
+                    driver.backoff.reset();
+                    ResumeAction::DialNow {
+                        backoff_id,
+                        timer_token,
+                    }
+                },
+                TransportPhase::Connecting { .. } | TransportPhase::Stopped => ResumeAction::Noop,
+            },
+            None => ResumeAction::Noop,
+        };
+
+        match action {
+            ResumeAction::ProbeConnected => {
+                info!("Host resumed from suspend; probing active transport liveness.");
+                _ = self.drive_heartbeat_tick(now);
+            },
+            ResumeAction::DialNow {
+                backoff_id,
+                timer_token,
+            } => {
+                info!("Host resumed from suspend; cancelling reconnect backoff to dial now.");
+                self.lh.remove(timer_token);
+                self.on_backoff_timer_fired(backoff_id);
+            },
+            ResumeAction::Noop => {},
         }
     }
 

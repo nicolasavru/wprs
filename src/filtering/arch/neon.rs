@@ -3585,7 +3585,6 @@ impl Tier {
         vec![Self]
     }
 
-    #[cfg(test)]
     pub(in crate::filtering) const fn label(self) -> &'static str {
         "neon"
     }

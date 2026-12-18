@@ -1030,7 +1030,6 @@ mod tier {
             vec![Self]
         }
 
-        #[cfg(test)]
         pub(in crate::filtering) const fn label(self) -> &'static str {
             "scalar"
         }

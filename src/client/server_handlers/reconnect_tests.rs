@@ -2171,3 +2171,57 @@ fn test_r1_r3_r4_poll_withheld_skips_detached_and_unlock_replays_host_focus_and_
         "Unlock must NOT replay host pointer focus for still-detached T2: {post_rebind_unlock:?}",
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_on_system_resumed_probes_heartbeat_and_detects_long_sleep_stall() {
+    use crate::client::ReconnectConfig;
+    use crate::constants;
+    use crate::serialization::ClientConnectOptions;
+    use crate::time::BootTime;
+
+    let mut h = ClientDndHarness::new();
+    let (serializer, rx, _read_tx) = Serializer::new_test_client_with_reader();
+    h.client.serializer = serializer;
+    let t0 = BootTime::from_duration(Duration::from_secs(1_000));
+    h.client.heartbeat.reset(t0);
+
+    let cfg = ReconnectConfig::new(
+        std::path::PathBuf::from("/nonexistent/wprs-resume-test.sock"),
+        ClientConnectOptions::default(),
+        true,
+    );
+    h.client
+        .start_connected_transport(cfg, None, t0)
+        .expect("start_connected_transport");
+    let _ = drain_receiver(&rx);
+
+    // Short sleep (< stall timeout): `on_system_resumed` must emit an immediate
+    // heartbeat probe without disconnecting.
+    h.client.on_system_resumed(t0 + Duration::from_secs(2));
+    let events = drain_receiver(&rx);
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, Event::Heartbeat { .. })),
+        "Short resume must immediately emit a heartbeat liveness probe: {events:?}",
+    );
+    assert!(!h.client.is_transport_closed());
+
+    // Long sleep (>= stall timeout): `BootTime` jump triggers immediate
+    // StallTimeout disconnect and enters `WaitingBackoff`.
+    let t_wake = t0 + constants::STALL_TIMEOUT + Duration::from_secs(5);
+    h.client.on_system_resumed(t_wake);
+    assert!(h.client.is_transport_closed());
+    assert_eq!(
+        h.client.disconnect_reason(),
+        Some(DisconnectReason::StallTimeout),
+    );
+    assert_eq!(h.client.reconnect_attempts(), 0);
+
+    // A resume event while waiting in reconnect backoff immediately cancels the
+    // backoff timer and initiates a fresh connect attempt.
+    h.client.on_system_resumed(t_wake + Duration::from_secs(1));
+    assert_eq!(h.client.reconnect_attempts(), 1);
+    h.client.stop_for_shutdown();
+}
