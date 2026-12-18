@@ -70,7 +70,7 @@ pub enum CursorShapeDeviceData {
 // to Smithay's `TabletManagerState`.
 /// Server-side `wp_cursor_shape_manager_v1` (v2) global state.
 pub struct WprsCursorShapeManagerState {
-    _global: GlobalId,
+    global: GlobalId,
 }
 
 impl WprsCursorShapeManagerState {
@@ -79,7 +79,11 @@ impl WprsCursorShapeManagerState {
             MAX_CURSOR_SHAPE_MANAGER_VERSION,
             CursorShapeGlobalData,
         );
-        Self { _global: global }
+        Self { global }
+    }
+
+    pub(crate) fn into_global(self) -> GlobalId {
+        self.global
     }
 }
 

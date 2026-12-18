@@ -22,6 +22,8 @@ use std::io::Read;
 use std::io::Write;
 use std::mem;
 use std::net::Shutdown;
+use std::ops::BitOr;
+use std::ops::BitOrAssign;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
@@ -149,6 +151,78 @@ pub struct Capabilities {
     pub local_shm: bool,
 }
 
+/// Compact bitmask of optional Wayland protocol capabilities reported by
+/// `wprsc` for its active host compositor so `wprsd` can gate fallback-sensitive
+/// globals and decoration replies accurately.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct HostProtocolCaps(u32);
+
+impl HostProtocolCaps {
+    pub const EMPTY: Self = Self(0);
+    pub const POINTER_WARP: Self = Self(1 << 0);
+    pub const BACKGROUND_EFFECT_BLUR: Self = Self(1 << 1);
+    pub const SYSTEM_BELL: Self = Self(1 << 2);
+    pub const CURSOR_SHAPE: Self = Self(1 << 3);
+    pub const XDG_TOPLEVEL_DRAG: Self = Self(1 << 4);
+    pub const TEXT_INPUT_V3: Self = Self(1 << 5);
+    pub const XDG_DECORATION: Self = Self(1 << 6);
+
+    pub const ALL: Self = Self(
+        Self::POINTER_WARP.0
+            | Self::BACKGROUND_EFFECT_BLUR.0
+            | Self::SYSTEM_BELL.0
+            | Self::CURSOR_SHAPE.0
+            | Self::XDG_TOPLEVEL_DRAG.0
+            | Self::TEXT_INPUT_V3.0
+            | Self::XDG_DECORATION.0,
+    );
+
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if (bits & !Self::ALL.0) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl BitOr for HostProtocolCaps {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for HostProtocolCaps {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 // TODO: https://github.com/rust-lang/rfcs/pull/2593 - simplify all the enums.
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -224,6 +298,9 @@ pub enum Event {
     Data(wayland::DataEvent),
     Surface(wayland::SurfaceEvent),
     ToplevelIconSizes(Vec<u32>),
+    /// Optional host compositor protocol capabilities advertised by `wprsc`
+    /// during initial session sync and whenever a gated global changes.
+    HostProtocolCaps(HostProtocolCaps),
     ActivationTokenDone {
         request_id: u64,
         token: Option<String>,
@@ -624,6 +701,7 @@ impl Serializable for Event {
             )
             | Self::Surface(_)
             | Self::ToplevelIconSizes(_)
+            | Self::HostProtocolCaps(_)
             | Self::ActivationTokenDone { .. }
             | Self::LocalShmSlotReleased { .. }
             | Self::LocalDmabufHostCaps(_)

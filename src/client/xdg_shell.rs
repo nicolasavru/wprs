@@ -17,11 +17,15 @@ use std::mem;
 use std::time::Duration;
 use std::time::Instant;
 
+use smithay_client_toolkit::globals::ProvidesBoundGlobal;
 use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
@@ -62,6 +66,7 @@ use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::ToplevelIcon;
 use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell::DecorationIntent;
 use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::DialogHint;
 use crate::serialization::xdg_shell::FullscreenState;
@@ -328,14 +333,34 @@ pub(crate) fn format_toplevel_title(
     }
 }
 
+/// User data attached to a host `zxdg_toplevel_decoration_v1` proxy so its
+/// `configure` events update the owning [`RemoteXdgToplevel`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct HostToplevelDecorationData(pub(crate) ClientSurface);
+
+/// RAII wrapper around a host `zxdg_toplevel_decoration_v1` proxy.
+///
+/// Must always be dropped strictly before the associated `xdg_toplevel` is
+/// destroyed.
+#[derive(Debug)]
+struct HostToplevelDecoration(ZxdgToplevelDecorationV1);
+
+impl Drop for HostToplevelDecoration {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
 #[derive(Debug)]
 pub struct RemoteXdgToplevel {
-    // Declared ahead of `local_window` so `HostXdgToplevelSession::drop` and
-    // `HostXdgDialog::drop` send `xdg_toplevel_session_v1.destroy` and
-    // `xdg_dialog_v1.destroy` strictly before `Window` drops and sends
-    // `xdg_toplevel.destroy` / `xdg_surface.destroy` / `wl_surface.destroy`.
+    // Declared ahead of `local_window` so `HostXdgToplevelSession::drop`,
+    // `HostXdgDialog::drop`, and `HostToplevelDecoration::drop` send `destroy`
+    // strictly before `Window` drops and sends `xdg_toplevel.destroy` /
+    // `xdg_surface.destroy` / `wl_surface.destroy`.
     host_toplevel_session: Option<HostXdgToplevelSession>,
     host_dialog: Option<HostXdgDialog>,
+    host_decoration: Option<HostToplevelDecoration>,
+    pending_host_decoration_mode: Option<DecorationMode>,
     pub local_window: Window,
     pub(crate) session_restored: bool,
     pub(crate) pending_session_restored: bool,
@@ -359,7 +384,7 @@ pub struct RemoteXdgToplevel {
     applied_description: Option<String>,
     desired_dialog_hint: DialogHint,
     applied_dialog_hint: DialogHint,
-    pub decoration_mode: Option<DecorationMode>,
+    pub decoration_intent: DecorationIntent,
     window_geometry: WindowGeometryTracker,
     pub max_size: Size<i32>,
     pub min_size: Size<i32>,
@@ -414,8 +439,12 @@ impl RemoteXdgToplevel {
             .take()
             .location(loc!())?;
 
+        // Create the SCTK window without an implicit `zxdg_toplevel_decoration_v1`
+        // so `NoDecorationObject` never triggers host SSD frames on SSD-default
+        // compositors, and so post-map creation/destruction of the decoration
+        // object can be managed directly via `host_decoration`.
         let local_window =
-            xdg_shell_state.create_window(local_surface, WindowDecorations::ServerDefault, qh);
+            xdg_shell_state.create_window(local_surface, WindowDecorations::None, qh);
 
         let udata = HostXdgToplevelSessionData {
             client_id,
@@ -488,6 +517,8 @@ impl RemoteXdgToplevel {
         let new_toplevel = Self {
             host_toplevel_session,
             host_dialog: None,
+            host_decoration: None,
+            pending_host_decoration_mode: None,
             local_window,
             session_restored: false,
             pending_session_restored: false,
@@ -511,7 +542,7 @@ impl RemoteXdgToplevel {
             applied_description: None,
             desired_dialog_hint: DialogHint::None,
             applied_dialog_hint: DialogHint::None,
-            decoration_mode: None,
+            decoration_intent: DecorationIntent::NoDecorationObject,
             window_geometry: WindowGeometryTracker::default(),
             max_size: (0, 0).into(),
             min_size: (0, 0).into(),
@@ -747,11 +778,79 @@ impl RemoteXdgToplevel {
         self.applied_dialog_hint = DialogHint::None;
     }
 
-    fn set_decoration_mode(&mut self, mode: Option<DecorationMode>) {
-        if self.decoration_mode != mode {
-            self.decoration_mode = mode;
-            self.local_window
-                .request_decoration_mode(mode.map(IntoSctk::into_sctk));
+    pub(crate) fn pending_host_decoration_mode(&self) -> Option<DecorationMode> {
+        self.pending_host_decoration_mode
+    }
+
+    pub(crate) fn on_host_decoration_configure(
+        &mut self,
+        proxy: &ZxdgToplevelDecorationV1,
+        mode: DecorationMode,
+    ) {
+        if self
+            .host_decoration
+            .as_ref()
+            .is_some_and(|active| &active.0 == proxy)
+        {
+            self.pending_host_decoration_mode = Some(mode);
+        }
+    }
+
+    /// Applies `intent` to the host `zxdg_toplevel_decoration_v1` proxy and
+    /// returns `true` if an existing host decoration object was destroyed
+    /// (which takes effect on the host compositor on the next
+    /// `wl_surface.commit()`).
+    pub(crate) fn set_decoration_intent(
+        &mut self,
+        intent: DecorationIntent,
+        decoration_manager: Option<&ZxdgDecorationManagerV1>,
+        client_surface: ClientSurface,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> bool {
+        if self.decoration_intent == intent {
+            return false;
+        }
+        self.decoration_intent = intent;
+        match intent {
+            DecorationIntent::NoDecorationObject => {
+                let destroyed = self.host_decoration.take().is_some();
+                self.pending_host_decoration_mode = None;
+                destroyed
+            },
+            DecorationIntent::ServerDefault
+            | DecorationIntent::Client
+            | DecorationIntent::Server => {
+                let Some(manager) = decoration_manager else {
+                    return false;
+                };
+                let created = self.host_decoration.is_none();
+                let decoration = self.host_decoration.get_or_insert_with(|| {
+                    HostToplevelDecoration(manager.get_toplevel_decoration(
+                        self.local_window.xdg_toplevel(),
+                        qh,
+                        HostToplevelDecorationData(client_surface),
+                    ))
+                });
+                match intent {
+                    DecorationIntent::NoDecorationObject => unreachable!(),
+                    DecorationIntent::ServerDefault => {
+                        if !created {
+                            decoration.0.unset_mode();
+                        }
+                    },
+                    DecorationIntent::Client => {
+                        decoration
+                            .0
+                            .set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+                    },
+                    DecorationIntent::Server => {
+                        decoration
+                            .0
+                            .set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+                    },
+                }
+                false
+            },
         }
     }
 
@@ -774,7 +873,9 @@ impl RemoteXdgToplevel {
         self.applied_description = None;
         self.applied_dialog_hint = DialogHint::None;
         self.host_dialog = None;
-        self.decoration_mode = None;
+        self.host_decoration = None;
+        self.pending_host_decoration_mode = None;
+        self.decoration_intent = DecorationIntent::NoDecorationObject;
         self.min_size = (0, 0).into();
         self.max_size = (0, 0).into();
         self.applied_icon = None;
@@ -833,12 +934,14 @@ impl RemoteXdgToplevel {
     }
 
     pub(crate) fn update(
+        client_id: ClientId,
         surface_state: SurfaceState,
         surface_id: WlSurfaceId,
         desired_parent: Option<ClientSurface>,
         parent_window: Option<&Window>,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         output_state: &OutputState,
+        decoration_manager: Option<&ZxdgDecorationManagerV1>,
         icon_manager: Option<&XdgToplevelIconManagerV1>,
         tag_manager: Option<&HostToplevelTagManager>,
         dialog_manager: Option<&HostXdgWmDialog>,
@@ -890,7 +993,15 @@ impl RemoteXdgToplevel {
         remote_toplevel.set_tag(toplevel_state.tag, tag_manager);
         remote_toplevel.set_description(toplevel_state.description, tag_manager);
         remote_toplevel.set_dialog_hint(toplevel_state.dialog_hint, dialog_manager, qh);
-        remote_toplevel.set_decoration_mode(toplevel_state.decoration_mode);
+        remote_toplevel.set_decoration_intent(
+            toplevel_state.decoration_intent,
+            decoration_manager,
+            ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            },
+            qh,
+        );
         let icon_updated = remote_toplevel
             .set_icon(toplevel_state.icon, icon_manager, shm_state, qh)
             .warn(loc!())
@@ -933,13 +1044,20 @@ impl RemoteXdgToplevel {
             title_prefix,
         )
         .location(loc!())?;
+        let decoration_manager =
+            <XdgShell as ProvidesBoundGlobal<ZxdgDecorationManagerV1, 1>>::bound_global(
+                xdg_shell_state,
+            )
+            .ok();
         let icon_updated = Self::update(
+            client_id,
             surface_state,
             surface_id,
             desired_parent,
             parent_window,
             surfaces,
             output_state,
+            decoration_manager.as_ref(),
             icon_manager,
             tag_manager,
             dialog_manager,

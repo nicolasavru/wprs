@@ -9344,9 +9344,14 @@ fn test_wprsc_text_input_raii_drop_remove_seat_and_dynamic_global_lifecycle() {
     let ti_dyn = h_dyn.host.ti_proxies[0].clone();
     ti_dyn.enter(&surf_d);
     h_dyn.sync();
+    let caps_with_ti = h_dyn.client.current_host_protocol_caps();
+    assert!(caps_with_ti.contains(crate::serialization::HostProtocolCaps::TEXT_INPUT_V3));
     assert_eq!(
         h_dyn.drain_events(),
-        vec![Event::TextInput(TextInputEvent::Enter { surface: cs_d })]
+        vec![
+            Event::HostProtocolCaps(caps_with_ti),
+            Event::TextInput(TextInputEvent::Enter { surface: cs_d }),
+        ]
     );
 
     h_dyn.host.ti_lifecycle.clear();
@@ -9358,9 +9363,14 @@ fn test_wprsc_text_input_raii_drop_remove_seat_and_dynamic_global_lifecycle() {
             HostTextInputLifecycleReq::ManagerDestroy,
         ]
     );
+    let caps_without_ti = h_dyn.client.current_host_protocol_caps();
+    assert!(!caps_without_ti.contains(crate::serialization::HostProtocolCaps::TEXT_INPUT_V3));
     assert_eq!(
         h_dyn.drain_events(),
-        vec![Event::TextInput(TextInputEvent::Leave { surface: cs_d })]
+        vec![
+            Event::HostProtocolCaps(caps_without_ti),
+            Event::TextInput(TextInputEvent::Leave { surface: cs_d }),
+        ]
     );
 
     // Stale events on the removed proxy must be ignored.

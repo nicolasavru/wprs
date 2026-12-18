@@ -841,7 +841,7 @@ pub struct MockHostState {
     _dmabuf_global: Option<DmabufGlobal>,
     _syncobj_global: Option<GlobalId>,
     xdg_shell_state: XdgShellState,
-    _xdg_decoration_state: XdgDecorationState,
+    xdg_decoration_state: Option<XdgDecorationState>,
     seat_state: SeatState<Self>,
     _output_manager_state: OutputManagerState,
     default_output: (Output, GlobalId),
@@ -1044,6 +1044,8 @@ pub struct MockHostState {
     pub buffer_commit_order: Vec<ObjectId>,
     pub toplevels: Vec<ToplevelSurface>,
     pub popups: Vec<PopupSurface>,
+    pub decorated_surfaces: HashSet<ObjectId>,
+    pub default_decoration_mode: XdgDecorationMode,
     pub requested_decoration_modes: HashMap<ObjectId, XdgDecorationMode>,
     pub popup_reposition_requests: Vec<(ObjectId, Rectangle<i32, Logical>, u32)>,
     pub move_requests: Vec<(ObjectId, u32)>,
@@ -1314,11 +1316,11 @@ impl MockHostState {
                 self.xdg_toplevel_session_restored_event_count += 1;
             }
             let requested = self.requested_decoration_modes.get(&surface.id()).copied();
+            let default_mode = self.default_decoration_mode;
             let initial_bounds = self.initial_toplevel_bounds;
             toplevel.with_pending_state(|state| {
                 if state.decoration_mode.is_none() {
-                    state.decoration_mode =
-                        Some(requested.unwrap_or(XdgDecorationMode::ClientSide));
+                    state.decoration_mode = Some(requested.unwrap_or(default_mode));
                 }
                 if state.bounds.is_none() {
                     state.bounds = initial_bounds.map(Into::into);
@@ -1543,6 +1545,7 @@ impl CompositorHandler for MockHostState {
         {
             prev.release();
         }
+        self.decorated_surfaces.remove(&surface.id());
         self.requested_decoration_modes.remove(&surface.id());
         self.pending_toplevel_icons.remove(&surface.id());
     }
@@ -1804,7 +1807,16 @@ impl XdgShellHandler for MockHostState {
 }
 
 impl XdgDecorationHandler for MockHostState {
-    fn new_decoration(&mut self, _toplevel: ToplevelSurface) {}
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        self.decorated_surfaces.insert(toplevel.wl_surface().id());
+        if toplevel.is_initial_configure_sent() {
+            let default_mode = self.default_decoration_mode;
+            toplevel.with_pending_state(|state| {
+                state.decoration_mode.get_or_insert(default_mode);
+            });
+            toplevel.send_configure();
+        }
+    }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: XdgDecorationMode) {
         self.requested_decoration_modes
@@ -1820,8 +1832,9 @@ impl XdgDecorationHandler for MockHostState {
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         self.requested_decoration_modes
             .remove(&toplevel.wl_surface().id());
+        let default_mode = self.default_decoration_mode;
         toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(XdgDecorationMode::ClientSide);
+            state.decoration_mode = Some(default_mode);
         });
         if toplevel.is_initial_configure_sent() {
             toplevel.send_configure();
@@ -1829,6 +1842,7 @@ impl XdgDecorationHandler for MockHostState {
     }
 
     fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
+        self.decorated_surfaces.remove(&toplevel.wl_surface().id());
         self.requested_decoration_modes
             .remove(&toplevel.wl_surface().id());
     }
@@ -4982,6 +4996,48 @@ impl MockHost {
         host
     }
 
+    pub fn with_default_decoration_mode(mode: XdgDecorationMode) -> Self {
+        let mut host = Self::new();
+        host.state.default_decoration_mode = mode;
+        host
+    }
+
+    pub fn without_gated_optional_globals() -> Self {
+        let mut host = Self::with_options(
+            MockHostDataControl::None,
+            true,
+            false,
+            true,
+            true,
+            Some(vec![24, 48]),
+            true,
+            Some(3),
+            true,
+            true,
+            false,
+            true,
+            false,
+            None,
+        );
+        if let Some(dec) = host.state.xdg_decoration_state.take() {
+            host.display
+                .handle()
+                .remove_global::<MockHostState>(dec.global());
+        }
+        if let Some(be) = host.state.background_effect_state.take() {
+            host.display
+                .handle()
+                .remove_global::<MockHostState>(be.global());
+        }
+        if let Some(global) = host.state.pointer_warp_global.take() {
+            host.display.handle().remove_global::<MockHostState>(global);
+        }
+        if let Some(global) = host.state.xdg_toplevel_drag_global.take() {
+            host.display.handle().remove_global::<MockHostState>(global);
+        }
+        host
+    }
+
     pub fn with_pointer_warp(advertise_pointer_warp: bool) -> Self {
         let mut host = Self::new();
         if !advertise_pointer_warp && let Some(global) = host.state.pointer_warp_global.take() {
@@ -5148,7 +5204,7 @@ impl MockHost {
             _dmabuf_global: Some(dmabuf_global),
             _syncobj_global: Some(syncobj_global),
             xdg_shell_state: XdgShellState::new::<MockHostState>(&dh),
-            _xdg_decoration_state: XdgDecorationState::new::<MockHostState>(&dh),
+            xdg_decoration_state: Some(XdgDecorationState::new::<MockHostState>(&dh)),
             seat_state,
             _output_manager_state: output_manager_state,
             default_output: (output, output_global),
@@ -5378,6 +5434,8 @@ impl MockHost {
             buffer_commit_order: Vec::new(),
             toplevels: Vec::new(),
             popups: Vec::new(),
+            decorated_surfaces: HashSet::new(),
+            default_decoration_mode: XdgDecorationMode::ClientSide,
             requested_decoration_modes: HashMap::new(),
             popup_reposition_requests: Vec::new(),
             move_requests: Vec::new(),
@@ -5685,6 +5743,19 @@ impl MockHost {
 
     pub fn toplevel_surface_id(&self, idx: usize) -> ObjectId {
         self.state.toplevels[idx].wl_surface().id()
+    }
+
+    pub fn toplevel_has_decoration(&self, idx: usize) -> bool {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state.decorated_surfaces.contains(&id)
+    }
+
+    pub fn toplevel_total_commit_count(&self, idx: usize) -> usize {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .map_or(0, |rec| rec.total_commit_count)
     }
 
     pub fn toplevel_requested_decoration_mode(&self, idx: usize) -> Option<XdgDecorationMode> {

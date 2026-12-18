@@ -94,6 +94,8 @@ use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::z
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
 use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1;
@@ -138,6 +140,7 @@ use crate::args;
 use crate::client::ActivationTokenData;
 use crate::client::HostAlphaModifierManager;
 use crate::client::HostBackgroundEffectManager;
+use crate::client::xdg_shell::HostToplevelDecorationData;
 use crate::client::HostDataControlDevice;
 use crate::client::HostIdleInhibitManager;
 use crate::client::HostIdleNotifier;
@@ -213,6 +216,7 @@ use crate::serialization::wayland::SurfaceEventPayload::OutputsChanged;
 use crate::serialization::wayland::SurfaceEventPayload::PreferredFractionalScale;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::sanitize_activation_token;
+use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::PopupConfigure;
 use crate::serialization::xdg_shell::PopupEvent;
 use crate::serialization::xdg_shell::ToplevelClose;
@@ -549,6 +553,9 @@ impl WindowHandler for WprsClientState {
         let Some(toplevel) = surface.role.as_mut().and_then(Role::as_xdg_toplevel_mut) else {
             return;
         };
+        if let Some(mode) = toplevel.pending_host_decoration_mode() {
+            wire_configure.decoration_mode = mode;
+        }
         let now = Instant::now();
         toplevel.last_host_configure = Some(wire_configure);
         toplevel.last_host_suspended = is_suspended;
@@ -2167,6 +2174,7 @@ impl Dispatch<WlCallback, InitialOutputSyncData> for WprsClientState {
         }
         if !state.transport_closed && !state.initial_output_sync_sent {
             state.initial_output_sync_sent = true;
+            state.send_host_protocol_caps_if_changed();
             state
                 .serializer
                 .writer()
@@ -2259,6 +2267,33 @@ impl Dispatch<XxSessionV1, ()> for WprsClientState {
                 state.on_host_session_replaced(proxy_ref);
             },
             _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZxdgToplevelDecorationV1, HostToplevelDecorationData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        data: &HostToplevelDecorationData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event else {
+            return;
+        };
+        let mode = match mode {
+            WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => DecorationMode::Client,
+            WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => DecorationMode::Server,
+            _ => return,
+        };
+        if let Some(client) = state.remote_display.clients.get_mut(&data.0.client)
+            && let Some(surface) = client.surfaces.get_mut(&data.0.surface)
+            && let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+        {
+            toplevel.on_host_decoration_configure(proxy, mode);
         }
     }
 }
