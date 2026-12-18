@@ -42,6 +42,7 @@ use crate::dbus::RemoteBusEvent;
 use crate::dbus::RemoteNotificationBus;
 use crate::notifications::CLOSE_REASON_UNDEFINED;
 use crate::protocol::CAP_NOTIFICATIONS;
+use crate::protocol::CAP_TRAY;
 use crate::protocol::Frame;
 use crate::protocol::FrameDecoder;
 use crate::protocol::MAGIC_HEADER;
@@ -50,6 +51,8 @@ use crate::protocol::ProtocolError;
 use crate::protocol::WriteQueue;
 use crate::protocol::encode_frame_vec;
 use crate::time::BootTime;
+use crate::tray_dbus::RemoteTrayBus;
+use crate::tray_dbus::RemoteTrayEvent;
 
 #[cfg(test)]
 #[path = "server_tests.rs"]
@@ -222,6 +225,160 @@ impl PendingHandshake {
     }
 }
 
+fn dispatch_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus>(
+    frame: Frame,
+    negotiated_capabilities: u32,
+    write_queue: &mut WriteQueue,
+    bus: &mut B,
+    tray: &mut T,
+) -> bool {
+    match frame {
+        Frame::CapabilitiesUpdate { capabilities } => {
+            debug!(
+                count = capabilities.len(),
+                "Updated remote notification capabilities."
+            );
+            bus.set_capabilities(capabilities);
+            true
+        },
+        Frame::NotificationActivationToken { remote_id, token } => {
+            if let Err(err) = bus.emit_activation_token(remote_id, &token) {
+                warn!(
+                    remote_id,
+                    "Failed to emit remote ActivationToken signal: {err:#}",
+                );
+            }
+            true
+        },
+        Frame::ActionInvoked {
+            remote_id,
+            action_key,
+        } => {
+            if let Err(err) = bus.emit_action_invoked(remote_id, &action_key) {
+                warn!(
+                    remote_id,
+                    action_key, "Failed to emit remote ActionInvoked signal: {err:#}",
+                );
+            }
+            true
+        },
+        Frame::NotificationClosed { remote_id, reason } => {
+            if let Err(err) = bus.emit_notification_closed(remote_id, reason) {
+                warn!(
+                    remote_id,
+                    reason, "Failed to emit remote NotificationClosed signal: {err:#}",
+                );
+            }
+            true
+        },
+        Frame::TrayProvideActivationToken { item_id, token } => {
+            if negotiated_capabilities & CAP_TRAY == 0 {
+                warn!(
+                    item_id,
+                    "Ignoring TrayProvideActivationToken because CAP_TRAY was not negotiated.",
+                );
+                return true;
+            }
+            if let Err(err) = tray.provide_activation_token(item_id, token) {
+                warn!(
+                    item_id,
+                    "Failed to deliver remote tray activation token: {err:#}",
+                );
+            }
+            true
+        },
+        Frame::TrayItemAction { item_id, action } => {
+            if negotiated_capabilities & CAP_TRAY == 0 {
+                warn!(
+                    item_id,
+                    "Ignoring TrayItemAction because CAP_TRAY was not negotiated.",
+                );
+                return true;
+            }
+            if let Err(err) = tray.invoke_item_action(item_id, action) {
+                warn!(item_id, "Failed to invoke remote tray item action: {err:#}");
+            }
+            true
+        },
+        Frame::TrayMenuEvent(event) => {
+            if negotiated_capabilities & CAP_TRAY == 0 {
+                warn!(
+                    item_id = event.item_id,
+                    "Ignoring TrayMenuEvent because CAP_TRAY was not negotiated.",
+                );
+                return true;
+            }
+            let item_id = event.item_id;
+            if let Err(err) = tray.invoke_menu_event(event) {
+                warn!(item_id, "Failed to invoke remote tray menu event: {err:#}");
+            }
+            true
+        },
+        Frame::TrayMenuRefreshRequest { item_id, parent_id } => {
+            if negotiated_capabilities & CAP_TRAY == 0 {
+                warn!(
+                    item_id,
+                    "Ignoring TrayMenuRefreshRequest because CAP_TRAY was not negotiated.",
+                );
+                return true;
+            }
+            if let Err(err) = tray.request_menu_refresh(item_id, parent_id) {
+                warn!(
+                    item_id,
+                    parent_id, "Failed to request remote tray menu refresh: {err:#}",
+                );
+            }
+            true
+        },
+        Frame::Ping => match write_queue.enqueue_frame(&Frame::Pong) {
+            Ok(true) => true,
+            Ok(false) => {
+                warn!("Client outbound queue full while replying Pong; disconnecting.");
+                false
+            },
+            Err(err) => {
+                warn!("Failed to encode Pong frame: {err}");
+                false
+            },
+        },
+        Frame::Pong => true,
+        Frame::Error(msg) => {
+            warn!("Received error frame from shellfwd client: {msg}");
+            false
+        },
+        other => {
+            warn!("Received unexpected frame from shellfwd client: {other:?}");
+            false
+        },
+    }
+}
+
+fn enqueue_remote_tray_event(
+    event: RemoteTrayEvent,
+    negotiated_capabilities: u32,
+    write_queue: &mut WriteQueue,
+) -> bool {
+    if negotiated_capabilities & CAP_TRAY == 0 {
+        return true;
+    }
+    let frame = match event {
+        RemoteTrayEvent::ItemUpsert(snapshot) => Frame::TrayItemUpsert(snapshot),
+        RemoteTrayEvent::ItemRemoved { item_id } => Frame::TrayItemRemoved { item_id },
+        RemoteTrayEvent::MenuUpdate(menu) => Frame::TrayMenuUpdate(menu),
+    };
+    match write_queue.enqueue_frame(&frame) {
+        Ok(true) => true,
+        Ok(false) => {
+            warn!("Client outbound queue overflowed on tray event; disconnecting stalled client.");
+            false
+        },
+        Err(err) => {
+            warn!("Failed encoding outbound tray frame: {err}");
+            true
+        },
+    }
+}
+
 struct ActiveClient {
     stream: UnixStream,
     decoder: FrameDecoder,
@@ -230,63 +387,29 @@ struct ActiveClient {
 }
 
 impl ActiveClient {
-    fn handle_client_frame<B: RemoteNotificationBus>(&mut self, frame: Frame, bus: &mut B) -> bool {
-        match frame {
-            Frame::CapabilitiesUpdate { capabilities } => {
-                debug!(
-                    count = capabilities.len(),
-                    "Updated remote notification capabilities."
-                );
-                bus.set_capabilities(capabilities);
-                true
-            },
-            Frame::ActionInvoked {
-                remote_id,
-                action_key,
-            } => {
-                if let Err(err) = bus.emit_action_invoked(remote_id, &action_key) {
-                    warn!(
-                        remote_id,
-                        action_key, "Failed to emit remote ActionInvoked signal: {err:#}",
-                    );
-                }
-                true
-            },
-            Frame::NotificationClosed { remote_id, reason } => {
-                if let Err(err) = bus.emit_notification_closed(remote_id, reason) {
-                    warn!(
-                        remote_id,
-                        reason, "Failed to emit remote NotificationClosed signal: {err:#}",
-                    );
-                }
-                true
-            },
-            Frame::Ping => match self.write_queue.enqueue_frame(&Frame::Pong) {
-                Ok(true) => true,
-                Ok(false) => {
-                    warn!("Client outbound queue full while replying Pong; disconnecting.");
-                    false
-                },
-                Err(err) => {
-                    warn!("Failed to encode Pong frame: {err}");
-                    false
-                },
-            },
-            Frame::Pong => true,
-            Frame::Error(msg) => {
-                warn!("Received error frame from shellfwd client: {msg}");
-                false
-            },
-            other => {
-                warn!("Received unexpected frame from shellfwd client: {other:?}");
-                false
-            },
-        }
+    fn handle_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus>(
+        &mut self,
+        frame: Frame,
+        bus: &mut B,
+        tray: &mut T,
+    ) -> bool {
+        dispatch_client_frame(
+            frame,
+            self.negotiated_capabilities,
+            &mut self.write_queue,
+            bus,
+            tray,
+        )
     }
 
-    fn drain_decoded_frames<B: RemoteNotificationBus>(
+    fn enqueue_tray_event(&mut self, event: RemoteTrayEvent) -> bool {
+        enqueue_remote_tray_event(event, self.negotiated_capabilities, &mut self.write_queue)
+    }
+
+    fn drain_decoded_frames<B: RemoteNotificationBus, T: RemoteTrayBus>(
         &mut self,
         bus: &mut B,
+        tray: &mut T,
         frames_processed: &mut usize,
         enqueued_output: &mut bool,
     ) -> bool {
@@ -295,7 +418,7 @@ impl ActiveClient {
                 Ok(Some(frame)) => {
                     *frames_processed += 1;
                     let prev_bytes = self.write_queue.queued_bytes();
-                    if !self.handle_client_frame(frame, bus) {
+                    if !self.handle_client_frame(frame, bus, tray) {
                         return false;
                     }
                     if self.write_queue.queued_bytes() > prev_bytes {
@@ -312,15 +435,16 @@ impl ActiveClient {
         true
     }
 
-    fn read_and_process_bounded<B: RemoteNotificationBus>(
+    fn read_and_process_bounded<B: RemoteNotificationBus, T: RemoteTrayBus>(
         &mut self,
         bus: &mut B,
+        tray: &mut T,
         read_buf: &mut [u8],
         socket_readable: bool,
         enqueued_output: &mut bool,
     ) -> bool {
         let mut frames_processed = 0usize;
-        if !self.drain_decoded_frames(bus, &mut frames_processed, enqueued_output) {
+        if !self.drain_decoded_frames(bus, tray, &mut frames_processed, enqueued_output) {
             return false;
         }
         if !socket_readable {
@@ -339,7 +463,8 @@ impl ActiveClient {
                         warn!("Client exceeded inbound buffer limit: {err}");
                         return false;
                     }
-                    if !self.drain_decoded_frames(bus, &mut frames_processed, enqueued_output) {
+                    if !self.drain_decoded_frames(bus, tray, &mut frames_processed, enqueued_output)
+                    {
                         return false;
                     }
                 },
@@ -436,12 +561,13 @@ impl ActiveClient {
     }
 }
 
-fn promote_pending_client<B: RemoteNotificationBus>(
+fn promote_pending_client<B: RemoteNotificationBus, T: RemoteTrayBus>(
     mut pending: PendingHandshake,
     client_caps: u32,
     config: &ServerConfig,
     active: &mut Option<ActiveClient>,
     bus: &mut B,
+    tray: &mut T,
 ) {
     let negotiated_capabilities = client_caps & config.supported_capabilities;
     let mut write_queue = WriteQueue::default();
@@ -460,6 +586,8 @@ fn promote_pending_client<B: RemoteNotificationBus>(
     if active.take().is_some() {
         info!("Authenticated replacement client connected; displacing active shellfwd session.");
         bus.set_client_connected(false);
+        let _ = tray.set_tray_client_connected(false);
+        let _ = tray.drain_events();
     }
 
     pending
@@ -474,12 +602,32 @@ fn promote_pending_client<B: RemoteNotificationBus>(
 
     bus.set_client_connected(true);
 
+    if negotiated_capabilities & CAP_TRAY != 0 {
+        for replay_frame in tray.set_tray_client_connected(true) {
+            match client.write_queue.enqueue_frame(&replay_frame) {
+                Ok(true) => {},
+                Ok(false) => {
+                    warn!("Client outbound queue overflowed during initial tray replay.");
+                    bus.set_client_connected(false);
+                    let _ = tray.set_tray_client_connected(false);
+                    return;
+                },
+                Err(err) => {
+                    warn!("Failed encoding tray replay frame: {err}");
+                },
+            }
+        }
+    } else {
+        let _ = tray.set_tray_client_connected(false);
+    }
+
     // Handle any frames pipelined right after ClientHello up to the per-tick
     // budget (any remaining buffered frames run on the next zero-timeout tick).
     let mut frames_processed = 0usize;
     let mut enqueued = false;
-    if !client.drain_decoded_frames(bus, &mut frames_processed, &mut enqueued) {
+    if !client.drain_decoded_frames(bus, tray, &mut frames_processed, &mut enqueued) {
         bus.set_client_connected(false);
+        let _ = tray.set_tray_client_connected(false);
         return;
     }
     let _ = enqueued;
@@ -487,6 +635,7 @@ fn promote_pending_client<B: RemoteNotificationBus>(
     if let Err(err) = client.write_queue.flush_to(&mut client.stream) {
         debug!("Failed flushing ServerHello to client: {err}.");
         bus.set_client_connected(false);
+        let _ = tray.set_tray_client_connected(false);
         return;
     }
 
@@ -528,12 +677,13 @@ fn accept_pending_clients(
     }
 }
 
-fn advance_pending_handshakes<B: RemoteNotificationBus>(
+fn advance_pending_handshakes<B: RemoteNotificationBus, T: RemoteTrayBus>(
     pending: &mut VecDeque<PendingHandshake>,
     ready_flags: &[bool],
     config: &ServerConfig,
     active: &mut Option<ActiveClient>,
     bus: &mut B,
+    tray: &mut T,
 ) {
     let now = BootTime::now();
     let count = pending.len();
@@ -549,7 +699,7 @@ fn advance_pending_handshakes<B: RemoteNotificationBus>(
         match entry.step(now) {
             HandshakeStep::InProgress => pending.push_back(entry),
             HandshakeStep::Ready { capabilities } => {
-                promote_pending_client(entry, capabilities, config, active, bus);
+                promote_pending_client(entry, capabilities, config, active, bus, tray);
             },
             HandshakeStep::Rejected(reason) => {
                 warn!("Rejected shellfwd client handshake: {reason}");
@@ -606,10 +756,11 @@ fn compute_poll_timeout(
 /// handshakes), `poll(2)` sleeps indefinitely with 0% idle CPU. Incoming
 /// connections complete `MAGIC_HEADER` + `ClientHello` asynchronously without
 /// blocking the event loop or displacing the active client until authenticated.
-pub fn run_server<B: RemoteNotificationBus>(
+pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus>(
     listener: UnixListener,
     config: ServerConfig,
     bus: &mut B,
+    tray: &mut T,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<()> {
     listener
@@ -622,11 +773,16 @@ pub fn run_server<B: RemoteNotificationBus>(
 
     loop {
         let timeout = compute_poll_timeout(active.as_ref(), &pending);
-        let mut fds = Vec::with_capacity(4 + pending.len());
+        let mut fds = Vec::with_capacity(5 + pending.len());
         fds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
         fds.push(PollFd::new(shutdown_fd, PollFlags::POLLIN));
         fds.push(PollFd::new(bus.wakeup_fd(), PollFlags::POLLIN));
 
+        let tray_poll_idx = tray.wakeup_fd().map(|tray_fd| {
+            let idx = fds.len();
+            fds.push(PollFd::new(tray_fd, PollFlags::POLLIN));
+            idx
+        });
         let active_poll_idx = active.as_ref().map(|client| {
             let mut sock_events = PollFlags::POLLIN;
             if !client.write_queue.is_empty() {
@@ -646,6 +802,9 @@ pub fn run_server<B: RemoteNotificationBus>(
         let listener_revents = fds[0].revents().unwrap_or_else(PollFlags::empty);
         let shutdown_revents = fds[1].revents().unwrap_or_else(PollFlags::empty);
         let bus_revents = fds[2].revents().unwrap_or_else(PollFlags::empty);
+        let tray_revents = tray_poll_idx
+            .and_then(|idx| fds[idx].revents())
+            .unwrap_or_else(PollFlags::empty);
         let active_revents = active_poll_idx
             .and_then(|idx| fds[idx].revents())
             .unwrap_or_else(PollFlags::empty);
@@ -665,7 +824,14 @@ pub fn run_server<B: RemoteNotificationBus>(
         }
 
         if !pending.is_empty() {
-            advance_pending_handshakes(&mut pending, &pending_ready, &config, &mut active, bus);
+            advance_pending_handshakes(
+                &mut pending,
+                &pending_ready,
+                &config,
+                &mut active,
+                bus,
+                tray,
+            );
         }
 
         if listener_revents.contains(PollFlags::POLLIN) {
@@ -675,7 +841,7 @@ pub fn run_server<B: RemoteNotificationBus>(
                 // Step newly accepted clients once immediately so fast clients
                 // complete handshake without waiting an extra poll cycle, while
                 // silent peers return WouldBlock immediately.
-                advance_pending_handshakes(&mut pending, &[], &config, &mut active, bus);
+                advance_pending_handshakes(&mut pending, &[], &config, &mut active, bus, tray);
             }
         }
 
@@ -687,6 +853,7 @@ pub fn run_server<B: RemoteNotificationBus>(
             if (socket_readable || client.decoder.has_complete_frame())
                 && !client.read_and_process_bounded(
                     bus,
+                    tray,
                     &mut read_buf,
                     socket_readable,
                     &mut enqueued_output,
@@ -708,6 +875,19 @@ pub fn run_server<B: RemoteNotificationBus>(
                 }
             }
 
+            if !disconnect && tray_revents.contains(PollFlags::POLLIN) {
+                for event in tray.drain_events() {
+                    let prev_bytes = client.write_queue.queued_bytes();
+                    if !client.enqueue_tray_event(event) {
+                        disconnect = true;
+                        break;
+                    }
+                    if client.write_queue.queued_bytes() > prev_bytes {
+                        enqueued_output = true;
+                    }
+                }
+            }
+
             if !disconnect
                 && !client.write_queue.is_empty()
                 && (active_revents.contains(PollFlags::POLLOUT) || enqueued_output)
@@ -720,15 +900,25 @@ pub fn run_server<B: RemoteNotificationBus>(
             if disconnect || active_revents.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
                 drop(active.take());
                 bus.set_client_connected(false);
+                let _ = tray.set_tray_client_connected(false);
+                handle_detached_bus_events(bus);
+                let _ = tray.drain_events();
+            }
+        } else {
+            if bus_revents.contains(PollFlags::POLLIN) {
                 handle_detached_bus_events(bus);
             }
-        } else if bus_revents.contains(PollFlags::POLLIN) {
-            handle_detached_bus_events(bus);
+            if tray_revents.contains(PollFlags::POLLIN) {
+                // Keep tray wakeup drained while detached; registry already
+                // caches snapshots for replay on next CAP_TRAY client attach.
+                let _ = tray.drain_events();
+            }
         }
     }
 
     drop(pending);
     drop(active);
     bus.set_client_connected(false);
+    let _ = tray.set_tray_client_connected(false);
     Ok(())
 }

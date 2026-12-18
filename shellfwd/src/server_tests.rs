@@ -30,10 +30,16 @@ use nix::sys::eventfd::EventFd;
 use super::*;
 use crate::protocol::NotificationHints;
 use crate::protocol::NotifyRequest;
+use crate::protocol::TrayActionKind;
+use crate::protocol::TrayItemSnapshot;
+use crate::protocol::TrayMenuEvent;
+use crate::protocol::TrayMenuItem;
+use crate::protocol::TrayMenuSnapshot;
 use crate::protocol::read_frame;
 use crate::protocol::read_header;
 use crate::protocol::write_frame;
 use crate::protocol::write_header;
+use crate::tray_dbus::NoopRemoteTrayBus;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -53,6 +59,7 @@ struct MockRemoteState {
     connected: bool,
     capabilities: Vec<String>,
     pending: VecDeque<RemoteBusEvent>,
+    activation_tokens: Vec<(u32, String)>,
     actions: Vec<(u32, String)>,
     closed: Vec<(u32, u32)>,
 }
@@ -98,6 +105,15 @@ impl RemoteNotificationBus for MockRemoteBus {
         self.state.lock().unwrap().capabilities = capabilities;
     }
 
+    fn emit_activation_token(&mut self, remote_id: u32, token: &str) -> Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .activation_tokens
+            .push((remote_id, token.to_string()));
+        Ok(())
+    }
+
     fn emit_action_invoked(&mut self, remote_id: u32, action_key: &str) -> Result<()> {
         self.state
             .lock()
@@ -127,6 +143,251 @@ fn sample_notify(id: u32, summary: &str) -> NotifyRequest {
     }
 }
 
+fn sample_tray_snapshot(item_id: u32) -> TrayItemSnapshot {
+    TrayItemSnapshot {
+        item_id,
+        id: "test-tray".to_string(),
+        category: "ApplicationStatus".to_string(),
+        title: "Test Tray".to_string(),
+        status: "Active".to_string(),
+        icon_name: "dialog-information".to_string(),
+        icon_pixmap: Vec::new(),
+        attention_icon_name: String::new(),
+        attention_icon_pixmap: Vec::new(),
+        overlay_icon_name: String::new(),
+        overlay_icon_pixmap: Vec::new(),
+        tool_tip: None,
+        item_is_menu: false,
+        has_menu: true,
+    }
+}
+
+#[derive(Default)]
+struct PureMockNotifBus {
+    activation_tokens: Vec<(u32, String)>,
+    actions: Vec<(u32, String)>,
+}
+
+impl RemoteNotificationBus for PureMockNotifBus {
+    fn wakeup_fd(&self) -> BorrowedFd<'_> {
+        unreachable!("wakeup_fd unused in pure-Rust state transition tests")
+    }
+
+    fn drain_events(&mut self) -> Vec<RemoteBusEvent> {
+        Vec::new()
+    }
+
+    fn set_client_connected(&mut self, _connected: bool) {}
+
+    fn set_capabilities(&mut self, _capabilities: Vec<String>) {}
+
+    fn emit_activation_token(&mut self, remote_id: u32, token: &str) -> Result<()> {
+        self.activation_tokens.push((remote_id, token.to_string()));
+        Ok(())
+    }
+
+    fn emit_action_invoked(&mut self, remote_id: u32, action_key: &str) -> Result<()> {
+        self.actions.push((remote_id, action_key.to_string()));
+        Ok(())
+    }
+
+    fn emit_notification_closed(&mut self, _remote_id: u32, _reason: u32) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PureMockRemoteTray {
+    activation_tokens: Vec<(u32, String)>,
+    actions: Vec<(u32, TrayActionKind)>,
+    menu_events: Vec<TrayMenuEvent>,
+    refreshes: Vec<(u32, i32)>,
+}
+
+impl RemoteTrayBus for PureMockRemoteTray {
+    fn wakeup_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
+    fn drain_events(&mut self) -> Vec<RemoteTrayEvent> {
+        Vec::new()
+    }
+
+    fn set_tray_client_connected(&mut self, _connected: bool) -> Vec<Frame> {
+        Vec::new()
+    }
+
+    fn provide_activation_token(&mut self, item_id: u32, token: String) -> Result<()> {
+        self.activation_tokens.push((item_id, token));
+        Ok(())
+    }
+
+    fn invoke_item_action(&mut self, item_id: u32, action: TrayActionKind) -> Result<()> {
+        self.actions.push((item_id, action));
+        Ok(())
+    }
+
+    fn invoke_menu_event(&mut self, event: TrayMenuEvent) -> Result<()> {
+        self.menu_events.push(event);
+        Ok(())
+    }
+
+    fn request_menu_refresh(&mut self, item_id: u32, parent_id: i32) -> Result<()> {
+        self.refreshes.push((item_id, parent_id));
+        Ok(())
+    }
+}
+
+#[test]
+fn server_tray_frame_dispatch_and_capability_gating() {
+    let mut bus = PureMockNotifBus::default();
+    let mut tray = PureMockRemoteTray::default();
+    let mut q = WriteQueue::default();
+
+    // Notification activation token dispatches even without CAP_TRAY.
+    assert!(dispatch_client_frame(
+        Frame::NotificationActivationToken {
+            remote_id: 9,
+            token: "notif-tok".to_string(),
+        },
+        CAP_NOTIFICATIONS,
+        &mut q,
+        &mut bus,
+        &mut tray,
+    ));
+    assert_eq!(bus.activation_tokens, vec![(9, "notif-tok".to_string())]);
+
+    // Without CAP_TRAY negotiated, inbound tray frames are ignored cleanly and
+    // outbound tray events are dropped without enqueuing.
+    assert!(dispatch_client_frame(
+        Frame::TrayProvideActivationToken {
+            item_id: 1,
+            token: "ignored-tok".to_string(),
+        },
+        CAP_NOTIFICATIONS,
+        &mut q,
+        &mut bus,
+        &mut tray,
+    ));
+    assert!(dispatch_client_frame(
+        Frame::TrayItemAction {
+            item_id: 1,
+            action: TrayActionKind::Activate { x: 1, y: 2 },
+        },
+        CAP_NOTIFICATIONS,
+        &mut q,
+        &mut bus,
+        &mut tray,
+    ));
+    assert!(dispatch_client_frame(
+        Frame::TrayMenuEvent(TrayMenuEvent {
+            item_id: 1,
+            menu_item_id: 2,
+            event_id: "clicked".to_string(),
+            timestamp: 10,
+        }),
+        CAP_NOTIFICATIONS,
+        &mut q,
+        &mut bus,
+        &mut tray,
+    ));
+    assert!(dispatch_client_frame(
+        Frame::TrayMenuRefreshRequest {
+            item_id: 1,
+            parent_id: 0,
+        },
+        CAP_NOTIFICATIONS,
+        &mut q,
+        &mut bus,
+        &mut tray,
+    ));
+    assert!(tray.activation_tokens.is_empty());
+    assert!(tray.actions.is_empty());
+    assert!(tray.menu_events.is_empty());
+    assert!(tray.refreshes.is_empty());
+
+    assert!(enqueue_remote_tray_event(
+        RemoteTrayEvent::ItemUpsert(sample_tray_snapshot(1)),
+        CAP_NOTIFICATIONS,
+        &mut q,
+    ));
+    assert!(q.is_empty());
+
+    // With CAP_TRAY negotiated, inbound activation tokens, actions, events, and
+    // refreshes dispatch to tray and outbound events enqueue frames.
+    let caps = CAP_NOTIFICATIONS | CAP_TRAY;
+    assert!(dispatch_client_frame(
+        Frame::TrayProvideActivationToken {
+            item_id: 1,
+            token: "tray-tok-42".to_string(),
+        },
+        caps,
+        &mut q,
+        &mut bus,
+        &mut tray,
+    ));
+    assert!(dispatch_client_frame(
+        Frame::TrayItemAction {
+            item_id: 1,
+            action: TrayActionKind::Scroll {
+                delta: -120,
+                orientation: "vertical".to_string(),
+            },
+        },
+        caps,
+        &mut q,
+        &mut bus,
+        &mut tray,
+    ));
+    assert!(dispatch_client_frame(
+        Frame::TrayMenuEvent(TrayMenuEvent {
+            item_id: 1,
+            menu_item_id: 5,
+            event_id: "clicked".to_string(),
+            timestamp: 42,
+        }),
+        caps,
+        &mut q,
+        &mut bus,
+        &mut tray,
+    ));
+    assert!(dispatch_client_frame(
+        Frame::TrayMenuRefreshRequest {
+            item_id: 1,
+            parent_id: 0,
+        },
+        caps,
+        &mut q,
+        &mut bus,
+        &mut tray,
+    ));
+    assert_eq!(tray.activation_tokens, vec![(1, "tray-tok-42".to_string())]);
+    assert_eq!(tray.actions.len(), 1);
+    assert_eq!(tray.menu_events.len(), 1);
+    assert_eq!(tray.refreshes, vec![(1, 0)]);
+
+    assert!(enqueue_remote_tray_event(
+        RemoteTrayEvent::ItemUpsert(sample_tray_snapshot(1)),
+        caps,
+        &mut q,
+    ));
+    assert!(enqueue_remote_tray_event(
+        RemoteTrayEvent::MenuUpdate(TrayMenuSnapshot {
+            item_id: 1,
+            revision: 1,
+            root: TrayMenuItem::default(),
+        }),
+        caps,
+        &mut q,
+    ));
+    assert!(enqueue_remote_tray_event(
+        RemoteTrayEvent::ItemRemoved { item_id: 1 },
+        caps,
+        &mut q,
+    ));
+    assert!(!q.is_empty());
+}
+
 #[cfg_attr(miri, ignore)]
 #[test]
 fn server_relays_frames_handles_detached_and_displaces_client() {
@@ -139,10 +400,12 @@ fn server_relays_frames_handles_detached_and_displaces_client() {
 
     let server_shutdown = Arc::clone(&shutdown);
     let server = thread::spawn(move || {
+        let mut tray = NoopRemoteTrayBus;
         run_server(
             listener,
             ServerConfig::default(),
             &mut bus,
+            &mut tray,
             server_shutdown.as_fd(),
         )
         .unwrap();
@@ -290,7 +553,8 @@ fn silent_or_invalid_pre_handshake_client_does_not_displace_or_stall_active() {
         ..ServerConfig::default()
     };
     let server = thread::spawn(move || {
-        run_server(listener, cfg, &mut bus, server_shutdown.as_fd()).unwrap();
+        let mut tray = NoopRemoteTrayBus;
+        run_server(listener, cfg, &mut bus, &mut tray, server_shutdown.as_fd()).unwrap();
     });
 
     // Attach legitimate active client C1.
@@ -375,10 +639,12 @@ fn bounded_read_drain_processes_ping_burst_and_bus_events() {
 
     let server_shutdown = Arc::clone(&shutdown);
     let server = thread::spawn(move || {
+        let mut tray = NoopRemoteTrayBus;
         run_server(
             listener,
             ServerConfig::default(),
             &mut bus,
+            &mut tray,
             server_shutdown.as_fd(),
         )
         .unwrap();

@@ -26,10 +26,16 @@ use nix::sys::eventfd::EventFd;
 use super::*;
 use crate::protocol::NotificationHints;
 use crate::protocol::NotifyRequest;
+use crate::protocol::TrayActionKind;
+use crate::protocol::TrayItemSnapshot;
+use crate::protocol::TrayMenuEvent;
+use crate::protocol::TrayMenuItem;
+use crate::protocol::TrayMenuSnapshot;
 use crate::protocol::read_frame;
 use crate::protocol::read_header;
 use crate::protocol::write_frame;
 use crate::protocol::write_header;
+use crate::tray_dbus::NoopLocalTrayBus;
 
 #[test]
 fn reconnect_backoff_doubles_and_caps() {
@@ -58,6 +64,283 @@ fn validate_client_config_checks_prefix_and_bounds() {
         ..ClientConfig::default()
     };
     assert!(validate_client_config(&zero_cap).is_err());
+}
+
+#[derive(Default)]
+struct PureMockLocalNotifBus {
+    pending_signals: Vec<LocalBusSignal>,
+}
+
+impl LocalNotificationBus for PureMockLocalNotifBus {
+    fn wakeup_fd(&self) -> BorrowedFd<'_> {
+        unreachable!("wakeup_fd unused in pure-Rust tests")
+    }
+
+    fn drain_signals(&mut self) -> Vec<LocalBusSignal> {
+        std::mem::take(&mut self.pending_signals)
+    }
+
+    fn get_capabilities(&mut self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn notify(
+        &mut self,
+        _req: &NotifyRequest,
+        _replaces_local_id: u32,
+        _summary: &str,
+    ) -> Result<u32> {
+        Ok(1)
+    }
+
+    fn close_notification(&mut self, _local_id: u32) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PureMockLocalTray {
+    upserts: Vec<(TrayItemSnapshot, Option<String>)>,
+    removed: Vec<u32>,
+    menus: Vec<TrayMenuSnapshot>,
+    pending_events: Vec<LocalTrayEvent>,
+    cleared: usize,
+}
+
+impl LocalTrayBus for PureMockLocalTray {
+    fn wakeup_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
+    fn drain_events(&mut self) -> Vec<LocalTrayEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    fn upsert_item(&mut self, snapshot: TrayItemSnapshot, prefix: Option<&str>) -> Result<()> {
+        self.upserts.push((snapshot, prefix.map(str::to_string)));
+        Ok(())
+    }
+
+    fn remove_item(&mut self, item_id: u32) {
+        self.removed.push(item_id);
+    }
+
+    fn update_menu(&mut self, menu: TrayMenuSnapshot) -> Result<()> {
+        self.menus.push(menu);
+        Ok(())
+    }
+
+    fn clear_all(&mut self) {
+        self.cleared += 1;
+    }
+}
+
+#[test]
+fn client_tray_frame_and_event_transitions_respect_capability_negotiation() {
+    let config = ClientConfig {
+        prefix: Some("[remote] ".to_string()),
+        tray: true,
+        ..ClientConfig::default()
+    };
+    let mut notif = PureMockLocalNotifBus::default();
+    let mut tray = PureMockLocalTray::default();
+    let mut id_map = NotificationIdMap::default();
+    let mut write_queue = WriteQueue::default();
+    let mut keepalive = KeepaliveTracker::new(
+        BootTime::from_duration(Duration::ZERO),
+        Duration::from_secs(15),
+        Duration::from_secs(10),
+    );
+
+    // Local notification ActivationToken + ActionInvoked preserve FIFO order.
+    id_map.insert(7, 100);
+    notif.pending_signals.push(LocalBusSignal::ActivationToken {
+        local_id: 100,
+        token: "notif-tok-1".to_string(),
+    });
+    notif.pending_signals.push(LocalBusSignal::ActionInvoked {
+        local_id: 100,
+        action_key: "default".to_string(),
+    });
+    assert!(handle_local_signals(
+        &mut notif,
+        &mut id_map,
+        &mut write_queue
+    ));
+    let mut wire = Vec::new();
+    write_queue.flush_to(&mut wire).unwrap();
+    let mut cursor = std::io::Cursor::new(&wire);
+    assert_eq!(
+        read_frame(&mut cursor).unwrap(),
+        Frame::NotificationActivationToken {
+            remote_id: 7,
+            token: "notif-tok-1".to_string(),
+        },
+    );
+    assert_eq!(
+        read_frame(&mut cursor).unwrap(),
+        Frame::ActionInvoked {
+            remote_id: 7,
+            action_key: "default".to_string(),
+        },
+    );
+
+    let sample_snap = TrayItemSnapshot {
+        item_id: 3,
+        id: "app".to_string(),
+        category: "ApplicationStatus".to_string(),
+        title: "App".to_string(),
+        status: "Active".to_string(),
+        icon_name: "dialog-information".to_string(),
+        icon_pixmap: Vec::new(),
+        attention_icon_name: String::new(),
+        attention_icon_pixmap: Vec::new(),
+        overlay_icon_name: String::new(),
+        overlay_icon_pixmap: Vec::new(),
+        tool_tip: None,
+        item_is_menu: false,
+        has_menu: true,
+    };
+    let sample_menu = TrayMenuSnapshot {
+        item_id: 3,
+        revision: 2,
+        root: TrayMenuItem::default(),
+    };
+
+    // Without CAP_TRAY negotiated, tray frames & events are ignored cleanly.
+    assert!(handle_server_frame(
+        Frame::TrayItemUpsert(sample_snap.clone()),
+        &config,
+        CAP_NOTIFICATIONS,
+        &mut notif,
+        &mut tray,
+        &mut id_map,
+        &mut write_queue,
+        &mut keepalive,
+    ));
+    assert!(handle_server_frame(
+        Frame::TrayMenuUpdate(sample_menu.clone()),
+        &config,
+        CAP_NOTIFICATIONS,
+        &mut notif,
+        &mut tray,
+        &mut id_map,
+        &mut write_queue,
+        &mut keepalive,
+    ));
+    assert!(handle_server_frame(
+        Frame::TrayItemRemoved { item_id: 3 },
+        &config,
+        CAP_NOTIFICATIONS,
+        &mut notif,
+        &mut tray,
+        &mut id_map,
+        &mut write_queue,
+        &mut keepalive,
+    ));
+    assert!(tray.upserts.is_empty());
+    assert!(tray.menus.is_empty());
+    assert!(tray.removed.is_empty());
+
+    tray.pending_events.push(LocalTrayEvent::ItemAction {
+        item_id: 3,
+        action: TrayActionKind::Activate { x: 1, y: 2 },
+    });
+    assert!(handle_local_tray_events(
+        &mut tray,
+        CAP_NOTIFICATIONS,
+        &mut write_queue,
+    ));
+    assert!(write_queue.is_empty());
+
+    // With CAP_TRAY negotiated, server frames update local tray with prefix and
+    // local tray events enqueue wire frames in FIFO order (activation token first).
+    let caps = CAP_NOTIFICATIONS | CAP_TRAY;
+    assert!(handle_server_frame(
+        Frame::TrayItemUpsert(sample_snap),
+        &config,
+        caps,
+        &mut notif,
+        &mut tray,
+        &mut id_map,
+        &mut write_queue,
+        &mut keepalive,
+    ));
+    assert!(handle_server_frame(
+        Frame::TrayMenuUpdate(sample_menu.clone()),
+        &config,
+        caps,
+        &mut notif,
+        &mut tray,
+        &mut id_map,
+        &mut write_queue,
+        &mut keepalive,
+    ));
+    assert!(handle_server_frame(
+        Frame::TrayItemRemoved { item_id: 3 },
+        &config,
+        caps,
+        &mut notif,
+        &mut tray,
+        &mut id_map,
+        &mut write_queue,
+        &mut keepalive,
+    ));
+    assert_eq!(tray.upserts.len(), 1);
+    assert_eq!(tray.upserts[0].1.as_deref(), Some("[remote] "));
+    assert_eq!(tray.menus, vec![sample_menu]);
+    assert_eq!(tray.removed, vec![3]);
+
+    tray.pending_events
+        .push(LocalTrayEvent::ProvideActivationToken {
+            item_id: 3,
+            token: "tray-tok-9".to_string(),
+        });
+    tray.pending_events.push(LocalTrayEvent::ItemAction {
+        item_id: 3,
+        action: TrayActionKind::Activate { x: 10, y: 20 },
+    });
+    tray.pending_events
+        .push(LocalTrayEvent::MenuEvent(TrayMenuEvent {
+            item_id: 3,
+            menu_item_id: 4,
+            event_id: "clicked".to_string(),
+            timestamp: 77,
+        }));
+    tray.pending_events
+        .push(LocalTrayEvent::MenuRefreshRequest {
+            item_id: 3,
+            parent_id: 0,
+        });
+    assert!(handle_local_tray_events(&mut tray, caps, &mut write_queue));
+    let mut tray_wire = Vec::new();
+    write_queue.flush_to(&mut tray_wire).unwrap();
+    let mut tray_cursor = std::io::Cursor::new(&tray_wire);
+    assert_eq!(
+        read_frame(&mut tray_cursor).unwrap(),
+        Frame::TrayProvideActivationToken {
+            item_id: 3,
+            token: "tray-tok-9".to_string(),
+        },
+    );
+    assert_eq!(
+        read_frame(&mut tray_cursor).unwrap(),
+        Frame::TrayItemAction {
+            item_id: 3,
+            action: TrayActionKind::Activate { x: 10, y: 20 },
+        },
+    );
+    assert!(matches!(
+        read_frame(&mut tray_cursor).unwrap(),
+        Frame::TrayMenuEvent(_)
+    ));
+    assert_eq!(
+        read_frame(&mut tray_cursor).unwrap(),
+        Frame::TrayMenuRefreshRequest {
+            item_id: 3,
+            parent_id: 0,
+        },
+    );
 }
 
 #[derive(Default)]
@@ -162,7 +445,15 @@ fn client_translates_ids_applies_prefix_and_relays_signals() {
     };
     let client_shutdown = Arc::clone(&shutdown);
     let client_thread = thread::spawn(move || {
-        run_client_on_stream(client_stream, &cfg, &mut bus, client_shutdown.as_fd()).unwrap()
+        let mut tray = NoopLocalTrayBus;
+        run_client_on_stream(
+            client_stream,
+            &cfg,
+            &mut bus,
+            &mut tray,
+            client_shutdown.as_fd(),
+        )
+        .unwrap()
     });
 
     // Server side of handshake.
@@ -350,10 +641,12 @@ fn client_sleep_resume_immediately_probes_with_ping() {
     };
     let client_shutdown = Arc::clone(&shutdown);
     let client_thread = thread::spawn(move || {
+        let mut tray = NoopLocalTrayBus;
         run_client_on_stream_with_resume(
             client_stream,
             &cfg,
             &mut bus,
+            &mut tray,
             client_shutdown.as_fd(),
             Some(&mut monitor),
         )
