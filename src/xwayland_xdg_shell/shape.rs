@@ -36,6 +36,7 @@
 //!    promote shaped buffers to `ARGB8888` with `alpha = 0` outside the
 //!    bounding shape and synthesize accurate Wayland `input_region`s.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::os::fd::AsFd;
@@ -66,7 +67,72 @@ use crate::serialization::wayland::RectangleKind;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::RegionRect;
 use crate::xwayland_xdg_shell::WprsState;
+use crate::xwayland_xdg_shell::compositor::connect_x11_display;
 use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
+
+/// Maximum number of `SHAPE` rectangles retained or emitted per window kind or
+/// `SK::BOUNDING ∩ SK::INPUT` intersection before collapsing to a bounding box.
+pub(crate) const MAX_SHAPE_RECTS: usize = 256;
+
+/// Maximum cumulative pixel area processed across `bounding_rects` inside
+/// [`apply_bounding_shape_mask`] before collapsing to a single bounding box.
+const MAX_SHAPE_MASK_PIXELS: usize = 64 * 1024 * 1024;
+
+/// Maximum `ShapeNotify` batch iterations drained per `calloop` dispatch turn.
+const MAX_SHAPE_DRAIN_BATCHES: usize = 16;
+
+/// Maximum raw X11 events read per batch inside [`X11ShapeMirror::drain_events`].
+const MAX_SHAPE_EVENTS_PER_BATCH: usize = 1024;
+
+fn rects_bounding_box(rects: &[X11Rectangle]) -> Option<X11Rectangle> {
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for r in rects {
+        if r.width == 0 || r.height == 0 {
+            continue;
+        }
+        let x0 = i32::from(r.x);
+        let y0 = i32::from(r.y);
+        let x1 = x0 + i32::from(r.width);
+        let y1 = y0 + i32::from(r.height);
+        min_x = min_x.min(x0);
+        min_y = min_y.min(y0);
+        max_x = max_x.max(x1);
+        max_y = max_y.max(y1);
+    }
+    if min_x >= max_x || min_y >= max_y {
+        return None;
+    }
+    let x = min_x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    let y = min_y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    let width = u16::try_from(max_x - i32::from(x)).unwrap_or(u16::MAX);
+    let height = u16::try_from(max_y - i32::from(y)).unwrap_or(u16::MAX);
+    Some(X11Rectangle {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Caps a `SHAPE` rectangle list to [`MAX_SHAPE_RECTS`], collapsing larger
+/// lists to their single bounding box while preserving empty shapes as empty.
+pub(crate) fn cap_shape_rects(rects: Vec<X11Rectangle>) -> Vec<X11Rectangle> {
+    if rects.len() <= MAX_SHAPE_RECTS {
+        return rects;
+    }
+    rects_bounding_box(&rects).into_iter().collect()
+}
+
+fn cap_shape_rects_ref(rects: &[X11Rectangle]) -> Cow<'_, [X11Rectangle]> {
+    if rects.len() <= MAX_SHAPE_RECTS {
+        Cow::Borrowed(rects)
+    } else {
+        Cow::Owned(rects_bounding_box(rects).into_iter().collect())
+    }
+}
 
 /// Action to synchronize a reparented frame window's `SK::INPUT` mask with its
 /// client window's effective X11 shape (`SK::BOUNDING ∩ SK::INPUT`).
@@ -189,7 +255,40 @@ pub(crate) fn apply_bounding_shape_mask(
     }
 
     dst[..byte_len].fill(0);
-    for rect in bounding_rects {
+    let capped = cap_shape_rects_ref(bounding_rects);
+    let max_pixels = w
+        .saturating_mul(h)
+        .saturating_mul(4)
+        .clamp(4_096, MAX_SHAPE_MASK_PIXELS);
+    let mut total_pixels = 0usize;
+    let mut exceeded_area = false;
+    for rect in capped.iter() {
+        let x0 = i32::from(rect.x).clamp(0, width) as usize;
+        let y0 = i32::from(rect.y).clamp(0, height) as usize;
+        let x1 = (i32::from(rect.x) + i32::from(rect.width)).clamp(0, width) as usize;
+        let y1 = (i32::from(rect.y) + i32::from(rect.height)).clamp(0, height) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        total_pixels = total_pixels.saturating_add((x1 - x0).saturating_mul(y1 - y0));
+        if total_pixels > max_pixels {
+            exceeded_area = true;
+            break;
+        }
+    }
+    let fallback_bbox: [X11Rectangle; 1];
+    let effective_rects: &[X11Rectangle] = if exceeded_area {
+        match rects_bounding_box(&capped) {
+            Some(bbox) => {
+                fallback_bbox = [bbox];
+                &fallback_bbox
+            },
+            None => &[],
+        }
+    } else {
+        &capped
+    };
+    for rect in effective_rects {
         let x0 = i32::from(rect.x).clamp(0, width) as usize;
         let y0 = i32::from(rect.y).clamp(0, height) as usize;
         let x1 = (i32::from(rect.x) + i32::from(rect.width)).clamp(0, width) as usize;
@@ -275,7 +374,8 @@ pub(crate) fn x11_shape_input_region(
     match (bounding_rects, input_rects) {
         (None, None) => None,
         (Some(rects), None) | (None, Some(rects)) => {
-            let region_rects = rects.iter().filter_map(|r| {
+            let capped = cap_shape_rects_ref(rects);
+            let region_rects = capped.iter().filter_map(|r| {
                 let x0 = i32::from(r.x);
                 let y0 = i32::from(r.y);
                 let x1 = x0 + i32::from(r.width);
@@ -285,13 +385,15 @@ pub(crate) fn x11_shape_input_region(
             Some(Region::from_rects(region_rects))
         },
         (Some(bounding), Some(input)) => {
+            let bounding = cap_shape_rects_ref(bounding);
+            let input = cap_shape_rects_ref(input);
             let mut intersected = Vec::new();
-            for b in bounding {
+            for b in bounding.iter() {
                 let bx0 = i32::from(b.x);
                 let by0 = i32::from(b.y);
                 let bx1 = bx0 + i32::from(b.width);
                 let by1 = by0 + i32::from(b.height);
-                for i in input {
+                for i in input.iter() {
                     let ix0 = i32::from(i.x);
                     let iy0 = i32::from(i.y);
                     let ix1 = ix0 + i32::from(i.width);
@@ -303,6 +405,22 @@ pub(crate) fn x11_shape_input_region(
                         by1.min(iy1),
                         buffer_scale,
                     ) {
+                        if intersected.len() >= MAX_SHAPE_RECTS {
+                            let fallback = rects_bounding_box(&bounding)
+                                .zip(rects_bounding_box(&input))
+                                .and_then(|(bb, ib)| {
+                                    scaled_region_rect(
+                                        i32::from(bb.x).max(i32::from(ib.x)),
+                                        i32::from(bb.y).max(i32::from(ib.y)),
+                                        (i32::from(bb.x) + i32::from(bb.width))
+                                            .min(i32::from(ib.x) + i32::from(ib.width)),
+                                        (i32::from(bb.y) + i32::from(bb.height))
+                                            .min(i32::from(ib.y) + i32::from(ib.height)),
+                                        buffer_scale,
+                                    )
+                                });
+                            return Some(Region::from_rects(fallback));
+                        }
                         intersected.push(rr);
                     }
                 }
@@ -423,10 +541,11 @@ impl X11ShapeMirror {
     /// extension is unavailable.
     pub(crate) fn connect_and_register(
         display_number: u32,
+        auth_cookie: Option<[u8; 16]>,
         loop_handle: &LoopHandle<'static, WprsState>,
     ) -> Option<Self> {
         let display_name = format!(":{display_number}");
-        let (conn, _screen_num) = match RustConnection::connect(Some(&display_name)) {
+        let (conn, _screen_num) = match connect_x11_display(display_number, auth_cookie) {
             Ok(pair) => pair,
             Err(err) => {
                 warn!(
@@ -459,16 +578,19 @@ impl X11ShapeMirror {
 
         let conn = Arc::new(conn);
         let source = Generic::new(X11ConnFd(Arc::clone(&conn)), Interest::READ, Mode::Level);
-        let source_token =
-            match loop_handle.insert_source(source, |readiness, _fd, state: &mut WprsState| {
-                Ok(state.dispatch_x11_shape_events(readiness.error))
+        // `calloop 0.14.5` hardcodes `Readiness::error = false` on all FDs and
+        // surfaces `EPOLLERR|EPOLLHUP` through `readable`, so teardown relies
+        // solely on `drain_events` returning `Err(ConnectionError)`.
+        let source_token = match loop_handle
+            .insert_source(source, |_readiness, _fd, state: &mut WprsState| {
+                Ok(state.dispatch_x11_shape_events())
             }) {
-                Ok(token) => token,
-                Err(err) => {
-                    warn!("Failed to register X11 SHAPE mirror event source: {err}");
-                    return None;
-                },
-            };
+            Ok(token) => token,
+            Err(err) => {
+                warn!("Failed to register X11 SHAPE mirror event source: {err}");
+                return None;
+            },
+        };
 
         Some(Self {
             conn,
@@ -496,16 +618,24 @@ impl X11ShapeMirror {
         ))
     }
 
-    /// Drains all buffered and socket-ready X11 events without blocking,
-    /// coalesces bursts of `shape::NotifyEvent`s per window, mirrors updates
-    /// onto reparented frame windows, refreshes cached rectangle lists, and
-    /// returns the set of client window IDs whose shapes changed.
-    pub(crate) fn drain_events(&mut self) -> std::result::Result<HashSet<u32>, ConnectionError> {
+    /// Drains up to a fixed budget of buffered and socket-ready X11 events
+    /// without blocking, coalesces bursts of `shape::NotifyEvent`s per window,
+    /// mirrors updates onto reparented frame windows, refreshes cached
+    /// rectangle lists, and returns `(changed_windows, budget_exhausted)`.
+    pub(crate) fn drain_events(
+        &mut self,
+    ) -> std::result::Result<(HashSet<u32>, bool), ConnectionError> {
         let mut changed_windows = HashSet::new();
+        let mut budget_exhausted = false;
 
-        loop {
+        for batch_idx in 0..MAX_SHAPE_DRAIN_BATCHES {
             let mut batch: HashMap<u32, PendingShapeUpdate> = HashMap::new();
-            while let Some(event) = self.conn.poll_for_event()? {
+            let mut events_in_batch = 0usize;
+            while events_in_batch < MAX_SHAPE_EVENTS_PER_BATCH {
+                let Some(event) = self.conn.poll_for_event()? else {
+                    break;
+                };
+                events_in_batch += 1;
                 match event {
                     Event::ShapeNotify(notify) => {
                         if !self.tracked_windows.contains_key(&notify.affected_window) {
@@ -528,6 +658,9 @@ impl X11ShapeMirror {
                     },
                     _ => {},
                 }
+            }
+            if events_in_batch == MAX_SHAPE_EVENTS_PER_BATCH {
+                budget_exhausted = true;
             }
 
             if batch.is_empty() {
@@ -572,10 +705,11 @@ impl X11ShapeMirror {
                 match cookie.reply() {
                     Ok(reply) => {
                         if let Some(tracked) = self.tracked_windows.get_mut(&client_win) {
+                            let rects = cap_shape_rects(reply.rectangles);
                             if kind == SK::BOUNDING {
-                                tracked.bounding_rects = Some(reply.rectangles);
+                                tracked.bounding_rects = Some(rects);
                             } else if kind == SK::INPUT {
-                                tracked.input_rects = Some(reply.rectangles);
+                                tracked.input_rects = Some(rects);
                             }
                             changed_windows.insert(client_win);
                         }
@@ -608,16 +742,22 @@ impl X11ShapeMirror {
             if sent_frame_requests {
                 self.conn.flush()?;
             }
+            if budget_exhausted {
+                break;
+            }
+            if batch_idx + 1 == MAX_SHAPE_DRAIN_BATCHES {
+                budget_exhausted = true;
+            }
         }
 
-        Ok(changed_windows)
+        Ok((changed_windows, budget_exhausted))
     }
 
     fn track_window_inner(
         &mut self,
         client_win: u32,
         frame_win: Option<u32>,
-    ) -> std::result::Result<HashSet<u32>, ConnectionError> {
+    ) -> std::result::Result<(HashSet<u32>, bool), ConnectionError> {
         self.tracked_windows.insert(
             client_win,
             TrackedWindowShape {
@@ -660,7 +800,7 @@ impl X11ShapeMirror {
         let bounding_rects = if extents.bounding_shaped {
             let rects_res = shape::get_rectangles(&*self.conn, client_win, SK::BOUNDING)?.reply();
             match rects_res {
-                Ok(reply) => Some(reply.rectangles),
+                Ok(reply) => Some(cap_shape_rects(reply.rectangles)),
                 Err(ReplyError::ConnectionError(err)) => return Err(err),
                 Err(ReplyError::X11Error(err)) => {
                     debug!(
@@ -688,7 +828,7 @@ impl X11ShapeMirror {
             geo.border_width,
             bounding_extents,
         ) {
-            Some(input_rects.rectangles)
+            Some(cap_shape_rects(input_rects.rectangles))
         } else {
             None
         };
@@ -740,7 +880,7 @@ impl X11ShapeMirror {
         &mut self,
         client_win: u32,
         frame_win: Option<u32>,
-    ) -> Option<HashSet<u32>> {
+    ) -> Option<(HashSet<u32>, bool)> {
         match self.track_window_inner(client_win, frame_win) {
             Ok(changed) => Some(changed),
             Err(err) => {
@@ -753,9 +893,9 @@ impl X11ShapeMirror {
     fn untrack_window_inner(
         &mut self,
         client_win: u32,
-    ) -> std::result::Result<HashSet<u32>, ConnectionError> {
+    ) -> std::result::Result<(HashSet<u32>, bool), ConnectionError> {
         if self.tracked_windows.remove(&client_win).is_none() {
-            return Ok(HashSet::new());
+            return Ok((HashSet::new(), false));
         }
         shape::select_input(&*self.conn, client_win, false)?.ignore_error();
         self.conn.flush()?;
@@ -766,8 +906,8 @@ impl X11ShapeMirror {
     ///
     /// Returns `None` if the underlying X11 connection died and should be torn
     /// down; otherwise returns any other client window IDs whose shapes changed
-    /// while draining queued events.
-    pub(crate) fn untrack_window(&mut self, client_win: u32) -> Option<HashSet<u32>> {
+    /// while draining queued events, plus whether the per-turn budget was hit.
+    pub(crate) fn untrack_window(&mut self, client_win: u32) -> Option<(HashSet<u32>, bool)> {
         match self.untrack_window_inner(client_win) {
             Ok(changed) => Some(changed),
             Err(err) => {

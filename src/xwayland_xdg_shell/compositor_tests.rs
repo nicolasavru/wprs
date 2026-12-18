@@ -1212,3 +1212,171 @@ fn test_commit_inner_tracks_input_and_opaque_regions_wire() {
     assert_eq!(tracked.input_region, None);
     assert_eq!(tracked.opaque_region, None);
 }
+
+#[test]
+fn test_encode_xauth_cookie_entry_format() {
+    let cookie = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC,
+        0xFE,
+    ];
+    let entry = encode_xauth_cookie_entry(cookie);
+    assert_eq!(&entry[0..2], &[0xFF, 0xFF]); // FamilyWild
+    assert_eq!(&entry[2..4], &[0x00, 0x00]); // empty address
+    assert_eq!(&entry[4..6], &[0x00, 0x00]); // empty display number
+    assert_eq!(&entry[6..8], &18u16.to_be_bytes());
+    assert_eq!(&entry[8..26], b"MIT-MAGIC-COOKIE-1");
+    assert_eq!(&entry[26..28], &16u16.to_be_bytes());
+    assert_eq!(&entry[28..44], &cookie);
+    assert_eq!(entry.len(), 44);
+}
+
+#[test]
+#[cfg(not(miri))]
+fn test_xauthority_file_mode_0600_cleanup_and_live_xwayland_auth_and_wmname() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::process::Command;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::AtomEnum;
+    use x11rb::protocol::xproto::ConnectionExt;
+    use x11rb::rust_connection::DefaultStream;
+    use x11rb::rust_connection::RustConnection;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "wprs-xauth-test-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let xauth = XauthorityFile::create_in(&tmp_dir).unwrap();
+    let auth_path = xauth.path().to_path_buf();
+    let cookie = xauth.cookie();
+    let mode = std::fs::symlink_metadata(&auth_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(
+        std::fs::read(&auth_path).unwrap(),
+        encode_xauth_cookie_entry(cookie)
+    );
+
+    if Command::new("Xwayland")
+        .arg("-help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+    {
+        let mut event_loop: EventLoop<WprsState> = EventLoop::try_new().unwrap();
+        let mut display: Display<WprsState> = Display::new().unwrap();
+        let mut state = WprsState::new_detached_with_xauth(
+            display.handle(),
+            event_loop.handle(),
+            DecorationBehavior::AlwaysDisabled,
+            XwaylandOptions {
+                display: None,
+                env: [] as [(&OsStr, &OsStr); 0],
+            },
+            Some(xauth),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.compositor_state.x11_display_number.is_none() {
+            assert!(Instant::now() < deadline, "Timed out waiting for Xwayland.");
+            display.dispatch_clients(&mut state).unwrap();
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut state)
+                .unwrap();
+            display.flush_clients().unwrap();
+        }
+        let dpy = state.compositor_state.x11_display_number.unwrap();
+        let sock_path = format!("/tmp/.X11-unix/X{dpy}");
+        let sock_mode = std::fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            sock_mode, 0o600,
+            "X11 socket {sock_path} must be mode 0600."
+        );
+
+        // Authenticated connection succeeds and `_NET_SUPPORTING_WM_CHECK` stays
+        // a non-root child window whose `_NET_WM_NAME` is updated to "LG3D" (F14).
+        let (conn, screen_num) = connect_x11_display(dpy, Some(cookie)).unwrap();
+        let root = conn.setup().roots[screen_num].root;
+        let check_atom = conn
+            .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let name_atom = conn
+            .intern_atom(false, b"_NET_WM_NAME")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let utf8_atom = conn
+            .intern_atom(false, b"UTF8_STRING")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let check_win = conn
+            .get_property(false, root, check_atom, AtomEnum::WINDOW, 0, 1)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .unwrap()
+            .next()
+            .unwrap();
+        assert_ne!(
+            check_win, root,
+            "_NET_SUPPORTING_WM_CHECK must not be root."
+        );
+        assert_ne!(check_win, x11rb::NONE);
+        let wm_name = conn
+            .get_property(false, check_win, name_atom, utf8_atom, 0, 16)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value;
+        assert_eq!(wm_name, b"LG3D");
+        assert!(
+            state.compositor_state.x11_shape_mirror.is_some(),
+            "SHAPE mirror must authenticate via Xauthority cookie."
+        );
+
+        // Unauthenticated connection (empty cookie) is rejected.
+        let raw = UnixStream::connect(&sock_path).unwrap();
+        let (stream, _) = DefaultStream::from_unix_stream(raw).unwrap();
+        assert!(
+            RustConnection::connect_to_stream_with_auth_info(stream, 0, Vec::new(), Vec::new())
+                .is_err(),
+            "Xwayland with -auth must reject unauthenticated client connections."
+        );
+
+        drop(conn);
+        drop(state);
+        drop(event_loop);
+    } else {
+        drop(xauth);
+    }
+
+    assert!(
+        !auth_path.exists(),
+        "Xauthority file must be deleted on drop."
+    );
+    let _ = std::fs::remove_dir(&tmp_dir);
+}

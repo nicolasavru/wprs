@@ -49,3 +49,27 @@ fn test_x11_resize_edge_to_xdg_all_edges() {
         SctkResizeEdge::BottomRight
     );
 }
+
+#[test]
+fn test_resolve_selection_offer_mime_string_fallback() {
+    let utf8_only = ["text/plain;charset=utf-8"];
+    assert_eq!(
+        resolve_selection_offer_mime(|m| utf8_only.contains(&m), "STRING"),
+        Some(("text/plain;charset=utf-8".to_string(), true))
+    );
+    let plain_only = ["text/plain"];
+    assert_eq!(
+        resolve_selection_offer_mime(|m| plain_only.contains(&m), "STRING"),
+        Some(("text/plain".to_string(), true))
+    );
+    let has_string = ["STRING", "text/plain;charset=utf-8"];
+    assert_eq!(
+        resolve_selection_offer_mime(|m| has_string.contains(&m), "STRING"),
+        Some(("STRING".to_string(), false))
+    );
+    let image_only = ["image/png"];
+    assert_eq!(
+        resolve_selection_offer_mime(|m| image_only.contains(&m), "STRING"),
+        None
+    );
+}

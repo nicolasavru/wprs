@@ -15,10 +15,14 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::os::fd::OwnedFd;
+use std::path::Path;
 
 use bimap::BiMap;
 use calloop::PostAction;
 use calloop::RegistrationToken;
+use calloop::timer::TimeoutAction;
+use calloop::timer::Timer;
 use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
 use smithay::input::keyboard::FilterResult;
@@ -45,6 +49,7 @@ use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::backend::ObjectId as ClientObjectId;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
+use smithay_client_toolkit::reexports::client::protocol::wl_surface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
 use tracing::Span;
@@ -54,11 +59,13 @@ use crate::client::proto_conv::RegionExt;
 use crate::client_utils::FrameDamage;
 use crate::client_utils::HostRegistryTeardown;
 use crate::compositor_utils;
+use crate::pipe_pump::BoundedReadOutcome;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::Region;
+use crate::serialization::wayland::TransferId;
 use crate::serialization::xdg_shell::DialogHint;
 use crate::server::proto_conv::IntoSmithay;
 use crate::systemd::SystemdNotifier;
@@ -87,6 +94,7 @@ use client::XwaylandClientState;
 use compositor::DecorationBehavior;
 use compositor::WprsCompositorState;
 use compositor::X11RoleTarget;
+use compositor::XauthorityFile;
 use compositor::XwaylandOptions;
 use keyboard_grab::OuterKeyboardShortcutsInhibitor;
 use keyboard_grab::XWaylandKeyboardGrabBridge;
@@ -95,6 +103,144 @@ use reconnect::RetainedBuffer;
 use shape::X11ShapeMirror;
 use shape::masked_retained_buffer;
 use shape::x11_shape_input_region;
+
+/// Maximum UTF-8 byte length forwarded for X11 window titles and `WM_CLASS`
+/// `app_id` strings over the outer Wayland socket (well under `wayland-backend`'s
+/// 4096-byte message buffer limit).
+pub(crate) const MAX_WAYLAND_METADATA_BYTES: usize = 2048;
+
+/// Maximum Unicode scalar value count rendered in an `AdwaitaFrame` titlebar
+/// (including the trailing ellipsis when truncated).
+pub(crate) const MAX_FRAME_TITLE_CHARS: usize = 256;
+
+/// Maximum UTF-8 byte length of a single forwarded MIME type (per RFC 6838).
+pub(crate) const MAX_WAYLAND_MIME_BYTES: usize = 256;
+
+/// Maximum number of MIME types forwarded in a single selection or DnD offer.
+pub(crate) const MAX_WAYLAND_MIME_COUNT: usize = 256;
+
+/// Maximum payload size (16 MiB) transcoded between X11 `STRING` (ISO-8859-1)
+/// and Wayland `text/plain;charset=utf-8`.
+const MAX_TRANSCODED_SELECTION_BYTES: usize = 16 * 1024 * 1024;
+
+/// Sanitizes an untrusted X11 string (`_NET_WM_NAME`, `WM_NAME`, `WM_CLASS`)
+/// before sending it over Wayland: truncates at the first interior NUL byte,
+/// strips control characters, and caps UTF-8 byte length at `max_bytes` on a
+/// valid char boundary.
+pub(crate) fn sanitize_wayland_string(raw: &str, max_bytes: usize) -> String {
+    let before_nul = raw.split('\0').next().unwrap_or("");
+    let mut out = String::new();
+    for ch in before_nul.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let ch_len = ch.len_utf8();
+        if out.len().saturating_add(ch_len) > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Sanitizes and truncates an X11 window title for `AdwaitaFrame::set_title`
+/// to at most [`MAX_FRAME_TITLE_CHARS`] Unicode scalar values (appending `'…'`
+/// when truncated) so huge titles cannot allocate unbounded title pixmaps.
+pub(crate) fn truncate_frame_title(raw: &str) -> String {
+    let sanitized = sanitize_wayland_string(raw, MAX_WAYLAND_METADATA_BYTES);
+    let mut chars = sanitized.chars();
+    let mut out = String::new();
+    for _ in 0..MAX_FRAME_TITLE_CHARS {
+        let Some(ch) = chars.next() else {
+            return sanitized;
+        };
+        out.push(ch);
+    }
+    if chars.next().is_none() {
+        return out;
+    }
+    out.pop();
+    out.push('…');
+    out
+}
+
+/// Validates a single MIME type or X11 selection target before sending it over
+/// Wayland, rejecting empty strings, NUL bytes, control characters, whitespace,
+/// entries longer than [`MAX_WAYLAND_MIME_BYTES`], and internal X11 control
+/// atoms (`MULTIPLE`, `SAVE_TARGETS`).
+pub(crate) fn sanitize_wayland_mime(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > MAX_WAYLAND_MIME_BYTES
+        || matches!(raw, "MULTIPLE" | "SAVE_TARGETS")
+        || raw
+            .chars()
+            .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// Sanitizes, deduplicates, and caps a list of MIME types to
+/// [`MAX_WAYLAND_MIME_COUNT`].
+pub(crate) fn sanitize_wayland_mimes<'a>(mimes: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for mime in mimes {
+        if out.len() >= MAX_WAYLAND_MIME_COUNT {
+            break;
+        }
+        if let Some(clean) = sanitize_wayland_mime(mime)
+            && seen.insert(clean.clone())
+        {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+/// Transcodes UTF-8 bytes to ISO-8859-1 (X11 `STRING`), mapping invalid UTF-8
+/// sequences and code points outside `U+0000..=U+00FF` to `'?'`.
+pub(crate) fn utf8_to_latin1(bytes: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(bytes);
+    text.chars()
+        .map(|ch| {
+            if ch == '\u{FFFD}' {
+                b'?'
+            } else {
+                u8::try_from(ch as u32).unwrap_or(b'?')
+            }
+        })
+        .collect()
+}
+
+/// Transcodes ISO-8859-1 bytes (X11 `STRING`) to UTF-8.
+pub(crate) fn latin1_to_utf8(bytes: &[u8]) -> Vec<u8> {
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        out.push(char::from(byte));
+    }
+    out.into_bytes()
+}
+
+/// Computes the surface-local logical dimensions of a buffer of `(width, height)`
+/// pixels under `buffer_scale` and `buffer_transform`.
+pub(crate) fn logical_buffer_size(
+    width: i32,
+    height: i32,
+    buffer_scale: i32,
+    buffer_transform: SctkTransform,
+) -> (i32, i32) {
+    let scale = buffer_scale.max(1);
+    let (tw, th) = match buffer_transform {
+        SctkTransform::_90
+        | SctkTransform::_270
+        | SctkTransform::Flipped90
+        | SctkTransform::Flipped270 => (height, width),
+        _ => (width, height),
+    };
+    (tw / scale, th / scale)
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum WaylandWindowType {
@@ -291,6 +437,22 @@ impl XWaylandSurface {
             || matches!(self.role, Some(Role::XdgToplevel(_) | Role::XdgPopup(_)))
     }
 
+    pub(crate) fn logical_buffer_dims(&self) -> Option<(i32, i32)> {
+        self.buffer.as_ref().map(|b| {
+            logical_buffer_size(
+                b.metadata.width,
+                b.metadata.height,
+                self.buffer_scale,
+                self.buffer_transform,
+            )
+        })
+    }
+
+    pub(crate) fn committed_logical_size(&self) -> Option<(i32, i32)> {
+        self.buffer_attached.then_some(())?;
+        self.logical_buffer_dims()
+    }
+
     pub(crate) fn sync_buffer_scale_and_transform(
         &mut self,
         buffer_scale: i32,
@@ -306,10 +468,10 @@ impl XWaylandSurface {
             return;
         }
         let wl_surface = self.wl_surface();
-        if scale_changed {
+        if scale_changed && wl_surface.version() >= wl_surface::REQ_SET_BUFFER_SCALE_SINCE {
             wl_surface.set_buffer_scale(buffer_scale);
         }
-        if transform_changed {
+        if transform_changed && wl_surface.version() >= wl_surface::REQ_SET_BUFFER_TRANSFORM_SINCE {
             wl_surface.set_buffer_transform(buffer_transform);
         }
     }
@@ -402,12 +564,16 @@ impl XWaylandSurface {
         surface_bimap: &mut BiMap<CompositorObjectId, ClientObjectId>,
     ) -> Result<()> {
         let local_surface = Surface::new(compositor_state, qh).location(loc!())?;
-        if self.buffer_scale != 1 {
+        if self.buffer_scale != 1
+            && local_surface.wl_surface().version() >= wl_surface::REQ_SET_BUFFER_SCALE_SINCE
+        {
             local_surface
                 .wl_surface()
                 .set_buffer_scale(self.buffer_scale);
         }
-        if self.buffer_transform != SctkTransform::Normal {
+        if self.buffer_transform != SctkTransform::Normal
+            && local_surface.wl_surface().version() >= wl_surface::REQ_SET_BUFFER_TRANSFORM_SINCE
+        {
             local_surface
                 .wl_surface()
                 .set_buffer_transform(self.buffer_transform);
@@ -507,13 +673,7 @@ impl XWaylandSurface {
             },
             X11RoleTarget::Popup(popup_parent) => {
                 debug!("creating xdg_popup for {self:?}");
-                XWaylandXdgPopup::set_role(
-                    self,
-                    &popup_parent,
-                    &client_state.xdg_shell_state,
-                    &client_state.qh,
-                )
-                .location(loc!())?;
+                XWaylandXdgPopup::set_role(self, &popup_parent, client_state).location(loc!())?;
                 self.parent_id = Some(popup_parent.surface_id);
             },
         }
@@ -574,8 +734,12 @@ pub struct WprsState {
     pub(crate) stale_cached_output_ids: HashSet<u32>,
     pub(crate) x11_owned_clipboard_mimes: Option<Vec<String>>,
     pub(crate) x11_owned_primary_mimes: Option<Vec<String>>,
+    pub(crate) x11_clipboard_synthesized_utf8: bool,
+    pub(crate) x11_primary_synthesized_utf8: bool,
     pub(crate) x11_clipboard_pending_republish: bool,
     pub(crate) x11_primary_pending_republish: bool,
+    next_transfer_id: u64,
+    shape_drain_rescheduled: bool,
     systemd_notifier: SystemdNotifier,
     notified_ready: bool,
 }
@@ -608,8 +772,12 @@ impl WprsState {
             stale_cached_output_ids: HashSet::new(),
             x11_owned_clipboard_mimes: None,
             x11_owned_primary_mimes: None,
+            x11_clipboard_synthesized_utf8: false,
+            x11_primary_synthesized_utf8: false,
             x11_clipboard_pending_republish: false,
             x11_primary_pending_republish: false,
+            next_transfer_id: 1,
+            shape_drain_rescheduled: false,
             systemd_notifier: SystemdNotifier::default(),
             notified_ready: false,
         })
@@ -633,12 +801,14 @@ impl WprsState {
     }
 
     /// Creates a `WprsState` with persistent inner `Xwayland` state and no
-    /// outer Wayland connection yet (for standalone reconnectable startup).
-    pub fn new_detached<K, V, I>(
+    /// outer Wayland connection yet, optionally enforcing a per-instance
+    /// `MIT-MAGIC-COOKIE-1` authorization file passed via `Xwayland -auth`.
+    pub fn new_detached_with_xauth<K, V, I>(
         dh: DisplayHandle,
         event_loop_handle: LoopHandle<'static, Self>,
         decoration_behavior: DecorationBehavior,
         xwayland_options: XwaylandOptions<K, V, I>,
+        xauth: Option<XauthorityFile>,
     ) -> Result<Self>
     where
         I: IntoIterator<Item = (K, V)>,
@@ -646,11 +816,12 @@ impl WprsState {
         V: AsRef<OsStr>,
     {
         let mut registration_tokens = Vec::new();
-        let compositor_state = WprsCompositorState::new(
+        let compositor_state = WprsCompositorState::new_with_xauth(
             dh.clone(),
             &event_loop_handle,
             decoration_behavior,
             xwayland_options,
+            xauth,
             &mut registration_tokens,
         )
         .location(loc!())?;
@@ -668,11 +839,43 @@ impl WprsState {
             stale_cached_output_ids: HashSet::new(),
             x11_owned_clipboard_mimes: None,
             x11_owned_primary_mimes: None,
+            x11_clipboard_synthesized_utf8: false,
+            x11_primary_synthesized_utf8: false,
             x11_clipboard_pending_republish: false,
             x11_primary_pending_republish: false,
+            next_transfer_id: 1,
+            shape_drain_rescheduled: false,
             systemd_notifier: SystemdNotifier::default(),
             notified_ready: false,
         })
+    }
+
+    /// Creates a `WprsState` with persistent inner `Xwayland` state and no
+    /// outer Wayland connection yet (for standalone reconnectable startup).
+    pub fn new_detached<K, V, I>(
+        dh: DisplayHandle,
+        event_loop_handle: LoopHandle<'static, Self>,
+        decoration_behavior: DecorationBehavior,
+        xwayland_options: XwaylandOptions<K, V, I>,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        Self::new_detached_with_xauth(
+            dh,
+            event_loop_handle,
+            decoration_behavior,
+            xwayland_options,
+            None,
+        )
+    }
+
+    /// Returns the per-instance `XAUTHORITY` file path when `Xwayland` was
+    /// started with `MIT-MAGIC-COOKIE-1` authentication.
+    pub fn xauthority_path(&self) -> Option<&Path> {
+        self.compositor_state.xauthority_path()
     }
 
     pub fn new<K, V, I>(
@@ -756,11 +959,67 @@ impl WprsState {
         }
     }
 
+    fn allocate_transfer_id(&mut self) -> TransferId {
+        let id = self.next_transfer_id;
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+        TransferId(id)
+    }
+
+    pub(crate) fn start_transcoded_selection_relay(
+        &mut self,
+        read_fd: OwnedFd,
+        write_fd: OwnedFd,
+        transform: fn(&[u8]) -> Vec<u8>,
+    ) {
+        let read_id = self.allocate_transfer_id();
+        let lh = self.event_loop_handle.clone();
+        self.pipe_pump.start_read_bounded(
+            read_id,
+            read_fd,
+            MAX_TRANSCODED_SELECTION_BYTES,
+            move |outcome| {
+                let BoundedReadOutcome::Complete(bytes) = outcome else {
+                    return;
+                };
+                let converted = transform(&bytes);
+                lh.insert_idle(move |state| {
+                    let write_id = state.allocate_transfer_id();
+                    if state.pipe_pump.start_write(write_id, write_fd) {
+                        state.pipe_pump.push_payload_eof(write_id, converted);
+                    }
+                });
+            },
+        );
+    }
+
+    pub(crate) fn has_active_x11_keyboard_focus(&self) -> bool {
+        self.compositor_state
+            .seat
+            .get_keyboard()
+            .is_some_and(|kbd| kbd.current_focus().is_some())
+    }
+
     pub(crate) fn on_xwayland_ready(&mut self, display_number: u32) {
         self.compositor_state.x11_display_number = Some(display_number);
+        let auth_cookie = self.compositor_state.x11_auth_cookie();
+        if let Some(auth_path) = self.compositor_state.xauthority_path() {
+            info!(
+                display = %format!(":{display_number}"),
+                xauthority = %auth_path.display(),
+                "Xwayland ready with MIT-MAGIC-COOKIE-1 authentication."
+            );
+        } else {
+            info!(
+                display = %format!(":{display_number}"),
+                "Xwayland ready."
+            );
+        }
         self.stop_x11_shape_mirror();
-        self.compositor_state.x11_shape_mirror =
-            X11ShapeMirror::connect_and_register(display_number, &self.event_loop_handle);
+        self.compositor_state.x11_shape_mirror = X11ShapeMirror::connect_and_register(
+            display_number,
+            auth_cookie,
+            &self.event_loop_handle,
+        );
         let status = self.format_systemd_status();
         if !self.notified_ready {
             self.notified_ready = true;
@@ -878,7 +1137,27 @@ impl WprsState {
         }
     }
 
-    pub(crate) fn dispatch_x11_shape_events(&mut self, readiness_error: bool) -> PostAction {
+    fn schedule_shape_drain_continuation(&mut self) {
+        if self.shape_drain_rescheduled || self.compositor_state.x11_shape_mirror.is_none() {
+            return;
+        }
+        self.shape_drain_rescheduled = true;
+        if let Err(err) =
+            self.event_loop_handle
+                .insert_source(Timer::immediate(), |_, _, state: &mut Self| {
+                    state.shape_drain_rescheduled = false;
+                    if matches!(state.dispatch_x11_shape_events(), PostAction::Remove) {
+                        state.stop_x11_shape_mirror();
+                    }
+                    TimeoutAction::Drop
+                })
+        {
+            self.shape_drain_rescheduled = false;
+            warn!("Failed to schedule deferred X11 SHAPE drain: {err}");
+        }
+    }
+
+    pub(crate) fn dispatch_x11_shape_events(&mut self) -> PostAction {
         let outcome = if let Some(mirror) = self.compositor_state.x11_shape_mirror.as_mut() {
             match mirror.drain_events() {
                 Ok(changed) => Some(changed),
@@ -891,7 +1170,7 @@ impl WprsState {
             None
         };
 
-        let Some(changed_windows) = outcome else {
+        let Some((changed_windows, budget_exhausted)) = outcome else {
             if let Some(mut mirror) = self.compositor_state.x11_shape_mirror.take() {
                 // Returning `PostAction::Remove` removes the source from calloop.
                 let _ = mirror.take_source_token();
@@ -903,14 +1182,10 @@ impl WprsState {
             self.apply_x11_shape_to_surface(client_win);
         }
 
-        if readiness_error {
-            if let Some(mut mirror) = self.compositor_state.x11_shape_mirror.take() {
-                let _ = mirror.take_source_token();
-            }
-            PostAction::Remove
-        } else {
-            PostAction::Continue
+        if budget_exhausted {
+            self.schedule_shape_drain_continuation();
         }
+        PostAction::Continue
     }
 
     pub(crate) fn track_x11_window_shape(&mut self, window: &X11Surface) {
@@ -918,9 +1193,9 @@ impl WprsState {
         let frame_win = window
             .mapped_window_id()
             .filter(|&frame| frame != client_win);
-        let changed = match self.compositor_state.x11_shape_mirror.as_mut() {
+        let (changed, budget_exhausted) = match self.compositor_state.x11_shape_mirror.as_mut() {
             Some(mirror) => match mirror.track_window(client_win, frame_win) {
-                Some(changed) => changed,
+                Some(res) => res,
                 None => {
                     self.stop_x11_shape_mirror();
                     return;
@@ -930,6 +1205,9 @@ impl WprsState {
         };
         for win_id in changed {
             self.apply_x11_shape_to_surface(win_id);
+        }
+        if budget_exhausted {
+            self.schedule_shape_drain_continuation();
         }
     }
 
@@ -945,9 +1223,9 @@ impl WprsState {
     }
 
     pub(crate) fn untrack_x11_window_shape(&mut self, client_win: u32) {
-        let changed = match self.compositor_state.x11_shape_mirror.as_mut() {
+        let (changed, budget_exhausted) = match self.compositor_state.x11_shape_mirror.as_mut() {
             Some(mirror) => match mirror.untrack_window(client_win) {
-                Some(changed) => changed,
+                Some(res) => res,
                 None => {
                     self.stop_x11_shape_mirror();
                     return;
@@ -957,6 +1235,9 @@ impl WprsState {
         };
         for win_id in changed {
             self.apply_x11_shape_to_surface(win_id);
+        }
+        if budget_exhausted {
+            self.schedule_shape_drain_continuation();
         }
     }
 
@@ -982,6 +1263,79 @@ impl WprsState {
             }
             drop(outer);
         }
+    }
+
+    /// Detaches only the outer `xdg_popup` role for a still-alive override-redirect
+    /// X11 window when the host compositor dismisses it via `xdg_popup.done`,
+    /// preserving the `XWaylandSurface` entry so toolkits that reuse persistent OR
+    /// windows (GTK, Qt, Java, Tk) remain recoverable on subsequent remaps.
+    pub(crate) fn detach_outer_popup_role(&mut self, surface_id: &CompositorObjectId) {
+        let children: Vec<CompositorObjectId> = self
+            .surfaces
+            .get(surface_id)
+            .map(|surface| surface.children.iter().cloned().collect())
+            .unwrap_or_default();
+        for child_id in children {
+            let is_or_popup = self.surfaces.get(&child_id).is_some_and(|child| {
+                matches!(child.role, Some(Role::XdgPopup(_)))
+                    && child
+                        .x11_surface
+                        .as_ref()
+                        .is_some_and(|x11| x11.is_override_redirect() && x11.alive())
+            });
+            if is_or_popup {
+                self.detach_outer_popup_role(&child_id);
+            } else if self
+                .surfaces
+                .get(&child_id)
+                .is_some_and(|child| matches!(child.role, Some(Role::XdgPopup(_))))
+            {
+                self.remove_surface(&child_id);
+            }
+        }
+
+        self.on_dnd_surface_removed(surface_id);
+        self.drop_outer_keyboard_shortcuts_inhibitors_for_surface(surface_id);
+
+        let retained_snapshot = self.surfaces.get(surface_id).and_then(|xws| {
+            let buffer = xws.buffer.as_ref()?;
+            let pool = self.outer.as_mut()?.client_state.pool.as_mut()?;
+            let slot = buffer.active_buffer.slot();
+            RetainedBuffer::from_slice(buffer.metadata, pool.raw_data_mut(&slot))
+        });
+
+        let parent_id = self.surfaces.get_mut(surface_id).and_then(|xws| {
+            if xws.retained_buffer.is_none() {
+                xws.retained_buffer = retained_snapshot;
+            }
+            xws.role = None;
+            xws.local_surface = None;
+            xws.buffer = None;
+            xws.buffer_attached = false;
+            xws.damage = FrameDamage::Empty;
+            xws.children.clear();
+            xws.parent_id.take()
+        });
+
+        if let Some(parent_id) = &parent_id
+            && let Some(parent) = self.surfaces.get_mut(parent_id)
+        {
+            parent.children.remove(surface_id);
+        }
+
+        let fallback_focus = parent_id.filter(|id| self.surfaces.contains_key(id));
+        if let Some(client_state) = self.client_state_mut() {
+            if client_state.last_pointer_surface.as_ref() == Some(surface_id) {
+                client_state.last_pointer_surface = fallback_focus.clone();
+            }
+            if client_state.last_pointer_press_surface.as_ref() == Some(surface_id) {
+                client_state.last_pointer_press_surface = None;
+            }
+            if client_state.last_keyboard_surface.as_ref() == Some(surface_id) {
+                client_state.last_keyboard_surface = fallback_focus;
+            }
+        }
+        self.surface_bimap.remove_by_left(surface_id);
     }
 
     pub(crate) fn has_mapped_popup_children(&self, surface_id: &CompositorObjectId) -> bool {
@@ -1026,10 +1380,22 @@ impl WprsState {
         self.on_dnd_surface_removed(surface_id);
         self.drop_outer_keyboard_shortcuts_inhibitors_for_surface(surface_id);
 
-        let removed_parent_id = self
-            .surfaces
-            .remove(surface_id)
-            .and_then(|xwayland_surface| xwayland_surface.parent_id);
+        let inner_surface = self.compositor_surface_from_id(surface_id);
+        let removed = self.surfaces.remove(surface_id);
+        if let Some(removed_surface) = &removed {
+            for output_id in &removed_surface.output_ids {
+                if let Some((output, _)) = self.compositor_state.outputs.get(output_id) {
+                    if let Some(inner_surface) = &inner_surface {
+                        output.leave(inner_surface);
+                    }
+                    output.cleanup();
+                }
+            }
+            if inner_surface.is_none() && removed_surface.output_ids.is_empty() {
+                self.compositor_state.cleanup_outputs();
+            }
+        }
+        let removed_parent_id = removed.and_then(|xwayland_surface| xwayland_surface.parent_id);
 
         if let Some(parent_id) = &removed_parent_id
             && let Some(parent_xwayland_surface) = self.surfaces.get_mut(parent_id)

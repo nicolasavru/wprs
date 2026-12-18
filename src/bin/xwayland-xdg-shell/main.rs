@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::env;
+use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 
@@ -42,6 +43,7 @@ use wprs::time::BootTime;
 use wprs::utils;
 use wprs::xwayland_xdg_shell::WprsState;
 use wprs::xwayland_xdg_shell::compositor::DecorationBehavior;
+use wprs::xwayland_xdg_shell::compositor::XauthorityFile;
 use wprs::xwayland_xdg_shell::compositor::XwaylandOptions;
 use wprs::xwayland_xdg_shell::reconnect::OuterReconnectConfig;
 use wprs::xwayland_xdg_shell::reconnect::connect_outer_wayland_path;
@@ -55,8 +57,12 @@ fn outer_wayland_display() -> impl Parser<Option<Option<String>>> {
         .map(|display| display.map(Some))
 }
 
-fn display() -> impl Parser<Option<u32>> {
-    bpaf::long("display").argument::<u32>("NUM").optional()
+fn display() -> impl Parser<Option<Option<u32>>> {
+    bpaf::long("display")
+        .argument::<u32>("NUM")
+        .help("X11 display number to bind (defaults to automatic free display selection).")
+        .optional()
+        .map(|display| display.map(Some))
 }
 
 fn xwayland_wayland_debug() -> impl Parser<Option<bool>> {
@@ -80,7 +86,7 @@ wprs::define_bin_config! {
     fields = {
         wayland_display: String = "xwayland-xdg-shell-0".to_string() => args::wayland_display(),
         outer_wayland_display: Option<String> = None => outer_wayland_display(),
-        display: u32 = 100 => display(),
+        display: Option<u32> = None => display(),
         auto_reconnect: bool = false => args::auto_reconnect(),
         xwayland_wayland_debug: bool = false => xwayland_wayland_debug(),
         decoration_behavior: DecorationBehavior = DecorationBehavior::Auto => decoration_behavior(),
@@ -210,6 +216,16 @@ pub fn main() -> Result<()> {
         .handle()
         .set_default_max_buffer_size(wprs::server::DEFAULT_CLIENT_MAX_BUFFER_SIZE);
 
+    let xauth_dir = xdg_runtime_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    let xauth = XauthorityFile::create_in(&xauth_dir).with_context(loc!(), || {
+        format!(
+            "Failed to create Xauthority cookie file in {}.",
+            xauth_dir.display()
+        )
+    })?;
     let xwayland_options = XwaylandOptions {
         env: vec![(
             "WAYLAND_DEBUG",
@@ -219,14 +235,15 @@ pub fn main() -> Result<()> {
                 "0"
             },
         )],
-        display: Some(config.display),
+        display: config.display,
     };
 
-    let mut state = WprsState::new_detached(
+    let mut state = WprsState::new_detached_with_xauth(
         display.handle(),
         event_loop.handle(),
         config.decoration_behavior,
         xwayland_options,
+        Some(xauth),
     )
     .location(loc!())?;
     state.set_systemd_notifier(notifier.clone());

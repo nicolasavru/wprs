@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::num::NonZeroU32;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use calloop::LoopHandle;
@@ -25,7 +27,6 @@ use smithay::backend::input::ButtonState;
 use smithay::backend::input::InputTime;
 use smithay::input::pointer::ButtonEvent;
 use smithay::input::pointer::MotionEvent;
-use smithay::input::pointer::PointerTarget;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use smithay::reexports::wayland_server::backend::ObjectId;
@@ -39,6 +40,8 @@ use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::shm::BufferData;
 use smithay::xwayland::X11Surface;
+use smithay::xwayland::xwm::WmInputModel;
+use smithay::xwayland::xwm::WmWindowType;
 use smithay_client_toolkit::compositor::CompositorHandler;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::FrameCallbackData;
@@ -65,6 +68,7 @@ use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
+use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
@@ -77,6 +81,7 @@ use smithay_client_toolkit::reexports::csd_frame::WindowManagerCapabilities;
 use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
 use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::Anchor;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::Gravity;
@@ -137,6 +142,7 @@ use crate::client_utils::advance_two_slot_swapchain;
 use crate::client_utils::combine_band_history;
 use crate::compositor_utils;
 use crate::filtering;
+use crate::pipe_pump;
 use crate::prelude::*;
 use crate::serialization;
 use crate::serialization::framing::RowBand;
@@ -153,13 +159,13 @@ use crate::serialization::xdg_shell::DialogHint;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::TryFromSmithay;
+use crate::xwayland_xdg_shell::MAX_WAYLAND_METADATA_BYTES;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::compositor::DecorationBehavior;
-use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
-use crate::xwayland_xdg_shell::reconnect::InitialOuterSyncData;
-use crate::xwayland_xdg_shell::compositor::focus_seat_with_selection;
 use crate::xwayland_xdg_shell::compositor::X11ParentForPopup;
+use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
+use crate::xwayland_xdg_shell::compositor::focus_seat_with_selection;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
 use crate::xwayland_xdg_shell::decoration::handle_window_frame_pointer_event;
@@ -169,8 +175,13 @@ use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
 use crate::xwayland_xdg_shell::dnd::should_suppress_leave_button_release;
 use crate::xwayland_xdg_shell::dnd::x11_surface_accepts_input;
 use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitManager;
+use crate::xwayland_xdg_shell::latin1_to_utf8;
+use crate::xwayland_xdg_shell::reconnect::InitialOuterSyncData;
 use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
+use crate::xwayland_xdg_shell::sanitize_wayland_mimes;
+use crate::xwayland_xdg_shell::sanitize_wayland_string;
 use crate::xwayland_xdg_shell::shape::apply_bounding_shape_mask;
+use crate::xwayland_xdg_shell::truncate_frame_title;
 use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
 
@@ -318,8 +329,111 @@ fn configure_popup_positioner(
     // Allow sliding/flipping at screen edges without resizing override-redirect
     // X11 popups, which cannot be resized by the window manager.
     positioner.set_constraint_adjustment(POPUP_CONSTRAINT_ADJUSTMENT);
-    positioner.set_reactive();
+    if positioner.version() >= xdg_positioner::REQ_SET_REACTIVE_SINCE {
+        positioner.set_reactive();
+    }
     Ok(positioner)
+}
+
+/// Validates `_GTK_FRAME_EXTENTS` (`left, right, top, bottom`) against a
+/// surface of logical dimensions `(width, height)`, returning `(0, 0, 0, 0)`
+/// whenever the extents are non-positive or would reduce the visible window
+/// geometry width or height below 1 pixel.
+pub(crate) fn validated_gtk_frame_extents(
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    let l = left.max(0);
+    let r = right.max(0);
+    let t = top.max(0);
+    let b = bottom.max(0);
+    if width <= 0 || height <= 0 || l.saturating_add(r) >= width || t.saturating_add(b) >= height {
+        return (0, 0, 0, 0);
+    }
+    (l, r, t, b)
+}
+
+/// Adjusts sanitized `xdg_toplevel` `min_size`/`max_size` bounds by an outer
+/// border delta `(dx, dy)` (positive when adding `AdwaitaFrame` borders,
+/// negative when subtracting `_GTK_FRAME_EXTENTS` shadow insets), preserving
+/// `0` as "unconstrained" and clamping adjusted positive axes to `>= 1`.
+pub(crate) fn adjust_xdg_size_hints_delta(
+    min_size: Option<(u32, u32)>,
+    max_size: Option<(u32, u32)>,
+    dx: i32,
+    dy: i32,
+) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+    let shift = |v: u32, delta: i32| -> u32 {
+        if v == 0 {
+            0
+        } else if delta >= 0 {
+            v.saturating_add(delta as u32)
+        } else {
+            v.saturating_sub(delta.unsigned_abs()).max(1)
+        }
+    };
+    let min = min_size.map(|(w, h)| (shift(w, dx), shift(h, dy)));
+    let (min_w, min_h) = min.unwrap_or((0, 0));
+    let max = max_size.map(|(w, h)| {
+        let mut mw = shift(w, dx);
+        let mut mh = shift(h, dy);
+        if mw > 0 && mw < min_w {
+            mw = min_w;
+        }
+        if mh > 0 && mh < min_h {
+            mh = min_h;
+        }
+        (mw, mh)
+    });
+    (min, max)
+}
+
+/// Returns whether an X11 popup should request an explicit `xdg_popup.grab`
+/// when created with an active implicit-grab serial. Passive/non-interactive
+/// windows (tooltips, drag icons, notifications) must never grab input.
+pub(crate) fn should_grab_popup(window_type: Option<WmWindowType>) -> bool {
+    !matches!(
+        window_type,
+        Some(WmWindowType::Tooltip | WmWindowType::Dnd | WmWindowType::Notification)
+    )
+}
+
+pub(crate) fn normalize_mime_set(mimes: &[String]) -> HashSet<String> {
+    mimes.iter().cloned().collect()
+}
+
+/// Returns `true` when an incoming outer `wl_data_device.selection` offer is
+/// the compositor echoing back our own currently active (uncancelled) source.
+pub(crate) fn is_own_selection_echo(
+    has_active_source: bool,
+    own_mimes: Option<&HashSet<String>>,
+    offered_mimes: &[String],
+) -> bool {
+    let Some(own_mimes) = own_mimes else {
+        return false;
+    };
+    has_active_source
+        && offered_mimes.len() >= own_mimes.len()
+        && normalize_mime_set(offered_mimes) == *own_mimes
+}
+
+/// Prepares a host selection offer's MIME list for forwarding to `X11Wm`,
+/// sanitizing entries and appending legacy `STRING` whenever UTF-8 or plain
+/// text is offered so older X11 clients (`xterm`, `xclip -o`, Tk) can paste.
+pub(crate) fn outer_offer_mimes_for_x11(offered_mimes: &[String]) -> Vec<String> {
+    let mut mimes = sanitize_wayland_mimes(offered_mimes.iter().map(String::as_str));
+    let has_string = mimes.iter().any(|m| m == "STRING");
+    let has_plain_text = mimes
+        .iter()
+        .any(|m| m == "text/plain;charset=utf-8" || m == "text/plain");
+    if has_plain_text && !has_string {
+        mimes.push("STRING".to_string());
+    }
+    mimes
 }
 
 /// Determines which `xdg-decoration` mode to request from the host Wayland
@@ -413,8 +527,10 @@ pub struct XwaylandClientState {
     pub(crate) dnd: XWaylandDndState,
     pub(crate) selection_offer: Option<SelectionOffer>,
     pub(crate) selection_source: Option<CopyPasteSource>,
+    pub(crate) selection_source_mimes: Option<HashSet<String>>,
     pub(crate) primary_selection_offer: Option<PrimarySelectionOffer>,
     pub(crate) primary_selection_source: Option<PrimarySelectionSource>,
+    pub(crate) primary_selection_source_mimes: Option<HashSet<String>>,
     pub(crate) keyboard_shortcuts_inhibit_manager: Option<OuterKeyboardShortcutsInhibitManager>,
     pub(crate) xdg_dialog_manager: Option<HostXdgWmDialog>,
     pub registry_state: RegistryState,
@@ -498,8 +614,10 @@ impl XwaylandClientState {
             dnd,
             selection_offer: None,
             selection_source: None,
+            selection_source_mimes: None,
             primary_selection_offer: None,
             primary_selection_source: None,
+            primary_selection_source_mimes: None,
             keyboard_shortcuts_inhibit_manager,
             xdg_dialog_manager,
             registry_state,
@@ -557,15 +675,7 @@ impl CompositorHandler for WprsState {
             return;
         };
         let scale = new_factor.max(1) as f64;
-        let buffer_attached = xwayland_surface.buffer_attached;
-        let committed_size = buffer_attached
-            .then(|| {
-                xwayland_surface
-                    .buffer
-                    .as_ref()
-                    .map(|b| (b.metadata.width, b.metadata.height))
-            })
-            .flatten();
+        let committed_size = xwayland_surface.committed_logical_size();
         if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
             let matches_committed = toplevel.frame_matches_size(committed_size);
             if let Some(frame) = toplevel.window_frame.as_mut() {
@@ -656,7 +766,9 @@ impl OutputHandler for WprsState {
 
     #[instrument(skip(self, conn, qh), level = "debug")]
     fn new_output(&mut self, conn: &Connection, qh: &QueueHandle<Self>, output: WlOutput) {
-        let output_info = self.output_state().info(&output).unwrap();
+        let Some(output_info) = self.output_state().info(&output) else {
+            return;
+        };
         let output_id = output_info.id;
         self.stale_cached_output_ids.remove(&output_id);
         let local_output = self
@@ -677,14 +789,18 @@ impl OutputHandler for WprsState {
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
-        let output_info = self.output_state().info(&output).unwrap();
+        let Some(output_info) = self.output_state().info(&output) else {
+            return;
+        };
         self.compositor_state
             .update_output(OutputInfo::from_sctk(output_info));
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
-        let output_info = self.output_state().info(&output).unwrap();
+        let Some(output_info) = self.output_state().info(&output) else {
+            return;
+        };
         let output_id = output_info.id;
         let removed = self
             .compositor_state
@@ -695,12 +811,17 @@ impl OutputHandler for WprsState {
 
 impl WindowHandler for WprsState {
     fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, window: &Window) {
-        let compositor_surface_id = self
-            .surface_bimap
-            .get_by_right(&window.wl_surface().id())
-            .unwrap();
-        let xwayland_surface = self.surfaces.get_mut(compositor_surface_id).unwrap();
-        let x11_surface = &xwayland_surface.x11_surface.as_ref().unwrap();
+        let Some(compositor_surface_id) =
+            self.surface_bimap.get_by_right(&window.wl_surface().id())
+        else {
+            return;
+        };
+        let Some(xwayland_surface) = self.surfaces.get(compositor_surface_id) else {
+            return;
+        };
+        let Some(x11_surface) = xwayland_surface.x11_surface.as_ref() else {
+            return;
+        };
         x11_surface.close().log_and_ignore(loc!());
     }
 
@@ -728,16 +849,9 @@ impl WindowHandler for WprsState {
             .expect("Outer Wayland callback invoked while detached.")
             .client_state;
         let xwayland_surface = self.surfaces.get_mut(compositor_surface_id).unwrap();
+        let logical_buffer_size = xwayland_surface.logical_buffer_dims();
+        let committed_size = xwayland_surface.committed_logical_size();
         let surface_output_ids = &xwayland_surface.output_ids;
-        let committed_size = xwayland_surface
-            .buffer_attached
-            .then(|| {
-                xwayland_surface
-                    .buffer
-                    .as_ref()
-                    .map(|buffer| (buffer.metadata.width, buffer.metadata.height))
-            })
-            .flatten();
 
         let xdg_toplevel = match &mut xwayland_surface.role {
             Some(Role::XdgToplevel(xdg_toplevel)) => xdg_toplevel,
@@ -762,10 +876,7 @@ impl WindowHandler for WprsState {
         let target_size = xdg_toplevel.apply_decoration(
             x11_surface,
             Some(&configure),
-            xwayland_surface
-                .buffer
-                .as_ref()
-                .map(|buffer| &buffer.metadata),
+            logical_buffer_size,
             committed_size,
             client_state,
             |w, h| {
@@ -903,6 +1014,15 @@ impl PopupHandler for WprsState {
         else {
             return;
         };
+        let keep_live_or = self
+            .surfaces
+            .get(&compositor_surface_id)
+            .and_then(|s| s.x11_surface.as_ref())
+            .is_some_and(|x11| x11.is_override_redirect() && x11.alive());
+        if keep_live_or {
+            self.detach_outer_popup_role(&compositor_surface_id);
+            return;
+        }
         if let Some(x11_surface) = self
             .surfaces
             .get(&compositor_surface_id)
@@ -964,7 +1084,7 @@ impl SeatHandler for WprsState {
         };
 
         if capability == Capability::Keyboard && seat_obj.keyboard.is_none() {
-            println!("Set keyboard capability");
+            debug!("Set keyboard capability.");
             let keyboard = client_state
                 .seat_state
                 .get_keyboard(qh, &seat, None)
@@ -973,7 +1093,7 @@ impl SeatHandler for WprsState {
         }
 
         if capability == Capability::Pointer && seat_obj.pointer.is_none() {
-            println!("Set pointer capability");
+            debug!("Set pointer capability.");
             let themed_pointer = client_state
                 .seat_state
                 .get_pointer_with_theme::<_, ()>(
@@ -1007,10 +1127,14 @@ impl SeatHandler for WprsState {
         {
             match capability {
                 Capability::Keyboard if let Some(k) = seat_obj.keyboard.take() => {
-                    k.release();
+                    if k.version() >= wl_keyboard::REQ_RELEASE_SINCE {
+                        k.release();
+                    }
                 },
-                Capability::Pointer if let Some(p) = seat_obj.pointer.take() => {
-                    p.pointer().release();
+                Capability::Pointer => {
+                    // `ThemedPointer::drop` already sends `wl_pointer.release`
+                    // when `version() >= 3`.
+                    let _ = seat_obj.pointer.take();
                 },
                 _ => {},
             }
@@ -1114,7 +1238,9 @@ impl KeyboardHandler for WprsState {
                     )?;
                 }
 
-                x11_for_activate.set_activated(true).unwrap();
+                if x11_for_activate.input_model() != WmInputModel::None {
+                    x11_for_activate.set_activated(true).log_and_ignore(loc!());
+                }
                 Ok(())
             },
         ));
@@ -1145,6 +1271,28 @@ impl KeyboardHandler for WprsState {
         let seat = self.compositor_state.seat.clone();
         clear_seat_focus_and_selection(&dh, &seat, self);
         log_and_return!(self.release_all_pressed_keys());
+
+        // Clear forwarded host selection offers once X11 loses keyboard focus so
+        // unfocused X11 apps cannot keep reading the host clipboard/primary
+        // selection (leaving X11-owned selections intact).
+        let (had_clipboard_offer, had_primary_offer) =
+            self.client_state_mut()
+                .map_or((false, false), |client_state| {
+                    (
+                        client_state.selection_offer.take().is_some(),
+                        client_state.primary_selection_offer.take().is_some(),
+                    )
+                });
+        if let Some(xwm) = &mut self.compositor_state.xwm {
+            if had_clipboard_offer && self.x11_owned_clipboard_mimes.is_none() {
+                xwm.new_selection(SelectionTarget::Clipboard, None)
+                    .log_and_ignore(loc!());
+            }
+            if had_primary_offer && self.x11_owned_primary_mimes.is_none() {
+                xwm.new_selection(SelectionTarget::Primary, None)
+                    .log_and_ignore(loc!());
+            }
+        }
     }
 
     // INTENTIONALLY NOT LOGGING KEY EVENTS
@@ -1413,12 +1561,19 @@ impl PointerHandler for WprsState {
                     if !x11_surface_accepts_input(&x11_surface, event.position) {
                         continue;
                     }
+                    let target_focus = XWaylandPointerFocus::X11(x11_surface);
+                    let serial =
+                        if compositor_pointer.current_focus().as_ref() == Some(&target_focus) {
+                            0.into()
+                        } else {
+                            SERIAL_COUNTER.next_serial()
+                        };
                     compositor_pointer.motion(
                         self,
-                        Some((XWaylandPointerFocus::X11(x11_surface), surface_loc.to_f64())),
+                        Some((target_focus, surface_loc.to_f64())),
                         &MotionEvent {
                             location: global_loc,
-                            serial: 0.into(), // unused
+                            serial,
                             time: InputTime::from_millis(time),
                         },
                     );
@@ -1488,8 +1643,7 @@ impl PointerHandler for WprsState {
                     horizontal,
                     vertical,
                     source,
-                } => x11_surface.axis(
-                    &compositor_seat,
+                } => compositor_pointer.axis(
                     self,
                     compositor_utils::build_axis_frame(
                         InputTime::from_millis(time),
@@ -1911,7 +2065,7 @@ fn create_adwaita_frame(
     )
     .map_err(|e| anyhow!("Failed to create client-side decorations frame: {e:?}."))
     .location(loc!())?;
-    frame.set_title(title);
+    frame.set_title(truncate_frame_title(&title));
     let scale = surface_scale_factor(base_surface.wl_surface());
     if scale > 1.0 {
         frame.set_scaling_factor(scale);
@@ -1921,12 +2075,13 @@ fn create_adwaita_frame(
 
 #[derive(Debug)]
 pub struct XWaylandXdgToplevel {
-    // Declared ahead of `local_window` so `xdg_dialog_v1.destroy` is always
-    // sent strictly before `xdg_toplevel.destroy` / `wl_surface.destroy`.
+    // Declared ahead of `local_window` so `xdg_dialog_v1.destroy` and all five
+    // `AdwaitaFrame` child `wl_subsurface.destroy` requests are always sent
+    // strictly before `xdg_toplevel.destroy` / `wl_surface.destroy`.
     pub(crate) dialog: Option<HostXdgDialog>,
     pub(crate) applied_dialog_hint: DialogHint,
-    pub local_window: Window,
     pub window_frame: Option<AdwaitaFrame<WprsState>>,
+    pub local_window: Window,
     pub(crate) frame_size: Option<(NonZeroU32, NonZeroU32)>,
     pub(crate) frame_wm_capabilities: Option<WindowManagerCapabilities>,
     pub(crate) frame_margin_flat: Option<bool>,
@@ -1951,7 +2106,7 @@ impl XWaylandXdgToplevel {
         &mut self,
         x11_surface: &X11Surface,
         configure: Option<&WindowConfigure>,
-        buffer_metadata: Option<&BufferMetadata>,
+        buffer_size: Option<(i32, i32)>,
         committed_size: Option<(i32, i32)>,
         client_state: &XwaylandClientState,
         x11_location: impl FnOnce(i32, i32) -> Point<i32>,
@@ -1973,7 +2128,7 @@ impl XWaylandXdgToplevel {
             .expect("window_frame initialized above");
         window_frame.set_hidden(false);
         if was_hidden {
-            window_frame.set_title(x11_surface.title());
+            window_frame.set_title(truncate_frame_title(&x11_surface.title()));
         }
         window_frame.set_resizable(motif_policy.resizable);
 
@@ -2000,7 +2155,7 @@ impl XWaylandXdgToplevel {
         let x11_size = x11_surface.geometry().size;
         let (width, height) = resolve_toplevel_inner_size(
             configure.map_or((None, None), |c| c.new_size),
-            buffer_metadata.map(|b| (b.width, b.height)),
+            buffer_size,
             (x11_size.w, x11_size.h),
             |w, h| window_frame.subtract_borders(w, h),
         );
@@ -2046,8 +2201,24 @@ impl XWaylandXdgToplevel {
         self.local_window
             .xdg_surface()
             .set_window_geometry(x, y, outer_w as i32, outer_h as i32);
+        self.sync_size_hints(x11_surface, Some((width as i32, height as i32)));
 
         Ok((width as i32, height as i32))
+    }
+
+    pub(crate) fn apply_undecorated_window_geometry(
+        &mut self,
+        x11_surface: &X11Surface,
+        width: i32,
+        height: i32,
+    ) {
+        let ext = x11_surface.frame_extents();
+        let (l, r, t, b) =
+            validated_gtk_frame_extents(ext.left, ext.right, ext.top, ext.bottom, width, height);
+        self.frame_offset = (-l, -t).into();
+        self.local_window
+            .xdg_surface()
+            .set_window_geometry(l, t, width - l - r, height - t - b);
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -2055,21 +2226,35 @@ impl XWaylandXdgToplevel {
         &mut self,
         x11_surface: &X11Surface,
         configure: Option<&WindowConfigure>,
-        buffer_metadata: Option<&BufferMetadata>,
+        buffer_size: Option<(i32, i32)>,
         x11_location: impl FnOnce(i32, i32) -> Point<i32>,
     ) -> Result<(i32, i32)> {
-        if let Some(window_frame) = self.window_frame.as_mut() {
-            window_frame.set_hidden(true);
-        }
+        // Drop the frame instead of calling `set_hidden(true)`: `sctk-adwaita`'s
+        // `SlotPool::resize(1)` is a no-op because `RawPool` only grows, so
+        // keeping a hidden frame pins peak SHM, shadow caches, and font mmaps.
+        self.window_frame = None;
+        self.frame_wm_capabilities = None;
+        self.frame_margin_flat = None;
         self.frame_size = None;
         self.frame_offset = (0, 0).into();
 
         let x11_size = x11_surface.geometry().size;
+        let (ref_w, ref_h) = buffer_size.unwrap_or((x11_size.w, x11_size.h));
+        let ext = x11_surface.frame_extents();
+        let (el, er, et, eb) =
+            validated_gtk_frame_extents(ext.left, ext.right, ext.top, ext.bottom, ref_w, ref_h);
+        let pad_x = el.saturating_add(er) as u32;
+        let pad_y = et.saturating_add(eb) as u32;
         let (width, height) = resolve_toplevel_inner_size(
             configure.map_or((None, None), |c| c.new_size),
-            buffer_metadata.map(|b| (b.width, b.height)),
+            buffer_size,
             (x11_size.w, x11_size.h),
-            |w, h| (Some(w), Some(h)),
+            |w, h| {
+                (
+                    NonZeroU32::new(w.get().saturating_add(pad_x).min(i32::MAX as u32)),
+                    NonZeroU32::new(h.get().saturating_add(pad_y).min(i32::MAX as u32)),
+                )
+            },
         );
         let width = width.get() as i32;
         let height = height.get() as i32;
@@ -2079,9 +2264,8 @@ impl XWaylandXdgToplevel {
             .configure(Rectangle::new(loc.into_smithay(), (width, height).into()))
             .location(loc!())?;
 
-        self.local_window
-            .xdg_surface()
-            .set_window_geometry(0, 0, width, height);
+        self.apply_undecorated_window_geometry(x11_surface, width, height);
+        self.sync_size_hints(x11_surface, Some((width, height)));
 
         Ok((width, height))
     }
@@ -2090,7 +2274,7 @@ impl XWaylandXdgToplevel {
         &mut self,
         x11_surface: &X11Surface,
         configure: Option<&WindowConfigure>,
-        buffer_metadata: Option<&BufferMetadata>,
+        buffer_size: Option<(i32, i32)>,
         committed_size: Option<(i32, i32)>,
         client_state: &XwaylandClientState,
         x11_location: impl FnOnce(i32, i32) -> Point<i32>,
@@ -2106,30 +2290,25 @@ impl XWaylandXdgToplevel {
                     self.enable_decorations(
                         x11_surface,
                         Some(configure),
-                        buffer_metadata,
+                        buffer_size,
                         committed_size,
                         client_state,
                         x11_location,
                     )
                 } else {
-                    self.disable_decoration(
-                        x11_surface,
-                        Some(configure),
-                        buffer_metadata,
-                        x11_location,
-                    )
+                    self.disable_decoration(x11_surface, Some(configure), buffer_size, x11_location)
                 }
             },
             DecorationBehavior::AlwaysEnabled => self.enable_decorations(
                 x11_surface,
                 configure,
-                buffer_metadata,
+                buffer_size,
                 committed_size,
                 client_state,
                 x11_location,
             ),
             DecorationBehavior::Auto | DecorationBehavior::AlwaysDisabled => {
-                self.disable_decoration(x11_surface, configure, buffer_metadata, x11_location)
+                self.disable_decoration(x11_surface, configure, buffer_size, x11_location)
             },
         }
     }
@@ -2169,11 +2348,28 @@ impl XWaylandXdgToplevel {
         }
     }
 
-    pub fn sync_size_hints(&self, x11_surface: &X11Surface) {
+    pub fn sync_size_hints(&self, x11_surface: &X11Surface, surface_size: Option<(i32, i32)>) {
         let (min_size, max_size) = sanitize_xdg_size_hints(
             x11_surface.min_size().map(|s| (s.w, s.h)),
             x11_surface.max_size().map(|s| (s.w, s.h)),
         );
+        let (dx, dy) = if let Some(frame) = self.window_frame.as_ref().filter(|f| !f.is_hidden()) {
+            let (outer_w, outer_h) = frame.add_borders(1, 1);
+            (
+                i32::try_from(outer_w.saturating_sub(1)).unwrap_or(i32::MAX),
+                i32::try_from(outer_h.saturating_sub(1)).unwrap_or(i32::MAX),
+            )
+        } else {
+            let (ref_w, ref_h) = surface_size.unwrap_or_else(|| {
+                let sz = x11_surface.last_configure().size;
+                (sz.w, sz.h)
+            });
+            let ext = x11_surface.frame_extents();
+            let (l, r, t, b) =
+                validated_gtk_frame_extents(ext.left, ext.right, ext.top, ext.bottom, ref_w, ref_h);
+            (-l.saturating_add(r), -t.saturating_add(b))
+        };
+        let (min_size, max_size) = adjust_xdg_size_hints_delta(min_size, max_size, dx, dy);
         self.local_window.set_min_size(min_size);
         self.local_window.set_max_size(max_size);
     }
@@ -2255,8 +2451,11 @@ impl XWaylandXdgToplevel {
             &client_state.qh,
         );
 
-        local_window.set_title(x11_surface.title());
-        let class = x11_surface.class();
+        local_window.set_title(sanitize_wayland_string(
+            &x11_surface.title(),
+            MAX_WAYLAND_METADATA_BYTES,
+        ));
+        let class = sanitize_wayland_string(&x11_surface.class(), MAX_WAYLAND_METADATA_BYTES);
         if !class.is_empty() {
             local_window.set_app_id(class);
         }
@@ -2287,8 +2486,8 @@ impl XWaylandXdgToplevel {
         let mut new_toplevel = Self {
             dialog: None,
             applied_dialog_hint: DialogHint::None,
-            local_window,
             window_frame: None,
+            local_window,
             frame_size: None,
             frame_wm_capabilities: None,
             frame_margin_flat: None,
@@ -2334,29 +2533,37 @@ impl XWaylandXdgPopup {
     pub(crate) fn set_role(
         surface: &mut XWaylandSurface,
         parent: &X11ParentForPopup,
-        xdg_shell_state: &XdgShell,
-        qh: &QueueHandle<WprsState>,
+        client_state: &XwaylandClientState,
     ) -> Result<()> {
-        let x11_surface = &surface.get_x11_surface().location(loc!())?;
-        let geometry = x11_surface.geometry();
+        let (geometry, grab_popup) = {
+            let x11_surface = surface.get_x11_surface().location(loc!())?;
+            let geometry = x11_surface.geometry();
+            let grab_popup = should_grab_popup(x11_surface.window_type());
+            x11_surface.configure(None).location(loc!())?;
+            (geometry, grab_popup)
+        };
         let positioner = configure_popup_positioner(
-            xdg_shell_state,
+            &client_state.xdg_shell_state,
             geometry,
             parent.x11_loc,
             parent.frame_offset,
         )
         .location(loc!())?;
 
-        x11_surface.configure(None).location(loc!())?;
-
         let local_popup = Popup::from_surface(
             Some(&parent.xdg_surface),
             &positioner,
-            qh,
+            &client_state.qh,
             surface.local_surface.take().unwrap(),
-            xdg_shell_state,
+            &client_state.xdg_shell_state,
         )
         .location(loc!())?;
+        if grab_popup
+            && let Some((seat, serial)) = client_state.interactive_grab_seat_and_serial()
+            && serial != 0
+        {
+            local_popup.xdg_popup().grab(&seat, serial);
+        }
         local_popup.wl_surface().commit();
 
         let new_popup = Self {
@@ -2465,18 +2672,28 @@ impl DataDeviceHandler for WprsState {
             return;
         };
         let mime_types = offer.with_mime_types(<[String]>::to_vec);
-        if mime_types
-            .iter()
-            .any(|mime| mime == "_xwayland_xdg_shell_marker")
-        {
+        let is_own = {
+            let client_state = self.expect_client_state();
+            is_own_selection_echo(
+                client_state.selection_source.is_some(),
+                client_state.selection_source_mimes.as_ref(),
+                &mime_types,
+            )
+        };
+        if is_own {
             self.x11_clipboard_pending_republish = false;
             return;
         }
+        let forwarded = outer_offer_mimes_for_x11(&mime_types);
         self.x11_owned_clipboard_mimes = None;
+        self.x11_clipboard_synthesized_utf8 = false;
         self.x11_clipboard_pending_republish = false;
-        self.expect_client_state_mut().selection_offer = Some(offer);
+        {
+            let client_state = self.expect_client_state_mut();
+            client_state.selection_offer = Some(offer);
+        }
         if let Some(xwm) = &mut self.compositor_state.xwm {
-            xwm.new_selection(SelectionTarget::Clipboard, Some(mime_types))
+            xwm.new_selection(SelectionTarget::Clipboard, Some(forwarded))
                 .log_and_ignore(loc!());
         }
     }
@@ -2552,10 +2769,11 @@ impl DataSourceHandler for WprsState {
             debug!("ignoring send_request for inactive clipboard data source");
             return;
         }
-        if let Some(xwm) = &mut self.compositor_state.xwm {
-            xwm.send_selection(SelectionTarget::Clipboard, mime, write_pipe.into())
-                .log_and_ignore(loc!());
-        }
+        self.forward_x11_selection_send(
+            SelectionTarget::Clipboard,
+            mime,
+            OwnedFd::from(write_pipe),
+        );
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -2563,11 +2781,14 @@ impl DataSourceHandler for WprsState {
         if self.on_outer_data_source_cancelled(source) {
             return;
         }
-        clear_if_active_source(
-            &mut self.expect_client_state_mut().selection_source,
+        let client_state = self.expect_client_state_mut();
+        if clear_if_active_source(
+            &mut client_state.selection_source,
             source,
             CopyPasteSource::inner,
-        );
+        ) {
+            client_state.selection_source_mimes = None;
+        }
     }
 
     #[instrument(skip(self, _conn, _qh, source), level = "debug")]
@@ -2624,18 +2845,25 @@ impl PrimarySelectionDeviceHandler for WprsState {
             return;
         };
         let mime_types = offer.with_mime_types(<[String]>::to_vec);
-        if mime_types
-            .iter()
-            .any(|mime| mime == "_xwayland_xdg_shell_marker")
-        {
+        let is_own = {
+            let client_state = self.expect_client_state();
+            is_own_selection_echo(
+                client_state.primary_selection_source.is_some(),
+                client_state.primary_selection_source_mimes.as_ref(),
+                &mime_types,
+            )
+        };
+        if is_own {
             self.x11_primary_pending_republish = false;
             return;
         }
+        let forwarded = outer_offer_mimes_for_x11(&mime_types);
         self.x11_owned_primary_mimes = None;
+        self.x11_primary_synthesized_utf8 = false;
         self.x11_primary_pending_republish = false;
         self.expect_client_state_mut().primary_selection_offer = Some(offer);
         if let Some(xwm) = &mut self.compositor_state.xwm {
-            xwm.new_selection(SelectionTarget::Primary, Some(mime_types))
+            xwm.new_selection(SelectionTarget::Primary, Some(forwarded))
                 .log_and_ignore(loc!());
         }
     }
@@ -2659,10 +2887,7 @@ impl PrimarySelectionSourceHandler for WprsState {
             debug!("ignoring send_request for inactive primary selection source");
             return;
         }
-        if let Some(xwm) = &mut self.compositor_state.xwm {
-            xwm.send_selection(SelectionTarget::Primary, mime, write_pipe.into())
-                .log_and_ignore(loc!());
-        }
+        self.forward_x11_selection_send(SelectionTarget::Primary, mime, OwnedFd::from(write_pipe));
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -2672,15 +2897,49 @@ impl PrimarySelectionSourceHandler for WprsState {
         _qh: &QueueHandle<Self>,
         source: &ZwpPrimarySelectionSourceV1,
     ) {
-        clear_if_active_source(
-            &mut self.expect_client_state_mut().primary_selection_source,
+        let client_state = self.expect_client_state_mut();
+        if clear_if_active_source(
+            &mut client_state.primary_selection_source,
             source,
             PrimarySelectionSource::inner,
-        );
+        ) {
+            client_state.primary_selection_source_mimes = None;
+        }
     }
 }
 
 impl WprsState {
+    fn forward_x11_selection_send(
+        &mut self,
+        target: SelectionTarget,
+        mime: String,
+        write_fd: OwnedFd,
+    ) {
+        let synthesized = match target {
+            SelectionTarget::Clipboard => self.x11_clipboard_synthesized_utf8,
+            SelectionTarget::Primary => self.x11_primary_synthesized_utf8,
+        };
+        if mime == "text/plain;charset=utf-8" && synthesized {
+            let Ok((read_fd, write_end)) = pipe_pump::create_nonblocking_read_pipe() else {
+                warn!(?target, "Failed to create pipe for X11 STRING transcoding.");
+                return;
+            };
+            let Some(xwm) = &mut self.compositor_state.xwm else {
+                return;
+            };
+            if let Err(err) = xwm.send_selection(target, "STRING".to_string(), write_end) {
+                debug!(?target, "Failed to request X11 STRING selection: {err}");
+            } else {
+                self.start_transcoded_selection_relay(read_fd, write_fd, latin1_to_utf8);
+            }
+            return;
+        }
+        if let Some(xwm) = &mut self.compositor_state.xwm {
+            xwm.send_selection(target, mime, write_fd)
+                .log_and_ignore(loc!());
+        }
+    }
+
     pub(crate) fn on_xdg_dialog_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
         let Some(client_state) = self.client_state_mut() else {
             return;
