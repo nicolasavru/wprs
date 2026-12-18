@@ -5,8 +5,14 @@ target/release-lto/wprs-tray usr/bin
 target/release-lto/wprsc usr/bin
 target/release-lto/wprsd usr/bin
 target/release-lto/xwayland-xdg-shell usr/bin
+target/release/fidofwd usr/bin
+target/release/fidofwdd usr/bin
 wprs-tray.service usr/lib/systemd/user
 wprsd.service usr/lib/systemd/user
 wprsd.socket usr/lib/systemd/user
 xwayland-xdg-shell.service usr/lib/systemd/user
+fidofwd/systemd/fidofwdd.service usr/lib/systemd/system
+fidofwd/systemd/fidofwdd.socket usr/lib/systemd/system
 debian/50-wprsd.preset usr/lib/systemd/user-preset
+debian/50-fidofwdd.preset usr/lib/systemd/system-preset
+fidofwd/udev/71-fidofwd.rules usr/lib/udev/rules.d

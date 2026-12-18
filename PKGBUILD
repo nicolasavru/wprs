@@ -48,7 +48,10 @@ pkgver() {
 prepare() {
 	cd "$srcdir/wprs"
 	export CARGO_TARGET_DIR=target
-	cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+	local host
+	host="$(rustc -vV | sed -n 's/host: //p')"
+	cargo fetch --locked --target "$host"
+	cargo fetch --manifest-path fidofwd/Cargo.toml --locked --target "$host"
 }
 
 build() {
@@ -60,6 +63,7 @@ build() {
 	export CFLAGS="${CFLAGS:+$CFLAGS }-ffat-lto-objects"
 	export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffat-lto-objects"
 	cargo build --frozen --profile=release-lto --bins
+	cargo build --manifest-path fidofwd/Cargo.toml --frozen --release --bins
 }
 
 package() {
@@ -71,6 +75,8 @@ package() {
 	install -Dm755 target/release-lto/wprsc "$pkgdir/usr/bin/wprsc"
 	install -Dm755 target/release-lto/wprsd "$pkgdir/usr/bin/wprsd"
 	install -Dm755 target/release-lto/xwayland-xdg-shell "$pkgdir/usr/bin/xwayland-xdg-shell"
+	install -Dm755 target/release/fidofwd "$pkgdir/usr/bin/fidofwd"
+	install -Dm755 target/release/fidofwdd "$pkgdir/usr/bin/fidofwdd"
 	for bin in "$pkgdir/usr/bin/"*; do
 		if readelf -h "$bin" >/dev/null 2>&1; then
 			objcopy --compress-debug-sections=zlib "$bin"
@@ -80,5 +86,9 @@ package() {
 	install -Dm644 wprsd.service "$pkgdir/usr/lib/systemd/user/wprsd.service"
 	install -Dm644 wprsd.socket "$pkgdir/usr/lib/systemd/user/wprsd.socket"
 	install -Dm644 xwayland-xdg-shell.service "$pkgdir/usr/lib/systemd/user/xwayland-xdg-shell.service"
+	install -Dm644 fidofwd/systemd/fidofwdd.service "$pkgdir/usr/lib/systemd/system/fidofwdd.service"
+	install -Dm644 fidofwd/systemd/fidofwdd.socket "$pkgdir/usr/lib/systemd/system/fidofwdd.socket"
 	install -Dm644 debian/50-wprsd.preset "$pkgdir/usr/lib/systemd/user-preset/50-wprsd.preset"
+	install -Dm644 debian/50-fidofwdd.preset "$pkgdir/usr/lib/systemd/system-preset/50-fidofwdd.preset"
+	install -Dm644 fidofwd/udev/71-fidofwd.rules "$pkgdir/usr/lib/udev/rules.d/71-fidofwd.rules"
 }

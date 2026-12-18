@@ -31,6 +31,9 @@ struct InstalledArtifacts {
     bins: BTreeSet<String>,
     user_units: BTreeSet<String>,
     user_presets: BTreeSet<String>,
+    system_units: BTreeSet<String>,
+    system_presets: BTreeSet<String>,
+    udev_rules: BTreeSet<String>,
 }
 
 fn parse_debian_install(content: &str) -> InstalledArtifacts {
@@ -58,6 +61,15 @@ fn parse_debian_install(content: &str) -> InstalledArtifacts {
             "usr/lib/systemd/user-preset" => {
                 artifacts.user_presets.insert(name);
             },
+            "usr/lib/systemd/system" => {
+                artifacts.system_units.insert(name);
+            },
+            "usr/lib/systemd/system-preset" => {
+                artifacts.system_presets.insert(name);
+            },
+            "usr/lib/udev/rules.d" => {
+                artifacts.udev_rules.insert(name);
+            },
             other => panic!("Unexpected debian/install destination directory: {other}"),
         }
     }
@@ -82,11 +94,36 @@ fn parse_pkgbuild_install(content: &str) -> InstalledArtifacts {
             artifacts.user_units.insert(name.to_owned());
         } else if let Some(name) = dest.strip_prefix("$pkgdir/usr/lib/systemd/user-preset/") {
             artifacts.user_presets.insert(name.to_owned());
+        } else if let Some(name) = dest.strip_prefix("$pkgdir/usr/lib/systemd/system/") {
+            artifacts.system_units.insert(name.to_owned());
+        } else if let Some(name) = dest.strip_prefix("$pkgdir/usr/lib/systemd/system-preset/") {
+            artifacts.system_presets.insert(name.to_owned());
+        } else if let Some(name) = dest.strip_prefix("$pkgdir/usr/lib/udev/rules.d/") {
+            artifacts.udev_rules.insert(name.to_owned());
         } else {
             panic!("Unexpected PKGBUILD install destination: {dest}");
         }
     }
     artifacts
+}
+
+fn parse_disabled_preset(rel_path: &str) -> BTreeSet<String> {
+    let preset = read_repo_file(rel_path);
+    let mut disabled = BTreeSet::new();
+    for raw_line in preset.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let unit = line.strip_prefix("disable ").unwrap_or_else(|| {
+            panic!("Expected `disable <unit>` directive in {rel_path}, got: {line}");
+        });
+        assert!(
+            disabled.insert(unit.trim().to_owned()),
+            "Duplicate preset entry for {unit} in {rel_path}.",
+        );
+    }
+    disabled
 }
 
 fn control_field<'a>(content: &'a str, field_prefix: &str) -> &'a str {
@@ -103,6 +140,7 @@ mod tests {
 
     use super::control_field;
     use super::parse_debian_install;
+    use super::parse_disabled_preset;
     use super::parse_pkgbuild_install;
     use super::read_repo_file;
 
@@ -127,29 +165,51 @@ mod tests {
             deb.user_presets.contains("50-wprsd.preset"),
             "Both packages must install 50-wprsd.preset.",
         );
+        assert_eq!(
+            deb.system_units, arch.system_units,
+            "debian/install and PKGBUILD must install the same systemd system units.",
+        );
+        assert_eq!(
+            deb.system_presets, arch.system_presets,
+            "debian/install and PKGBUILD must install the same systemd system presets.",
+        );
+        assert!(
+            deb.system_presets.contains("50-fidofwdd.preset"),
+            "Both packages must install 50-fidofwdd.preset.",
+        );
+        assert!(
+            deb.bins.contains("fidofwd") && deb.bins.contains("fidofwdd"),
+            "Both packages must install fidofwd and fidofwdd.",
+        );
+        assert!(
+            deb.system_units.contains("fidofwdd.service")
+                && deb.system_units.contains("fidofwdd.socket"),
+            "Both packages must install fidofwdd.service and fidofwdd.socket.",
+        );
+        assert_eq!(
+            deb.udev_rules, arch.udev_rules,
+            "debian/install and PKGBUILD must install the same udev rules.",
+        );
+        assert!(
+            deb.udev_rules.contains("71-fidofwd.rules"),
+            "Both packages must install fidofwd/udev/71-fidofwd.rules.",
+        );
+    }
+
+    #[test]
+    fn test_systemd_system_preset_disables_all_installed_units() {
+        let deb = parse_debian_install(&read_repo_file("debian/install"));
+        let disabled = parse_disabled_preset("debian/50-fidofwdd.preset");
+        assert_eq!(
+            disabled, deb.system_units,
+            "debian/50-fidofwdd.preset must disable every installed systemd system unit.",
+        );
     }
 
     #[test]
     fn test_systemd_user_preset_disables_all_installed_units() {
         let deb = parse_debian_install(&read_repo_file("debian/install"));
-        let preset = read_repo_file("debian/50-wprsd.preset");
-
-        let mut disabled = BTreeSet::new();
-        for raw_line in preset.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let unit = line.strip_prefix("disable ").unwrap_or_else(|| {
-                panic!(
-                    "Expected `disable <unit>` directive in debian/50-wprsd.preset, got: {line}"
-                );
-            });
-            assert!(
-                disabled.insert(unit.trim().to_owned()),
-                "Duplicate preset entry for {unit}.",
-            );
-        }
+        let disabled = parse_disabled_preset("debian/50-wprsd.preset");
 
         assert_eq!(
             disabled, deb.user_units,
@@ -181,6 +241,16 @@ mod tests {
         assert!(
             rules.contains("override_dh_auto_clean:\n\trm -rf target"),
             "debian/rules must clean target/ in override_dh_auto_clean.",
+        );
+        assert!(
+            rules.contains("export CARGO_TARGET_DIR := $(CURDIR)/target"),
+            "debian/rules must share $(CURDIR)/target across companion builds.",
+        );
+        assert!(
+            rules.contains(
+                "override_dh_installsystemd:\n\tdh_installsystemd --no-enable --no-start"
+            ),
+            "debian/rules must pass --no-enable --no-start to dh_installsystemd.",
         );
         assert!(
             rules.contains("override_dh_installsystemduser:\n\tdh_installsystemduser --no-enable"),
@@ -238,6 +308,24 @@ mod tests {
         assert!(
             pkgbuild.contains("objcopy --compress-debug-sections=zlib"),
             "PKGBUILD must compress DWARF sections with zlib.",
+        );
+        assert!(
+            rules.contains(
+                "\tcargo build --manifest-path fidofwd/Cargo.toml --locked --release --bins"
+            ),
+            "debian/rules must build companion fidofwd with --locked --release --bins.",
+        );
+        assert!(
+            pkgbuild.contains(
+                "cargo fetch --manifest-path fidofwd/Cargo.toml --locked --target \"$host\""
+            ),
+            "PKGBUILD must fetch companion fidofwd with --locked in prepare().",
+        );
+        assert!(
+            pkgbuild.contains(
+                "cargo build --manifest-path fidofwd/Cargo.toml --frozen --release --bins"
+            ),
+            "PKGBUILD must build companion fidofwd with --frozen --release --bins.",
         );
 
         let dockerfile = read_repo_file("Dockerfile");

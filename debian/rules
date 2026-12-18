@@ -7,15 +7,20 @@
 #
 # `dh clean` will remove any dangling files afterwards
 export DH_VERBOSE = 1
+export CARGO_TARGET_DIR := $(CURDIR)/target
 
 %:
 	dh $@
 
 override_dh_auto_build:
 	cargo build --locked --profile=release-lto --bins
+	cargo build --manifest-path fidofwd/Cargo.toml --locked --release --bins
 
 override_dh_auto_clean:
 	rm -rf target
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
 
 override_dh_installsystemduser:
 	dh_installsystemduser --no-enable

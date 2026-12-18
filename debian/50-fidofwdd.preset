@@ -1,0 +1,2 @@
+disable fidofwdd.service
+disable fidofwdd.socket
