@@ -14,7 +14,6 @@
 
 use std::cell::RefCell;
 use std::env;
-use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -55,6 +54,8 @@ use wprs::serialization::TileCacheResumeToken;
 use wprs::state_dir;
 use wprs::systemd::TerminationSignalSource;
 use wprs::time::BootTime;
+use wprs::transport::TransportConnectOptions;
+use wprs::transport::TransportEndpoint;
 use wprs::utils;
 use wprs::xwayland_xdg_shell::reconnect::OuterWaylandEvent;
 use wprs::xwayland_xdg_shell::reconnect::ReconnectableWaylandSource;
@@ -74,7 +75,9 @@ wprs::define_bin_config! {
     optional = pub struct OptionalWprscConfig,
     common_vis = pub,
     fields = {
-        pub socket: PathBuf = args::default_socket_path() => args::socket(),
+        pub socket: TransportEndpoint = args::default_socket_endpoint() => args::socket(),
+        pub allow_insecure_tcp: bool = false => args::allow_insecure_tcp(),
+        pub tcp_bbr: bool = false => args::tcp_bbr(),
         pub control_socket: PathBuf = args::default_control_socket_path("wprsc") => args::control_socket(),
         pub title_prefix: String = String::new() => args::title_prefix(),
         pub border_color: HostColor = HostColor::default() => args::border_color(),
@@ -113,7 +116,11 @@ impl WprscConfig {
     }
 }
 
-fn format_connect_error(socket: &Path, force: bool, reason: DisconnectReason) -> anyhow::Error {
+fn format_connect_error(
+    endpoint: &TransportEndpoint,
+    force: bool,
+    reason: DisconnectReason,
+) -> anyhow::Error {
     match reason {
         DisconnectReason::AlreadyConnected if !force => anyhow!(
             "Another wprsc client is already connected to wprsd (omit --no-force to replace it)."
@@ -122,7 +129,7 @@ fn format_connect_error(socket: &Path, force: bool, reason: DisconnectReason) ->
             "Another wprsc client is already connected to wprsd and wprsd disallows force-disconnect."
         ),
         DisconnectReason::VersionMismatch { .. } => anyhow!("{reason}"),
-        other => anyhow!("Serializer unable to connect to socket {socket:?}: {other}"),
+        other => anyhow!("Serializer unable to connect to {endpoint}: {other}"),
     }
 }
 fn main() -> Result<()> {
@@ -138,6 +145,10 @@ fn main() -> Result<()> {
     if let Some(path) = config.record_wire.as_deref() {
         wprs::wire_trace::validate_record_wire_path(path).location(loc!())?;
     }
+    config
+        .socket
+        .validate_for_client(config.allow_insecure_tcp)
+        .location(loc!())?;
     let compression_mode = config.resolved_compression_mode();
     let tile_cache_l1_bytes = config.tile_cache_l1_mib.bytes();
     let tile_cache_l2 = config.resolved_tile_cache_l2();
@@ -166,7 +177,9 @@ fn main() -> Result<()> {
 
     let (globals, event_queue) = registry_queue_init(&conn)?;
 
-    state_dir::ensure_socket_parent_dir(&config.socket, &default_runtime_dir).location(loc!())?;
+    if let Some(unix_path) = config.socket.unix_path() {
+        state_dir::ensure_socket_parent_dir(unix_path, &default_runtime_dir).location(loc!())?;
+    }
     let connect_options = ClientConnectOptions {
         force: config.force,
         tile_cache_l2: tile_cache_l2.clamped(),
@@ -174,21 +187,28 @@ fn main() -> Result<()> {
         supported_video_codecs: wprs::video::supported_video_codecs(),
         ..ClientConnectOptions::default()
     };
-    let (serializer, initial_retry_reason) =
-        match Serializer::new_client_with_options(&config.socket, connect_options.clone()) {
-            Ok(serializer) => (serializer, None),
-            Err(reason) if should_retry_disconnect(config.auto_reconnect, &reason) => {
-                info!(
-                    socket = %config.socket.display(),
-                    %reason,
-                    "Waiting for wprsd; will connect automatically once available.",
-                );
-                (Serializer::new_disconnected_client(), Some(reason))
-            },
-            Err(reason) => {
-                return Err(format_connect_error(&config.socket, config.force, reason));
-            },
-        };
+    let transport_options = TransportConnectOptions {
+        allow_insecure_tcp: config.allow_insecure_tcp,
+        tcp_bbr: config.tcp_bbr,
+    };
+    let (serializer, initial_retry_reason) = match Serializer::new_client_at_endpoint(
+        &config.socket,
+        transport_options,
+        connect_options.clone(),
+    ) {
+        Ok(serializer) => (serializer, None),
+        Err(reason) if should_retry_disconnect(config.auto_reconnect, &reason) => {
+            info!(
+                endpoint = %config.socket,
+                %reason,
+                "Waiting for wprsd; will connect automatically once available.",
+            );
+            (Serializer::new_disconnected_client(), Some(reason))
+        },
+        Err(reason) => {
+            return Err(format_connect_error(&config.socket, config.force, reason));
+        },
+    };
 
     let mut event_loop = EventLoop::try_new()?;
 
@@ -224,7 +244,9 @@ fn main() -> Result<()> {
         config.socket.clone(),
         connect_options,
         config.auto_reconnect,
-    );
+    )
+    .with_allow_insecure_tcp(config.allow_insecure_tcp)
+    .with_tcp_bbr(config.tcp_bbr);
     match initial_retry_reason {
         None => state
             .start_connected_transport(

@@ -72,6 +72,9 @@ use wprs::state_dir;
 use wprs::systemd;
 use wprs::systemd::InheritedSocketSource;
 use wprs::systemd::TerminationSignalSource;
+use wprs::transport::TransportBindOptions;
+use wprs::transport::TransportEndpoint;
+use wprs::transport::TransportListener;
 use wprs::utils;
 
 fn xwayland_display() -> impl Parser<Option<u32>> {
@@ -119,7 +122,10 @@ wprs::define_bin_config! {
         wayland_display: String = "wprs-0".to_string() => args::wayland_display(),
         #[serde(skip_serializing)]
         wayland_fd: Option<RawFd> = None => args::wayland_fd(),
-        socket: PathBuf = args::default_socket_path() => args::socket(),
+        socket: TransportEndpoint = args::default_socket_endpoint() => args::socket(),
+        allow_insecure_tcp: bool = false => args::allow_insecure_tcp(),
+        tcp_bbr: bool = false => args::tcp_bbr(),
+        vsock_allowed_cids: Vec<u32> = Vec::new() => args::vsock_allowed_cids(),
         control_socket: PathBuf = args::default_control_socket_path("wprsd") => args::control_socket(),
         framerate: FramerateSetting = FramerateSetting::default() => args::framerate(),
         adaptive_hybrid: AdaptiveHybridConfig = AdaptiveHybridConfig::default() => bpaf::pure(None),
@@ -487,12 +493,27 @@ pub fn main() -> Result<()> {
             (serializer, None)
         },
         None => {
-            state_dir::ensure_socket_parent_dir(&config.socket, &runtime_dir).location(loc!())?;
+            if let Some(unix_path) = config.socket.unix_path() {
+                state_dir::ensure_socket_parent_dir(unix_path, &runtime_dir).location(loc!())?;
+            }
+            let bind_options = TransportBindOptions {
+                allow_insecure_tcp: config.allow_insecure_tcp,
+                tcp_bbr: config.tcp_bbr,
+                vsock_allowed_cids: config.vsock_allowed_cids.clone(),
+            };
             let (listener, socket_guard) =
-                utils::bind_user_socket_owned(&config.socket).location(loc!())?;
+                TransportListener::bind(&config.socket, &bind_options).location(loc!())?;
+            let bound_endpoint = listener
+                .local_endpoint()
+                .unwrap_or_else(|_| config.socket.clone());
+            info!(
+                endpoint = %bound_endpoint,
+                "Listening for wprsc transport connections.",
+            );
             let serializer =
-                Serializer::new_server_from_listener(listener, server_options).location(loc!())?;
-            (serializer, Some(socket_guard))
+                Serializer::new_server_from_transport_listener(listener, server_options)
+                    .location(loc!())?;
+            (serializer, socket_guard)
         },
     };
     let reader = serializer.reader().location(loc!())?;

@@ -1234,6 +1234,7 @@ pub(crate) struct ClientSession {
     pub(crate) frame_backpressure: FrameBackpressure,
     pub(crate) frame_cache_seqs: HashMap<u64, u64>,
     pub(crate) link_estimator: LinkEstimator,
+    pub(crate) last_transport_stats_poll_at: Option<Instant>,
     pub(crate) idle_refresh_frames: u64,
     pub(crate) idle_refresh_tiles: u64,
     pub(crate) video_frames_encoded: u64,
@@ -1314,6 +1315,7 @@ impl ClientSession {
                 base_framerate_hz,
                 constants::MAX_IN_FLIGHT_FRAMES,
             ),
+            last_transport_stats_poll_at: None,
             idle_refresh_frames: 0,
             idle_refresh_tiles: 0,
             video_frames_encoded: 0,
@@ -2749,6 +2751,29 @@ impl WprsServerState {
             .filter_map(|(output, _)| output.current_mode().map(|mode| mode.refresh))
             .max();
         self.framerate_setting.resolve_base_hz(max_refresh_mhz)
+    }
+
+    pub(crate) fn maybe_poll_transport_link_stats(&mut self, now: Instant) -> bool {
+        const TRANSPORT_STATS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+        let should_poll = self.session.as_ref().is_some_and(|session| {
+            session.last_transport_stats_poll_at.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= TRANSPORT_STATS_POLL_INTERVAL
+            })
+        });
+        if !should_poll {
+            return false;
+        }
+        let stats = self.serializer.poll_transport_link_stats();
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        session.last_transport_stats_poll_at = Some(now);
+        if let Some(stats) = stats {
+            session.link_estimator.record_transport_stats(stats, now);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn sync_link_limits(&mut self) {

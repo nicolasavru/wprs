@@ -315,6 +315,62 @@ def clear_caches() -> None:
 
 _LOOPBACK_ADDRESSES = frozenset(('127.0.0.1', '::1', '[::1]'))
 _LOOPBACK_HOSTNAMES = frozenset(('localhost', 'localhost.localdomain'))
+_DIRECT_TRANSPORT_SCHEMES = frozenset(('unix', 'tcp', 'vsock'))
+
+
+def _parse_direct_transport_destination(
+    destination: str | None,
+) -> tuple[str, str] | None:
+  if not destination or '://' not in destination:
+    return None
+
+  scheme, _, body = destination.partition('://')
+  scheme_lower = scheme.lower()
+  if scheme_lower not in _DIRECT_TRANSPORT_SCHEMES:
+    return None
+
+  if not body or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in destination):
+    return None
+
+  if scheme_lower in ('tcp', 'vsock') and any(ch.isspace() for ch in body):
+    return None
+  else:
+    return scheme_lower, body
+
+
+def is_direct_transport_destination(args: argparse.Namespace) -> bool:
+  return _parse_direct_transport_destination(args.destination) is not None
+
+
+def _direct_unix_socket_path(destination: str | None) -> str | None:
+  parsed = _parse_direct_transport_destination(destination)
+  if parsed is not None and parsed[0] == 'unix':
+    return parsed[1]
+  else:
+    return None
+
+
+def _canonical_direct_destination(destination: str) -> str:
+  parsed = _parse_direct_transport_destination(destination)
+  if parsed is None:
+    raise ValueError(f'Not a direct transport destination: {destination!r}.')
+
+  scheme, body = parsed
+  if scheme == 'unix':
+    return f'unix://{body}'
+  else:
+    return f'{scheme}://{body.lower()}'
+
+
+def _reject_direct_transport_for_subcommand(
+    args: argparse.Namespace, subcommand: str
+) -> None:
+  raise RuntimeError(
+      f'Subcommand {subcommand!r} is not supported for direct transport'
+      f' destination {args.destination!r} because it requires SSH or a local'
+      ' shell. Use `wprs attach`, `wprs detach`, `wprs info`, `wprs logs`, or'
+      ' `wprs ctl` with direct transport endpoints (unix://, tcp://, vsock://).'
+  )
 
 
 def is_local_destination(args: argparse.Namespace) -> bool:
@@ -434,6 +490,9 @@ def get_hashed_destination_params(args: argparse.Namespace) -> str:
   if is_local_destination(args):
     local_params = f'local:{socket.gethostname()}:{local_wprsd_socket_dir()}'
     return hashlib.sha256(local_params.encode()).hexdigest()
+  elif is_direct_transport_destination(args):
+    direct_params = f'direct:{_canonical_direct_destination(args.destination)}'
+    return hashlib.sha256(direct_params.encode()).hexdigest()
   else:
     return _resolve_ssh_config(args).destination_hash
 
@@ -456,6 +515,8 @@ def _ssh_command_prefix(
 def get_wprs_socket_path(args: argparse.Namespace) -> str:
   if is_local_destination(args):
     return os.path.join(local_wprsd_socket_dir(), 'wprs.sock')
+  elif is_direct_transport_destination(args):
+    return _canonical_direct_destination(args.destination)
   else:
     return _hashed_socket_path('wprs', get_hashed_destination_params(args))
 
@@ -544,7 +605,7 @@ def _require_str_dict(
   return items
 
 
-_VALID_TRANSPORTS = frozenset(('ssh', 'local'))
+_VALID_TRANSPORTS = frozenset(('ssh', 'local', 'direct'))
 
 
 @dataclasses.dataclass
@@ -828,6 +889,12 @@ def _run_remote_stdout(
     *,
     persist: bool = False,
 ) -> str:
+  if is_direct_transport_destination(args):
+    raise RuntimeError(
+        'Remote command execution is not supported for direct transport'
+        f' destination {args.destination!r}.'
+    )
+
   if is_local_destination(args):
     cmd = list(remote_cmd)
     print(f'Running local command with stdout: {cmd!r}')
@@ -1091,6 +1158,12 @@ def run_remote_command(
     *,
     persist: bool = True,
 ) -> int:
+  if is_direct_transport_destination(args):
+    raise RuntimeError(
+        'Remote command execution is not supported for direct transport'
+        f' destination {args.destination!r}.'
+    )
+
   if is_local_destination(args):
     local_cmd, local_env = _prepare_local_command(
         args, cmd, os.environ | dict(env)
@@ -1620,6 +1693,14 @@ def start_wprsc(
     proc_starttime = _read_proc_starttime(pid)
 
   local = is_local_destination(args)
+  direct = is_direct_transport_destination(args)
+  if local:
+    transport = 'local'
+  elif direct:
+    transport = 'direct'
+  else:
+    transport = 'ssh'
+
   record = SessionRecord(
       version=_SESSION_RECORD_VERSION,
       destination=args.destination,
@@ -1632,9 +1713,11 @@ def start_wprsc(
       control_socket_path=get_wprs_control_socket_path(args),
       wprsc_cmd=list(cmd),
       wprsc_env=wprsc_env(wayland_debug),
-      ssh_tunnel_args=[] if local else list(args.additional_ssh_tunnel_args),
+      ssh_tunnel_args=(
+          [] if (local or direct) else list(args.additional_ssh_tunnel_args)
+      ),
       started_at=started_at,
-      transport='local' if local else 'ssh',
+      transport=transport,
       proc_starttime=proc_starttime,
   )
   save_session_record(record)
@@ -1799,6 +1882,13 @@ def get_title_prefix(args: argparse.Namespace) -> list[str]:
     hostname = run_remote_command_with_stdout(args, ['hostname', hostname_flag])
     return [f'{param}{hostname}: ']
 
+  if is_direct_transport_destination(args):
+    raise RuntimeError(
+        '--title-prefix-hostname and --title-prefix-fqdn are not supported'
+        f' for direct transport destination {args.destination!r} (no SSH shell'
+        ' is available). Pass --title-prefix=<label> instead.'
+    )
+
   cache_key = _TitlePrefixCacheKey(_remote_cache_key(args), hostname_flag)
   cached = _remote_title_prefix_cache.get(cache_key)
   if cached is not None:
@@ -1816,6 +1906,9 @@ def maybe_start_wprsc(args: argparse.Namespace) -> Capabilities | None:
       f'--socket={get_wprs_socket_path(args)}',
       f'--control-socket={get_wprs_control_socket_path(args)}',
   ]
+  if getattr(args, 'allow_insecure_tcp', False):
+    socket_args.append('--allow-insecure-tcp')
+
   cmd = (
       [args.wprsc_path]
       + list(args.wprsc_args)
@@ -2161,7 +2254,7 @@ def _detach_record(session_path: str, record: SessionRecord) -> list[str]:
     except (OSError, subprocess.SubprocessError) as ex:
       session_errors.append(f'stop wprsc: {ex}')
 
-    if record.transport != 'local':
+    if record.transport == 'ssh':
       try:
         _stop_ssh_tunnel_for(
             record.destination,
@@ -2173,13 +2266,13 @@ def _detach_record(session_path: str, record: SessionRecord) -> list[str]:
 
     paths_to_unlink = (
         (
+            record.socket_path,
             record.control_socket_path,
             session_path,
             _legacy_wprs_pid_file(record.destination_hash),
         )
-        if record.transport == 'local'
+        if record.transport == 'ssh'
         else (
-            record.socket_path,
             record.control_socket_path,
             session_path,
             _legacy_wprs_pid_file(record.destination_hash),
@@ -2245,7 +2338,9 @@ def detach(args: argparse.Namespace) -> None:
 
       else:
         stop_wprsc(args)
-        if not is_local_destination(args):
+        if not is_local_destination(
+            args
+        ) and not is_direct_transport_destination(args):
           stop_ssh_tunnel(args)
 
   else:
@@ -2284,6 +2379,16 @@ def attach(args: argparse.Namespace) -> Capabilities | None:
         raise FileNotFoundError(
             f'Local wprsd socket not found at {sock_path}. Start wprsd first'
             ' (e.g., `systemctl --user start wprsd.socket` or run `wprsd`).'
+        )
+      else:
+        return maybe_start_wprsc(args)
+
+    elif is_direct_transport_destination(args):
+      unix_path = _direct_unix_socket_path(args.destination)
+      if unix_path is not None and not os.path.exists(unix_path):
+        raise FileNotFoundError(
+            f'Direct Unix socket not found at {unix_path}. Start wprsd on'
+            f' {args.destination!r} first.'
         )
       else:
         return maybe_start_wprsc(args)
@@ -2341,10 +2446,16 @@ def attach(args: argparse.Namespace) -> Capabilities | None:
 
 
 def run(args: argparse.Namespace) -> int:
+  if is_direct_transport_destination(args):
+    _reject_direct_transport_for_subcommand(args, 'run')
+
   return start_remote_command(args, attach(args))
 
 
 def restart_wprsd(args: argparse.Namespace) -> int:
+  if is_direct_transport_destination(args):
+    _reject_direct_transport_for_subcommand(args, 'restart-wprsd')
+
   rc = run_remote_command(
       args,
       ['systemctl', '--user', 'restart', 'wprsd.service'],
@@ -3115,6 +3226,7 @@ def collect_info_snapshot(
     return snapshot, None
 
   local_dest = is_local_destination(args)
+  direct_dest = is_direct_transport_destination(args)
   record = _find_session_for_logs(args)
   session_summary = (
       _session_record_summary(record) if record is not None else None
@@ -3135,7 +3247,13 @@ def collect_info_snapshot(
 
   local_sockets = {}
   if wprs_sock_path is not None:
-    local_sockets['wprs.sock'] = _inspect_local_socket(wprs_sock_path)
+    inspect_sock_path = (
+        _direct_unix_socket_path(wprs_sock_path)
+        if direct_dest
+        else wprs_sock_path
+    )
+    if inspect_sock_path is not None:
+      local_sockets['wprs.sock'] = _inspect_local_socket(inspect_sock_path)
 
   if wprsc_ctrl_path is not None:
     local_sockets['wprsc-ctrl.sock'] = _inspect_local_socket(wprsc_ctrl_path)
@@ -3188,6 +3306,11 @@ def collect_info_snapshot(
           wprsd_ctrl_path, {'cmd': 'info'}
       )
 
+  elif direct_dest:
+    # Direct transport endpoints have no SSH side-channel; live server info
+    # comes from `wprsc-ctrl.sock` (`include_server=True`) when attached.
+    remote_doctor = None
+
   else:
     need_remote_server_info = server_info is None
     if allow_remote_probe or need_remote_server_info:
@@ -3224,9 +3347,16 @@ def collect_info_snapshot(
       else None
   )
 
+  if local_dest:
+    transport_label = 'local'
+  elif direct_dest:
+    transport_label = 'direct'
+  else:
+    transport_label = 'ssh'
+
   snapshot = {
       'destination': destination,
-      'transport': 'local' if local_dest else 'ssh',
+      'transport': transport_label,
       'schema_match': schema_match,
       'local': {
           'wprsc_binary': local_wprsc_bin,
@@ -5742,6 +5872,17 @@ def _resolve_export_wprs_path(explicit_path: str | None) -> str:
 
 def export_apps(args: argparse.Namespace) -> int:
   """Discovers remote applications and generates local `.desktop` launchers."""
+  if is_direct_transport_destination(args):
+    print(
+        'Subcommand \'export-apps\' is not supported for direct transport'
+        f' destination {args.destination!r} because it requires SSH or a local'
+        ' shell. Use `wprs attach`, `wprs detach`, `wprs info`, `wprs logs`,'
+        ' or `wprs ctl` with direct transport endpoints (unix://, tcp://,'
+        ' vsock://).',
+        file=sys.stderr,
+    )
+    return 1
+
   destination: str = args.destination
   existing_launchers = scan_exported_launchers(destination)
 
@@ -6057,6 +6198,17 @@ def build_parser() -> argparse.ArgumentParser:
       default='',
   )
   parser.add_argument(
+      '--allow-insecure-tcp',
+      type=boolean,
+      choices=[True, False],
+      default=False,
+      help=(
+          'Opt in to unencrypted, unauthenticated tcp:// direct transport'
+          ' endpoints, including loopback (forwarded as --allow-insecure-tcp'
+          ' to wprsc).'
+      ),
+  )
+  parser.add_argument(
       '--additional-ssh-tunnel-args',
       type=shlex.split,
       default='',
@@ -6148,7 +6300,8 @@ def build_parser() -> argparse.ArgumentParser:
       'attach',
       help=(
           'Start wprsc and connect to a wprsd session (directly for local'
-          ' destinations, via SSH otherwise).'
+          ' destinations or unix://, tcp://, vsock:// endpoints; via SSH'
+          ' otherwise).'
       ),
   )
   parser_attach.add_argument('destination')

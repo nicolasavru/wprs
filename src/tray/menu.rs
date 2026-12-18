@@ -492,30 +492,32 @@ fn build_host_submenu(
     let restart_warning_id = base_id + 15;
     let restart_sep_id = base_id + 16;
     let restart_confirm_id = base_id + 17;
-    let restart_submenu = MenuNode::submenu(
-        restart_submenu_id,
-        "Restart wprsd...".to_string(),
-        vec![
-            MenuNode::info_row(
-                restart_warning_id,
-                format!("Closes all remote apps on {}", session.record.destination),
-            ),
-            MenuNode::separator(restart_sep_id),
-            MenuNode::action_item(
-                restart_confirm_id,
-                "Confirm Restart wprsd".to_string(),
-                true,
-            ),
-        ],
-    );
-    actions.insert(
-        restart_confirm_id,
-        MenuAction::RestartWprsd {
-            destination: session.record.destination.clone(),
-            transport: session.record.transport.clone(),
-        },
-    );
-    children.push(restart_submenu);
+    if session.record.transport != "direct" {
+        let restart_submenu = MenuNode::submenu(
+            restart_submenu_id,
+            "Restart wprsd...".to_string(),
+            vec![
+                MenuNode::info_row(
+                    restart_warning_id,
+                    format!("Closes all remote apps on {}", session.record.destination),
+                ),
+                MenuNode::separator(restart_sep_id),
+                MenuNode::action_item(
+                    restart_confirm_id,
+                    "Confirm Restart wprsd".to_string(),
+                    true,
+                ),
+            ],
+        );
+        actions.insert(
+            restart_confirm_id,
+            MenuAction::RestartWprsd {
+                destination: session.record.destination.clone(),
+                transport: session.record.transport.clone(),
+            },
+        );
+        children.push(restart_submenu);
+    }
 
     MenuNode::submenu(base_id, format_host_submenu_label(session), children)
 }

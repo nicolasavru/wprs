@@ -55,6 +55,8 @@ use crate::serialization::framing::MIN_JPEG_QUALITY;
 use crate::serialization::wayland::ContentType;
 use crate::state_dir;
 use crate::systemd::SD_LISTEN_FDS_START;
+use crate::transport;
+use crate::transport::TransportEndpoint;
 use crate::utils;
 use crate::utils::LogFlushGuard;
 
@@ -529,8 +531,45 @@ pub fn default_socket_path() -> PathBuf {
     Path::join(&socket_dir(), "wprs.sock")
 }
 
-pub fn socket() -> impl Parser<Option<PathBuf>> {
-    bpaf::long("socket").argument::<PathBuf>("PATH").optional()
+pub fn default_socket_endpoint() -> TransportEndpoint {
+    TransportEndpoint::Unix(default_socket_path())
+}
+
+pub fn socket() -> impl Parser<Option<TransportEndpoint>> {
+    bpaf::long("socket")
+        .argument::<String>("ENDPOINT")
+        .help("Transport endpoint for wprsd <-> wprsc: Unix path, unix://<path>, tcp://<host>:<port>, or vsock://<cid>:<port>.")
+        .parse(|s| TransportEndpoint::from_str(&s))
+        .optional()
+}
+
+pub fn allow_insecure_tcp() -> impl Parser<Option<bool>> {
+    let allow = bpaf::long("allow-insecure-tcp")
+        .help("Allow binding or connecting plaintext unencrypted tcp:// transport (required even on loopback, which lacks OS-level UID isolation on multi-user systems; default false).")
+        .req_flag(true);
+    let disallow = bpaf::long("no-allow-insecure-tcp")
+        .help("Refuse all plaintext tcp:// transport addresses.")
+        .req_flag(false);
+    bpaf::construct!([allow, disallow]).optional()
+}
+
+pub fn tcp_bbr() -> impl Parser<Option<bool>> {
+    let enable = bpaf::long("tcp-bbr")
+        .help("Request TCP_CONGESTION=bbr on direct tcp:// sockets where supported (default false; ignored with a warning if unavailable).")
+        .req_flag(true);
+    let disable = bpaf::long("no-tcp-bbr")
+        .help("Keep the system default TCP congestion control algorithm on tcp:// sockets.")
+        .req_flag(false);
+    bpaf::construct!([enable, disable]).optional()
+}
+
+pub fn vsock_allowed_cids() -> impl Parser<Option<Vec<u32>>> {
+    bpaf::long("vsock-allowed-cid")
+        .argument::<String>("CID")
+        .help("Allow incoming vsock:// connections from peer CID (host, hypervisor, local, or numeric u32; repeatable; required for vsock:// listeners).")
+        .parse(|raw| transport::parse_vsock_allowed_cid(&raw))
+        .many()
+        .map(|cids| (!cids.is_empty()).then_some(cids))
 }
 
 pub fn default_control_socket_path(prefix: &str) -> PathBuf {

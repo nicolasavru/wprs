@@ -34,6 +34,7 @@ use num_enum::TryFromPrimitive;
 use crate::prelude::*;
 use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::wayland::VideoCodec;
+use crate::transport::TransportStream;
 
 pub(crate) const HANDSHAKE_MAGIC: [u8; 4] = *b"WPRS";
 pub(crate) const HANDSHAKE_PROTOCOL_VERSION: u8 = 2;
@@ -82,6 +83,12 @@ pub(crate) trait ReadTimeout {
 }
 
 impl ReadTimeout for UnixStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        Self::set_read_timeout(self, dur)
+    }
+}
+
+impl ReadTimeout for TransportStream {
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         Self::set_read_timeout(self, dur)
     }
@@ -226,6 +233,9 @@ pub struct ClientAttachInfo {
     /// same-kernel `SCM_RIGHTS` transfers, present only when the handshake
     /// probe succeeded.
     pub local_fd_channel: Option<OwnedFd>,
+    /// `true` when the peer connected over `AF_VSOCK` (used to enable
+    /// `LinkEstimator::set_force_fast_link` immediately without warmup).
+    pub is_vsock: bool,
 }
 
 impl Default for ClientAttachInfo {
@@ -235,6 +245,7 @@ impl Default for ClientAttachInfo {
             tile_cache_l2: TileCacheConfig::DISABLED,
             supported_video_codecs: Vec::new(),
             local_fd_channel: None,
+            is_vsock: false,
         }
     }
 }
