@@ -27,6 +27,7 @@ use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_p
 use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_v2 as server_pad;
 use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_tool_v2 as server_tool;
 use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_v2 as server_tablet;
+use smithay::reexports::wayland_protocols::wp::text_input::zv1::server::zwp_text_input_v1::ContentPurpose as SmithayTextInputV1ContentPurpose;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ChangeCause as SmithayTextInputChangeCause;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ContentPurpose as SmithayTextInputContentPurpose;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
@@ -707,6 +708,27 @@ impl FromSmithay<SmithayTextInputChangeCause> for TextInputChangeCause {
             SmithayTextInputChangeCause::InputMethod => Self::InputMethod,
             SmithayTextInputChangeCause::Other => Self::Other,
             _ => Self::Other,
+        }
+    }
+}
+
+impl FromSmithay<SmithayTextInputV1ContentPurpose> for TextInputContentPurpose {
+    fn from_smithay(purpose: SmithayTextInputV1ContentPurpose) -> Self {
+        match purpose {
+            SmithayTextInputV1ContentPurpose::Normal => Self::Normal,
+            SmithayTextInputV1ContentPurpose::Alpha => Self::Alpha,
+            SmithayTextInputV1ContentPurpose::Digits => Self::Digits,
+            SmithayTextInputV1ContentPurpose::Number => Self::Number,
+            SmithayTextInputV1ContentPurpose::Phone => Self::Phone,
+            SmithayTextInputV1ContentPurpose::Url => Self::Url,
+            SmithayTextInputV1ContentPurpose::Email => Self::Email,
+            SmithayTextInputV1ContentPurpose::Name => Self::Name,
+            SmithayTextInputV1ContentPurpose::Password => Self::Password,
+            SmithayTextInputV1ContentPurpose::Date => Self::Date,
+            SmithayTextInputV1ContentPurpose::Time => Self::Time,
+            SmithayTextInputV1ContentPurpose::Datetime => Self::Datetime,
+            SmithayTextInputV1ContentPurpose::Terminal => Self::Terminal,
+            _ => Self::Normal,
         }
     }
 }

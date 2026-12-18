@@ -83,6 +83,18 @@ impl WprsClientState {
         if self.is_session_locked() || self.is_surface_detached(target.client, target.surface) {
             return;
         }
+        // Replay `TextInputEvent::Enter` strictly before `KeyboardEvent::Enter`
+        // so GTK4/Qt6 clients reacting to `wl_keyboard.enter` with `enable()+commit()`
+        // already observe text-input focus on `wprsd`.
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_ti) = seat_obj.text_input.as_mut()
+                && let Some(event) = host_ti.replay_enter_for_target(target, false)
+            {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::TextInput(event)));
+            }
+        }
         if let Some((focused, serial)) = self.input.host_keyboard_focus
             && focused == target
         {
@@ -123,15 +135,6 @@ impl WprsClientState {
                     host_pointer
                         .restore_relative_pointer_focus_for_rebind(target.client, target.surface);
                 }
-            }
-        }
-        for seat_obj in &mut self.input.seat_objects {
-            if let Some(host_ti) = seat_obj.text_input.as_mut()
-                && let Some(event) = host_ti.replay_enter_for_target(target, false)
-            {
-                self.serializer
-                    .writer()
-                    .send(SendType::Object(Event::TextInput(event)));
             }
         }
     }

@@ -904,6 +904,19 @@ impl KeyboardHandler for WprsClientState {
             (raw.into(), keysyms.iter().map(|k| k.raw()).collect())
         };
 
+        // If the host compositor already entered `zwp_text_input_v3` on
+        // `target` (e.g., pending replay after unlock/rebind), emit
+        // `TextInputEvent::Enter` strictly before `KeyboardEvent::Enter`.
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_ti) = seat_obj.text_input.as_mut()
+                && let Some(event) = host_ti.replay_enter_for_target(target, false)
+            {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::TextInput(event)));
+            }
+        }
+
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(

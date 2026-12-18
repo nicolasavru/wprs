@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `zwp_text_input_v3` global, double-buffered client state, and focus/event
-//! forwarding handlers for `wprsd`.
+//! `zwp_text_input_v3` and `zwp_text_input_v1` globals, double-buffered client
+//! state, and focus/event forwarding handlers for `wprsd`.
 //
 // TODO(smithay): Consider delegating to upstream Smithay's `text_input` module
 // once it decouples `zwp_text_input_v3` forwarding from a local
@@ -26,6 +26,10 @@ use std::collections::HashMap;
 use std::mem;
 
 use smithay::input::Seat;
+use smithay::reexports::wayland_protocols::wp::text_input::zv1::server::zwp_text_input_manager_v1;
+use smithay::reexports::wayland_protocols::wp::text_input::zv1::server::zwp_text_input_manager_v1::ZwpTextInputManagerV1;
+use smithay::reexports::wayland_protocols::wp::text_input::zv1::server::zwp_text_input_v1;
+use smithay::reexports::wayland_protocols::wp::text_input::zv1::server::zwp_text_input_v1::ZwpTextInputV1;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3;
@@ -64,6 +68,57 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::server::WprsServerState;
 use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::FromSmithay;
+use crate::server::proto_conv::WlSurfaceIdExt;
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum TextInputProtocolVersion {
+    V3,
+    V1,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TextInputResource {
+    V3(ZwpTextInputV3),
+    V1(ZwpTextInputV1),
+}
+
+impl TextInputResource {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::V3(res) => res.is_alive(),
+            Self::V1(res) => res.is_alive(),
+        }
+    }
+
+    fn enter(&self, surface: &WlSurface) {
+        match self {
+            Self::V3(res) => res.enter(surface),
+            Self::V1(res) => res.enter(surface),
+        }
+    }
+
+    fn leave(&self, surface: &WlSurface) {
+        match self {
+            Self::V3(res) => res.leave(surface),
+            Self::V1(res) => res.leave(),
+        }
+    }
+}
+
+fn merge_state_update(dst: &mut TextInputStateUpdate, src: TextInputStateUpdate) {
+    if let Some(st) = src.surrounding_text {
+        dst.surrounding_text = Some(st);
+    }
+    if let Some(cause) = src.text_change_cause {
+        dst.text_change_cause = Some(cause);
+    }
+    if let Some(ct) = src.content_type {
+        dst.content_type = Some(ct);
+    }
+    if let Some(rect) = src.cursor_rectangle {
+        dst.cursor_rectangle = Some(rect);
+    }
+}
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum PendingActivation {
@@ -96,19 +151,45 @@ pub(crate) struct TextInputEntry<R> {
     pub(crate) id: TextInputId,
     pub(crate) client: ClientId,
     pub(crate) resource: R,
+    protocol: TextInputProtocolVersion,
     pub(crate) commit_serial: u32,
     pub(crate) entered_surface: Option<ClientSurface>,
     pub(crate) enabled: bool,
     committed_cursor_rectangle: Option<Rectangle<i32>>,
     pending: PendingTextInputState,
+    /// Stashed `Enable` commit (or v1 `activate`) that arrived while
+    /// `wl_keyboard` already focused `surface` before `TextInputEvent::Enter`
+    /// caught up from `wprsc`. Replayed once `on_host_enter(surface)` arrives.
+    deferred_pre_enter_enable: Option<(ClientSurface, u32, TextInputStateUpdate)>,
+    /// For `zwp_text_input_v1`: surface requested via `activate(seat, surface)`.
+    v1_requested_surface: Option<ClientSurface>,
+    /// For `zwp_text_input_v1`: whether the client currently holds a non-empty
+    /// preedit string that must be explicitly cleared on a preedit-less `Done`.
+    v1_had_preedit: bool,
 }
 
 /// Resources leaving an old surface and entering a new surface on a host
-/// `zwp_text_input_v3.enter` transition.
+/// `zwp_text_input_v3.enter` transition, plus any pre-enter `Enable` commit
+/// stashed after `wl_keyboard.enter` that is now eligible to forward.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct TextInputEnterTransition<R> {
     pub(crate) leaves: Vec<(R, ClientSurface)>,
     pub(crate) enters: Vec<R>,
+    pub(crate) deferred_enable: Option<TextInputRequest>,
+}
+
+/// Outcome of a `zwp_text_input_v1.activate(seat, surface)` request.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct V1ActivateOutcome {
+    pub(crate) send_enter: bool,
+    pub(crate) request: Option<TextInputRequest>,
+}
+
+/// Outcome of a `zwp_text_input_v1.deactivate(seat)` request.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct V1DeactivateOutcome {
+    pub(crate) send_leave: bool,
+    pub(crate) request: Option<TextInputRequest>,
 }
 
 /// Cleanup actions returned when a focused remote `wl_surface` is destroyed.
@@ -201,15 +282,42 @@ impl<R> TextInputRegistry<R> {
                 id,
                 client,
                 resource,
+                protocol: TextInputProtocolVersion::V3,
                 commit_serial: 0,
                 entered_surface,
                 enabled: false,
                 committed_cursor_rectangle: None,
                 pending: PendingTextInputState::default(),
+                deferred_pre_enter_enable: None,
+                v1_requested_surface: None,
+                v1_had_preedit: false,
             },
         );
         assert!(prev.is_none(), "Duplicate TextInputId {id:?}");
         entered_surface
+    }
+
+    /// Registers a `zwp_text_input_v1` using a pre-allocated ID. Unlike v3, v1
+    /// objects stay unentered until the client explicitly calls `activate`.
+    fn insert_allocated_v1(&mut self, id: TextInputId, client: ClientId, resource: R) {
+        let prev = self.by_id.insert(
+            id,
+            TextInputEntry {
+                id,
+                client,
+                resource,
+                protocol: TextInputProtocolVersion::V1,
+                commit_serial: 0,
+                entered_surface: None,
+                enabled: false,
+                committed_cursor_rectangle: None,
+                pending: PendingTextInputState::default(),
+                deferred_pre_enter_enable: None,
+                v1_requested_surface: None,
+                v1_had_preedit: false,
+            },
+        );
+        assert!(prev.is_none(), "Duplicate TextInputId {id:?}");
     }
 
     #[cfg(test)]
@@ -222,6 +330,13 @@ impl<R> TextInputRegistry<R> {
         let id = self.allocate_id();
         let entered = self.insert_allocated(id, client, resource, focused_surface_alive);
         (id, entered)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_v1(&mut self, client: ClientId, resource: R) -> TextInputId {
+        let id = self.allocate_id();
+        self.insert_allocated_v1(id, client, resource);
+        id
     }
 
     /// Per spec, `enable` resets all pending fields associated with previous
@@ -302,10 +417,17 @@ impl<R> TextInputRegistry<R> {
     /// Applies pending double-buffered state on `zwp_text_input_v3.commit`,
     /// always incrementing the per-object commit counter and returning the wire
     /// request to forward to `wprsc` when focused and eligible.
-    pub(crate) fn commit(
+    ///
+    /// When `TextInputEvent::Enter` has not yet caught up with
+    /// `wl_keyboard.enter` on `kbd_focused_surface` (same client), stashes an
+    /// `Enable` commit (and any subsequent pre-enter `Update` fields) so
+    /// [`Self::on_host_enter`] replays it immediately without dropping IME
+    /// activation for GTK4/Qt6 clients.
+    pub(crate) fn commit_with_kbd_focus(
         &mut self,
         id: TextInputId,
         can_forward: bool,
+        kbd_focused_surface: Option<ClientSurface>,
     ) -> Option<TextInputRequest> {
         let entry = self.by_id.get_mut(&id)?;
         // Always increment per-object commit count per spec so subsequent
@@ -315,16 +437,42 @@ impl<R> TextInputRegistry<R> {
         let commit_serial = entry.commit_serial;
         let pending = mem::take(&mut entry.pending);
 
-        let Some(focused) = self.focused_surface else {
+        let focused = self.focused_surface;
+        let is_entered_and_ready =
+            focused.is_some() && entry.entered_surface == focused && can_forward;
+        if !is_entered_and_ready {
             entry.enabled = false;
             entry.committed_cursor_rectangle = None;
-            return None;
-        };
-        if entry.entered_surface != Some(focused) || !can_forward {
-            entry.enabled = false;
-            entry.committed_cursor_rectangle = None;
+            if can_forward
+                && let Some(kbd_surf) = kbd_focused_surface
+                && kbd_surf.client == entry.client
+                && focused != Some(kbd_surf)
+            {
+                match pending.activation {
+                    Some(PendingActivation::Enable) => {
+                        entry.deferred_pre_enter_enable =
+                            Some((kbd_surf, commit_serial, pending.into_update()));
+                    },
+                    Some(PendingActivation::Disable) => {
+                        entry.deferred_pre_enter_enable = None;
+                    },
+                    None => {
+                        if let Some((stashed_surf, stashed_serial, stashed_update)) =
+                            entry.deferred_pre_enter_enable.as_mut()
+                            && *stashed_surf == kbd_surf
+                        {
+                            *stashed_serial = commit_serial;
+                            merge_state_update(stashed_update, pending.into_update());
+                        }
+                    },
+                }
+            } else {
+                entry.deferred_pre_enter_enable = None;
+            }
             return None;
         }
+        let focused = focused.expect("checked focused.is_some() above");
+        entry.deferred_pre_enter_enable = None;
 
         match pending.activation {
             Some(PendingActivation::Enable) => {
@@ -378,6 +526,193 @@ impl<R> TextInputRegistry<R> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn commit(
+        &mut self,
+        id: TextInputId,
+        can_forward: bool,
+    ) -> Option<TextInputRequest> {
+        self.commit_with_kbd_focus(id, can_forward, None)
+    }
+
+    /// Handles `zwp_text_input_v1.activate(seat, surface)`.
+    pub(crate) fn v1_activate(
+        &mut self,
+        id: TextInputId,
+        surface: ClientSurface,
+        can_forward: bool,
+    ) -> V1ActivateOutcome {
+        let Some(entry) = self.by_id.get_mut(&id) else {
+            return V1ActivateOutcome {
+                send_enter: false,
+                request: None,
+            };
+        };
+        if entry.protocol != TextInputProtocolVersion::V1 || entry.client != surface.client {
+            return V1ActivateOutcome {
+                send_enter: false,
+                request: None,
+            };
+        }
+        entry.v1_requested_surface = Some(surface);
+        let update = mem::take(&mut entry.pending).into_update();
+        if can_forward && self.focused_surface == Some(surface) {
+            if self.active_text_input.is_some_and(|active| active != id) {
+                debug!(
+                    text_input = id.0,
+                    active = self.active_text_input.map(|a| a.0),
+                    "Ignoring zwp_text_input_v1.activate while another text input is enabled on seat.",
+                );
+                return V1ActivateOutcome {
+                    send_enter: false,
+                    request: None,
+                };
+            }
+            let send_enter = entry.entered_surface != Some(surface);
+            entry.entered_surface = Some(surface);
+            entry.enabled = true;
+            entry.v1_had_preedit = false;
+            entry.deferred_pre_enter_enable = None;
+            entry.committed_cursor_rectangle = update.cursor_rectangle;
+            let commit_serial = entry.commit_serial;
+            self.active_text_input = Some(id);
+            V1ActivateOutcome {
+                send_enter,
+                request: Some(TextInputRequest::Commit {
+                    id,
+                    surface,
+                    commit_serial,
+                    action: TextInputCommitAction::Enable(update),
+                }),
+            }
+        } else {
+            // Host `TextInputEvent::Enter` has not arrived for `surface` yet
+            // (or session is locked): stash until `on_host_enter(surface)`.
+            entry.deferred_pre_enter_enable = Some((surface, entry.commit_serial, update));
+            V1ActivateOutcome {
+                send_enter: false,
+                request: None,
+            }
+        }
+    }
+
+    /// Handles `zwp_text_input_v1.deactivate(seat)`.
+    pub(crate) fn v1_deactivate(&mut self, id: TextInputId) -> V1DeactivateOutcome {
+        let Some(entry) = self.by_id.get_mut(&id) else {
+            return V1DeactivateOutcome {
+                send_leave: false,
+                request: None,
+            };
+        };
+        if entry.protocol != TextInputProtocolVersion::V1 {
+            return V1DeactivateOutcome {
+                send_leave: false,
+                request: None,
+            };
+        }
+        entry.v1_requested_surface = None;
+        entry.deferred_pre_enter_enable = None;
+        entry.v1_had_preedit = false;
+        entry.pending = PendingTextInputState::default();
+        entry.committed_cursor_rectangle = None;
+        let left_surface = entry.entered_surface.take();
+        let was_active = self.active_text_input == Some(id) || entry.enabled;
+        entry.enabled = false;
+        let commit_serial = entry.commit_serial;
+        if self.active_text_input == Some(id) {
+            self.active_text_input = None;
+        }
+        let request = if was_active {
+            if let Some(surface) = left_surface
+                && self.focused_surface == Some(surface)
+            {
+                Some(TextInputRequest::Commit {
+                    id,
+                    surface,
+                    commit_serial,
+                    action: TextInputCommitAction::Disable,
+                })
+            } else {
+                Some(TextInputRequest::Deactivate { id })
+            }
+        } else {
+            None
+        };
+        V1DeactivateOutcome {
+            send_leave: left_surface.is_some(),
+            request,
+        }
+    }
+
+    /// Handles `zwp_text_input_v1.commit_state(serial)`.
+    pub(crate) fn v1_commit_state(
+        &mut self,
+        id: TextInputId,
+        serial: u32,
+        can_forward: bool,
+    ) -> Option<TextInputRequest> {
+        let entry = self.by_id.get_mut(&id)?;
+        if entry.protocol != TextInputProtocolVersion::V1 {
+            return None;
+        }
+        entry.commit_serial = serial;
+        let pending = mem::take(&mut entry.pending);
+        let update = pending.into_update();
+        if let Some(focused) = self.focused_surface
+            && can_forward
+            && self.active_text_input == Some(id)
+            && entry.enabled
+            && entry.entered_surface == Some(focused)
+        {
+            if let Some(rect) = update.cursor_rectangle {
+                entry.committed_cursor_rectangle = Some(rect);
+            }
+            return Some(TextInputRequest::Commit {
+                id,
+                surface: focused,
+                commit_serial: serial,
+                action: TextInputCommitAction::Update(update),
+            });
+        }
+        if let Some((_, stashed_serial, stashed_update)) = entry.deferred_pre_enter_enable.as_mut()
+        {
+            *stashed_serial = serial;
+            merge_state_update(stashed_update, update);
+        }
+        None
+    }
+
+    /// Handles `zwp_text_input_v1.reset()`.
+    pub(crate) fn v1_reset(
+        &mut self,
+        id: TextInputId,
+        can_forward: bool,
+    ) -> Option<TextInputRequest> {
+        let entry = self.by_id.get_mut(&id)?;
+        if entry.protocol != TextInputProtocolVersion::V1 {
+            return None;
+        }
+        entry.v1_had_preedit = false;
+        let update = mem::take(&mut entry.pending).into_update();
+        if let Some(focused) = self.focused_surface
+            && can_forward
+            && self.active_text_input == Some(id)
+            && entry.enabled
+            && entry.entered_surface == Some(focused)
+        {
+            if let Some(rect) = update.cursor_rectangle {
+                entry.committed_cursor_rectangle = Some(rect);
+            }
+            return Some(TextInputRequest::Commit {
+                id,
+                surface: focused,
+                commit_serial: entry.commit_serial,
+                action: TextInputCommitAction::Enable(update),
+            });
+        }
+        None
+    }
+
     /// Removes `id` (idempotently), returning `true` when it was the active
     /// enabled text input and `wprsc` must disable the host IME.
     pub(crate) fn destroy(&mut self, id: TextInputId) -> bool {
@@ -415,6 +750,8 @@ impl<R> TextInputRegistry<R> {
             {
                 entry.enabled = false;
                 entry.committed_cursor_rectangle = None;
+                entry.v1_had_preedit = false;
+                entry.v1_requested_surface = None;
                 entry.pending = PendingTextInputState::default();
                 leaves.push((entry.resource.clone(), surface));
             }
@@ -423,8 +760,9 @@ impl<R> TextInputRegistry<R> {
     }
 
     /// Moves text-input focus to `surface`, leaving any previously focused
-    /// text inputs strictly before entering all text inputs owned by
-    /// `surface.client`.
+    /// text inputs strictly before entering eligible text inputs owned by
+    /// `surface.client` (all v3 objects, plus any v1 object whose client
+    /// previously requested `activate` on `surface`).
     pub(crate) fn on_host_enter(
         &mut self,
         surface: ClientSurface,
@@ -437,6 +775,7 @@ impl<R> TextInputRegistry<R> {
             return TextInputEnterTransition {
                 leaves: Vec::new(),
                 enters: Vec::new(),
+                deferred_enable: None,
             };
         }
         let leaves = self.clear_entered_entries(None);
@@ -446,21 +785,64 @@ impl<R> TextInputRegistry<R> {
         let mut enter_ids: Vec<TextInputId> = self
             .by_id
             .values()
-            .filter_map(|entry| (entry.client == surface.client).then_some(entry.id))
+            .filter_map(|entry| {
+                let eligible = match entry.protocol {
+                    TextInputProtocolVersion::V3 => entry.client == surface.client,
+                    TextInputProtocolVersion::V1 => {
+                        entry.client == surface.client
+                            && entry.v1_requested_surface == Some(surface)
+                    },
+                };
+                eligible.then_some(entry.id)
+            })
             .collect();
         enter_ids.sort_unstable();
 
+        // Clear any stale pre-enter stashes targeting other surfaces.
+        for entry in self.by_id.values_mut() {
+            if entry
+                .deferred_pre_enter_enable
+                .as_ref()
+                .is_some_and(|(stashed_surf, _, _)| *stashed_surf != surface)
+            {
+                entry.deferred_pre_enter_enable = None;
+            }
+        }
+
         let mut enters = Vec::with_capacity(enter_ids.len());
+        let mut deferred_enable: Option<TextInputRequest> = None;
         for id in enter_ids {
             if let Some(entry) = self.by_id.get_mut(&id) {
                 entry.entered_surface = Some(surface);
                 entry.enabled = false;
+                entry.v1_had_preedit = false;
                 entry.committed_cursor_rectangle = None;
                 entry.pending = PendingTextInputState::default();
                 enters.push(entry.resource.clone());
+                if deferred_enable.is_none()
+                    && let Some((stashed_surf, commit_serial, update)) =
+                        entry.deferred_pre_enter_enable.take()
+                    && stashed_surf == surface
+                {
+                    entry.enabled = true;
+                    entry.committed_cursor_rectangle = update.cursor_rectangle;
+                    self.active_text_input = Some(id);
+                    deferred_enable = Some(TextInputRequest::Commit {
+                        id,
+                        surface,
+                        commit_serial,
+                        action: TextInputCommitAction::Enable(update),
+                    });
+                } else {
+                    entry.deferred_pre_enter_enable = None;
+                }
             }
         }
-        TextInputEnterTransition { leaves, enters }
+        TextInputEnterTransition {
+            leaves,
+            enters,
+            deferred_enable,
+        }
     }
 
     /// Clears text-input focus if `surface` matches the currently focused
@@ -469,6 +851,15 @@ impl<R> TextInputRegistry<R> {
     where
         R: Clone,
     {
+        for entry in self.by_id.values_mut() {
+            if entry
+                .deferred_pre_enter_enable
+                .as_ref()
+                .is_some_and(|(s, _, _)| *s == surface)
+            {
+                entry.deferred_pre_enter_enable = None;
+            }
+        }
         if self.focused_surface != Some(surface) {
             return Vec::new();
         }
@@ -485,6 +876,9 @@ impl<R> TextInputRegistry<R> {
     {
         self.focused_surface = None;
         self.active_text_input = None;
+        for entry in self.by_id.values_mut() {
+            entry.deferred_pre_enter_enable = None;
+        }
         self.clear_entered_entries(None)
     }
 
@@ -497,6 +891,21 @@ impl<R> TextInputRegistry<R> {
     where
         R: Clone,
     {
+        for entry in self.by_id.values_mut() {
+            if entry
+                .v1_requested_surface
+                .is_some_and(|s| s.surface == surface_id)
+            {
+                entry.v1_requested_surface = None;
+            }
+            if entry
+                .deferred_pre_enter_enable
+                .as_ref()
+                .is_some_and(|(s, _, _)| s.surface == surface_id)
+            {
+                entry.deferred_pre_enter_enable = None;
+            }
+        }
         let Some(focused) = self.focused_surface else {
             return SurfaceDestroyedTextInput {
                 leaves: Vec::new(),
@@ -523,8 +932,39 @@ impl<R> TextInputRegistry<R> {
     }
 
     /// Resolves the live, focused, enabled resource for an incoming host
-    /// `TextInputEvent::Done`, rejecting locked, stale, disabled, or invalid
-    /// events.
+    /// `TextInputEvent::Done`, updating v1 preedit tracking and returning
+    /// `(resource, prev_v1_had_preedit)`.
+    pub(crate) fn on_host_done_with_v1_state(
+        &mut self,
+        done: &TextInputDone,
+        session_locked: bool,
+    ) -> Option<(R, bool)>
+    where
+        R: Clone,
+    {
+        if session_locked || !done.is_valid() {
+            return None;
+        }
+        let focused = self.focused_surface?;
+        if self.active_text_input != Some(done.target_id) {
+            return None;
+        }
+        let entry = self.by_id.get_mut(&done.target_id)?;
+        if !entry.enabled || entry.entered_surface != Some(focused) {
+            return None;
+        }
+        let prev_v1_had_preedit = entry.v1_had_preedit;
+        if entry.protocol == TextInputProtocolVersion::V1 {
+            if let Some(preedit) = &done.preedit {
+                entry.v1_had_preedit = preedit.text.as_deref().is_some_and(|t| !t.is_empty());
+            } else {
+                entry.v1_had_preedit = false;
+            }
+        }
+        Some((entry.resource.clone(), prev_v1_had_preedit))
+    }
+
+    #[cfg(test)]
     pub(crate) fn on_host_done(&self, done: &TextInputDone, session_locked: bool) -> Option<R>
     where
         R: Clone,
@@ -568,31 +1008,49 @@ impl TextInputResourceData {
     }
 }
 
-/// Server-side `zwp_text_input_manager_v3` (v1) global and text-input registry.
+/// Server-side `zwp_text_input_manager_v3` (v1) and `zwp_text_input_manager_v1`
+/// (v1) globals and unified text-input registry.
 pub struct TextInputManagerState {
-    global: Option<GlobalId>,
-    registry: TextInputRegistry<ZwpTextInputV3>,
+    global_v3: Option<GlobalId>,
+    global_v1: Option<GlobalId>,
+    registry: TextInputRegistry<TextInputResource>,
 }
 
 impl TextInputManagerState {
     pub fn new(dh: &DisplayHandle) -> Self {
-        let global = dh.create_global::<WprsServerState, ZwpTextInputManagerV3, _>(1, ());
+        let global_v3 = dh.create_global::<WprsServerState, ZwpTextInputManagerV3, _>(1, ());
+        let global_v1 = dh.create_global::<WprsServerState, ZwpTextInputManagerV1, _>(1, ());
         Self {
-            global: Some(global),
+            global_v3: Some(global_v3),
+            global_v1: Some(global_v1),
             registry: TextInputRegistry::new(),
         }
     }
 
-    pub(crate) fn ensure_global(&mut self, dh: &DisplayHandle) -> bool {
-        if self.global.is_some() {
-            return false;
+    pub(crate) fn ensure_globals(&mut self, dh: &DisplayHandle) -> bool {
+        let mut changed = false;
+        if self.global_v3.is_none() {
+            self.global_v3 =
+                Some(dh.create_global::<WprsServerState, ZwpTextInputManagerV3, _>(1, ()));
+            changed = true;
         }
-        self.global = Some(dh.create_global::<WprsServerState, ZwpTextInputManagerV3, _>(1, ()));
-        true
+        if self.global_v1.is_none() {
+            self.global_v1 =
+                Some(dh.create_global::<WprsServerState, ZwpTextInputManagerV1, _>(1, ()));
+            changed = true;
+        }
+        changed
     }
 
-    pub(crate) fn take_global(&mut self) -> Option<GlobalId> {
-        self.global.take()
+    pub(crate) fn take_globals(&mut self) -> Vec<GlobalId> {
+        let mut removed = Vec::with_capacity(2);
+        if let Some(id) = self.global_v3.take() {
+            removed.push(id);
+        }
+        if let Some(id) = self.global_v1.take() {
+            removed.push(id);
+        }
+        removed
     }
 
     pub fn live_count(&self) -> usize {
@@ -620,13 +1078,32 @@ impl WprsServerState {
         surface.is_alive().then_some(surface)
     }
 
-    fn send_text_input_leaves(&self, leaves: Vec<(ZwpTextInputV3, ClientSurface)>) {
+    fn current_keyboard_focused_client_surface(&self) -> Option<ClientSurface> {
+        let surface = self.seat.get_keyboard()?.current_focus()?;
+        if !surface.is_alive() {
+            return None;
+        }
+        let client = surface.client()?;
+        Some(ClientSurface {
+            client: ClientId::from_client(&client),
+            surface: WlSurfaceId::from_surface(&surface),
+        })
+    }
+
+    fn send_text_input_leaves(&self, leaves: Vec<(TextInputResource, ClientSurface)>) {
         for (resource, surface) in leaves {
             if !resource.is_alive() {
                 continue;
             }
-            if let Some(wl_surface) = self.resolve_live_client_surface(surface) {
-                resource.leave(&wl_surface);
+            match resource {
+                TextInputResource::V3(res) => {
+                    if let Some(wl_surface) = self.resolve_live_client_surface(surface) {
+                        res.leave(&wl_surface);
+                    }
+                },
+                TextInputResource::V1(res) => {
+                    res.leave();
+                },
             }
         }
     }
@@ -696,6 +1173,11 @@ impl WprsServerState {
                         resource.enter(&wl_surface);
                     }
                 }
+                if let Some(req) = transition.deferred_enable {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Request::TextInput(req)));
+                }
             },
             TextInputEvent::Leave { surface } => {
                 let leaves = self
@@ -713,26 +1195,66 @@ impl WprsServerState {
                     );
                     return;
                 }
-                let Some(resource) = self
+                let Some((resource, prev_v1_had_preedit)) = self
                     .text_input_manager_state
                     .registry
-                    .on_host_done(&done, session_locked)
+                    .on_host_done_with_v1_state(&done, session_locked)
                 else {
                     return;
                 };
                 if !resource.is_alive() {
                     return;
                 }
-                if let Some(preedit) = done.preedit {
-                    resource.preedit_string(preedit.text, preedit.cursor_begin, preedit.cursor_end);
+                match resource {
+                    TextInputResource::V3(res) => {
+                        if let Some(preedit) = done.preedit {
+                            res.preedit_string(
+                                preedit.text,
+                                preedit.cursor_begin,
+                                preedit.cursor_end,
+                            );
+                        }
+                        if let Some(commit) = done.commit_string {
+                            res.commit_string(commit.0);
+                        }
+                        if let Some(delete) = done.delete_surrounding {
+                            res.delete_surrounding_text(delete.before_length, delete.after_length);
+                        }
+                        res.done(done.serial);
+                    },
+                    TextInputResource::V1(res) => {
+                        // In `zwp_text_input_v1`, `delete_surrounding_text` applies
+                        // as part of the immediately following `commit_string`, and
+                        // `preedit_cursor` applies to the following `preedit_string`.
+                        let mut did_delete = false;
+                        if let Some(delete) = done.delete_surrounding
+                            && (delete.before_length > 0 || delete.after_length > 0)
+                            && let Ok(before_i32) = i32::try_from(delete.before_length)
+                        {
+                            let index = before_i32.wrapping_neg();
+                            let length = delete.before_length.saturating_add(delete.after_length);
+                            res.delete_surrounding_text(index, length);
+                            did_delete = true;
+                        }
+                        let did_commit = if let Some(commit) = done.commit_string {
+                            res.commit_string(done.serial, commit.0.unwrap_or_default());
+                            true
+                        } else if did_delete {
+                            res.commit_string(done.serial, String::new());
+                            true
+                        } else {
+                            false
+                        };
+                        if let Some(preedit) = done.preedit {
+                            let text = preedit.text.unwrap_or_default();
+                            res.preedit_cursor(preedit.cursor_begin);
+                            res.preedit_string(done.serial, text, String::new());
+                        } else if !did_commit && prev_v1_had_preedit {
+                            res.preedit_cursor(-1);
+                            res.preedit_string(done.serial, String::new(), String::new());
+                        }
+                    },
                 }
-                if let Some(commit) = done.commit_string {
-                    resource.commit_string(commit.0);
-                }
-                if let Some(delete) = done.delete_surrounding {
-                    resource.delete_surrounding_text(delete.before_length, delete.after_length);
-                }
-                resource.done(done.serial);
             },
         }
     }
@@ -784,7 +1306,7 @@ impl Dispatch<ZwpTextInputManagerV3, ()> for WprsServerState {
                 let entered = state.text_input_manager_state.registry.insert_allocated(
                     ti_id,
                     client_id,
-                    resource.clone(),
+                    TextInputResource::V3(resource.clone()),
                     focused_wl_surface.is_some(),
                 );
                 if entered.is_some()
@@ -887,10 +1409,11 @@ impl Dispatch<ZwpTextInputV3, TextInputResourceData> for WprsServerState {
                 let can_forward = state
                     .active_session()
                     .is_some_and(|session| !session.session_locked);
+                let kbd_focused = state.current_keyboard_focused_client_surface();
                 if let Some(req) = state
                     .text_input_manager_state
                     .registry
-                    .commit(id, can_forward)
+                    .commit_with_kbd_focus(id, can_forward, kbd_focused)
                 {
                     state
                         .serializer
@@ -907,6 +1430,214 @@ impl Dispatch<ZwpTextInputV3, TextInputResourceData> for WprsServerState {
         state: &mut Self,
         _client: BackendClientId,
         _resource: &ZwpTextInputV3,
+        data: &TextInputResourceData,
+    ) {
+        if let Some(id) = data.id {
+            state.remove_text_input_and_notify(id);
+        }
+    }
+}
+
+impl GlobalDispatch<ZwpTextInputManagerV1, ()> for WprsServerState {
+    #[instrument(skip_all, level = "debug")]
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpTextInputManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV1, ()> for WprsServerState {
+    #[instrument(skip_all, level = "debug")]
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _resource: &ZwpTextInputManagerV1,
+        request: zwp_text_input_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zwp_text_input_manager_v1::Request::CreateTextInput { id } = request {
+            let client_id = ClientId::from_client(client);
+            let ti_id = state.text_input_manager_state.registry.allocate_id();
+            let resource = data_init.init(id, TextInputResourceData::live(ti_id));
+            state.text_input_manager_state.registry.insert_allocated_v1(
+                ti_id,
+                client_id,
+                TextInputResource::V1(resource),
+            );
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputV1, TextInputResourceData> for WprsServerState {
+    #[instrument(skip_all, level = "debug")]
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpTextInputV1,
+        request: zwp_text_input_v1::Request,
+        data: &TextInputResourceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let Some(id) = data.id else {
+            return;
+        };
+        let can_forward = state
+            .active_session()
+            .is_some_and(|session| !session.session_locked);
+        match request {
+            zwp_text_input_v1::Request::Activate { seat, surface } => {
+                if !seat.is_alive()
+                    || Seat::<Self>::from_resource(&seat).is_none_or(|s| s != state.seat)
+                {
+                    warn!("Ignoring zwp_text_input_v1.activate for unknown wl_seat.");
+                    return;
+                }
+                if !surface.is_alive() {
+                    return;
+                }
+                let client_id = ClientId::from_client(client);
+                if surface
+                    .client()
+                    .is_none_or(|surf_client| ClientId::from_client(&surf_client) != client_id)
+                {
+                    return;
+                }
+                let target = ClientSurface {
+                    client: client_id,
+                    surface: WlSurfaceId::from_surface(&surface),
+                };
+                let outcome =
+                    state
+                        .text_input_manager_state
+                        .registry
+                        .v1_activate(id, target, can_forward);
+                if outcome.send_enter && resource.is_alive() && surface.is_alive() {
+                    resource.enter(&surface);
+                }
+                if let Some(req) = outcome.request {
+                    state
+                        .serializer
+                        .writer()
+                        .send(SendType::Object(Request::TextInput(req)));
+                }
+            },
+            zwp_text_input_v1::Request::Deactivate { seat } => {
+                if !seat.is_alive()
+                    || Seat::<Self>::from_resource(&seat).is_none_or(|s| s != state.seat)
+                {
+                    return;
+                }
+                let outcome = state.text_input_manager_state.registry.v1_deactivate(id);
+                if outcome.send_leave && resource.is_alive() {
+                    resource.leave();
+                }
+                if let Some(req) = outcome.request {
+                    state
+                        .serializer
+                        .writer()
+                        .send(SendType::Object(Request::TextInput(req)));
+                }
+            },
+            zwp_text_input_v1::Request::Reset => {
+                if let Some(req) = state
+                    .text_input_manager_state
+                    .registry
+                    .v1_reset(id, can_forward)
+                {
+                    state
+                        .serializer
+                        .writer()
+                        .send(SendType::Object(Request::TextInput(req)));
+                }
+            },
+            zwp_text_input_v1::Request::SetSurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                let (Ok(cursor_i32), Ok(anchor_i32)) =
+                    (i32::try_from(cursor), i32::try_from(anchor))
+                else {
+                    warn!(
+                        text_input = id.0,
+                        cursor,
+                        anchor,
+                        "Ignoring zwp_text_input_v1.set_surrounding_text with out-of-range offsets.",
+                    );
+                    return;
+                };
+                state
+                    .text_input_manager_state
+                    .registry
+                    .set_surrounding_text(id, text, cursor_i32, anchor_i32);
+            },
+            zwp_text_input_v1::Request::SetContentType { hint, purpose } => {
+                let hint_bits = u32::from(hint) & TEXT_INPUT_CONTENT_HINT_V1_MASK;
+                let purpose = match purpose {
+                    WEnum::Value(value) => TextInputContentPurpose::from_smithay(value),
+                    WEnum::Unknown(raw) => {
+                        warn!(
+                            text_input = id.0,
+                            raw,
+                            "Unknown zwp_text_input_v1.set_content_type purpose; mapping to Normal.",
+                        );
+                        TextInputContentPurpose::Normal
+                    },
+                };
+                state.text_input_manager_state.registry.set_content_type(
+                    id,
+                    TextInputContentType {
+                        hint: hint_bits,
+                        purpose,
+                    },
+                );
+            },
+            zwp_text_input_v1::Request::SetCursorRectangle {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state
+                    .text_input_manager_state
+                    .registry
+                    .set_cursor_rectangle(id, Rectangle::new(x, y, width, height));
+            },
+            zwp_text_input_v1::Request::CommitState { serial } => {
+                if let Some(req) =
+                    state
+                        .text_input_manager_state
+                        .registry
+                        .v1_commit_state(id, serial, can_forward)
+                {
+                    state
+                        .serializer
+                        .writer()
+                        .send(SendType::Object(Request::TextInput(req)));
+                }
+            },
+            zwp_text_input_v1::Request::ShowInputPanel
+            | zwp_text_input_v1::Request::HideInputPanel
+            | zwp_text_input_v1::Request::SetPreferredLanguage { .. }
+            | zwp_text_input_v1::Request::InvokeAction { .. } => {},
+            _ => {},
+        }
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn destroyed(
+        state: &mut Self,
+        _client: BackendClientId,
+        _resource: &ZwpTextInputV1,
         data: &TextInputResourceData,
     ) {
         if let Some(id) = data.id {
