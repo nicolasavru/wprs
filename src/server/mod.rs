@@ -20,16 +20,22 @@ use std::collections::hash_map::Entry;
 use std::mem;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
+#[cfg(feature = "dmabuf")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(feature = "dmabuf")]
+use smithay::backend::allocator::format::FormatSet;
 use smithay::input::Seat;
 use smithay::input::SeatState;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
+#[cfg(feature = "dmabuf")]
+use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::channel as calloop_channel;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
@@ -48,6 +54,8 @@ use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
+#[cfg(feature = "dmabuf")]
+use smithay::wayland::dmabuf::DmabufState;
 use smithay::wayland::fixes::FixesState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
@@ -66,6 +74,7 @@ use smithay::wayland::xdg_system_bell::XdgSystemBellState;
 use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 
 use crate::args::AdaptiveHybridConfig;
+use crate::args::DmabufConfig;
 use crate::args::FramerateSetting;
 use crate::args::VideoModeConfig;
 use crate::compositor_utils;
@@ -121,6 +130,7 @@ use crate::video::tracker::VideoModeTracker;
 
 pub mod client_handlers;
 pub mod data_device;
+pub mod dmabuf;
 mod encode_worker;
 pub mod link_estimator;
 pub(crate) mod presentation;
@@ -133,6 +143,13 @@ mod tests;
 mod touch;
 
 use data_device::WprsDataDeviceState;
+#[cfg(feature = "dmabuf")]
+use dmabuf::DmabufBackend;
+#[cfg(feature = "dmabuf")]
+use dmabuf::DmabufFenceBlockerTracker;
+#[cfg(feature = "dmabuf")]
+use dmabuf::InFlightDmabufReadback;
+use dmabuf::SurfaceDmabufState;
 use encode_worker::EncodeJobDone;
 use encode_worker::EncodeJobOutcome;
 use encode_worker::EncodePipeline;
@@ -259,6 +276,9 @@ pub(crate) struct TrackedSurfaceState {
     /// deferred backpressure flushes, released when replaced, detached, or
     /// destroyed.
     pub(crate) committed_wl_buffer: Option<WlBuffer>,
+    /// Per-surface DMA-BUF CPU backing, generation counter, and unread pending
+    /// dmabuf commit state.
+    pub(crate) dmabuf: SurfaceDmabufState,
 }
 
 impl TrackedSurfaceState {
@@ -852,7 +872,7 @@ pub struct SyncedSurfaceBuffer {
 
 /// Advises glibc to return freed `brk` heap pages (such as dropped dormant
 /// shadow buffers below dynamic `M_MMAP_THRESHOLD`) back to the OS.
-fn release_freed_heap_memory() {
+pub(crate) fn release_freed_heap_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
     // SAFETY: `malloc_trim(0)` is a thread-safe glibc heap-trimming hint.
     unsafe {
@@ -1496,8 +1516,11 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .lock()
             .unwrap();
         tracked.set_committed_wl_buffer(None);
+        tracked.dmabuf.clear();
         let surface_state = &tracked.state;
 
+        #[cfg(feature = "dmabuf")]
+        state.cancel_dmabuf_fence_blockers_for_surface(surface_state.id);
         state.on_pointer_constraint_surface_destroyed(surface_state.id);
         state.on_text_input_surface_destroyed(surface, surface_state.id);
         state.on_idle_inhibit_surface_destroyed(surface_state.id);
@@ -1634,6 +1657,23 @@ pub struct WprsServerState {
     // move to GTK4.
     pub kde_decoration_state: KdeDecorationState,
     pub shm_state: ShmState,
+    #[cfg(feature = "dmabuf")]
+    pub dmabuf_state: DmabufState,
+    #[cfg(feature = "dmabuf")]
+    pub(crate) dmabuf_supported_formats: FormatSet,
+    /// Active hardware DMA-BUF backend + `"wprsd-gl-readback"` worker thread.
+    ///
+    /// Drop-order invariant: declared BEFORE `in_flight_dmabuf_readbacks` so
+    /// shutdown joins `"wprsd-gl-readback"` before releasing any in-flight
+    /// `WlBuffer` or signaling its `DrmSyncPoint`.
+    #[cfg(feature = "dmabuf")]
+    pub(crate) dmabuf_backend: Option<DmabufBackend>,
+    #[cfg(feature = "dmabuf")]
+    pub(crate) in_flight_dmabuf_readbacks: HashMap<u64, InFlightDmabufReadback>,
+    #[cfg(feature = "dmabuf")]
+    pub(crate) dmabuf_fence_blockers: DmabufFenceBlockerTracker<RegistrationToken>,
+    #[cfg(feature = "dmabuf")]
+    pub(crate) next_dmabuf_job_id: u64,
     pub seat_state: SeatState<Self>,
     pub output_manager_state: OutputManagerState,
     pub data_device_state: WprsDataDeviceState,
@@ -1753,6 +1793,42 @@ impl WprsServerState {
         kde_server_side_decorations: bool,
         state_dir: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::new_with_dmabuf(
+            dh,
+            lh,
+            serializer,
+            xwayland_enabled,
+            frame_interval,
+            kde_server_side_decorations,
+            state_dir,
+            DmabufConfig::off(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_dmabuf(
+        dh: DisplayHandle,
+        lh: LoopHandle<'static, Self>,
+        serializer: Serializer<Request, Event>,
+        xwayland_enabled: bool,
+        frame_interval: Duration,
+        kde_server_side_decorations: bool,
+        state_dir: Option<PathBuf>,
+        dmabuf_config: DmabufConfig,
+    ) -> Result<Self> {
+        #[cfg(feature = "dmabuf")]
+        let (dmabuf_state, dmabuf_supported_formats, dmabuf_backend) = {
+            let mut dmabuf_state = DmabufState::new();
+            let backend = DmabufBackend::init(&dmabuf_config, &dh, &lh, &mut dmabuf_state)?;
+            let formats = backend
+                .as_ref()
+                .map(|b| b.supported_formats.clone())
+                .unwrap_or_default();
+            (dmabuf_state, formats, backend)
+        };
+        #[cfg(not(feature = "dmabuf"))]
+        dmabuf::init_dmabuf_disabled(&dmabuf_config)?;
+
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "wprs");
         let _keyboard = seat
@@ -1837,6 +1913,18 @@ impl WprsServerState {
             xdg_decoration_state: XdgDecorationState::new::<Self>(&dh),
             kde_decoration_state: KdeDecorationState::new::<Self>(&dh, kde_default_decoration_mode),
             shm_state: ShmState::new::<Self>(&dh, Vec::new()),
+            #[cfg(feature = "dmabuf")]
+            dmabuf_state,
+            #[cfg(feature = "dmabuf")]
+            dmabuf_supported_formats,
+            #[cfg(feature = "dmabuf")]
+            dmabuf_backend,
+            #[cfg(feature = "dmabuf")]
+            in_flight_dmabuf_readbacks: HashMap::new(),
+            #[cfg(feature = "dmabuf")]
+            dmabuf_fence_blockers: DmabufFenceBlockerTracker::default(),
+            #[cfg(feature = "dmabuf")]
+            next_dmabuf_job_id: 0,
             seat_state,
             output_manager_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
             data_device_state: WprsDataDeviceState::new(&dh),
@@ -2168,6 +2256,65 @@ impl WprsServerState {
         self.session
             .as_ref()
             .map_or(0, |session| session.frame_backpressure.deferred_len())
+    }
+
+    /// Returns whether the hardware Linux DMA-BUF backend is active and
+    /// advertising `zwp_linux_dmabuf_v1`.
+    #[inline]
+    pub fn is_dmabuf_enabled(&self) -> bool {
+        #[cfg(feature = "dmabuf")]
+        {
+            self.dmabuf_backend.is_some()
+        }
+        #[cfg(not(feature = "dmabuf"))]
+        {
+            false
+        }
+    }
+
+    /// Returns the DRM render node path opened for Linux DMA-BUF GLES readback,
+    /// or `None` when running in `wl_shm`-only mode.
+    #[cfg(feature = "dmabuf")]
+    #[inline]
+    pub fn dmabuf_render_node_path(&self) -> Option<&Path> {
+        self.dmabuf_backend
+            .as_ref()
+            .map(|backend| backend.render_node_path.as_path())
+    }
+
+    /// Unregisters and drops all pending async DMA-BUF / syncobj fence blocker
+    /// `calloop` sources belonging to `surface_id`.
+    #[cfg(feature = "dmabuf")]
+    pub(crate) fn cancel_dmabuf_fence_blockers_for_surface(&mut self, surface_id: WlSurfaceId) {
+        for token in self.dmabuf_fence_blockers.take_for_surface(surface_id) {
+            self.lh.remove(token);
+        }
+    }
+
+    /// Returns a completed readback pixel buffer to `"wprsd-gl-readback"` for
+    /// capacity reuse on subsequent frames.
+    #[cfg(feature = "dmabuf")]
+    pub(crate) fn recycle_dmabuf_readback_buffer(&self, buf: Vec<u8>) {
+        if let Some(backend) = self.dmabuf_backend.as_ref() {
+            backend.recycle_readback_buffer(buf, Instant::now());
+        }
+    }
+
+    /// Returns whether `surface_id` currently has a GLES dmabuf readback job
+    /// running on `"wprsd-gl-readback"`.
+    #[inline]
+    pub(crate) fn has_dmabuf_readback_in_flight(&self, surface_id: WlSurfaceId) -> bool {
+        #[cfg(feature = "dmabuf")]
+        {
+            self.in_flight_dmabuf_readbacks
+                .values()
+                .any(|job| job.surface_id == surface_id)
+        }
+        #[cfg(not(feature = "dmabuf"))]
+        {
+            let _ = surface_id;
+            false
+        }
     }
 
     /// Returns whether an off-main-thread Phase-B encode job is currently running.
@@ -2761,7 +2908,8 @@ impl WprsServerState {
                 if self.active_session().is_some_and(|session| {
                     session.frame_backpressure.is_deferred(surface_id)
                         || session.is_surface_paused(surface_id)
-                }) {
+                }) || self.has_dmabuf_readback_in_flight(surface_id)
+                {
                     self.hold_frame_callbacks(&surface, surface_id, callbacks, now);
                 } else {
                     self.fire_frame_callbacks(&surface, callbacks);
@@ -2935,56 +3083,117 @@ impl WprsServerState {
     }
 
     /// Compresses up to [`constants::MAX_DORMANT_COMPRESS_PER_TICK`] eligible
-    /// idle surface shadow buffers in place, returning the number of surfaces
-    /// compressed on this tick.
+    /// idle surface shadow buffers and `DmabufCpuBacking` buffers in place
+    /// (including detached `DmabufCpuBacking` surfaces when no `wprsc` session
+    /// is connected), and releases any idle recycled GLES readback scratch
+    /// buffer, returning the number of buffers compressed on this tick.
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn compress_dormant_shadows(&mut self, now: Instant) -> usize {
+        enum DormantCandidate {
+            SessionShadow(WlSurfaceId),
+            DmabufBacking(WlSurfaceId, WlSurface),
+        }
+
         if self.compressor.is_none() {
             // Phase B currently owns `compressor`; retry on the next sweep tick.
             return 0;
         }
-        let Some(session) = self.session.as_mut() else {
-            return 0;
-        };
-        let mut candidates: Vec<(Instant, WlSurfaceId)> = session
-            .surfaces
-            .iter()
-            .filter_map(|(&id, surface_state)| {
-                let synced = surface_state.synced_buffer.as_ref()?;
-                (synced.shadow.is_dormant_compressible()
+        let mut candidates: Vec<(Instant, u8, WlSurfaceId, DormantCandidate)> = Vec::new();
+        if let Some(session) = self.session.as_ref() {
+            for (&id, surface_state) in &session.surfaces {
+                if let Some(synced) = surface_state.synced_buffer.as_ref()
+                    && synced.shadow.is_dormant_compressible()
                     && now.saturating_duration_since(synced.last_active)
-                        >= constants::DORMANT_SHADOW_IDLE_TIMEOUT)
-                    .then_some((synced.last_active, id))
-            })
-            .collect();
-        if candidates.is_empty() {
-            return 0;
+                        >= constants::DORMANT_SHADOW_IDLE_TIMEOUT
+                {
+                    candidates.push((
+                        synced.last_active,
+                        0,
+                        id,
+                        DormantCandidate::SessionShadow(id),
+                    ));
+                }
+            }
         }
+        for (&id, obj_id) in &self.object_map {
+            let Ok(surface) = WlSurface::from_id(&self.dh, obj_id.clone()) else {
+                continue;
+            };
+            if !surface.is_alive() {
+                continue;
+            }
+            let eligible_last_active = compositor::with_states(&surface, |surface_data| {
+                let locked = surface_data.data_map.get::<LockedSurfaceState>()?;
+                let tracked = locked.0.lock().unwrap();
+                let backing = tracked.dmabuf.cpu_backing.as_ref()?;
+                (backing.is_dormant_compressible()
+                    && now.saturating_duration_since(backing.last_active())
+                        >= constants::DORMANT_SHADOW_IDLE_TIMEOUT)
+                    .then_some(backing.last_active())
+            });
+            if let Some(last_active) = eligible_last_active {
+                candidates.push((
+                    last_active,
+                    1,
+                    id,
+                    DormantCandidate::DmabufBacking(id, surface),
+                ));
+            }
+        }
+
         // Compress the oldest dormant surfaces first; break ties deterministically.
-        candidates.sort_unstable_by_key(|&(last_active, id)| (last_active, id.0));
+        candidates.sort_unstable_by_key(|&(last_active, kind, id, _)| (last_active, kind, id.0));
 
         let compressor = self
             .compressor
             .as_mut()
             .expect("compressor availability checked above");
+        let mut session = self.session.as_mut();
         let mut attempts = 0usize;
         let mut compressed = 0usize;
-        for (_, id) in candidates {
+        for (_, _, _, candidate) in candidates {
             if attempts >= constants::MAX_DORMANT_COMPRESS_PER_TICK {
                 break;
             }
-            if let Some(synced) = session
-                .surfaces
-                .get_mut(&id)
-                .and_then(|s| s.synced_buffer.as_mut())
-            {
-                attempts += 1;
-                if synced.shadow.compress_dormant(compressor) {
-                    compressed += 1;
-                }
+            match candidate {
+                DormantCandidate::SessionShadow(id) => {
+                    if let Some(synced) = session
+                        .as_deref_mut()
+                        .and_then(|s| s.surfaces.get_mut(&id))
+                        .and_then(|s| s.synced_buffer.as_mut())
+                    {
+                        attempts += 1;
+                        if synced.shadow.compress_dormant(compressor) {
+                            compressed += 1;
+                        }
+                    }
+                },
+                DormantCandidate::DmabufBacking(_id, surface) => {
+                    let did_attempt = compositor::with_states(&surface, |surface_data| {
+                        let locked = surface_data.data_map.get::<LockedSurfaceState>()?;
+                        let mut tracked = locked.0.lock().unwrap();
+                        let backing = tracked.dmabuf.cpu_backing.as_mut()?;
+                        Some(backing.compress_dormant(compressor))
+                    });
+                    if let Some(was_compressed) = did_attempt {
+                        attempts += 1;
+                        if was_compressed {
+                            compressed += 1;
+                        }
+                    }
+                },
             }
         }
-        if compressed > 0 {
+
+        #[cfg(feature = "dmabuf")]
+        let freed_scratch = self.dmabuf_backend.as_ref().is_some_and(|backend| {
+            backend
+                .drop_recycled_readback_buffer_if_idle(now, constants::DORMANT_SHADOW_IDLE_TIMEOUT)
+        });
+        #[cfg(not(feature = "dmabuf"))]
+        let freed_scratch = false;
+
+        if compressed > 0 || freed_scratch {
             release_freed_heap_memory();
         }
         compressed
@@ -3020,6 +3229,7 @@ impl WprsServerState {
                     pending_toplevel_icon: None,
                     toplevel_icon: None,
                     committed_wl_buffer: None,
+                    dmabuf: SurfaceDmabufState::default(),
                 }))
             })
         });

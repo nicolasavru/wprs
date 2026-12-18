@@ -251,6 +251,59 @@ impl SyncTreeTracker {
         }
     }
 
+    #[cfg(feature = "dmabuf")]
+    fn nearest_desync_ancestor_in<N>(
+        mut ancestor: Option<N>,
+        parent_of: &impl Fn(&N) -> Option<N>,
+        is_sync: &impl Fn(&N) -> bool,
+        id: &impl Fn(&N) -> WlSurfaceId,
+    ) -> Option<WlSurfaceId> {
+        while let Some(cur) = ancestor {
+            if !is_sync(&cur) {
+                return Some(id(&cur));
+            }
+            ancestor = parent_of(&cur);
+        }
+        None
+    }
+
+    #[cfg(feature = "dmabuf")]
+    fn mark_sync_refresh_in<N>(
+        &mut self,
+        surface_id: WlSurfaceId,
+        parent: Option<N>,
+        parent_of: &impl Fn(&N) -> Option<N>,
+        is_sync: &impl Fn(&N) -> bool,
+        id: &impl Fn(&N) -> WlSurfaceId,
+    ) -> bool {
+        self.mark_dirty_sync(surface_id);
+        if let Some(ancestor_id) = Self::nearest_desync_ancestor_in(parent, parent_of, is_sync, id)
+        {
+            self.mark_deferred_ancestor(ancestor_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks an asynchronously updated synchronized subsurface dirty and queues
+    /// its nearest desynchronized ancestor for flushing, returning `true` if
+    /// such an ancestor exists.
+    #[cfg(feature = "dmabuf")]
+    pub(crate) fn mark_sync_refresh(
+        &mut self,
+        surface_id: WlSurfaceId,
+        parent: Option<WlSurface>,
+    ) -> bool {
+        self.mark_sync_refresh_in(
+            surface_id,
+            parent,
+            &compositor::get_parent,
+            &compositor::is_sync_subsurface,
+            &WlSurfaceId::from_surface,
+        )
+    }
+
     /// Returns a deterministic snapshot of tracked deferred sync ancestors in
     /// `O(|deferred_ancestors| log |deferred_ancestors|)` time (and `O(1)`
     /// without allocating when empty).
