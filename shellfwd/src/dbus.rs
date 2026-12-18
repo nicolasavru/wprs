@@ -68,6 +68,7 @@ use crate::protocol::MAX_IMAGE_DIM;
 use crate::protocol::NotificationHints;
 use crate::protocol::NotificationImage;
 use crate::protocol::NotifyRequest;
+use crate::protocol::is_safe_activation_token;
 use crate::protocol::is_safe_hint_identifier;
 use crate::protocol::is_safe_icon_name;
 
@@ -183,6 +184,9 @@ pub enum RemoteBusEvent {
 /// daemon and queued for `shellfwd`'s event loop.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum LocalBusSignal {
+    /// Local daemon minted an `xdg_activation_v1` token immediately ahead of
+    /// `ActionInvoked`.
+    ActivationToken { local_id: u32, token: String },
     /// User clicked an action button on a local notification.
     ActionInvoked { local_id: u32, action_key: String },
     /// Local notification closed.
@@ -203,6 +207,9 @@ pub trait RemoteNotificationBus {
 
     /// Updates the capabilities returned by `GetCapabilities`.
     fn set_capabilities(&mut self, capabilities: Vec<String>);
+
+    /// Emits `org.freedesktop.Notifications.ActivationToken` on the remote bus.
+    fn emit_activation_token(&mut self, remote_id: u32, token: &str) -> Result<()>;
 
     /// Emits `org.freedesktop.Notifications.ActionInvoked` on the remote bus.
     fn emit_action_invoked(&mut self, remote_id: u32, action_key: &str) -> Result<()>;
@@ -589,6 +596,13 @@ impl NotificationsIface {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    async fn activation_token(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        activation_token: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     async fn action_invoked(
         emitter: &SignalEmitter<'_>,
         id: u32,
@@ -662,6 +676,18 @@ impl RemoteNotificationBus for ZbusRemoteNotifications {
         guard.capabilities = sanitized;
     }
 
+    fn emit_activation_token(&mut self, remote_id: u32, token: &str) -> Result<()> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(());
+        };
+        let emitter = SignalEmitter::new(conn.inner(), NOTIFICATIONS_OBJECT_PATH)
+            .context("Failed to build SignalEmitter for ActivationToken.")?;
+        zbus::block_on(NotificationsIface::activation_token(
+            &emitter, remote_id, token,
+        ))
+        .context("Failed to emit ActivationToken D-Bus signal.")
+    }
+
     fn emit_action_invoked(&mut self, remote_id: u32, action_key: &str) -> Result<()> {
         let Some(conn) = self.conn.as_ref() else {
             return Ok(());
@@ -723,6 +749,16 @@ fn run_local_signal_listener(
             continue;
         };
         let signal = match member.as_str() {
+            "ActivationToken" => match msg.body().deserialize::<(u32, String)>() {
+                Ok((local_id, token)) if local_id != 0 && is_safe_activation_token(&token) => {
+                    LocalBusSignal::ActivationToken { local_id, token }
+                },
+                Ok(_) => continue,
+                Err(err) => {
+                    debug!("Failed to decode ActivationToken signal body: {err}.");
+                    continue;
+                },
+            },
             "ActionInvoked" => match msg.body().deserialize::<(u32, String)>() {
                 Ok((local_id, action_key)) if local_id != 0 && !action_key.is_empty() => {
                     LocalBusSignal::ActionInvoked {

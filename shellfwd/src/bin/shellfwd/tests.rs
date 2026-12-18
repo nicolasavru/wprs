@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use clap::CommandFactory;
+
 use super::*;
 
 #[test]
@@ -20,8 +22,19 @@ fn parses_default_args() {
     assert!(args.socket.is_none());
     assert!(args.dbus_address.is_none());
     assert!(args.prefix.is_none());
+    assert!(!args.tray);
     assert!(args.reconnect);
     assert_eq!(args.log_level, "info");
+
+    let tray_arg = Args::command()
+        .get_arguments()
+        .find(|arg| arg.get_id() == "tray")
+        .expect("tray argument exists")
+        .clone();
+    assert_eq!(
+        tray_arg.get_env().and_then(|v| v.to_str()),
+        Some("SHELLFWD_TRAY"),
+    );
 }
 
 #[test]
@@ -34,6 +47,7 @@ fn parses_explicit_flags_and_rejects_invalid_prefix() {
         "unix:path=/tmp/local-bus.sock",
         "--prefix",
         "[dev] ",
+        "--tray",
         "--reconnect=false",
         "--log-level=debug",
     ])
@@ -47,8 +61,14 @@ fn parses_explicit_flags_and_rejects_invalid_prefix() {
         Some("unix:path=/tmp/local-bus.sock"),
     );
     assert_eq!(args.prefix.as_deref(), Some("[dev] "));
+    assert!(args.tray);
     assert!(!args.reconnect);
     assert_eq!(args.log_level, "debug");
+
+    let tray_false = Args::try_parse_from(["shellfwd", "--tray=false"]).unwrap();
+    assert!(!tray_false.tray);
+    let tray_true = Args::try_parse_from(["shellfwd", "--tray=true"]).unwrap();
+    assert!(tray_true.tray);
 
     assert!(Args::try_parse_from(["shellfwd", "--prefix", "bad\nprefix"]).is_err());
     assert!(Args::try_parse_from(["shellfwd", "--prefix", &"x".repeat(65)]).is_err());

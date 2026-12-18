@@ -13,20 +13,23 @@
 // limitations under the License.
 
 //! Remote desktop shell forwarding daemon (`shellfwdd`) claiming
-//! `org.freedesktop.Notifications` on the remote session D-Bus and relaying
-//! notifications over a Unix stream socket with 0% idle CPU while detached.
+//! `org.freedesktop.Notifications` and `org.kde.StatusNotifierWatcher` on the
+//! remote session D-Bus and relaying notifications and system-tray state over
+//! a Unix stream socket with 0% idle CPU while detached.
 
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
+use clap::ArgAction;
 use clap::Parser;
 use nix::sys::signal::SigSet;
 use nix::sys::signal::Signal;
 use nix::sys::signalfd::SfdFlags;
 use nix::sys::signalfd::SignalFd;
 use shellfwd::dbus::ZbusRemoteNotifications;
+use shellfwd::protocol::CAP_TRAY;
 use shellfwd::server::ServerConfig;
 use shellfwd::server::run_server;
 use shellfwd::systemd::adopt_systemd_socket;
@@ -35,6 +38,7 @@ use shellfwd::systemd::default_socket_path;
 use shellfwd::systemd::ensure_private_dir_0700;
 use shellfwd::systemd::notify_ready;
 use shellfwd::systemd::notify_stopping;
+use shellfwd::tray_dbus::ZbusRemoteTray;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -47,7 +51,7 @@ const SOCKET_MODE: u32 = 0o600;
 #[command(
     name = "shellfwdd",
     version,
-    about = "Remote desktop shell forwarding daemon (org.freedesktop.Notifications) over Unix stream sockets"
+    about = "Remote desktop shell forwarding daemon (notifications and StatusNotifierItem tray) over Unix stream sockets"
 )]
 struct Args {
     /// Unix socket path to bind when not running under systemd socket
@@ -59,6 +63,18 @@ struct Args {
     /// `$DBUS_SESSION_BUS_ADDRESS`).
     #[arg(long)]
     dbus_address: Option<String>,
+
+    /// Claim `org.kde.StatusNotifierWatcher` and proxy remote system-tray items
+    /// (`true` by default; degrades cleanly to notifications-only if another
+    /// watcher owns the bus name).
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+    )]
+    tray: bool,
 
     /// Log level filter (error, warn, info, debug, trace).
     #[arg(long, default_value = "info")]
@@ -127,14 +143,21 @@ fn main() -> Result<()> {
     let mut bus = ZbusRemoteNotifications::connect(args.dbus_address.as_deref())?;
     info!("Claimed org.freedesktop.Notifications on remote session D-Bus.");
 
+    let mut tray = if args.tray {
+        ZbusRemoteTray::try_connect(args.dbus_address.as_deref())
+    } else {
+        info!("System-tray proxying disabled (--tray=false).");
+        None
+    };
+
+    let mut config = ServerConfig::default();
+    if tray.is_some() {
+        config.supported_capabilities |= CAP_TRAY;
+    }
+
     notify_ready();
 
-    let res = run_server(
-        listener,
-        ServerConfig::default(),
-        &mut bus,
-        signal_fd.as_fd(),
-    );
+    let res = run_server(listener, config, &mut bus, &mut tray, signal_fd.as_fd());
     notify_stopping();
     res
 }
