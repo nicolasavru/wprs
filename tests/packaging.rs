@@ -195,6 +195,15 @@ mod tests {
                 && deb.system_units.contains("fidofwdd.socket"),
             "Both packages must install fidofwdd.service and fidofwdd.socket.",
         );
+        assert!(
+            deb.bins.contains("shellfwd") && deb.bins.contains("shellfwdd"),
+            "Both packages must install shellfwd and shellfwdd.",
+        );
+        assert!(
+            deb.user_units.contains("shellfwdd.service")
+                && deb.user_units.contains("shellfwdd.socket"),
+            "Both packages must install shellfwdd.service and shellfwdd.socket.",
+        );
         assert_eq!(
             deb.udev_rules, arch.udev_rules,
             "debian/install and PKGBUILD must install the same udev rules.",
@@ -318,7 +327,7 @@ mod tests {
             pkgbuild.contains("objcopy --compress-debug-sections=zlib"),
             "PKGBUILD must compress DWARF sections with zlib.",
         );
-        for companion in ["audiofwd", "fidofwd"] {
+        for companion in ["audiofwd", "fidofwd", "shellfwd"] {
             assert!(
                 rules.contains(&format!(
                     "\tcargo build --manifest-path {companion}/Cargo.toml --locked --release --bins"
