@@ -1480,9 +1480,52 @@ fn test_xauthority_file_mode_0600_cleanup_and_live_xwayland_auth_and_wmname() {
             .unwrap()
             .value;
         let rm_str = String::from_utf8_lossy(&rm_bytes);
+        // Without outer `wp_viewporter`, `xwayland_client_scale` stays `1.0` so
+        // X11 clients are not double-scaled by the host compositor.
         assert!(
-            rm_str.contains("Xft.dpi:\t192\n"),
+            rm_str.contains("Xft.dpi:\t96\n"),
             "RESOURCE_MANAGER={rm_str:?}"
+        );
+
+        // Once compositor-side `client_scale = 2.0` is active, both root
+        // geometry metadata and `Xft.dpi` reflect `2.0x`.
+        state.compositor_state.xwayland_client_scale = 2.0;
+        state.sync_x11_outputs_metadata();
+        let geom_2x: Vec<u32> = conn
+            .get_property(false, root, geom_atom, AtomEnum::CARDINAL, 0, 4)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .unwrap()
+            .collect();
+        let work_2x: Vec<u32> = conn
+            .get_property(false, root, work_atom, AtomEnum::CARDINAL, 0, 4)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .unwrap()
+            .collect();
+        assert_eq!(geom_2x, vec![6400, 2160]);
+        assert_eq!(work_2x, vec![0, 0, 6400, 2160]);
+        let rm_bytes_2x = conn
+            .get_property(
+                false,
+                root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                0,
+                4096,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value;
+        let rm_str_2x = String::from_utf8_lossy(&rm_bytes_2x);
+        assert!(
+            rm_str_2x.contains("Xft.dpi:\t192\n"),
+            "RESOURCE_MANAGER={rm_str_2x:?}"
         );
 
         // Unauthenticated connection (empty cookie) is rejected.

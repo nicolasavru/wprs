@@ -190,6 +190,8 @@ use crate::xwayland_xdg_shell::reconnect::InitialOuterSyncData;
 use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
 use crate::xwayland_xdg_shell::sanitize_wayland_mimes;
 use crate::xwayland_xdg_shell::sanitize_wayland_string;
+use crate::xwayland_xdg_shell::scaling::OuterFractionalScaleManager;
+use crate::xwayland_xdg_shell::scaling::OuterViewporter;
 use crate::xwayland_xdg_shell::shape::apply_bounding_shape_mask;
 use crate::xwayland_xdg_shell::tablet::OuterTabletManager;
 use crate::xwayland_xdg_shell::truncate_frame_title;
@@ -570,6 +572,8 @@ pub struct XwaylandClientState {
     pub(crate) toplevel_icon_manager: Option<OuterToplevelIconManager>,
     pub(crate) alpha_modifier_manager: Option<OuterAlphaModifierManager>,
     pub(crate) cursor_shape_manager: Option<OuterCursorShapeManager>,
+    pub(crate) viewporter: Option<OuterViewporter>,
+    pub(crate) fractional_scale_manager: Option<OuterFractionalScaleManager>,
     pub(crate) xdg_dialog_manager: Option<HostXdgWmDialog>,
     pub registry_state: RegistryState,
     pub seat_state: SeatState,
@@ -651,6 +655,8 @@ impl XwaylandClientState {
         let toplevel_icon_manager = OuterToplevelIconManager::bind(globals, &qh);
         let alpha_modifier_manager = OuterAlphaModifierManager::bind(globals, &qh);
         let cursor_shape_manager = OuterCursorShapeManager::bind(globals, &qh);
+        let viewporter = OuterViewporter::bind(globals, &qh);
+        let fractional_scale_manager = OuterFractionalScaleManager::bind(globals, &qh);
         let registry_state = RegistryState::new(globals);
         let seat_state = SeatState::new(globals, &qh);
         let output_state = OutputState::new(globals, &qh);
@@ -679,6 +685,8 @@ impl XwaylandClientState {
             toplevel_icon_manager,
             alpha_modifier_manager,
             cursor_shape_manager,
+            viewporter,
+            fractional_scale_manager,
             xdg_dialog_manager,
             registry_state,
             seat_state,
@@ -757,6 +765,9 @@ impl CompositorHandler for WprsState {
         else {
             return;
         };
+        if xwayland_surface.preferred_fractional_scale.is_some() {
+            return;
+        }
         let scale = new_factor.max(1) as f64;
         let committed_size = xwayland_surface.committed_logical_size();
         if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
@@ -812,10 +823,8 @@ impl CompositorHandler for WprsState {
             xwayland_surface.frame_callback_pending = false;
             if xwayland_surface.pending_frame_commit
                 && xwayland_surface.ready()
-                && let Some(pool) = self
-                    .outer
-                    .as_mut()
-                    .and_then(|outer| outer.client_state.pool.as_mut())
+                && let Some(client_state) = self.outer.as_mut().map(|outer| &mut outer.client_state)
+                && let Some(pool) = client_state.pool.as_mut()
             {
                 let has_free_slot = xwayland_surface
                     .buffer
@@ -850,6 +859,11 @@ impl CompositorHandler for WprsState {
                         {
                             frame.draw();
                         }
+                        let _ = xwayland_surface.sync_outer_viewport(
+                            self.compositor_state.xwayland_client_scale(),
+                            client_state.viewporter.as_ref(),
+                            qh,
+                        );
                         xwayland_surface.request_frame(qh);
                         xwayland_surface.try_draw_buffer();
                         xwayland_surface.commit();
@@ -934,6 +948,7 @@ impl OutputHandler for WprsState {
             let _ = conn.flush();
         }
         self.sync_x11_outputs_metadata();
+        self.recompute_xwayland_client_scale();
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -944,6 +959,7 @@ impl OutputHandler for WprsState {
         self.compositor_state
             .update_output(OutputInfo::from_sctk(output_info));
         self.sync_x11_outputs_metadata();
+        self.recompute_xwayland_client_scale();
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -957,6 +973,7 @@ impl OutputHandler for WprsState {
             .destroy_output(OutputInfo::from_sctk(output_info));
         self.remove_output_from_surfaces(output_id, removed.as_ref());
         self.sync_x11_outputs_metadata();
+        self.recompute_xwayland_client_scale();
     }
 }
 
@@ -1004,6 +1021,7 @@ impl WindowHandler for WprsState {
         let committed_size = xwayland_surface.committed_logical_size();
         let surface_output_ids = &xwayland_surface.output_ids;
 
+        let preferred_fractional_scale = xwayland_surface.preferred_fractional_scale;
         let xdg_toplevel = match &mut xwayland_surface.role {
             Some(Role::XdgToplevel(xdg_toplevel)) => xdg_toplevel,
             _ => unreachable!(
@@ -1045,11 +1063,13 @@ impl WindowHandler for WprsState {
         };
         target_size.log_and_ignore(loc!());
 
-        if let Some(frame) = xdg_toplevel.window_frame.as_mut()
-            && !frame.is_hidden()
-            && frame.is_dirty()
-        {
-            frame.draw();
+        if let Some(frame) = xdg_toplevel.window_frame.as_mut() {
+            if let Some(pref_scale) = preferred_fractional_scale {
+                frame.set_scaling_factor(pref_scale);
+            }
+            if !frame.is_hidden() && frame.is_dirty() {
+                frame.draw();
+            }
         }
 
         // The code below commits the buffer we received but couldn't attach
@@ -3677,6 +3697,8 @@ impl ProvidesRegistryState for WprsState {
         OuterToplevelIconManager,
         OuterAlphaModifierManager,
         OuterCursorShapeManager,
+        OuterViewporter,
+        OuterFractionalScaleManager,
         HostXdgWmDialog,
     ];
 }

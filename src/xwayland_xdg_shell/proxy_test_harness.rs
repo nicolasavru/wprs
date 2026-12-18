@@ -32,6 +32,8 @@ use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_al
 use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_v1 as srv_alpha_mgr;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1 as srv_cursor_dev;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as srv_cursor_mgr;
+use smithay::reexports::wayland_protocols::wp::fractional_scale::v1::server::wp_fractional_scale_manager_v1 as srv_frac_mgr;
+use smithay::reexports::wayland_protocols::wp::fractional_scale::v1::server::wp_fractional_scale_v1 as srv_frac;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1 as srv_confined;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1 as srv_locked;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1 as srv_constraints;
@@ -47,6 +49,8 @@ use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_p
 use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_seat_v2 as srv_tablet_seat;
 use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_tool_v2 as srv_tablet_tool;
 use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_v2 as srv_tablet;
+use smithay::reexports::wayland_protocols::wp::viewporter::server::wp_viewport as srv_viewport;
+use smithay::reexports::wayland_protocols::wp::viewporter::server::wp_viewporter as srv_viewporter;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1 as srv_act_tok;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1 as srv_act;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_surface as srv_xdg_surf;
@@ -74,6 +78,7 @@ use smithay::reexports::wayland_server::protocol::wl_data_device as srv_data_dev
 use smithay::reexports::wayland_server::protocol::wl_data_device_manager as srv_ddm;
 use smithay::reexports::wayland_server::protocol::wl_data_source as srv_data_src;
 use smithay::reexports::wayland_server::protocol::wl_keyboard as srv_keyboard;
+use smithay::reexports::wayland_server::protocol::wl_output as srv_output;
 use smithay::reexports::wayland_server::protocol::wl_pointer as srv_pointer;
 use smithay::reexports::wayland_server::protocol::wl_region as srv_region;
 use smithay::reexports::wayland_server::protocol::wl_seat as srv_seat;
@@ -121,6 +126,9 @@ pub(crate) struct TestHostConfig {
     pub(crate) toplevel_icon: bool,
     pub(crate) alpha_modifier: bool,
     pub(crate) cursor_shape_version: Option<u32>,
+    pub(crate) viewporter: bool,
+    pub(crate) fractional_scale: bool,
+    pub(crate) output_scales: Vec<i32>,
 }
 
 impl TestHostConfig {
@@ -147,6 +155,7 @@ impl TestHostConfig {
             toplevel_icon: true,
             alpha_modifier: true,
             cursor_shape_version: Some(2),
+            ..Self::default()
         }
     }
 }
@@ -154,6 +163,14 @@ impl TestHostConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum HostEvent {
     SurfaceCommit(u32),
+    SurfaceSetBufferScale {
+        surface: u32,
+        scale: i32,
+    },
+    SurfaceAttach {
+        surface: u32,
+        buffer: Option<u32>,
+    },
     SurfaceDestroy(u32),
     PointerSetCursor {
         serial: u32,
@@ -278,6 +295,28 @@ pub(crate) enum HostEvent {
         shape: u32,
     },
     CursorShapeDestroy(u32),
+    ViewportGet {
+        id: u32,
+        surface: u32,
+    },
+    ViewportSetSource {
+        id: u32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    },
+    ViewportSetDestination {
+        id: u32,
+        w: i32,
+        h: i32,
+    },
+    ViewportDestroy(u32),
+    FractionalScaleGet {
+        id: u32,
+        surface: u32,
+    },
+    FractionalScaleDestroy(u32),
 }
 
 fn wenum_raw<T: Into<u32>>(v: WEnum<T>) -> u32 {
@@ -300,6 +339,8 @@ pub(crate) struct TestHostServer {
     pub(crate) toplevel_icon_global: Option<GlobalId>,
     pub(crate) cursor_shape_global: Option<GlobalId>,
     pub(crate) activation_global: Option<GlobalId>,
+    pub(crate) viewporter_global: Option<GlobalId>,
+    pub(crate) fractional_scale_global: Option<GlobalId>,
     pub(crate) seats: Vec<srv_seat::WlSeat>,
     pub(crate) pointers: Vec<srv_pointer::WlPointer>,
     pub(crate) touches: Vec<srv_touch::WlTouch>,
@@ -310,6 +351,8 @@ pub(crate) struct TestHostServer {
     pub(crate) tablet_seats: Vec<srv_tablet_seat::ZwpTabletSeatV2>,
     pub(crate) activation_tokens: Vec<srv_act_tok::XdgActivationTokenV1>,
     pub(crate) icon_managers: Vec<srv_icon_mgr::XdgToplevelIconManagerV1>,
+    pub(crate) fractional_scales: Vec<(u32, srv_frac::WpFractionalScaleV1)>,
+    pub(crate) outputs: Vec<srv_output::WlOutput>,
 }
 
 impl TestHostServer {
@@ -457,6 +500,18 @@ impl ServerDispatch<srv_surface::WlSurface, ()> for TestHostServer {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
+            srv_surface::Request::Attach { buffer, .. } => {
+                state.events.push(HostEvent::SurfaceAttach {
+                    surface: resource.id().protocol_id(),
+                    buffer: buffer.map(|b| b.id().protocol_id()),
+                });
+            },
+            srv_surface::Request::SetBufferScale { scale } => {
+                state.events.push(HostEvent::SurfaceSetBufferScale {
+                    surface: resource.id().protocol_id(),
+                    scale,
+                });
+            },
             srv_surface::Request::Commit => {
                 state
                     .events
@@ -1289,6 +1344,140 @@ impl ServerDispatch<srv_cursor_dev::WpCursorShapeDeviceV1, ()> for TestHostServe
     }
 }
 
+impl GlobalDispatch<srv_output::WlOutput, i32> for TestHostServer {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<srv_output::WlOutput>,
+        scale: &i32,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let out = data_init.init(resource, ());
+        let idx = state.outputs.len();
+        out.name(format!("OUT-{idx}"));
+        out.geometry(
+            (idx as i32) * 1920,
+            0,
+            300,
+            200,
+            srv_output::Subpixel::None,
+            "Test".to_string(),
+            "Monitor".to_string(),
+            srv_output::Transform::Normal,
+        );
+        out.mode(
+            srv_output::Mode::Current | srv_output::Mode::Preferred,
+            1920,
+            1080,
+            60_000,
+        );
+        out.scale(*scale);
+        out.done();
+        state.outputs.push(out);
+    }
+}
+impl_noop_dispatch!(srv_output::WlOutput);
+
+impl_noop_global!(srv_viewporter::WpViewporter);
+impl ServerDispatch<srv_viewporter::WpViewporter, ()> for TestHostServer {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &srv_viewporter::WpViewporter,
+        request: srv_viewporter::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let srv_viewporter::Request::GetViewport { id, surface } = request {
+            let res = data_init.init(id, ());
+            state.events.push(HostEvent::ViewportGet {
+                id: res.id().protocol_id(),
+                surface: surface.id().protocol_id(),
+            });
+        }
+    }
+}
+
+impl ServerDispatch<srv_viewport::WpViewport, ()> for TestHostServer {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &srv_viewport::WpViewport,
+        request: srv_viewport::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let id = resource.id().protocol_id();
+        match request {
+            srv_viewport::Request::SetSource {
+                x,
+                y,
+                width,
+                height,
+            } => state.events.push(HostEvent::ViewportSetSource {
+                id,
+                x,
+                y,
+                w: width,
+                h: height,
+            }),
+            srv_viewport::Request::SetDestination { width, height } => {
+                state.events.push(HostEvent::ViewportSetDestination {
+                    id,
+                    w: width,
+                    h: height,
+                })
+            },
+            srv_viewport::Request::Destroy => state.events.push(HostEvent::ViewportDestroy(id)),
+            _ => {},
+        }
+    }
+}
+
+impl_noop_global!(srv_frac_mgr::WpFractionalScaleManagerV1);
+impl ServerDispatch<srv_frac_mgr::WpFractionalScaleManagerV1, ()> for TestHostServer {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &srv_frac_mgr::WpFractionalScaleManagerV1,
+        request: srv_frac_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let srv_frac_mgr::Request::GetFractionalScale { id, surface } = request {
+            let res = data_init.init(id, ());
+            let surf_pid = surface.id().protocol_id();
+            state.events.push(HostEvent::FractionalScaleGet {
+                id: res.id().protocol_id(),
+                surface: surf_pid,
+            });
+            state.fractional_scales.push((surf_pid, res));
+        }
+    }
+}
+
+impl ServerDispatch<srv_frac::WpFractionalScaleV1, ()> for TestHostServer {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &srv_frac::WpFractionalScaleV1,
+        request: srv_frac::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, srv_frac::Request::Destroy) {
+            state.events.push(HostEvent::FractionalScaleDestroy(
+                resource.id().protocol_id(),
+            ));
+        }
+    }
+}
+
 fn build_outer_host(
     config: TestHostConfig,
 ) -> (
@@ -1333,6 +1522,15 @@ fn build_outer_host(
     let cursor_shape_global = config.cursor_shape_version.map(|v| {
         dh.create_global::<TestHostServer, srv_cursor_mgr::WpCursorShapeManagerV1, _>(v, ())
     });
+    let viewporter_global = config
+        .viewporter
+        .then(|| dh.create_global::<TestHostServer, srv_viewporter::WpViewporter, _>(1, ()));
+    let fractional_scale_global = config.fractional_scale.then(|| {
+        dh.create_global::<TestHostServer, srv_frac_mgr::WpFractionalScaleManagerV1, _>(1, ())
+    });
+    for &scale in &config.output_scales {
+        dh.create_global::<TestHostServer, srv_output::WlOutput, _>(4, scale);
+    }
 
     let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
     dh.insert_client(srv_sock, Arc::new(DummyClientData))
@@ -1348,6 +1546,8 @@ fn build_outer_host(
         toplevel_icon_global,
         cursor_shape_global,
         activation_global,
+        viewporter_global,
+        fractional_scale_global,
         ..TestHostServer::default()
     };
 

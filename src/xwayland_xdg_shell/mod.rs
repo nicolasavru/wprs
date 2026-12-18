@@ -95,6 +95,7 @@ pub(crate) mod keyboard_grab;
 #[cfg(all(test, not(miri)))]
 pub(crate) mod proxy_test_harness;
 pub mod reconnect;
+pub(crate) mod scaling;
 pub(crate) mod shape;
 pub(crate) mod tablet;
 #[cfg(test)]
@@ -123,6 +124,14 @@ use keyboard_grab::OuterKeyboardShortcutsInhibitor;
 use keyboard_grab::XWaylandKeyboardGrabBridge;
 use reconnect::OuterReconnectDriver;
 use reconnect::RetainedBuffer;
+use scaling::InnerViewportState;
+use scaling::OuterFractionalScale;
+use scaling::OuterViewport;
+use scaling::OuterViewporter;
+use scaling::ViewportBridge;
+use scaling::compute_effective_outer_viewport;
+use scaling::is_identity_scale;
+use scaling::normalize_client_scale;
 use shape::X11ShapeMirror;
 use shape::masked_retained_buffer;
 use shape::x11_shape_input_region;
@@ -568,6 +577,13 @@ pub struct XWaylandSurface {
     // protocol extensions destroy strictly before the outer `wl_surface`.
     pub(crate) alpha_modifier: Option<OuterAlphaModifierSurface>,
     pub(crate) applied_alpha_multiplier: Option<u32>,
+    pub(crate) outer_viewport: Option<OuterViewport>,
+    pub(crate) outer_fractional_scale: Option<OuterFractionalScale>,
+    pub(crate) pending_viewport: InnerViewportState,
+    pub(crate) committed_viewport: InnerViewportState,
+    pub(crate) preferred_fractional_scale: Option<f64>,
+    pub(crate) applied_outer_buffer_scale: i32,
+    pub(crate) client_scale: f64,
     pub(crate) startup_id_activated: bool,
     pub(crate) was_urgent: bool,
     // None when the surface is owned by a role object (e.g., a Window).
@@ -599,6 +615,13 @@ impl Default for XWaylandSurface {
             opaque_region: None,
             alpha_modifier: None,
             applied_alpha_multiplier: None,
+            outer_viewport: None,
+            outer_fractional_scale: None,
+            pending_viewport: InnerViewportState::default(),
+            committed_viewport: InnerViewportState::default(),
+            preferred_fractional_scale: None,
+            applied_outer_buffer_scale: 1,
+            client_scale: 1.0,
             startup_id_activated: false,
             was_urgent: false,
             local_surface: None,
@@ -639,14 +662,22 @@ impl XWaylandSurface {
     }
 
     pub(crate) fn logical_buffer_dims(&self) -> Option<(i32, i32)> {
-        self.buffer.as_ref().map(|b| {
-            logical_buffer_size(
-                b.metadata.width,
-                b.metadata.height,
-                self.buffer_scale,
-                self.buffer_transform,
-            )
-        })
+        let buf_dims = self
+            .buffer
+            .as_ref()
+            .map(|b| (b.metadata.width, b.metadata.height));
+        let has_vp = self.outer_viewport.is_some()
+            || !is_identity_scale(self.client_scale)
+            || !self.committed_viewport.is_empty();
+        compute_effective_outer_viewport(
+            &self.committed_viewport,
+            buf_dims,
+            self.buffer_scale,
+            self.buffer_transform,
+            self.client_scale,
+            has_vp,
+        )
+        .1
     }
 
     pub(crate) fn committed_logical_size(&self) -> Option<(i32, i32)> {
@@ -660,7 +691,6 @@ impl XWaylandSurface {
         buffer_transform: SctkTransform,
     ) {
         let buffer_scale = buffer_scale.max(1);
-        let scale_changed = self.buffer_scale != buffer_scale;
         let transform_changed = self.buffer_transform != buffer_transform;
         self.buffer_scale = buffer_scale;
         self.buffer_transform = buffer_transform;
@@ -668,12 +698,80 @@ impl XWaylandSurface {
         if !self.has_client_surface() {
             return;
         }
-        let wl_surface = self.wl_surface();
-        if scale_changed && wl_surface.version() >= wl_surface::REQ_SET_BUFFER_SCALE_SINCE {
+        let wl_surface = self.wl_surface().clone();
+        if self.outer_viewport.is_none()
+            && self.applied_outer_buffer_scale != buffer_scale
+            && wl_surface.version() >= wl_surface::REQ_SET_BUFFER_SCALE_SINCE
+        {
             wl_surface.set_buffer_scale(buffer_scale);
+            self.applied_outer_buffer_scale = buffer_scale;
         }
         if transform_changed && wl_surface.version() >= wl_surface::REQ_SET_BUFFER_TRANSFORM_SINCE {
             wl_surface.set_buffer_transform(buffer_transform);
+        }
+    }
+
+    pub(crate) fn clear_outer_viewport_and_restore_scale(&mut self) -> bool {
+        let mut changed = self.outer_viewport.take().is_some();
+        if self.has_client_surface() {
+            let wl_surface = self.wl_surface().clone();
+            if self.applied_outer_buffer_scale != self.buffer_scale
+                && wl_surface.version() >= wl_surface::REQ_SET_BUFFER_SCALE_SINCE
+            {
+                wl_surface.set_buffer_scale(self.buffer_scale);
+                self.applied_outer_buffer_scale = self.buffer_scale;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn sync_outer_viewport(
+        &mut self,
+        client_scale: f64,
+        viewporter: Option<&OuterViewporter>,
+        qh: &QueueHandle<WprsState>,
+    ) -> bool {
+        self.client_scale = normalize_client_scale(if viewporter.is_some() {
+            client_scale
+        } else {
+            1.0
+        });
+        let buf_dims = self
+            .buffer
+            .as_ref()
+            .map(|b| (b.metadata.width, b.metadata.height));
+        let (effective, _) = compute_effective_outer_viewport(
+            &self.committed_viewport,
+            buf_dims,
+            self.buffer_scale,
+            self.buffer_transform,
+            self.client_scale,
+            viewporter.is_some(),
+        );
+        if !self.has_client_surface() {
+            return false;
+        }
+        match (effective, viewporter) {
+            (Some(desired), Some(vp_mgr)) => {
+                let wl_surface = self.wl_surface().clone();
+                let mut changed = false;
+                if self.applied_outer_buffer_scale != 1
+                    && wl_surface.version() >= wl_surface::REQ_SET_BUFFER_SCALE_SINCE
+                {
+                    wl_surface.set_buffer_scale(1);
+                    self.applied_outer_buffer_scale = 1;
+                    changed = true;
+                }
+                let vp = self
+                    .outer_viewport
+                    .get_or_insert_with(|| vp_mgr.get_viewport(&wl_surface, qh));
+                if vp.apply(desired) {
+                    changed = true;
+                }
+                changed
+            },
+            _ => self.clear_outer_viewport_and_restore_scale(),
         }
     }
 
@@ -771,6 +869,9 @@ impl XWaylandSurface {
             local_surface
                 .wl_surface()
                 .set_buffer_scale(self.buffer_scale);
+            self.applied_outer_buffer_scale = self.buffer_scale;
+        } else {
+            self.applied_outer_buffer_scale = 1;
         }
         if self.buffer_transform != SctkTransform::Normal
             && local_surface.wl_surface().version() >= wl_surface::REQ_SET_BUFFER_TRANSFORM_SINCE
@@ -959,6 +1060,7 @@ pub struct WprsState {
     pub(crate) pointer_constraints_bridge: PointerConstraintsBridge,
     pub(crate) relative_pointer_bridge: RelativePointerBridge,
     pub(crate) tablet_bridge: TabletBridge,
+    pub(crate) viewport_bridge: ViewportBridge,
     retired_inner_globals: VecDeque<(GlobalId, Instant)>,
     retired_globals_timer_armed: bool,
     // Declared ahead of `outer` so outer roles, `wl_surface`s, and `wl_buffer`s
@@ -1012,6 +1114,7 @@ impl WprsState {
             pointer_constraints_bridge: PointerConstraintsBridge::new(),
             relative_pointer_bridge: RelativePointerBridge::new(),
             tablet_bridge: TabletBridge::new(),
+            viewport_bridge: ViewportBridge::new(),
             retired_inner_globals: VecDeque::new(),
             retired_globals_timer_armed: false,
             surfaces: HashMap::new(),
@@ -1091,6 +1194,7 @@ impl WprsState {
             pointer_constraints_bridge: PointerConstraintsBridge::new(),
             relative_pointer_bridge: RelativePointerBridge::new(),
             tablet_bridge: TabletBridge::new(),
+            viewport_bridge: ViewportBridge::new(),
             retired_inner_globals: VecDeque::new(),
             retired_globals_timer_armed: false,
             surfaces: HashMap::new(),
@@ -1396,7 +1500,7 @@ impl WprsState {
     }
 
     pub(crate) fn sync_xsettings(&mut self) {
-        let scale = self.compositor_state.global_output_scale();
+        let scale = self.compositor_state.xwayland_client_scale();
         #[cfg(any(feature = "dbus", test))]
         let settings = XftSettings::resolve(&self.portal_font_settings, scale);
         #[cfg(not(any(feature = "dbus", test)))]
@@ -1452,9 +1556,13 @@ impl WprsState {
 
     pub(crate) fn sync_x11_outputs_metadata(&mut self) {
         let rects = self.compositor_state.output_logical_rects();
+        let client_scale = self.compositor_state.xwayland_client_scale();
         if let Some(aux) = self.compositor_state.x11_aux.as_ref()
             && let Some((w, h)) = compositor::desktop_bounding_size(&rects)
-            && let Err(err) = aux.set_desktop_geometry_and_workarea(w, h)
+            && let Err(err) = aux.set_desktop_geometry_and_workarea(
+                round_to_i32_half_up(f64::from(w) * client_scale).max(1) as u32,
+                round_to_i32_half_up(f64::from(h) * client_scale).max(1) as u32,
+            )
         {
             warn!("Failed to update _NET_DESKTOP_GEOMETRY/_NET_WORKAREA: {err:#}");
         }
@@ -1553,8 +1661,12 @@ impl WprsState {
             return;
         };
 
-        let shape_input_region =
-            x11_shape_input_region(bounding_rects, input_rects, xwayland_surface.buffer_scale);
+        let client_scale = self.compositor_state.xwayland_client_scale();
+        let shape_input_region = x11_shape_input_region(
+            bounding_rects,
+            input_rects,
+            f64::from(xwayland_surface.buffer_scale.max(1)) * client_scale,
+        );
         let regions_changed = xwayland_surface
             .sync_effective_regions(
                 shape_input_region,
@@ -1882,6 +1994,10 @@ impl WprsState {
             }
             xws.alpha_modifier = None;
             xws.applied_alpha_multiplier = None;
+            xws.outer_viewport = None;
+            xws.outer_fractional_scale = None;
+            xws.preferred_fractional_scale = None;
+            xws.applied_outer_buffer_scale = 1;
             xws.role = None;
             xws.local_surface = None;
             xws.buffer = None;
@@ -2241,6 +2357,12 @@ impl WprsState {
         );
 
         xwayland_surface.output_ids = new_ids;
+        let single_output_pref = (xwayland_surface.output_ids.len() == 1)
+            .then(|| {
+                let id = *xwayland_surface.output_ids.iter().next()?;
+                Some((id, xwayland_surface.preferred_fractional_scale?))
+            })
+            .flatten();
 
         // When a configured toplevel with no active child popups moves onto a
         // different output, move its X11 geometry into that output so
@@ -2266,6 +2388,12 @@ impl WprsState {
                     .configure(Rectangle::new(new_loc.into_smithay(), geo.size))
                     .log_and_ignore(loc!());
             }
+        }
+        if let Some((output_id, pref_scale)) = single_output_pref {
+            self.compositor_state
+                .output_fractional_scales
+                .insert(output_id, pref_scale);
+            self.recompute_xwayland_client_scale();
         }
     }
 }

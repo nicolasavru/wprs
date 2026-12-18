@@ -849,6 +849,7 @@ impl WprsState {
         if !live_output_ids.is_empty() {
             self.prune_stale_cached_outputs(&live_output_ids);
         }
+        self.recompute_xwayland_client_scale();
     }
 
     /// Computes deepest-children-first teardown order across all currently
@@ -1220,6 +1221,10 @@ impl WprsState {
             // `XwaylandClientState`.
             xwayland_surface.alpha_modifier = None;
             xwayland_surface.applied_alpha_multiplier = None;
+            xwayland_surface.outer_viewport = None;
+            xwayland_surface.outer_fractional_scale = None;
+            xwayland_surface.preferred_fractional_scale = None;
+            xwayland_surface.applied_outer_buffer_scale = 1;
             xwayland_surface.role = None;
             xwayland_surface.local_surface = None;
             xwayland_surface.buffer = None;
@@ -1241,8 +1246,10 @@ impl WprsState {
             }
             drop(outer);
         }
+        self.compositor_state.output_fractional_scales.clear();
         self.sync_dynamic_input_inner_globals();
         self.sync_dynamic_tablet_inner_global();
+        self.sync_dynamic_viewporter_inner_global();
         self.sync_inner_touch_capability();
     }
 
@@ -1375,7 +1382,9 @@ impl WprsState {
 
         self.sync_dynamic_input_inner_globals();
         self.sync_dynamic_tablet_inner_global();
+        self.sync_dynamic_viewporter_inner_global();
         self.sync_inner_touch_capability();
+        self.recompute_xwayland_client_scale();
         self.rematerialize_surfaces();
         let _ = conn.flush();
         Ok(())
