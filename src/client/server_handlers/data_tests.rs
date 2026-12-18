@@ -8563,6 +8563,7 @@ fn test_wprsc_relative_pointer_frame_ordering_standalone_churn_and_filters() {
                 surface_id: sid,
                 position: (12.0, 18.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 100,
                     button: 0x110,
                     serial: 4,
                 },
@@ -15121,7 +15122,7 @@ fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
         e,
         Event::PointerFrame(frames) if frames.iter().any(|p| matches!(
             p.kind,
-            PointerEventKind::Motion
+            PointerEventKind::Motion { .. }
         ))
     )));
 

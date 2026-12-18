@@ -282,7 +282,28 @@ pub fn bind_user_socket<P: AsRef<Path>>(sock_path: P) -> Result<UnixListener> {
 }
 
 // https://github.com/nvzqz/static-assertions/issues/21
-// https://stackoverflow.com/questions/72582671/const-generics-how-to-ensure-that-usize-const-is-0
+/// Rebases 32-bit wrapping host input millisecond timestamps onto the server's
+/// local clock epoch while preserving exact inter-event deltas.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+pub struct InputTimestampRebaser {
+    offset: Option<u32>,
+}
+
+impl InputTimestampRebaser {
+    pub const fn new() -> Self {
+        Self { offset: None }
+    }
+
+    /// Anchors the first `host_ms` to `local_now_ms` and returns
+    /// `host_ms.wrapping_add(offset)` thereafter.
+    pub fn rebase(&mut self, host_ms: u32, local_now_ms: u32) -> u32 {
+        let offset = *self
+            .offset
+            .get_or_insert_with(|| local_now_ms.wrapping_sub(host_ms));
+        host_ms.wrapping_add(offset)
+    }
+}
+
 pub struct AssertN<const N: usize>;
 
 impl<const N: usize> AssertN<N> {

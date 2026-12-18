@@ -116,6 +116,7 @@ use crate::sharding_compression::default_worker_count;
 use crate::state_dir;
 use crate::systemd::SystemdNotifier;
 use crate::time::BootTime;
+use crate::utils::InputTimestampRebaser;
 use crate::utils::SerialKind;
 use crate::utils::SerialMap;
 #[cfg(feature = "av1")]
@@ -1056,6 +1057,7 @@ pub(crate) struct ClientSession {
     pub(crate) active_pointer_gesture: Option<ActivePointerGesture>,
     pub(crate) touch: ServerTouchState,
     pub(crate) serial_map: SerialMap,
+    pub(crate) input_timestamps: InputTimestampRebaser,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
     /// Whether the active `wprsc` host session is currently locked
@@ -1117,6 +1119,7 @@ impl ClientSession {
             active_pointer_gesture: None,
             touch: ServerTouchState::default(),
             serial_map: SerialMap::new(),
+            input_timestamps: InputTimestampRebaser::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             session_locked: false,

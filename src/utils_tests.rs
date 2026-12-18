@@ -295,3 +295,14 @@ fn test_serial_map_insert_mapped_configure_serial() {
     assert!(!SerialKind::Configure.is_interactive_grab());
     assert!(!SerialKind::Configure.is_popup_or_menu_grab());
 }
+
+#[test]
+fn test_input_timestamp_rebaser_preserves_deltas_and_wraparound() {
+    let mut rebaser = InputTimestampRebaser::new();
+    // Anchor host=u32::MAX-10 to local=1000, ignoring subsequent local arrival jitter.
+    assert_eq!(rebaser.rebase(u32::MAX - 10, 1_000), 1_000);
+    assert_eq!(rebaser.rebase(u32::MAX, 50_000), 1_010);
+    // Wraps across u32::MAX -> 0 cleanly (+1 ms).
+    assert_eq!(rebaser.rebase(0, 99_999), 1_011);
+    assert_eq!(rebaser.rebase(25, 100_000), 1_036);
+}

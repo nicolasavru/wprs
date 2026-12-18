@@ -4228,6 +4228,7 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
                 surface_id: parent_sid,
                 position: (20.0, 20.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 0,
                     button: 0x110,
                     serial: 4242,
                 },
@@ -5055,6 +5056,7 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
                 surface_id: sid,
                 position: (120.0, 45.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 0,
                     button: 0x111,
                     serial: 777,
                 },
@@ -9060,12 +9062,13 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
             PointerEvent {
                 surface_id: sid,
                 position: (123.0, 45.0).into(),
-                kind: PointerEventKind::Motion,
+                kind: PointerEventKind::Motion { time: 0 },
             },
             PointerEvent {
                 surface_id: sid,
                 position: (123.0, 45.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 0,
                     serial: 11,
                     button: 0x110,
                 },
@@ -9084,6 +9087,7 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
     h.state.handle_event(
         conn_id,
         RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            time: 0,
             serial: 13,
             raw_code: 30,
             state: KeyState::Pressed,
@@ -9092,6 +9096,7 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
     h.state.handle_event(
         conn_id,
         RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            time: 0,
             serial: 14,
             raw_code: 30,
             state: KeyState::Released,
@@ -10650,6 +10655,7 @@ fn test_xdg_shell_parent_configure_serial_grab_reposition_and_detach_wire() {
                 surface_id: parent_sid,
                 position: (10.0, 10.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 0,
                     button: 0x110,
                     serial: 888,
                 },
@@ -10768,6 +10774,7 @@ fn test_xdg_shell_parent_configure_serial_grab_reposition_and_detach_wire() {
                 surface_id: parent_sid,
                 position: (10.0, 10.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 0,
                     button: 0x110,
                     serial: 901,
                 },

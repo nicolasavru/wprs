@@ -282,6 +282,7 @@ fn test_selection_id_and_transfer_id_miri_wire_roundtrip() {
 #[test]
 fn test_axis_scroll_wire_roundtrip() {
     let event = PointerEventKind::Axis {
+        time: 0,
         horizontal: AxisScroll {
             absolute: 12.25,
             v120: 0,

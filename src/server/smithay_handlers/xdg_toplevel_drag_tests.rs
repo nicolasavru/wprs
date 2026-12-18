@@ -639,6 +639,7 @@ fn establish_pointer_press(
                 surface_id,
                 position: (10.0, 10.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 0,
                     button: 0x110,
                     serial: press_serial,
                 },
@@ -1038,6 +1039,7 @@ fn test_xdg_toplevel_drag_v1_protocol_errors_and_abrupt_disconnect_wire() {
                     surface_id: sid,
                     position: (5.0, 5.0).into(),
                     kind: PointerEventKind::Press {
+                        time: 0,
                         button: 0x110,
                         serial: 401,
                     },
@@ -1098,6 +1100,7 @@ fn test_xdg_toplevel_drag_v1_protocol_errors_and_abrupt_disconnect_wire() {
                     surface_id: sid,
                     position: (5.0, 5.0).into(),
                     kind: PointerEventKind::Press {
+                        time: 0,
                         button: 0x110,
                         serial: 501,
                     },
@@ -1137,6 +1140,7 @@ fn test_xdg_toplevel_drag_v1_protocol_errors_and_abrupt_disconnect_wire() {
                     surface_id: sid,
                     position: (5.0, 5.0).into(),
                     kind: PointerEventKind::Press {
+                        time: 0,
                         button: 0x110,
                         serial: 601,
                     },

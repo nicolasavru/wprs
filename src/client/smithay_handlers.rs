@@ -917,6 +917,7 @@ impl KeyboardHandler for WprsClientState {
             .send(SendType::Object(Event::KeyboardEvent(KeyboardEvent::Key(
                 KeyInner {
                     serial,
+                    time: event.time,
                     raw_code: event.raw_code,
                     state: KeyState::Pressed,
                 },
@@ -950,6 +951,7 @@ impl KeyboardHandler for WprsClientState {
             .send(SendType::Object(Event::KeyboardEvent(KeyboardEvent::Key(
                 KeyInner {
                     serial,
+                    time: event.time,
                     raw_code: event.raw_code,
                     state: KeyState::Repeated,
                 },
@@ -990,21 +992,26 @@ impl KeyboardHandler for WprsClientState {
             .send(SendType::Object(Event::KeyboardEvent(KeyboardEvent::Key(
                 KeyInner {
                     serial,
+                    time: event.time,
                     raw_code: event.raw_code,
                     state: KeyState::Released,
                 },
             ))));
     }
 
-    #[instrument(skip(self, _conn, _qh, _keyboard), level = "debug")]
+    #[instrument(skip(self, _conn, _qh, keyboard), level = "debug")]
     fn update_repeat_info(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _keyboard: &WlKeyboard,
+        keyboard: &WlKeyboard,
         info: RepeatInfo,
     ) {
-        let repeat_info = SerRepeatInfo::from_sctk(info);
+        let repeat_info = if keyboard.version() >= 10 && matches!(info, RepeatInfo::Disable) {
+            SerRepeatInfo::CompositorSide
+        } else {
+            SerRepeatInfo::from_sctk(info)
+        };
         self.input.last_repeat_info = Some(repeat_info);
         if self.transport_closed {
             return;
@@ -1318,9 +1325,9 @@ impl DataDeviceHandler for WprsClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         data_device: &WlDataDevice,
-        _x: f64,
-        _y: f64,
-        _wl_surface: &WlSurface,
+        x: f64,
+        y: f64,
+        wl_surface: &WlSurface,
     ) {
         if let Some((old_offer_id, _)) = self.selection.active_dnd_offer.take()
             && !self.transport_closed
@@ -1329,6 +1336,11 @@ impl DataDeviceHandler for WprsClientState {
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave {
                     offer_id: old_offer_id,
                 }),
+            )));
+        }
+        if self.selection.active_internal_dnd_surface.take().is_some() && !self.transport_closed {
+            self.serializer.writer().send(SendType::Object(Event::Data(
+                DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDLeave),
             )));
         }
         // SCTK destroys any previous `drag_offer` when handling `Event::Enter`.
@@ -1340,6 +1352,23 @@ impl DataDeviceHandler for WprsClientState {
 
         let data_device = self.input.data_device_for(data_device).unwrap().data();
         let Some(drag_offer) = data_device.drag_offer() else {
+            let Some(&ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            }) = self.object_bimap.get_by_right(&wl_surface.id())
+            else {
+                return;
+            };
+            if self.is_surface_detached(client_id, surface_id) {
+                return;
+            }
+            self.selection.active_internal_dnd_surface = Some(surface_id);
+            self.serializer.writer().send(SendType::Object(Event::Data(
+                DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDEnter {
+                    surface: surface_id,
+                    loc: (x, y).into(),
+                }),
+            )));
             return;
         };
         debug!(
@@ -1379,11 +1408,17 @@ impl DataDeviceHandler for WprsClientState {
     #[instrument(skip_all, level = "debug")]
     fn leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {
         debug!("data offer left");
-        if let Some((offer_id, _)) = self.selection.active_dnd_offer.take()
+        if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
+            if !self.transport_closed {
+                self.serializer.writer().send(SendType::Object(Event::Data(
+                    DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
+                )));
+            }
+        } else if self.selection.active_internal_dnd_surface.take().is_some()
             && !self.transport_closed
         {
             self.serializer.writer().send(SendType::Object(Event::Data(
-                DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
+                DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDLeave),
             )));
         }
     }
@@ -1401,6 +1436,13 @@ impl DataDeviceHandler for WprsClientState {
             return;
         }
         let Some((offer_id, _)) = &self.selection.active_dnd_offer else {
+            if self.selection.active_internal_dnd_surface.is_some() {
+                self.serializer.writer().send(SendType::Object(Event::Data(
+                    DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDMotion {
+                        loc: (x, y).into(),
+                    }),
+                )));
+            }
             return;
         };
         debug!("data offer motion x: {:.2} y: {:.2}", x, y);
@@ -1453,6 +1495,17 @@ impl DataDeviceHandler for WprsClientState {
         data_device: &WlDataDevice,
     ) {
         let Some((offer_id, mut offer)) = self.selection.active_dnd_offer.take() else {
+            if self.selection.active_internal_dnd_surface.take().is_some() && !self.transport_closed
+            {
+                let event = if self.is_session_locked() {
+                    DataDestinationEvent::InternalDnDLeave
+                } else {
+                    DataDestinationEvent::InternalDnDDrop
+                };
+                self.serializer.writer().send(SendType::Object(Event::Data(
+                    DataEvent::DestinationEvent(event),
+                )));
+            }
             return;
         };
         if self.transport_closed || self.is_session_locked() {

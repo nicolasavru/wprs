@@ -363,6 +363,58 @@ impl WprsClientState {
                     pending_attach,
                 );
             },
+            DataRequest::SourceRequest(DataSourceRequest::StartInternalDrag {
+                origin,
+                icon,
+                serial,
+            }) => {
+                if self.is_session_locked()
+                    || (self.input.pressed_buttons.is_empty()
+                        && !self.input.touch.has_active_slots()
+                        && !self.tablet.has_active_tool_grab())
+                    || self.input.seat_objects.is_empty()
+                {
+                    return Ok(());
+                }
+                let Some(origin_surface) = self
+                    .remote_display
+                    .clients
+                    .get(&origin.client)
+                    .and_then(|client| client.surfaces.get(&origin.surface))
+                    .map(|surface| surface.wl_surface().clone())
+                else {
+                    warn!("Ignoring StartInternalDrag for unknown origin surface {origin:?}.");
+                    return Ok(());
+                };
+                let icon_surface = match icon {
+                    None => None,
+                    Some(icon_cs) => {
+                        let client = self.remote_display.client(&icon_cs.client);
+                        let remote_surface = client
+                            .surfaces
+                            .entry(icon_cs.surface)
+                            .or_insert_with_result(|| {
+                                RemoteSurface::new(
+                                    client.id,
+                                    icon_cs.surface,
+                                    &self.globals.compositor_state,
+                                    self.globals.fractional_scale_manager(),
+                                    &self.qh,
+                                    &mut self.object_bimap,
+                                )
+                            })
+                            .location(loc!())?;
+                        Some(remote_surface.wl_surface().clone())
+                    },
+                };
+                let seat_obj = self.input.seat_objects.last().unwrap();
+                seat_obj.data_device.inner().start_drag(
+                    None,
+                    &origin_surface,
+                    icon_surface.as_ref(),
+                    serial,
+                );
+            },
             DataRequest::SourceRequest(DataSourceRequest::CancelDrag(source_id)) => {
                 // Dropping `DragSource` destroys the host `WlDataSource`.
                 if self.selection.cancel_dnd_source_by_id(source_id) {

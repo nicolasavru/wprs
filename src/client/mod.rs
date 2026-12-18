@@ -1398,6 +1398,7 @@ pub(crate) struct SelectionState {
     dnd_source: HostDndDragSlot<DragSource, HostXdgToplevelDrag>,
     pub(crate) next_dnd_offer_id: u64,
     pub(crate) active_dnd_offer: Option<(u64, DragOffer)>,
+    pub(crate) active_internal_dnd_surface: Option<WlSurfaceId>,
     pub(crate) dropped_dnd_offers: HashMap<u64, DragOffer>,
 }
 
@@ -1408,6 +1409,7 @@ impl SelectionState {
             dnd_source: HostDndDragSlot::new(),
             next_dnd_offer_id: 1,
             active_dnd_offer: None,
+            active_internal_dnd_surface: None,
             dropped_dnd_offers: HashMap::new(),
         }
     }
@@ -2282,6 +2284,11 @@ impl WprsClientState {
             if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
                 self.serializer.writer().send(SendType::Object(Event::Data(
                     DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
+                )));
+            }
+            if self.selection.active_internal_dnd_surface.take().is_some() {
+                self.serializer.writer().send(SendType::Object(Event::Data(
+                    DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDLeave),
                 )));
             }
             self.selection.destroy_dropped_dnd_offers();
@@ -5272,6 +5279,7 @@ impl WprsClientState {
         // `active_dnd_offer` is owned by SCTK until `wl_data_device.leave`;
         // `dropped_dnd_offers` are owned by `wprsc` and destroyed explicitly.
         self.selection.active_dnd_offer = None;
+        self.selection.active_internal_dnd_surface = None;
         for (_, offer) in self.selection.dropped_dnd_offers.drain() {
             if offer.inner().is_alive() {
                 offer.destroy();

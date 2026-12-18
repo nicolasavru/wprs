@@ -18,7 +18,7 @@ fn motion(sid: u64, x: f64, y: f64) -> PointerEvent {
     PointerEvent {
         surface_id: WlSurfaceId(sid),
         position: (x, y).into(),
-        kind: PointerEventKind::Motion,
+        kind: PointerEventKind::Motion { time: 0 },
     }
 }
 
@@ -27,6 +27,7 @@ fn axis(sid: u64, dy: f64, stop: bool, source: Option<AxisSource>) -> PointerEve
         surface_id: WlSurfaceId(sid),
         position: (10.0, 20.0).into(),
         kind: PointerEventKind::Axis {
+            time: 0,
             horizontal: AxisScroll::default(),
             vertical: AxisScroll {
                 absolute: dy,

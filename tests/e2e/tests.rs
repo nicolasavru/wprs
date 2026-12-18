@@ -3334,7 +3334,11 @@ fn e2e_keyboard_repeat_info_and_v10_compositor_repeat() {
             _ => None,
         })
         .collect();
-    assert_eq!(repeat_events, vec![(33, 500)]);
+    // TODO(smithay): Expect a single `(33, 500)` once Smithay lets
+    // `compositor_side_repeat` and `(rate, delay)` update atomically; until
+    // then `set_compositor_side_repeat(false)` emits the prior `(0, 0)` before
+    // `change_repeat_info(33, 500)`.
+    assert_eq!(repeat_events, vec![(0, 0), (33, 500)]);
 }
 
 #[test]

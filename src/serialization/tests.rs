@@ -1604,7 +1604,7 @@ fn test_pointer_motion_coalescing_rules() {
     let motion = |surface_id, x: f64, y: f64| wayland::PointerEvent {
         surface_id,
         position: (x, y).into(),
-        kind: wayland::PointerEventKind::Motion,
+        kind: wayland::PointerEventKind::Motion { time: 0 },
     };
     let motion_frame = |surface_id, x, y| Event::PointerFrame(vec![motion(surface_id, x, y)]);
     let press_frame = |surface_id, x, y, serial| {
@@ -1612,6 +1612,7 @@ fn test_pointer_motion_coalescing_rules() {
             surface_id,
             position: (x, y).into(),
             kind: wayland::PointerEventKind::Press {
+                time: 0,
                 button: 0x110,
                 serial,
             },
@@ -1622,6 +1623,7 @@ fn test_pointer_motion_coalescing_rules() {
             surface_id,
             position: (x, y).into(),
             kind: wayland::PointerEventKind::Release {
+                time: 0,
                 button: 0x110,
                 serial,
             },
@@ -1646,6 +1648,7 @@ fn test_pointer_motion_coalescing_rules() {
             surface_id,
             position: (x, y).into(),
             kind: wayland::PointerEventKind::Axis {
+                time: 0,
                 horizontal: wayland::AxisScroll {
                     absolute: 0.0,
                     v120: 0,
@@ -1734,6 +1737,7 @@ fn test_pointer_motion_coalescing_rules() {
         surface_id: s1,
         position: (2.0, 2.0).into(),
         kind: wayland::PointerEventKind::Axis {
+            time: 0,
             horizontal: wayland::AxisScroll::default(),
             vertical: wayland::AxisScroll {
                 absolute: 0.0,
@@ -1872,6 +1876,7 @@ fn test_additive_input_coalescing_relative_axis_and_gestures() {
             surface_id,
             position: pos.into(),
             kind: wayland::PointerEventKind::Axis {
+                time: 0,
                 horizontal: wayland::AxisScroll {
                     absolute: h.0,
                     v120: h.1,
@@ -2139,13 +2144,14 @@ fn test_live_write_read_loop_pointer_motion_coalescing_and_batching() {
         Event::PointerFrame(vec![wayland::PointerEvent {
             surface_id: s1,
             position: (x, x * 2.0).into(),
-            kind: wayland::PointerEventKind::Motion,
+            kind: wayland::PointerEventKind::Motion { time: 0 },
         }])
     };
     let press = Event::PointerFrame(vec![wayland::PointerEvent {
         surface_id: s1,
         position: (20.0, 40.0).into(),
         kind: wayland::PointerEventKind::Press {
+            time: 0,
             button: 0x110,
             serial: 1,
         },
@@ -2154,6 +2160,7 @@ fn test_live_write_read_loop_pointer_motion_coalescing_and_batching() {
         surface_id: s1,
         position: (40.0, 80.0).into(),
         kind: wayland::PointerEventKind::Release {
+            time: 0,
             button: 0x110,
             serial: 2,
         },
