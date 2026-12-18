@@ -36,6 +36,7 @@ pub mod sharding_compression;
 pub mod state_dir;
 pub mod systemd;
 pub mod time;
+pub mod tray;
 pub mod url_open;
 pub mod utils;
 pub mod vec4u8;

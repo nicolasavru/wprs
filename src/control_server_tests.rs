@@ -145,13 +145,47 @@ fn wprsc_and_wprsd_control_request_json_roundtrip() {
     for req in [
         WprscControlRequest::SetCompressionMode {
             mode: CompressionMode::Lossless,
+            adaptive_hybrid: None,
         },
-        WprscControlRequest::SetCompressionMode { mode: hybrid },
+        WprscControlRequest::SetCompressionMode {
+            mode: hybrid,
+            adaptive_hybrid: None,
+        },
+        WprscControlRequest::SetCompressionMode {
+            mode: hybrid,
+            adaptive_hybrid: Some(false),
+        },
+        WprscControlRequest::SetCompressionMode {
+            mode: hybrid,
+            adaptive_hybrid: Some(true),
+        },
     ] {
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: WprscControlRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, req);
     }
+
+    // Omitting `adaptive_hybrid` deserializes to `None` for backwards compatibility.
+    assert_eq!(
+        serde_json::from_str::<WprscControlRequest>(
+            r#"{"cmd":"set_compression_mode","mode":"Lossless"}"#,
+        )
+        .unwrap(),
+        WprscControlRequest::SetCompressionMode {
+            mode: CompressionMode::Lossless,
+            adaptive_hybrid: None,
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<WprsdControlRequest>(
+            r#"{"cmd":"set_compression_mode","mode":"Lossless"}"#,
+        )
+        .unwrap(),
+        WprsdControlRequest::SetCompressionMode {
+            mode: CompressionMode::Lossless,
+            adaptive_hybrid: None,
+        }
+    );
 
     // Invalid JPEG quality fails deserialization loudly.
     assert!(
@@ -174,8 +208,16 @@ fn wprsc_and_wprsd_control_request_json_roundtrip() {
         WprsdControlRequest::Info,
         WprsdControlRequest::SetCompressionMode {
             mode: CompressionMode::Lossless,
+            adaptive_hybrid: None,
         },
-        WprsdControlRequest::SetCompressionMode { mode: hybrid },
+        WprsdControlRequest::SetCompressionMode {
+            mode: hybrid,
+            adaptive_hybrid: Some(false),
+        },
+        WprsdControlRequest::SetCompressionMode {
+            mode: hybrid,
+            adaptive_hybrid: Some(true),
+        },
         WprsdControlRequest::SetLogLevel {
             filter: "info,wprs::server=debug".to_string(),
             target: LogTarget::All,

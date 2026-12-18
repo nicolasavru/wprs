@@ -446,6 +446,9 @@ pub enum Event {
     },
     SessionLocked(bool),
     SetCompressionMode(CompressionMode),
+    /// Enables or disables adaptive hybrid quality step-down and idle lossless
+    /// refresh on `wprsd`.
+    SetAdaptiveHybrid(bool),
     SetTileCacheConfig(TileCacheConfig),
     /// Reply for a prior [`Request::OpenUrl`] request.
     OpenUrlResult(OpenUrlResult),
@@ -1647,6 +1650,7 @@ fn validate_archived_event(archived: &ArchivedEvent) -> Result<()> {
         | ArchivedEvent::SessionLocked(_)
         | ArchivedEvent::SetFileDndEnabled(_)
         | ArchivedEvent::SetCompressionMode(_)
+        | ArchivedEvent::SetAdaptiveHybrid(_)
         | ArchivedEvent::SetTileCacheConfig(_)
         | ArchivedEvent::HostProtocolCaps(_)
         | ArchivedEvent::QueryServerInfo { .. } => {},
@@ -1838,6 +1842,7 @@ impl Serializable for Event {
             | Self::Heartbeat { .. }
             | Self::SessionLocked(_)
             | Self::SetCompressionMode(_)
+            | Self::SetAdaptiveHybrid(_)
             | Self::SetTileCacheConfig(_)
             | Self::OpenUrlResult(_)
             | Self::QueryServerInfo { .. }
