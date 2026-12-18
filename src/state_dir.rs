@@ -44,6 +44,12 @@ use std::time::UNIX_EPOCH;
 use calloop::LoopHandle;
 use calloop::timer::TimeoutAction;
 use calloop::timer::Timer;
+use nix::errno::Errno;
+use nix::fcntl;
+use nix::fcntl::OFlag;
+use nix::sys::stat;
+use nix::sys::stat::Mode;
+use nix::unistd::Uid;
 
 use crate::prelude::*;
 
@@ -140,6 +146,130 @@ pub fn default_wprs_state_dir() -> Option<PathBuf> {
         env::var_os("XDG_STATE_HOME").as_deref(),
         home::home_dir().as_deref(),
     )
+}
+
+/// Resolves the per-user runtime directory from explicit `XDG_RUNTIME_DIR`,
+/// `temp_dir`, and `uid` inputs.
+///
+/// Uses `xdg_runtime_dir` when set, non-empty, and absolute; otherwise falls
+/// back to `<temp_dir>/wprs-<uid>` (never a shared or username-keyed directory).
+pub fn resolve_runtime_dir(xdg_runtime_dir: Option<&OsStr>, temp_dir: &Path, uid: u32) -> PathBuf {
+    if let Some(dir) = xdg_runtime_dir
+        && !dir.is_empty()
+    {
+        let path = Path::new(dir);
+        if path.is_absolute() {
+            return path.to_path_buf();
+        }
+    }
+    temp_dir.join(format!("wprs-{uid}"))
+}
+
+/// Resolves the default runtime directory (`$XDG_RUNTIME_DIR` when absolute and
+/// non-empty, falling back to `$TMPDIR/wprs-<euid>`).
+pub fn default_runtime_dir() -> PathBuf {
+    resolve_runtime_dir(
+        env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        &env::temp_dir(),
+        Uid::effective().as_raw(),
+    )
+}
+
+/// Ensures `path` exists as a real (non-symlink) directory owned by the
+/// effective UID with mode `0o700`.
+///
+/// Opens the final component with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and
+/// validates ownership and permissions via `fstat`/`fchmod` on the opened
+/// descriptor so symlink swaps cannot redirect permission changes or socket
+/// placement.
+pub fn ensure_private_dir_0700(path: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {},
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let Some(parent) = path.parent() else {
+                return Err(err);
+            };
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            match DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {},
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
+                Err(err) => return Err(err),
+            }
+        },
+        Err(err) => return Err(err),
+    }
+
+    let dir_fd = fcntl::open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| match errno {
+        Errno::ELOOP => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Refusing symlink runtime directory {}.", path.display()),
+        ),
+        Errno::ENOTDIR => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Refusing non-directory runtime path {}.", path.display()),
+        ),
+        other => io::Error::from_raw_os_error(other as i32),
+    })?;
+
+    let st = stat::fstat(&dir_fd).map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+    let euid = Uid::effective().as_raw();
+    if st.st_uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing runtime directory {}: owned by uid {}, expected uid {euid}.",
+                path.display(),
+                st.st_uid,
+            ),
+        ));
+    }
+
+    let mode_bits = st.st_mode & 0o7777;
+    if mode_bits != 0o700 {
+        stat::fchmod(&dir_fd, Mode::S_IRWXU)
+            .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+    }
+    Ok(())
+}
+
+/// Resolves [`default_runtime_dir`] and ensures it exists as a private `0o700`
+/// non-symlink directory owned by the effective UID.
+pub fn ensure_runtime_dir() -> io::Result<PathBuf> {
+    let dir = default_runtime_dir();
+    ensure_private_dir_0700(&dir)?;
+    Ok(dir)
+}
+
+/// Ensures the parent directory of `socket_path` exists, enforcing
+/// [`ensure_private_dir_0700`] whenever it matches `runtime_dir` and creating
+/// any missing custom directories with mode `0o700`.
+pub fn ensure_socket_parent_dir(socket_path: &Path, runtime_dir: &Path) -> io::Result<()> {
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Socket path {} has no parent directory.",
+                    socket_path.display()
+                ),
+            )
+        })?;
+    if parent == runtime_dir {
+        ensure_private_dir_0700(parent)
+    } else {
+        DirBuilder::new().recursive(true).mode(0o700).create(parent)
+    }
 }
 
 /// Formats a 128-bit identifier as 32 lowercase hexadecimal characters.

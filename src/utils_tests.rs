@@ -17,10 +17,13 @@ use std::fs;
 use std::io;
 use std::io::BufWriter;
 use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::panic;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicU64;
@@ -704,4 +707,238 @@ fn test_retry_eintr_retries_interrupted_and_propagates_other_errors() {
     let err =
         retry_eintr::<()>(|| Err(io::Error::new(io::ErrorKind::BrokenPipe, "eof"))).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+fn unique_test_socket_path(tag: &str) -> PathBuf {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!(
+        "wprs-owned-sock-{tag}-{}-{seq}.sock",
+        process::id(),
+    ))
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Unix domain sockets and filesystem I/O are blocked under Miri isolation.
+fn owned_socket_path_unlinks_bound_socket_on_drop() {
+    let sock_path = unique_test_socket_path("unlink");
+    let (listener, guard) =
+        bind_user_socket_owned(&sock_path).expect("Failed to bind owned user socket.");
+    assert_eq!(guard.path(), sock_path.as_path());
+    assert!(fs::symlink_metadata(&sock_path).is_ok());
+
+    drop(listener);
+    assert!(
+        fs::symlink_metadata(&sock_path).is_ok(),
+        "Dropping UnixListener alone must leave socket path until OwnedSocketPath drops.",
+    );
+
+    drop(guard);
+    assert_eq!(
+        fs::symlink_metadata(&sock_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+        "OwnedSocketPath must unlink its own bound socket on drop.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Unix domain sockets and filesystem I/O are blocked under Miri isolation.
+fn owned_socket_path_does_not_unlink_replaced_inode() {
+    let sock_path = unique_test_socket_path("replaced");
+    let (old_listener, old_guard) =
+        bind_user_socket_owned(&sock_path).expect("Failed to bind initial socket.");
+    let old_meta = fs::symlink_metadata(&sock_path).expect("Initial socket metadata missing.");
+
+    // Close the older listener first (leaving a stale socket entry while
+    // `old_guard` is still live), then let a newer instance replace the path.
+    drop(old_listener);
+    let (new_listener, new_guard) =
+        bind_user_socket_owned(&sock_path).expect("Failed to bind replacement socket.");
+    let new_meta = fs::symlink_metadata(&sock_path).expect("Replacement socket metadata missing.");
+    assert_ne!(
+        (old_meta.dev(), old_meta.ino()),
+        (new_meta.dev(), new_meta.ino()),
+        "Replacement socket must have a distinct inode.",
+    );
+
+    // Dropping the older instance's guard must NOT remove the newer socket.
+    drop(old_guard);
+    let after_old_drop = fs::symlink_metadata(&sock_path)
+        .expect("Dropping stale OwnedSocketPath must not remove replacement socket.");
+    assert_eq!(
+        (after_old_drop.dev(), after_old_drop.ino()),
+        (new_meta.dev(), new_meta.ino()),
+    );
+    let _conn = UnixStream::connect(&sock_path)
+        .expect("Replacement socket must remain connectable after stale guard drops.");
+
+    drop(new_listener);
+    drop(new_guard);
+    assert_eq!(
+        fs::symlink_metadata(&sock_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+        "Dropping active OwnedSocketPath must unlink the replacement socket.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Unix domain sockets and filesystem I/O are blocked under Miri isolation.
+fn owned_socket_path_tolerates_already_removed_path() {
+    let sock_path = unique_test_socket_path("already-gone");
+    let (listener, guard) =
+        bind_user_socket_owned(&sock_path).expect("Failed to bind owned user socket.");
+    fs::remove_file(&sock_path).expect("Failed to pre-remove socket path.");
+    assert_eq!(
+        fs::symlink_metadata(&sock_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+    );
+
+    drop(listener);
+    drop(guard);
+    assert_eq!(
+        fs::symlink_metadata(&sock_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Unix domain sockets and filesystem I/O are blocked under Miri isolation.
+fn test_bind_user_socket_refuses_live_socket_symlinks_and_non_sockets_and_replaces_stale() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+    let dir = TempDir(env::temp_dir().join(format!(
+        "wprs-bind-guard-{}-{}",
+        process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed),
+    )));
+    fs::create_dir(&dir.0).unwrap();
+    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. Refuse dangling symlink and preserve the symlink entry.
+    let dangling = dir.0.join("dangling.sock");
+    symlink(dir.0.join("does-not-exist"), &dangling).unwrap();
+    let err = bind_user_socket(&dangling).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("symlink"),
+        "Expected symlink refusal, got: {err:#}",
+    );
+    assert!(
+        fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // 2. Refuse symlink pointing to an existing file and preserve target contents.
+    let target_file = dir.0.join("target.txt");
+    fs::write(&target_file, b"keep-me").unwrap();
+    let live_link = dir.0.join("link.sock");
+    symlink(&target_file, &live_link).unwrap();
+    assert!(bind_user_socket(&live_link).is_err());
+    assert_eq!(fs::read(&target_file).unwrap(), b"keep-me");
+
+    // 3. Refuse regular file and directory without unlinking them.
+    let reg_file = dir.0.join("regular.sock");
+    fs::write(&reg_file, b"untouched").unwrap();
+    assert!(bind_user_socket(&reg_file).is_err());
+    assert_eq!(fs::read(&reg_file).unwrap(), b"untouched");
+
+    let sub_dir = dir.0.join("dir.sock");
+    fs::create_dir(&sub_dir).unwrap();
+    assert!(bind_user_socket(&sub_dir).is_err());
+    assert!(sub_dir.is_dir());
+
+    // 4. Refuse an actively listening socket while leaving the live listener working.
+    let sock_path = dir.0.join("live.sock");
+    let (live_listener, live_guard) = bind_user_socket_owned(&sock_path).unwrap();
+    let live_meta = fs::symlink_metadata(&sock_path).unwrap();
+    assert_eq!(live_meta.permissions().mode() & 0o777, 0o600);
+    let active_err = bind_user_socket(&sock_path).unwrap_err();
+    assert!(
+        format!("{active_err:#}").contains("active listener"),
+        "Expected active-listener refusal, got: {active_err:#}",
+    );
+    let _conn = UnixStream::connect(&sock_path).expect("Active listener must stay reachable.");
+
+    // 5. Once the listener closes (stale socket), rebinding atomically replaces it.
+    drop(live_listener);
+    let (rebound_listener, rebound_guard) = bind_user_socket_owned(&sock_path).unwrap();
+    let rebound_meta = fs::symlink_metadata(&sock_path).unwrap();
+    assert_eq!(rebound_meta.permissions().mode() & 0o777, 0o600);
+    assert_ne!(
+        (live_meta.dev(), live_meta.ino()),
+        (rebound_meta.dev(), rebound_meta.ino()),
+    );
+    let _conn2 = UnixStream::connect(&sock_path).expect("Rebound listener must accept clients.");
+    drop((live_guard, rebound_listener, rebound_guard));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Multithreaded filesystem and Unix socket I/O are blocked under Miri.
+fn test_bind_user_socket_concurrent_threads_preserve_dir_permissions_without_umask_race() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+    let root = TempDir(env::temp_dir().join(format!(
+        "wprs-bind-mt-{}-{}",
+        process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed),
+    )));
+    fs::create_dir(&root.0).unwrap();
+    // Leave root with shared-like 0o755 permissions to exercise the private
+    // staging-subdir path in addition to a 0o700 subdir.
+    fs::set_permissions(&root.0, fs::Permissions::from_mode(0o755)).unwrap();
+    let priv_dir = root.0.join("priv");
+    fs::create_dir(&priv_dir).unwrap();
+    fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let barrier = Arc::new(Barrier::new(6));
+    thread::scope(|scope| {
+        for t in 0..3usize {
+            let b = Arc::clone(&barrier);
+            let dir = if t == 0 {
+                priv_dir.clone()
+            } else {
+                root.0.clone()
+            };
+            scope.spawn(move || {
+                b.wait();
+                for i in 0..25usize {
+                    let path = dir.join(format!("s{t}_{i}.sock"));
+                    let (_listener, _guard) =
+                        bind_user_socket_owned(&path).expect("Concurrent bind must succeed.");
+                    let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o600);
+                }
+            });
+        }
+        for t in 0..3usize {
+            let b = Arc::clone(&barrier);
+            let dir = root.0.clone();
+            scope.spawn(move || {
+                b.wait();
+                for i in 0..50usize {
+                    let d = dir.join(format!("d{t}_{i}"));
+                    fs::create_dir(&d).expect("Concurrent create_dir must succeed.");
+                    let mode = fs::symlink_metadata(&d).unwrap().permissions().mode();
+                    assert_eq!(
+                        mode & 0o700,
+                        0o700,
+                        "Concurrent bind_user_socket must never strip owner rwx via umask.",
+                    );
+                }
+            });
+        }
+    });
 }

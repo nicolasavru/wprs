@@ -1334,3 +1334,65 @@ fn test_surface_translation_hint_to_buffer_scale_transforms_and_viewport() {
     assert_eq!(h_nan_focus.focus_px, None);
     assert_eq!(h_nan_focus.delta_px, Some((-12, 0)));
 }
+
+#[test]
+#[cfg_attr(miri, ignore)] // Calls libxkbcommon FFI and writes temporary XKB files.
+fn test_write_minimal_xkb_config_root_compiles_without_system_xkb_data() {
+    use std::path::PathBuf;
+    use std::process;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let dir = TempDir(env::temp_dir().join(format!(
+        "wprs-xkb-min-{}-{}",
+        process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+    )));
+    write_minimal_xkb_config_root(&dir.0).expect("Failed writing minimal XKB ruleset.");
+    assert_eq!(
+        fs::symlink_metadata(&dir.0).unwrap().permissions().mode() & 0o777,
+        0o700,
+    );
+
+    // Without default system include paths, evdev/pc105/us fails until the
+    // generated minimal ruleset is added as the sole include path.
+    let mut ctx = xkb::Context::new(xkb::CONTEXT_NO_DEFAULT_INCLUDES);
+    assert!(
+        xkb::Keymap::new_from_names(
+            &ctx,
+            "evdev",
+            "pc105",
+            "us",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .is_none(),
+        "Empty XKB context without default includes must fail before adding fallback root.",
+    );
+
+    assert!(ctx.include_path_append(&dir.0));
+    let keymap = xkb::Keymap::new_from_names(
+        &ctx,
+        "evdev",
+        "pc105",
+        "us",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("Built-in minimal XKB ruleset must compile with zero system xkeyboard-config.");
+    let serialized = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    assert!(
+        serialized.contains("xkb_keymap"),
+        "Compiled fallback keymap should serialize cleanly: {serialized}",
+    );
+}

@@ -14,7 +14,6 @@
 
 use std::cell::RefCell;
 use std::env;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -122,6 +121,9 @@ fn main() -> Result<()> {
     let tile_cache_l2 = config.resolved_tile_cache_l2();
     let _log_guard = config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
+    utils::raise_nofile_soft_limit(utils::DEFAULT_NOFILE_SOFT_LIMIT);
+
+    let default_runtime_dir = state_dir::default_runtime_dir();
 
     let termination_signals = TerminationSignalSource::install().location(loc!())?;
 
@@ -142,7 +144,7 @@ fn main() -> Result<()> {
 
     let (globals, event_queue) = registry_queue_init(&conn)?;
 
-    fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;
+    state_dir::ensure_socket_parent_dir(&config.socket, &default_runtime_dir).location(loc!())?;
     let connect_options = ClientConnectOptions {
         force: config.force,
         tile_cache_l2: tile_cache_l2.clamped(),
@@ -251,7 +253,9 @@ fn main() -> Result<()> {
         )
         .unwrap();
 
-    {
+    state_dir::ensure_socket_parent_dir(&config.control_socket, &default_runtime_dir)
+        .location(loc!())?;
+    let control_socket_guard = {
         let capabilities = state.capabilities.clone();
         control_server::start(config.control_socket, move |input: &str| {
             Ok(match input {
@@ -263,8 +267,8 @@ fn main() -> Result<()> {
                 },
             })
         })
-        .location(loc!())?;
-    }
+        .location(loc!())?
+    };
 
     let host_wayland_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let host_wayland_error_cb = host_wayland_error.clone();
@@ -286,15 +290,25 @@ fn main() -> Result<()> {
         )
         .location(loc!())?;
 
-    event_loop.run(None, &mut state, |_| {}).location(loc!())?;
+    let run_result = event_loop.run(None, &mut state, |_| {}).location(loc!());
+
+    // Tear down the event loop, lock monitor, security context, and client
+    // state before unlinking the control socket; `_log_guard` drops last at
+    // scope exit.
+    drop(event_loop);
     drop(session_lock_monitor);
     drop(secctx_guard);
+    let disconnect_reason = state.disconnect_reason();
+    drop(state);
+    drop(control_socket_guard);
+
+    run_result?;
 
     if let Some(reason) = host_wayland_error.borrow_mut().take() {
         return Err(anyhow!("Host Wayland connection disconnected: {reason}"));
     }
 
-    match state.disconnect_reason() {
+    match disconnect_reason {
         Some(DisconnectReason::Displaced) => {
             warn!("Disconnected: displaced by a newer client connection.");
             Ok(())

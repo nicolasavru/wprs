@@ -2103,13 +2103,12 @@ impl WprsServerState {
 
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "wprs");
-        let _keyboard = seat
-            .add_keyboard(
-                Default::default(),
-                compositor_utils::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
-                compositor_utils::DEFAULT_KEYBOARD_REPEAT_RATE_HZ,
-            )
-            .location(loc!())?;
+        let _keyboard = compositor_utils::add_default_seat_keyboard(
+            &mut seat,
+            compositor_utils::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
+            compositor_utils::DEFAULT_KEYBOARD_REPEAT_RATE_HZ,
+        )
+        .location(loc!())?;
         let _pointer = seat.add_pointer();
         let kde_default_decoration_mode = if kde_server_side_decorations {
             KdeDecorationMode::Server
@@ -2459,6 +2458,13 @@ impl WprsServerState {
     /// when a `wprsc` client attaches or detaches.
     pub fn set_systemd_notifier(&mut self, notifier: SystemdNotifier) {
         self.systemd_notifier = notifier.is_enabled().then_some(notifier);
+    }
+
+    /// Clears the advertised XWayland display number after the XWayland
+    /// backend process exits so future `Capabilities` announcements truthfully
+    /// report XWayland as unavailable.
+    pub fn clear_xwayland_display(&mut self) {
+        self.xwayland_display = None;
     }
 
     pub(crate) fn notify_systemd_status(&self, status: &str) {

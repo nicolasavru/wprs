@@ -13,6 +13,13 @@
 // limitations under the License.
 
 use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::fs::DirBuilder;
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -20,8 +27,11 @@ use smithay::backend::input::Axis;
 use smithay::backend::input::InputTime;
 use smithay::input::Seat;
 use smithay::input::SeatHandler;
+use smithay::input::keyboard::KeyboardHandle;
 use smithay::input::keyboard::KeyboardTarget;
+use smithay::input::keyboard::XkbConfig;
 use smithay::input::keyboard::XkbContext;
+use smithay::input::keyboard::xkb;
 use smithay::input::pointer::AxisFrame;
 use smithay::output::Mode;
 use smithay::output::Output;
@@ -918,6 +928,134 @@ const MODIFIER_KEYCODES: [u32; 8] = [
 /// applied before non-modifier held keys during `wl_keyboard.enter`.
 pub fn is_modifier_keycode(keycode: u32) -> bool {
     MODIFIER_KEYCODES.contains(&keycode)
+}
+
+const MINIMAL_XKB_FILES: [(&str, &str); 5] = [
+    (
+        "rules/evdev",
+        "! model = keycodes\n  * = min\n! layout = symbols\n  * = min\n! model = types\n  * = min\n! model = compat\n  * = min\n",
+    ),
+    (
+        "keycodes/min",
+        "default xkb_keycodes \"min\" { minimum = 8; maximum = 255; };\n",
+    ),
+    (
+        "types/min",
+        "default xkb_types \"min\" { virtual_modifiers NumLock; type \"ONE_LEVEL\" { modifiers = none; map[none] = Level1; level_name[Level1] = \"Any\"; }; };\n",
+    ),
+    (
+        "compat/min",
+        "default xkb_compatibility \"min\" { interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods); }; };\n",
+    ),
+    (
+        "symbols/min",
+        "default xkb_symbols \"min\" { name[Group1] = \"Minimal\"; };\n",
+    ),
+];
+
+/// Materializes a tiny self-contained XKB RMLVO ruleset under `root_dir` so
+/// headless hosts and minimal containers without `xkeyboard-config` can still
+/// initialize a placeholder seat keyboard until a client attaches and sends
+/// the real host keymap string.
+pub fn write_minimal_xkb_config_root(root_dir: &Path) -> io::Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root_dir)?;
+    fs::set_permissions(root_dir, fs::Permissions::from_mode(0o700))?;
+    for (rel_path, contents) in MINIMAL_XKB_FILES {
+        let full_path = root_dir.join(rel_path);
+        if let Some(parent) = full_path.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        fs::write(&full_path, contents)?;
+        fs::set_permissions(&full_path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Checks whether `libxkbcommon` can compile a baseline `evdev/pc105/us`
+/// keymap from the current environment; if not (for example on headless
+/// containers without `xkeyboard-config` or with a broken `XKB_CONFIG_ROOT`),
+/// materializes a minimal self-contained XKB ruleset under
+/// `<runtime_dir>/xkb-fallback` and sets `XKB_CONFIG_ROOT` to it.
+///
+/// Returns `Ok(true)` if the fallback ruleset was activated, `Ok(false)` if
+/// system XKB data was already usable.
+///
+/// # Safety
+///
+/// The caller must ensure no other threads exist in the current process (or
+/// that no other thread concurrently reads or mutates the process environment)
+/// for the duration of this call, as required by [`std::env::set_var`].
+pub unsafe fn prepare_fallback_xkb_config_root_if_needed(runtime_dir: &Path) -> io::Result<bool> {
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    if xkb::Keymap::new_from_names(
+        &ctx,
+        "evdev",
+        "pc105",
+        "us",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .is_some()
+    {
+        return Ok(false);
+    }
+
+    let fallback_root = runtime_dir.join("xkb-fallback");
+    write_minimal_xkb_config_root(&fallback_root)?;
+    // SAFETY:
+    // Operation: `std::env::set_var("XKB_CONFIG_ROOT", &fallback_root)`.
+    // Contract from `std::env::set_var`: no other thread may concurrently read
+    // or mutate the process environment.
+    // Evidence:
+    // - By this function's `# Safety` precondition, the caller guarantees
+    //   single-threaded execution for the duration of this call.
+    // - No threads are spawned inside this function.
+    unsafe {
+        env::set_var("XKB_CONFIG_ROOT", &fallback_root);
+    }
+    Ok(true)
+}
+
+/// Attaches the initial seat keyboard, falling back from `XkbConfig::default()`
+/// to explicit `evdev/pc105/us` when host `XKB_DEFAULT_*` environment variables
+/// specify an unavailable layout/rules/model.
+pub fn add_default_seat_keyboard<D>(
+    seat: &mut Seat<D>,
+    repeat_delay: i32,
+    repeat_rate: i32,
+) -> Result<KeyboardHandle<D>>
+where
+    D: SeatHandler + 'static,
+    D::KeyboardFocus: KeyboardTarget<D> + Clone,
+{
+    match seat.add_keyboard(XkbConfig::default(), repeat_delay, repeat_rate) {
+        Ok(keyboard) => Ok(keyboard),
+        Err(default_err) => {
+            warn!(
+                "Failed to initialize default XKB keymap ({default_err}); falling back to evdev/pc105/us.",
+            );
+            seat.add_keyboard(
+                XkbConfig {
+                    rules: "evdev",
+                    model: "pc105",
+                    layout: "us",
+                    variant: "",
+                    options: None,
+                },
+                repeat_delay,
+                repeat_rate,
+            )
+            .location(loc!())
+        },
+    }
 }
 
 /// Synchronizes Smithay's keyboard modifier and layout state from host
