@@ -1,3 +1,5 @@
+disable audiofwdd.service
+disable audiofwdd.socket
 disable wprs-tray.service
 disable wprsd.service
 disable wprsd.socket

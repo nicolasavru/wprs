@@ -14,6 +14,7 @@ export CARGO_TARGET_DIR := $(CURDIR)/target
 
 override_dh_auto_build:
 	cargo build --locked --profile=release-lto --bins
+	cargo build --manifest-path audiofwd/Cargo.toml --locked --release --bins
 	cargo build --manifest-path fidofwd/Cargo.toml --locked --release --bins
 
 override_dh_auto_clean:

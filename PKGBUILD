@@ -21,6 +21,7 @@ makedepends=(
 makedepends_x86_64=(nasm)
 optdepends=(
 	'dbus: session lock monitoring over D-Bus in wprsc'
+	'libpulse: virtual sink setup and audio forwarding in audiofwd'
 	'openssh: SSH tunneling in the wprs launcher'
 	'xdg-utils: default URL opener for wprs-open'
 	'xorg-xwayland: X11 application support via xwayland-xdg-shell'
@@ -51,6 +52,7 @@ prepare() {
 	local host
 	host="$(rustc -vV | sed -n 's/host: //p')"
 	cargo fetch --locked --target "$host"
+	cargo fetch --manifest-path audiofwd/Cargo.toml --locked --target "$host"
 	cargo fetch --manifest-path fidofwd/Cargo.toml --locked --target "$host"
 }
 
@@ -63,6 +65,7 @@ build() {
 	export CFLAGS="${CFLAGS:+$CFLAGS }-ffat-lto-objects"
 	export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffat-lto-objects"
 	cargo build --frozen --profile=release-lto --bins
+	cargo build --manifest-path audiofwd/Cargo.toml --frozen --release --bins
 	cargo build --manifest-path fidofwd/Cargo.toml --frozen --release --bins
 }
 
@@ -75,6 +78,8 @@ package() {
 	install -Dm755 target/release-lto/wprsc "$pkgdir/usr/bin/wprsc"
 	install -Dm755 target/release-lto/wprsd "$pkgdir/usr/bin/wprsd"
 	install -Dm755 target/release-lto/xwayland-xdg-shell "$pkgdir/usr/bin/xwayland-xdg-shell"
+	install -Dm755 target/release/audiofwd "$pkgdir/usr/bin/audiofwd"
+	install -Dm755 target/release/audiofwdd "$pkgdir/usr/bin/audiofwdd"
 	install -Dm755 target/release/fidofwd "$pkgdir/usr/bin/fidofwd"
 	install -Dm755 target/release/fidofwdd "$pkgdir/usr/bin/fidofwdd"
 	for bin in "$pkgdir/usr/bin/"*; do
@@ -82,6 +87,8 @@ package() {
 			objcopy --compress-debug-sections=zlib "$bin"
 		fi
 	done
+	install -Dm644 audiofwd/systemd/audiofwdd.service "$pkgdir/usr/lib/systemd/user/audiofwdd.service"
+	install -Dm644 audiofwd/systemd/audiofwdd.socket "$pkgdir/usr/lib/systemd/user/audiofwdd.socket"
 	install -Dm644 wprs-tray.service "$pkgdir/usr/lib/systemd/user/wprs-tray.service"
 	install -Dm644 wprsd.service "$pkgdir/usr/lib/systemd/user/wprsd.service"
 	install -Dm644 wprsd.socket "$pkgdir/usr/lib/systemd/user/wprsd.socket"

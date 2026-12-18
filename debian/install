@@ -5,8 +5,12 @@ target/release-lto/wprs-tray usr/bin
 target/release-lto/wprsc usr/bin
 target/release-lto/wprsd usr/bin
 target/release-lto/xwayland-xdg-shell usr/bin
+target/release/audiofwd usr/bin
+target/release/audiofwdd usr/bin
 target/release/fidofwd usr/bin
 target/release/fidofwdd usr/bin
+audiofwd/systemd/audiofwdd.service usr/lib/systemd/user
+audiofwd/systemd/audiofwdd.socket usr/lib/systemd/user
 wprs-tray.service usr/lib/systemd/user
 wprsd.service usr/lib/systemd/user
 wprsd.socket usr/lib/systemd/user

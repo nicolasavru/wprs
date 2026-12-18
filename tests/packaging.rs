@@ -178,6 +178,15 @@ mod tests {
             "Both packages must install 50-fidofwdd.preset.",
         );
         assert!(
+            deb.bins.contains("audiofwd") && deb.bins.contains("audiofwdd"),
+            "Both packages must install audiofwd and audiofwdd.",
+        );
+        assert!(
+            deb.user_units.contains("audiofwdd.service")
+                && deb.user_units.contains("audiofwdd.socket"),
+            "Both packages must install audiofwdd.service and audiofwdd.socket.",
+        );
+        assert!(
             deb.bins.contains("fidofwd") && deb.bins.contains("fidofwdd"),
             "Both packages must install fidofwd and fidofwdd.",
         );
@@ -309,24 +318,26 @@ mod tests {
             pkgbuild.contains("objcopy --compress-debug-sections=zlib"),
             "PKGBUILD must compress DWARF sections with zlib.",
         );
-        assert!(
-            rules.contains(
-                "\tcargo build --manifest-path fidofwd/Cargo.toml --locked --release --bins"
-            ),
-            "debian/rules must build companion fidofwd with --locked --release --bins.",
-        );
-        assert!(
-            pkgbuild.contains(
-                "cargo fetch --manifest-path fidofwd/Cargo.toml --locked --target \"$host\""
-            ),
-            "PKGBUILD must fetch companion fidofwd with --locked in prepare().",
-        );
-        assert!(
-            pkgbuild.contains(
-                "cargo build --manifest-path fidofwd/Cargo.toml --frozen --release --bins"
-            ),
-            "PKGBUILD must build companion fidofwd with --frozen --release --bins.",
-        );
+        for companion in ["audiofwd", "fidofwd"] {
+            assert!(
+                rules.contains(&format!(
+                    "\tcargo build --manifest-path {companion}/Cargo.toml --locked --release --bins"
+                )),
+                "debian/rules must build companion {companion} with --locked --release --bins.",
+            );
+            assert!(
+                pkgbuild.contains(&format!(
+                    "cargo fetch --manifest-path {companion}/Cargo.toml --locked --target \"$host\""
+                )),
+                "PKGBUILD must fetch companion {companion} with --locked in prepare().",
+            );
+            assert!(
+                pkgbuild.contains(&format!(
+                    "cargo build --manifest-path {companion}/Cargo.toml --frozen --release --bins"
+                )),
+                "PKGBUILD must build companion {companion} with --frozen --release --bins.",
+            );
+        }
 
         let dockerfile = read_repo_file("Dockerfile");
         assert!(
