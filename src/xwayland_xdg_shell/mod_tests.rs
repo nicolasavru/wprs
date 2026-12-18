@@ -16,7 +16,20 @@ use super::*;
 
 #[test]
 fn test_classify_wayland_window_type() {
-    // Override-redirect windows ALWAYS map to Popup.
+    let default_hints = MwmHints::default();
+    let base = |window_type, is_override_redirect| X11RoleHints {
+        window_type,
+        is_override_redirect,
+        has_transient_for: false,
+        motif_hints: &default_hints,
+        forced_size: false,
+        accepts_input: true,
+        wm_class: "",
+        dims: (200, 150),
+        output_sizes: &[(1920, 1080)],
+    };
+
+    // Non-output-sized override-redirect windows map to Popup.
     for window_type in [
         None,
         Some(WmWindowType::Normal),
@@ -27,13 +40,13 @@ fn test_classify_wayland_window_type() {
         Some(WmWindowType::Tooltip),
     ] {
         assert_eq!(
-            classify_wayland_window_type(window_type, true),
-            WaylandWindowType::Popup,
+            classify_wayland_window_type(&base(window_type, true)),
+            WaylandWindowRole::Popup,
             "override-redirect {window_type:?}"
         );
     }
 
-    // EWMH popup types also always map to Popup even when non-OR.
+    // EWMH popup types also map to Popup when non-OR and smaller than an output.
     for window_type in [
         WmWindowType::Combo,
         WmWindowType::Dnd,
@@ -45,30 +58,157 @@ fn test_classify_wayland_window_type() {
         WmWindowType::Tooltip,
     ] {
         assert_eq!(
-            classify_wayland_window_type(Some(window_type), false),
-            WaylandWindowType::Popup,
+            classify_wayland_window_type(&base(Some(window_type), false)),
+            WaylandWindowRole::Popup,
             "non-OR {window_type:?}"
         );
     }
 
-    // Managed normal/dialog/utility/splash/desktop/dock and untyped windows
-    // always map to Toplevel (transient relationships use `set_parent` +
-    // `xdg_dialog_v1`).
+    // Managed non-splash toplevels map to regular Toplevel.
     for window_type in [
         None,
         Some(WmWindowType::Desktop),
         Some(WmWindowType::Dialog),
         Some(WmWindowType::Dock),
         Some(WmWindowType::Normal),
-        Some(WmWindowType::Splash),
         Some(WmWindowType::Utility),
     ] {
         assert_eq!(
-            classify_wayland_window_type(window_type, false),
-            WaylandWindowType::Toplevel,
+            classify_wayland_window_type(&base(window_type, false)),
+            WaylandWindowRole::Toplevel {
+                fullscreen: false,
+                splash: false,
+            },
             "managed non-OR {window_type:?}"
         );
     }
+
+    // Splash windows map to splash Toplevel (even with empty Motif functions).
+    let no_func = MwmHints {
+        functions: Some(smithay::xwayland::xwm::MwmFunctionsHint::empty()),
+        ..MwmHints::default()
+    };
+    assert_eq!(
+        classify_wayland_window_type(&X11RoleHints {
+            motif_hints: &no_func,
+            ..base(Some(WmWindowType::Splash), false)
+        }),
+        WaylandWindowRole::Toplevel {
+            fullscreen: false,
+            splash: true,
+        }
+    );
+
+    // Output-sized OR game promotes to fullscreen Toplevel, while passive
+    // Dnd/Tooltip/Notification stays Popup.
+    assert_eq!(
+        classify_wayland_window_type(&X11RoleHints {
+            dims: (1920, 1080),
+            ..base(None, true)
+        }),
+        WaylandWindowRole::Toplevel {
+            fullscreen: true,
+            splash: false,
+        }
+    );
+    assert_eq!(
+        classify_wayland_window_type(&X11RoleHints {
+            dims: (1920, 1080),
+            ..base(Some(WmWindowType::Tooltip), true)
+        }),
+        WaylandWindowRole::Popup
+    );
+
+    // Motif functions == empty, yabridge, and borderless fixed/no-input transient
+    // Dialog/Utility map to Popup.
+    assert_eq!(
+        classify_wayland_window_type(&X11RoleHints {
+            motif_hints: &no_func,
+            ..base(Some(WmWindowType::Normal), false)
+        }),
+        WaylandWindowRole::Popup
+    );
+    assert_eq!(
+        classify_wayland_window_type(&X11RoleHints {
+            wm_class: "yabridge-host.exe",
+            ..base(Some(WmWindowType::Normal), false)
+        }),
+        WaylandWindowRole::Popup
+    );
+    let no_decor = MwmHints {
+        decorations: Some(smithay::xwayland::xwm::MwmDecorationsHint::empty()),
+        ..MwmHints::default()
+    };
+    assert_eq!(
+        classify_wayland_window_type(&X11RoleHints {
+            has_transient_for: true,
+            motif_hints: &no_decor,
+            forced_size: true,
+            ..base(Some(WmWindowType::Dialog), false)
+        }),
+        WaylandWindowRole::Popup
+    );
+    assert_eq!(
+        classify_wayland_window_type(&X11RoleHints {
+            has_transient_for: true,
+            motif_hints: &no_decor,
+            accepts_input: false,
+            ..base(Some(WmWindowType::Utility), false)
+        }),
+        WaylandWindowRole::Popup
+    );
+    // Resizable interactive borderless transient dialog remains a Toplevel.
+    assert_eq!(
+        classify_wayland_window_type(&X11RoleHints {
+            has_transient_for: true,
+            motif_hints: &no_decor,
+            forced_size: false,
+            accepts_input: true,
+            ..base(Some(WmWindowType::Dialog), false)
+        }),
+        WaylandWindowRole::Toplevel {
+            fullscreen: false,
+            splash: false,
+        }
+    );
+}
+
+#[test]
+fn test_dummy_window_fullscreen_monitors_and_scale_rounding_helpers() {
+    assert!(is_hidden_dummy_x11_window((1, 1), Some(0), false));
+    assert!(is_hidden_dummy_x11_window((1, 1), None, true));
+    assert!(!is_hidden_dummy_x11_window((1, 1), Some(1), false));
+    assert!(!is_hidden_dummy_x11_window((2, 1), Some(0), false));
+
+    assert_eq!(
+        select_fullscreen_monitor_output_id([0, 0, 0, 0], &[10, 20]),
+        Some(10)
+    );
+    assert_eq!(
+        select_fullscreen_monitor_output_id([1, 1, 1, 1], &[10, 20]),
+        Some(20)
+    );
+    assert_eq!(
+        select_fullscreen_monitor_output_id([3, 3, 3, 3], &[10, 20]),
+        None
+    );
+
+    assert_eq!(global_output_scale(std::iter::empty()), 1.0);
+    assert_eq!(global_output_scale([1.0, 1.5, 2.0]), 2.0);
+    assert_eq!(global_output_scale([f64::NAN, 0.0, 1.25]), 1.25);
+
+    // 1.25x fractional coordinate round-trip using half-away-from-zero rounding:
+    // 317 / 1.25 = 253.6 -> 254; 254 * 1.25 = 317.5 -> 318 (no 253 -> 316 drop).
+    assert_eq!(round_to_i32_half_up(317.0 / 1.25), 254);
+    assert_eq!(round_to_i32_half_up(2.5), 3);
+    assert_eq!(round_to_i32_half_up(-2.5), -3);
+    assert_eq!(round_to_i32_half_up(f64::NAN), 0);
+
+    assert_eq!(format_xft_dpi(xft_dpi_for_scale(1.0, 1.0)), "96");
+    assert_eq!(format_xft_dpi(xft_dpi_for_scale(1.25, 1.0)), "120");
+    assert_eq!(format_xft_dpi(xft_dpi_for_scale(1.5, 1.0)), "144");
+    assert_eq!(format_xft_dpi(xft_dpi_for_scale(2.0, 1.0)), "192");
+    assert_eq!(format_xft_dpi(xft_dpi_for_scale(1.0, 1.25)), "120");
 }
 
 #[test]

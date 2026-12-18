@@ -73,3 +73,13 @@ fn test_resolve_selection_offer_mime_string_fallback() {
         None
     );
 }
+
+#[test]
+fn test_is_floating_toplevel_states() {
+    assert!(is_floating_toplevel(None));
+    assert!(is_floating_window_state(WindowState::empty()));
+    assert!(is_floating_window_state(WindowState::ACTIVATED));
+    assert!(!is_floating_window_state(WindowState::MAXIMIZED));
+    assert!(!is_floating_window_state(WindowState::FULLSCREEN));
+    assert!(!is_floating_window_state(WindowState::TILED_LEFT));
+}

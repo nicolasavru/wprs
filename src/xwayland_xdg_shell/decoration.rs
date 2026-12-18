@@ -5,6 +5,7 @@ use smithay::xwayland::X11Surface;
 use smithay::xwayland::xwm::MwmDecorationsHint;
 use smithay::xwayland::xwm::MwmFunctionsHint;
 use smithay::xwayland::xwm::MwmHints;
+use smithay::xwayland::xwm::WmWindowType;
 use smithay_client_toolkit::compositor::SurfaceData;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Proxy;
@@ -60,7 +61,9 @@ const ALL_MWM_FUNCTIONS: MwmFunctionsHint = MwmFunctionsHint::RESIZE
     .union(MwmFunctionsHint::MAXIMIZE)
     .union(MwmFunctionsHint::CLOSE);
 
-fn effective_mwm_decorations(decorations: Option<MwmDecorationsHint>) -> MwmDecorationsHint {
+pub(crate) fn effective_mwm_decorations(
+    decorations: Option<MwmDecorationsHint>,
+) -> MwmDecorationsHint {
     match decorations {
         None => ALL_MWM_DECOR_PARTS,
         Some(bits) if bits.contains(MwmDecorationsHint::ALL) => {
@@ -70,7 +73,7 @@ fn effective_mwm_decorations(decorations: Option<MwmDecorationsHint>) -> MwmDeco
     }
 }
 
-fn effective_mwm_functions(functions: Option<MwmFunctionsHint>) -> MwmFunctionsHint {
+pub(crate) fn effective_mwm_functions(functions: Option<MwmFunctionsHint>) -> MwmFunctionsHint {
     match functions {
         None => ALL_MWM_FUNCTIONS,
         Some(bits) if bits.contains(MwmFunctionsHint::ALL) => ALL_MWM_FUNCTIONS.difference(bits),
@@ -102,7 +105,11 @@ impl MotifDecorationPolicy {
     }
 
     pub(crate) fn for_x11_surface(surface: &X11Surface) -> Self {
-        Self::from_hints(&surface.motif_hints())
+        let mut policy = Self::from_hints(&surface.motif_hints());
+        if surface.window_type() == Some(WmWindowType::Splash) {
+            policy.wants_wm_decorations = false;
+        }
+        policy
     }
 
     pub(crate) fn filter_wm_capabilities(

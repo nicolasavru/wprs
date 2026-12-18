@@ -792,6 +792,48 @@ fn test_select_x11_parent_id_priority_and_edge_cases() {
         ),
         Some(3)
     );
+
+    // 7. Strict PID isolation (XWS-3): a child with a known PID and NO matching
+    // same-PID candidate must return None instead of attaching to another app.
+    assert_eq!(
+        select_x11_parent_id(
+            99,
+            None,
+            Some(9999),
+            rect(600, 300, 100, 80),
+            Some(2),
+            Some(1),
+            &candidates,
+        ),
+        None
+    );
+}
+
+#[test]
+fn test_normalize_output_origin_desktop_bounds_and_resource_manager_merge() {
+    assert_eq!(normalize_output_origin(std::iter::empty()), (0, 0));
+    assert_eq!(normalize_output_origin([(-1920, 0), (0, 0)]), (-1920, 0));
+    assert_eq!(normalize_output_origin([(1920, 0)]), (1920, 0));
+    assert_eq!(
+        normalize_output_origin([(100, -200), (300, 50)]),
+        (100, -200)
+    );
+
+    assert_eq!(desktop_bounding_size(&[]), None);
+    let dual = [(1, rect(0, 0, 1920, 1080)), (2, rect(1920, 0, 2560, 1440))];
+    assert_eq!(desktop_bounding_size(&dual), Some((4480, 1440)));
+
+    let merged = crate::xwayland_xdg_shell::wmname::merge_resource_manager(
+        "! comment\nXTerm*background:\tblack\nXft.dpi:\t96\nXft.dpi:\t144\n",
+        &[
+            ("Xft.dpi", "120"),
+            ("Xft.hintstyle", "hintslight\ninjected"),
+        ],
+    );
+    assert_eq!(
+        merged,
+        "! comment\nXTerm*background:\tblack\nXft.dpi:\t120\nXft.hintstyle:\thintslightinjected\n"
+    );
 }
 
 #[test]
@@ -1356,6 +1398,91 @@ fn test_xauthority_file_mode_0600_cleanup_and_live_xwayland_auth_and_wmname() {
         assert!(
             state.compositor_state.x11_shape_mirror.is_some(),
             "SHAPE mirror must authenticate via Xauthority cookie."
+        );
+        assert!(
+            state.compositor_state.x11_aux.is_some(),
+            "Auxiliary X11 connection must authenticate via Xauthority cookie."
+        );
+
+        // Add two outputs with a negative-left layout and verify inner
+        // normalization to (0, 0) plus `_NET_DESKTOP_GEOMETRY`, `_NET_WORKAREA`,
+        // and `RESOURCE_MANAGER` `Xft.dpi`.
+        let make_out = |id: u32, x: i32, w: i32, h: i32, scale: i32| OutputInfo {
+            id,
+            model: "M".to_string(),
+            make: "W".to_string(),
+            location: (x, 0).into(),
+            physical_size: (0, 0).into(),
+            subpixel: crate::serialization::wayland::Subpixel::Unknown,
+            transform: crate::serialization::wayland::Transform::Normal,
+            scale_factor: scale,
+            mode: crate::serialization::wayland::Mode {
+                dimensions: (w, h).into(),
+                refresh_rate: 60_000,
+                preferred: true,
+                current: true,
+            },
+            logical_position: Some((x, 0).into()),
+            logical_size: Some((w / scale, h / scale).into()),
+            name: Some(format!("OUT-{id}")),
+            description: None,
+        };
+        let o1 = state
+            .compositor_state
+            .new_output(make_out(1, -1920, 1920, 1080, 1));
+        let o2 = state
+            .compositor_state
+            .new_output(make_out(2, 0, 2560, 1440, 2));
+        assert_eq!(o1.current_location(), (0, 0).into());
+        assert_eq!(o2.current_location(), (1920, 0).into());
+        state.sync_x11_outputs_metadata();
+        let geom_atom = conn
+            .intern_atom(false, b"_NET_DESKTOP_GEOMETRY")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let work_atom = conn
+            .intern_atom(false, b"_NET_WORKAREA")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let geom: Vec<u32> = conn
+            .get_property(false, root, geom_atom, AtomEnum::CARDINAL, 0, 4)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .unwrap()
+            .collect();
+        let work: Vec<u32> = conn
+            .get_property(false, root, work_atom, AtomEnum::CARDINAL, 0, 4)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .unwrap()
+            .collect();
+        assert_eq!(geom, vec![3200, 1080]);
+        assert_eq!(work, vec![0, 0, 3200, 1080]);
+        let rm_bytes = conn
+            .get_property(
+                false,
+                root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                0,
+                4096,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value;
+        let rm_str = String::from_utf8_lossy(&rm_bytes);
+        assert!(
+            rm_str.contains("Xft.dpi:\t192\n"),
+            "RESOURCE_MANAGER={rm_str:?}"
         );
 
         // Unauthenticated connection (empty cookie) is rejected.

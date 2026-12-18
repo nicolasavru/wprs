@@ -23,16 +23,19 @@ use smithay::xwayland::X11Wm;
 use smithay::xwayland::XwmHandler;
 use smithay::xwayland::xwm::Reorder;
 use smithay::xwayland::xwm::ResizeEdge as X11ResizeEdge;
+use smithay::xwayland::xwm::WmInputModel;
 use smithay::xwayland::xwm::WmWindowProperty;
 use smithay::xwayland::xwm::XwmId;
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
 use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
+use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge as SctkResizeEdge;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::DecorationMode;
 use smithay_client_toolkit::shell::xdg::window::Window;
+use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 
 use crate::prelude::*;
 use crate::serialization::geometry::Point;
@@ -40,17 +43,28 @@ use crate::server::proto_conv::FromSmithay;
 use crate::xwayland_xdg_shell::MAX_WAYLAND_METADATA_BYTES;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::client::Role;
-use crate::xwayland_xdg_shell::client::XwaylandClientState;
+use crate::xwayland_xdg_shell::compositor::associate_x11_surface;
 use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
+use crate::xwayland_xdg_shell::compositor::focus_seat_with_selection;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::compositor::resolve_toplevel_parent;
 use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
+use crate::xwayland_xdg_shell::is_hidden_dummy_x11_window;
 use crate::xwayland_xdg_shell::sanitize_wayland_mime;
 use crate::xwayland_xdg_shell::sanitize_wayland_string;
 use crate::xwayland_xdg_shell::truncate_frame_title;
 use crate::xwayland_xdg_shell::utf8_to_latin1;
+use crate::xwayland_xdg_shell::x11_root_geometry;
 use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_x11_surface;
+
+pub(crate) fn is_floating_window_state(state: WindowState) -> bool {
+    !state.intersects(WindowState::MAXIMIZED | WindowState::FULLSCREEN | WindowState::TILED)
+}
+
+pub(crate) fn is_floating_toplevel(last_configure: Option<&WindowConfigure>) -> bool {
+    last_configure.is_none_or(|c| is_floating_window_state(c.state))
+}
 
 pub(crate) fn x11_resize_edge_to_xdg(edge: X11ResizeEdge) -> SctkResizeEdge {
     match edge {
@@ -208,16 +222,30 @@ impl XwmHandler for WprsState {
         self.compositor_state.xwm.as_mut().unwrap()
     }
 
-    fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+    fn new_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.compositor_state
+            .known_x11_windows
+            .insert(window.window_id(), window);
+    }
 
-    fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+    fn new_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.compositor_state
+            .known_x11_windows
+            .insert(window.window_id(), window);
+    }
 
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.compositor_state
+            .known_x11_windows
+            .insert(window.window_id(), window.clone());
         self.track_x11_window_shape(&window);
         window.set_mapped(true).log_and_ignore(loc!());
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.compositor_state
+            .known_x11_windows
+            .insert(window.window_id(), window.clone());
         self.track_x11_window_shape(&window);
     }
 
@@ -233,20 +261,58 @@ impl XwmHandler for WprsState {
                     .then(|| id.clone())
             })
         });
+        let restore_parent_id = surface_id.as_ref().and_then(|sid| {
+            let is_popup = self
+                .surfaces
+                .get(sid)
+                .is_some_and(|xws| matches!(xws.role, Some(Role::XdgPopup(_))));
+            if !is_popup {
+                return None;
+            }
+            let ancestor_id = self.find_non_or_ancestor_surface_id(sid)?;
+            let accepts_input = self
+                .surfaces
+                .get(&ancestor_id)
+                .and_then(|s| s.x11_surface.as_ref())
+                .is_some_and(|x11| x11.input_model() != WmInputModel::None);
+            accepts_input.then_some(ancestor_id)
+        });
         if let Some(surface_id) = surface_id {
             self.remove_surface(&surface_id);
         }
 
-        // Without this, xwayland still thinks the key that triggered the
-        // window close is still held down and sends key repeat events.
+        // Release held keys and depressed/latched modifiers *before* clearing or
+        // transferring focus so Xwayland delivers the release events to the
+        // closing surface instead of leaving keys/modifiers stuck.
         if let Some(keyboard) = self.compositor_state.seat.get_keyboard()
             && let Some(focus) = keyboard.current_focus()
             && focus.window_id() == window.window_id()
         {
+            self.release_all_pressed_keys().log_and_ignore(loc!());
+            self.clear_depressed_and_latched_modifiers();
             let dh = self.compositor_state.dh.clone();
             let seat = self.compositor_state.seat.clone();
-            clear_seat_focus_and_selection(&dh, &seat, self);
-            self.release_all_pressed_keys().log_and_ignore(loc!());
+            let restore_target = restore_parent_id.and_then(|pid| {
+                let x11 = self.surfaces.get(&pid)?.x11_surface.clone()?;
+                if !x11.alive() || x11.input_model() == WmInputModel::None {
+                    return None;
+                }
+                let client = x11.wl_surface()?.client()?;
+                Some((pid, x11, client))
+            });
+            if let Some((parent_id, parent_x11, client)) = restore_target {
+                let activate_target = parent_x11.clone();
+                if let Some(client_state) = self.client_state_mut() {
+                    client_state.last_keyboard_surface = Some(parent_id);
+                }
+                focus_seat_with_selection(&dh, &seat, self, &keyboard, parent_x11, client, |_| {
+                    activate_target.set_activated(true).log_and_ignore(loc!());
+                    Ok(())
+                })
+                .log_and_ignore(loc!());
+            } else {
+                clear_seat_focus_and_selection(&dh, &seat, self);
+            }
         }
 
         if !window.is_override_redirect() && window.alive() {
@@ -255,6 +321,9 @@ impl XwmHandler for WprsState {
     }
 
     fn destroyed_window(&mut self, xwm: XwmId, window: X11Surface) {
+        self.compositor_state
+            .known_x11_windows
+            .remove(&window.window_id());
         self.unmapped_window(xwm, window);
     }
 
@@ -268,14 +337,26 @@ impl XwmHandler for WprsState {
         h: Option<u32>,
         _reorder: Option<Reorder>,
     ) {
-        let mut geo = window.geometry();
+        let orig_geo = x11_root_geometry(&window);
+        let mut geo = orig_geo;
 
         let role = xsurface_from_x11_surface(&mut self.surfaces, &window)
             .and_then(|xwayland_surface| xwayland_surface.role.as_ref());
         let (allow_move, allow_resize) = match role {
-            Some(Role::XdgToplevel(toplevel)) => (false, !toplevel.configured),
+            Some(Role::XdgToplevel(toplevel)) => (
+                false,
+                !toplevel.configured || is_floating_toplevel(toplevel.last_configure.as_ref()),
+            ),
             Some(Role::Cursor | Role::XdgPopup(_)) | None => (true, true),
         };
+        let requested_w = w
+            .filter(|&v| v >= 1)
+            .map(|v| i32::try_from(v).unwrap_or(i32::MAX));
+        let requested_h = h
+            .filter(|&v| v >= 1)
+            .map(|v| i32::try_from(v).unwrap_or(i32::MAX));
+        let resize_requested = requested_w.is_some_and(|v| v != orig_geo.size.w)
+            || requested_h.is_some_and(|v| v != orig_geo.size.h);
         if allow_move {
             if let Some(x) = x {
                 geo.loc.x = x;
@@ -285,28 +366,31 @@ impl XwmHandler for WprsState {
             }
         }
         if allow_resize {
-            if let Some(w) = w
-                && w >= 1
-            {
-                geo.size.w = i32::try_from(w).unwrap_or(i32::MAX);
+            if let Some(w) = requested_w {
+                geo.size.w = w;
             }
-            if let Some(h) = h
-                && h >= 1
-            {
-                geo.size.h = i32::try_from(h).unwrap_or(i32::MAX);
+            if let Some(h) = requested_h {
+                geo.size.h = h;
             }
         }
         geo.size.w = geo.size.w.max(1);
         geo.size.h = geo.size.h.max(1);
 
-        if window.is_mapped() {
-            // Under Wayland, windows don't get to resize themselves. Many X apps
-            // need a synthetic configure reply though. Additionally, some broken
-            // toolkits (read: Java) will still render the window at the size they
-            // asked for, even if the request wasn't granted, and also ignore
-            // ConfigureNotify events where the size equals the current size, so
-            // trigger a redraw by resizing the window by a small amount and then
-            // resizing it back to the original size.
+        if allow_resize
+            && geo.size != orig_geo.size
+            && let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window)
+            && let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role
+            && toplevel.configured
+        {
+            toplevel.apply_floating_self_resize(&window, geo.size.w, geo.size.h);
+        }
+
+        let resize_rejected = resize_requested && !allow_resize;
+        if window.is_mapped() && resize_rejected {
+            // Some toolkits (notably Java) ignore synthetic ConfigureNotify
+            // events whose size matches the current size after a rejected
+            // resize request, so bounce width by 1 px and back to trigger a
+            // redraw without underflowing 1 px windows.
             let mut hack_geo = geo;
             hack_geo.size.w = if geo.size.w > 1 {
                 geo.size.w - 1
@@ -339,6 +423,28 @@ impl XwmHandler for WprsState {
         }) else {
             return;
         };
+
+        let was_hidden_dummy = self
+            .surfaces
+            .get(&surface_id)
+            .is_some_and(|xws| xws.hidden_dummy);
+        if was_hidden_dummy {
+            let has_empty_shape = self
+                .compositor_state
+                .x11_shape_mirror
+                .as_ref()
+                .and_then(|m| m.window_shape(window.window_id()))
+                .is_some_and(|(b, _)| b.is_some_and(<[_]>::is_empty));
+            if !is_hidden_dummy_x11_window(
+                (geometry.size.w, geometry.size.h),
+                window.opacity(),
+                has_empty_shape,
+            ) && let Some(inner_surface) = self.compositor_surface_from_id(&surface_id)
+            {
+                associate_x11_surface(self, &inner_surface, window).log_and_ignore(loc!());
+            }
+            return;
+        }
 
         let parent_origin = self
             .surfaces
@@ -393,11 +499,12 @@ impl XwmHandler for WprsState {
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        let target_output = self.resolve_fullscreen_monitor_output(&window);
         handle_toplevel_state_request(
             self,
             &window,
             "fullscreen",
-            |local_window| local_window.set_fullscreen(None),
+            |local_window| local_window.set_fullscreen(target_output.as_ref()),
             |w| w.set_fullscreen(true).log_and_ignore(loc!()),
         );
     }
@@ -427,11 +534,22 @@ impl XwmHandler for WprsState {
         if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
             if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
                 toplevel.local_window.set_minimized();
+                // `xdg_shell` does not emit a minimize ack; re-assert
+                // `WM_STATE = NormalState` so clients such as Wine >= 9 do not
+                // stall waiting for a `WM_STATE` transition.
+                window.set_hidden(false).log_and_ignore(loc!());
             } else {
                 warn!("Received minimize request for non-XdgToplevel surface.");
             }
         } else {
             warn!("Received minimize request for unknown surface.");
+        }
+    }
+
+    fn unminimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        window.set_hidden(false).log_and_ignore(loc!());
+        if !window.is_override_redirect() && window.alive() {
+            window.set_mapped(true).log_and_ignore(loc!());
         }
     }
 
@@ -442,46 +560,64 @@ impl XwmHandler for WprsState {
         _button: u32,
         edges: X11ResizeEdge,
     ) {
+        let Some(surface_id) = self.surfaces.iter().find_map(|(id, xws)| {
+            xws.x11_surface
+                .as_ref()
+                .is_some_and(|s| s == &window)
+                .then(|| id.clone())
+        }) else {
+            warn!("Received resize request for unknown surface.");
+            return;
+        };
         let Some((seat, serial)) = self
             .client_state()
-            .and_then(XwaylandClientState::interactive_grab_seat_and_serial)
+            .and_then(|cs| cs.validated_pointer_press_for_surface(&surface_id))
         else {
             if self.outer.is_some() {
-                warn!("Received resize request without an active seat/serial.");
+                warn!(
+                    "Rejected resize request without an active pointer press on the target surface."
+                );
             }
             return;
         };
-        if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
-            if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
-                toplevel
-                    .local_window
-                    .resize(&seat, serial, x11_resize_edge_to_xdg(edges));
-            } else {
-                warn!("Received resize request for non-XdgToplevel surface.");
-            }
+        if let Some(Role::XdgToplevel(toplevel)) =
+            self.surfaces.get(&surface_id).and_then(|s| s.role.as_ref())
+        {
+            toplevel
+                .local_window
+                .resize(&seat, serial, x11_resize_edge_to_xdg(edges));
         } else {
-            warn!("Received resize request for unknown surface.");
+            warn!("Received resize request for non-XdgToplevel surface.");
         }
     }
 
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
+        let Some(surface_id) = self.surfaces.iter().find_map(|(id, xws)| {
+            xws.x11_surface
+                .as_ref()
+                .is_some_and(|s| s == &window)
+                .then(|| id.clone())
+        }) else {
+            warn!("Received move request for unknown surface.");
+            return;
+        };
         let Some((seat, serial)) = self
             .client_state()
-            .and_then(XwaylandClientState::interactive_grab_seat_and_serial)
+            .and_then(|cs| cs.validated_pointer_press_for_surface(&surface_id))
         else {
             if self.outer.is_some() {
-                warn!("Received move request without an active seat/serial.");
+                warn!(
+                    "Rejected move request without an active pointer press on the target surface."
+                );
             }
             return;
         };
-        if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
-            if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
-                toplevel.local_window.move_(&seat, serial);
-            } else {
-                warn!("Received move request for non-XdgToplevel surface.");
-            }
+        if let Some(Role::XdgToplevel(toplevel)) =
+            self.surfaces.get(&surface_id).and_then(|s| s.role.as_ref())
+        {
+            toplevel.local_window.move_(&seat, serial);
         } else {
-            warn!("Received move request for unknown surface.");
+            warn!("Received move request for non-XdgToplevel surface.");
         }
     }
 
@@ -570,6 +706,50 @@ impl XwmHandler for WprsState {
             },
             WmWindowProperty::WindowType => {
                 sync_x11_dialog_hint(self, &window);
+                return;
+            },
+            WmWindowProperty::Opacity => {
+                let promote = self.surfaces.iter().find_map(|(id, xws)| {
+                    (xws.hidden_dummy && xws.x11_surface.as_ref().is_some_and(|s| s == &window))
+                        .then(|| id.clone())
+                });
+                if let Some(surface_id) = promote {
+                    let size = x11_root_geometry(&window).size;
+                    let has_empty_shape = self
+                        .compositor_state
+                        .x11_shape_mirror
+                        .as_ref()
+                        .and_then(|m| m.window_shape(window.window_id()))
+                        .is_some_and(|(b, _)| b.is_some_and(<[_]>::is_empty));
+                    if !is_hidden_dummy_x11_window(
+                        (size.w, size.h),
+                        window.opacity(),
+                        has_empty_shape,
+                    ) && let Some(inner_surface) = self.compositor_surface_from_id(&surface_id)
+                    {
+                        associate_x11_surface(self, &inner_surface, window).log_and_ignore(loc!());
+                    }
+                }
+                return;
+            },
+            WmWindowProperty::Other(atom) => {
+                if self
+                    .compositor_state
+                    .x11_aux
+                    .as_ref()
+                    .is_some_and(|aux| aux.atom_fullscreen_monitors() == atom)
+                    && window.is_fullscreen()
+                {
+                    let target_output = self.resolve_fullscreen_monitor_output(&window);
+                    if let Some(outer) = self.outer.as_ref()
+                        && let Some(Role::XdgToplevel(toplevel)) =
+                            xsurface_from_x11_surface(&mut self.surfaces, &window)
+                                .and_then(|s| s.role.as_ref())
+                    {
+                        toplevel.local_window.set_fullscreen(target_output.as_ref());
+                        let _ = outer.client_state.conn.flush();
+                    }
+                }
                 return;
             },
             _ => {},
@@ -669,7 +849,7 @@ impl XwmHandler for WprsState {
                                 || toplevel.requested_decoration_mode == DecorationMode::Client)
                         {
                             let last_configure = toplevel.last_configure.clone();
-                            let cur_loc = window.geometry().loc;
+                            let cur_loc = x11_root_geometry(&window).loc;
                             toplevel
                                 .apply_decoration(
                                     &window,

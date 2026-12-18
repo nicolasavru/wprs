@@ -586,6 +586,17 @@ mod wire {
         fn commit(&mut self, surface: &ServerWlSurface) {
             self.record_committed_tree(surface);
             on_commit_buffer_handler::<Self>(surface);
+            smithay::wayland::compositor::with_states(surface, |data| {
+                for cb in data
+                    .cached_state
+                    .get::<smithay::wayland::compositor::SurfaceAttributes>()
+                    .current()
+                    .frame_callbacks
+                    .drain(..)
+                {
+                    cb.done(1);
+                }
+            });
             if let Some(toplevel) = self
                 .toplevels
                 .iter()

@@ -104,102 +104,89 @@ fn test_rematerialize_topological_order_and_cycle_safety() {
             surface_id: "popup-child",
             x11_window_id: 3,
             transient_for: Some(50),
-            window_type: Some(WmWindowType::Dialog),
-            is_override_redirect: false,
+            is_popup: false,
         },
         // Transient Normal window with lower X11 ID than its parent (10).
         RematerializeNode {
             surface_id: "lower-id-transient-normal",
             x11_window_id: 4,
             transient_for: Some(10),
-            window_type: Some(WmWindowType::Normal),
-            is_override_redirect: false,
+            is_popup: false,
         },
         // Transient Dialog with lower X11 ID than its parent (10).
         RematerializeNode {
             surface_id: "lower-id-dialog",
             x11_window_id: 5,
             transient_for: Some(10),
-            window_type: Some(WmWindowType::Dialog),
-            is_override_redirect: false,
+            is_popup: false,
         },
         // Implicit-parent override-redirect tooltip.
         RematerializeNode {
             surface_id: "or-popup",
             x11_window_id: 50,
             transient_for: None,
-            window_type: Some(WmWindowType::Tooltip),
-            is_override_redirect: true,
+            is_popup: true,
         },
         // Explicit-parent popup on nested dialog.
         RematerializeNode {
             surface_id: "dialog-menu",
             x11_window_id: 40,
             transient_for: Some(30),
-            window_type: Some(WmWindowType::PopupMenu),
-            is_override_redirect: true,
+            is_popup: true,
         },
         // Nested dialog transient for dialog (20).
         RematerializeNode {
             surface_id: "nested-dialog",
             x11_window_id: 30,
             transient_for: Some(20),
-            window_type: Some(WmWindowType::Dialog),
-            is_override_redirect: false,
+            is_popup: false,
         },
         // Dialog transient for toplevel (10).
         RematerializeNode {
             surface_id: "dialog",
             x11_window_id: 20,
             transient_for: Some(10),
-            window_type: Some(WmWindowType::Dialog),
-            is_override_redirect: false,
+            is_popup: false,
         },
         // Orphan transient whose parent (999) no longer exists -> promoted to root Toplevel.
         RematerializeNode {
             surface_id: "orphan",
             x11_window_id: 15,
             transient_for: Some(999),
-            window_type: Some(WmWindowType::Dialog),
-            is_override_redirect: false,
+            is_popup: false,
         },
         // Self-transient window -> treated as root Toplevel.
         RematerializeNode {
             surface_id: "self-transient",
             x11_window_id: 12,
             transient_for: Some(12),
-            window_type: Some(WmWindowType::Normal),
-            is_override_redirect: false,
+            is_popup: false,
         },
         // Root toplevels.
         RematerializeNode {
             surface_id: "root-b",
             x11_window_id: 11,
             transient_for: None,
-            window_type: Some(WmWindowType::Normal),
-            is_override_redirect: false,
+            is_popup: false,
         },
         RematerializeNode {
             surface_id: "root-a",
             x11_window_id: 10,
             transient_for: None,
-            window_type: Some(WmWindowType::Normal),
-            is_override_redirect: false,
+            is_popup: false,
         },
         // Mutual `WM_TRANSIENT_FOR` cycle (100 <-> 101).
         RematerializeNode {
             surface_id: "cycle-b",
             x11_window_id: 101,
             transient_for: Some(100),
-            window_type: Some(WmWindowType::Dialog),
-            is_override_redirect: false,
+            is_popup: false,
         },
         RematerializeNode {
             surface_id: "cycle-a",
             x11_window_id: 100,
             transient_for: Some(101),
-            window_type: Some(WmWindowType::Dialog),
-            is_override_redirect: false,
+            is_popup: false,
         },
     ];
 
@@ -686,11 +673,13 @@ mod wire_tests {
         role_destroy_order: Vec<(u32, bool)>,
         clipboard_selections: Vec<Vec<String>>,
         primary_selections: Vec<Vec<String>>,
+        frame_callback_requests: HashMap<u32, usize>,
     }
 
     enum MockOuterCommand {
         AddOutputs(usize),
         SendClipboardOffer(Vec<String>),
+        SetHoldFrameCallbacks(bool),
     }
 
     struct MockOuterOptions {
@@ -719,6 +708,7 @@ mod wire_tests {
         surfaces_with_initial_configure: HashSet<u32>,
         pending_frame_callbacks:
             Vec<smithay::reexports::wayland_server::protocol::wl_callback::WlCallback>,
+        hold_frame_callbacks: bool,
         data_sources: HashMap<u32, Vec<String>>,
         primary_sources: HashMap<u32, Vec<String>>,
         data_devices: Vec<(ServerClient, OuterWlDataDevice)>,
@@ -748,6 +738,7 @@ mod wire_tests {
                 toplevel_decorations: HashMap::new(),
                 surfaces_with_initial_configure: HashSet::new(),
                 pending_frame_callbacks: Vec::new(),
+                hold_frame_callbacks: false,
                 data_sources: HashMap::new(),
                 primary_sources: HashMap::new(),
                 data_devices: Vec::new(),
@@ -974,6 +965,13 @@ mod wire_tests {
                 },
                 outer_surface::Request::Frame { callback } => {
                     let cb = data_init.init(callback, ());
+                    *state
+                        .snapshot
+                        .lock()
+                        .unwrap()
+                        .frame_callback_requests
+                        .entry(sid)
+                        .or_insert(0) += 1;
                     // Defer `.done()` until after `dispatch_clients` finishes
                     // initializing the new `wl_callback` object.
                     state.pending_frame_callbacks.push(cb);
@@ -1959,11 +1957,16 @@ mod wire_tests {
                                     }
                                 }
                             },
+                            MockOuterCommand::SetHoldFrameCallbacks(hold) => {
+                                state.hold_frame_callbacks = hold;
+                            },
                         }
                     }
                     let _ = display.dispatch_clients(&mut state);
-                    for cb in state.pending_frame_callbacks.drain(..) {
-                        cb.done(1);
+                    if !state.hold_frame_callbacks {
+                        for cb in state.pending_frame_callbacks.drain(..) {
+                            cb.done(1);
+                        }
                     }
                     let _ = display.flush_clients();
                     thread::sleep(Duration::from_millis(2));
@@ -3285,7 +3288,10 @@ mod wire_tests {
                     _ => false,
                 };
                 let inh_ok = !snap.active_inhibitors.is_empty();
-                tl_ok && dialog_ok && inh_ok
+                tl_ok
+                    && dialog_ok
+                    && inh_ok
+                    && state.surfaces.values().all(|s| !s.pending_frame_commit)
             },
         );
         if !rematerialized {
@@ -3797,7 +3803,10 @@ mod wire_tests {
                             == Some(0x00BB_6611)
                             && snap.committed_input_regions.get(sid) == Some(&Some(Vec::new()))
                     });
-                    shaped_ok && opaque_ok && dnd_ok
+                    shaped_ok
+                        && opaque_ok
+                        && dnd_ok
+                        && state.surfaces.values().all(|s| !s.pending_frame_commit)
                 }
             ),
             "Shaped pixels, input/opaque regions, or DnD click-through did not replay onto server #2."
@@ -4045,6 +4054,7 @@ mod wire_tests {
                         frame_wm_capabilities: None,
                         frame_margin_flat: None,
                         frame_offset: (0, 0).into(),
+                        fixed_splash_size: None,
                         configured: true,
                         decoration_behavior: DecorationBehavior::Auto,
                         requested_decoration_mode: DecorationMode::Server,
@@ -4061,6 +4071,8 @@ mod wire_tests {
                         parent: id_t.clone(),
                         configured: true,
                         last_geometry: smithay::utils::Rectangle::from_size((40, 40).into()),
+                        configured_x11_loc: (0, 0).into(),
+                        requested_anchor_pos: (0, 0),
                         reposition_token: 0,
                     })),
                     ..XWaylandSurface::default()
@@ -4074,6 +4086,8 @@ mod wire_tests {
                         parent: id_p1.clone(),
                         configured: true,
                         last_geometry: smithay::utils::Rectangle::from_size((30, 30).into()),
+                        configured_x11_loc: (0, 0).into(),
+                        requested_anchor_pos: (0, 0),
                         reposition_token: 0,
                     })),
                     ..XWaylandSurface::default()
@@ -4506,5 +4520,265 @@ mod wire_tests {
             t_idle.elapsed(),
         );
         assert_eq!(data.1, dispatches_after_drain);
+    }
+
+    #[test]
+    fn test_xws14_frame_callback_cap_and_shm_pool_bound_wire() {
+        use std::io::Seek;
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        use std::path::Path;
+
+        use x11rb::connection::Connection as X11Connection;
+        use x11rb::protocol::xproto::ConnectionExt as XprotoExt;
+        use x11rb::protocol::xproto::CreateWindowAux;
+        use x11rb::protocol::xproto::WindowClass;
+        use x11rb::rust_connection::RustConnection;
+
+        if !Path::new("/usr/bin/Xwayland").exists() {
+            return;
+        }
+        let dir = TempSocketDir::new("xws14-shm-cap");
+        let sock_path = dir.socket_path("outer-wayland-0");
+        let mut server = MockOuterServer::start(
+            sock_path.clone(),
+            OutputConfig {
+                width: 1280,
+                height: 720,
+                make: "XWS14",
+            },
+            0,
+        );
+        server.send_cmd(MockOuterCommand::SetHoldFrameCallbacks(true));
+
+        let mut event_loop: EventLoop<WprsState> = EventLoop::try_new().unwrap();
+        let inner_display: Display<WprsState> = Display::new().unwrap();
+        let mut state = WprsState::new_detached(
+            inner_display.handle(),
+            event_loop.handle(),
+            DecorationBehavior::AlwaysDisabled,
+            crate::xwayland_xdg_shell::compositor::XwaylandOptions {
+                display: None,
+                env: Vec::<(&str, &str)>::new(),
+            },
+        )
+        .unwrap();
+        let (inner_srv, inner_cli) = UnixStream::pair().unwrap();
+        let _inner_client_handle = inner_display
+            .handle()
+            .insert_client(inner_srv, Arc::new(TestXWaylandClientData::default()))
+            .unwrap();
+        register_inner_display(&event_loop, inner_display, &mut state);
+        state.start_outer_wayland_reconnect(fast_reconnect_config(&sock_path, true), None);
+
+        assert!(pump_until(
+            &mut event_loop,
+            &mut state,
+            Duration::from_secs(5),
+            |s| s.outer.is_some() && s.compositor_state.x11_display_number.is_some(),
+        ));
+        let dpy = state.compositor_state.x11_display_number.unwrap();
+        let (xconn, screen_num) = RustConnection::connect(Some(&format!(":{dpy}"))).unwrap();
+        let screen = &xconn.setup().roots[screen_num];
+        let win = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                screen.root_depth,
+                win,
+                screen.root,
+                10,
+                10,
+                64,
+                64,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                screen.root_visual,
+                &CreateWindowAux::new().background_pixel(0x0011_2233),
+            )
+            .unwrap();
+        xconn.map_window(win).unwrap();
+        xconn.flush().unwrap();
+
+        assert!(pump_until(
+            &mut event_loop,
+            &mut state,
+            Duration::from_secs(5),
+            |s| s.surfaces.values().any(|x| x.x11_surface.is_some()
+                && x.x11_surface.as_ref().unwrap().window_id() == win
+                && x.has_client_surface()),
+        ));
+        let x11_surface = state
+            .surfaces
+            .values()
+            .find_map(|x| x.x11_surface.clone().filter(|s| s.window_id() == win))
+            .unwrap();
+
+        // Bind a mock inner Wayland surface (without an xdg role, so `ready()`
+        // is immediately true once paired with `x11_surface` and a `Surface`)
+        // to fire 500 deterministic 128x128 commits while frame callbacks are held.
+        let inner_conn = Connection::from_socket(inner_cli).unwrap();
+        let mut inner_queue: EventQueue<InnerMockClient> = inner_conn.new_event_queue();
+        let inner_qh = inner_queue.handle();
+        let _reg = inner_conn.display().get_registry(&inner_qh, ());
+        let mut inner_data = InnerMockClient::default();
+        let sync_done = Arc::new(AtomicBool::new(false));
+        let _sync = inner_conn.display().sync(&inner_qh, Arc::clone(&sync_done));
+        inner_conn.flush().unwrap();
+        assert!(pump_until(
+            &mut event_loop,
+            &mut state,
+            Duration::from_secs(3),
+            |_| {
+                if let Some(guard) = inner_conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                inner_queue.dispatch_pending(&mut inner_data).unwrap();
+                sync_done.load(Ordering::Acquire)
+            }
+        ));
+
+        let inner_surf = inner_data
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&inner_qh, ());
+        inner_surf.commit();
+        inner_conn.flush().unwrap();
+        assert!(pump_until(
+            &mut event_loop,
+            &mut state,
+            Duration::from_secs(3),
+            |s| s.surfaces.values().any(|x| x.x11_surface.is_none()),
+        ));
+        let mock_comp_id = state
+            .surfaces
+            .iter()
+            .find_map(|(id, x)| x.x11_surface.is_none().then(|| id.clone()))
+            .unwrap();
+        let mock_outer_surf = {
+            let cs = state.client_state().unwrap();
+            let surf = smithay_client_toolkit::compositor::Surface::new(
+                cs.compositor_state.as_ref(),
+                &cs.qh,
+            )
+            .unwrap();
+            let oid = surf.wl_surface().id();
+            state
+                .surface_bimap
+                .insert(mock_comp_id.clone(), oid.clone());
+            let entry = state.surfaces.get_mut(&mock_comp_id).unwrap();
+            entry.x11_surface = Some(x11_surface);
+            entry.local_surface = Some(surf);
+            oid.protocol_id()
+        };
+
+        let frame_bytes = 128 * 128 * 4;
+        let initial_pixels = vec![0x11u8; frame_bytes];
+        let mut shm_file = File::from(create_shm_memfd(&initial_pixels));
+        let pool = inner_data.shm.as_ref().unwrap().create_pool(
+            shm_file.as_fd(),
+            frame_bytes as i32,
+            &inner_qh,
+            (),
+        );
+        let buf = pool.create_buffer(
+            0,
+            128,
+            128,
+            128 * 4,
+            inner_shm::Format::Argb8888,
+            &inner_qh,
+            (),
+        );
+
+        let frame_count = |srv: &MockOuterServer| {
+            srv.snapshot
+                .lock()
+                .unwrap()
+                .frame_callback_requests
+                .get(&mock_outer_surf)
+                .copied()
+                .unwrap_or(0)
+        };
+        inner_surf.attach(Some(&buf), 0, 0);
+        inner_surf.damage_buffer(0, 0, 128, 128);
+        inner_surf.commit();
+        inner_conn.flush().unwrap();
+        assert!(pump_until(
+            &mut event_loop,
+            &mut state,
+            Duration::from_secs(3),
+            |s| {
+                let _ = s.client_state().map(|cs| cs.conn.flush());
+                frame_count(&server) == 1
+                    && s.surfaces
+                        .get(&mock_comp_id)
+                        .is_some_and(|x| x.frame_callback_pending)
+            }
+        ));
+        let pool_len_after_first = state.client_state().unwrap().pool.as_ref().unwrap().len();
+
+        // Blast 500 consecutive commits while the host holds `wl_callback.done`
+        // and never sends `wl_buffer.release`.
+        for i in 1u32..=500 {
+            let tag = (i & 0xFF) as u8;
+            shm_file.rewind().unwrap();
+            shm_file.write_all(&[tag; 16]).unwrap();
+            inner_surf.attach(Some(&buf), 0, 0);
+            inner_surf.damage_buffer(0, 0, 128, 128);
+            inner_surf.commit();
+            inner_conn.flush().unwrap();
+            event_loop
+                .dispatch(Some(Duration::ZERO), &mut state)
+                .unwrap();
+        }
+        assert!(pump_until(
+            &mut event_loop,
+            &mut state,
+            Duration::from_secs(3),
+            |s| {
+                let _ = s.client_state().map(|cs| cs.conn.flush());
+                s.surfaces.get(&mock_comp_id).is_some_and(|x| {
+                    x.pending_frame_commit
+                        && x.retained_buffer
+                            .as_ref()
+                            .is_some_and(|r| r.pixels.first() == Some(&((500u32 & 0xFF) as u8)))
+                })
+            }
+        ));
+        let pool_len_after_500 = state.client_state().unwrap().pool.as_ref().unwrap().len();
+        assert_eq!(
+            frame_count(&server),
+            1,
+            "At most one outer wl_callback may remain in flight across 500 commits."
+        );
+        assert_eq!(
+            pool_len_after_500, pool_len_after_first,
+            "SlotPool must not grow while commits coalesce into retained_buffer."
+        );
+
+        // Release held frame callbacks and verify the 500th frame (`500 & 0xFF = 0xF4`)
+        // flushes to the outer host.
+        server.send_cmd(MockOuterCommand::SetHoldFrameCallbacks(false));
+        assert!(pump_until(
+            &mut event_loop,
+            &mut state,
+            Duration::from_secs(3),
+            |s| {
+                let _ = s.client_state().map(|cs| cs.conn.flush());
+                server
+                    .snapshot
+                    .lock()
+                    .unwrap()
+                    .committed_buffers
+                    .get(&mock_outer_surf)
+                    .is_some_and(|cap| cap.pixels.first() == Some(&((500u32 & 0xFF) as u8)))
+            }
+        ));
+
+        drop(xconn);
+        drop(state);
+        drop(event_loop);
+        server.shutdown();
     }
 }

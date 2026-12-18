@@ -33,7 +33,9 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
+use std::process::Command;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -99,6 +101,7 @@ use smithay::xwayland::XWaylandClientData;
 use smithay::xwayland::XWaylandEvent;
 use smithay::xwayland::xwm::XwmId;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
+use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput as ClientWlOutput;
 use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
@@ -118,17 +121,23 @@ use crate::serialization::wayland::Region as SerRegion;
 use crate::serialization::wayland::Transform as SerTransform;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
+use crate::xwayland_xdg_shell::WaylandWindowRole;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
+use crate::xwayland_xdg_shell::classify_x11_surface_role;
 use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::client::XWaylandBuffer;
 use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
+use crate::xwayland_xdg_shell::global_output_scale;
+use crate::xwayland_xdg_shell::is_hidden_dummy_x11_window;
 use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabServerState;
 use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
 use crate::xwayland_xdg_shell::shape::X11ShapeMirror;
 use crate::xwayland_xdg_shell::shape::masked_retained_buffer;
 use crate::xwayland_xdg_shell::shape::x11_shape_input_region;
 use crate::xwayland_xdg_shell::wmname;
+use crate::xwayland_xdg_shell::wmname::X11AuxConnection;
+use crate::xwayland_xdg_shell::x11_root_geometry;
 
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
 pub enum DecorationBehavior {
@@ -355,6 +364,66 @@ pub(crate) fn output_logical_rect(output: &Output) -> Option<Rectangle<i32, Logi
     Some(Rectangle::new(output.current_location(), logical_size))
 }
 
+/// Probes `Xwayland -help` once to check whether `-force-xrandr-emulation` is
+/// accepted before passing it on spawn.
+fn xwayland_supports_force_xrandr_emulation() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        const FLAG: &[u8] = b"-force-xrandr-emulation";
+        Command::new("Xwayland")
+            .arg("-help")
+            .output()
+            .is_ok_and(|out| {
+                out.stdout.windows(FLAG.len()).any(|w| w == FLAG)
+                    || out.stderr.windows(FLAG.len()).any(|w| w == FLAG)
+            })
+    })
+}
+
+/// Computes the `(min_x, min_y)` bounding origin of all connected outputs so
+/// inner `wl_output` positions sent to `Xwayland` always start at `(0, 0)`
+/// (shifting both negative-left layouts and positive-only layouts after a left
+/// monitor disconnects).
+pub(crate) fn normalize_output_origin(
+    positions: impl IntoIterator<Item = (i32, i32)>,
+) -> (i32, i32) {
+    let mut iter = positions.into_iter();
+    let Some((mut min_x, mut min_y)) = iter.next() else {
+        return (0, 0);
+    };
+    for (x, y) in iter {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+    }
+    (min_x, min_y)
+}
+
+fn normalized_output_info(mut info: OutputInfo, origin: (i32, i32)) -> OutputInfo {
+    info.location = (info.location.x - origin.0, info.location.y - origin.1).into();
+    if let Some(pos) = info.logical_position {
+        info.logical_position = Some((pos.x - origin.0, pos.y - origin.1).into());
+    }
+    info
+}
+
+/// Returns the `(width, height)` bounding box across `outputs` for EWMH
+/// `_NET_DESKTOP_GEOMETRY` and `_NET_WORKAREA`, or `None` when empty.
+pub(crate) fn desktop_bounding_size(
+    outputs: &[(u32, Rectangle<i32, Logical>)],
+) -> Option<(u32, u32)> {
+    if outputs.is_empty() {
+        return None;
+    }
+    let (min_x, min_y) = x11_screen_origin(outputs);
+    let mut max_x = 0i32;
+    let mut max_y = 0i32;
+    for (_, rect) in outputs {
+        max_x = max_x.max((rect.loc.x - min_x).saturating_add(rect.size.w.max(0)));
+        max_y = max_y.max((rect.loc.y - min_y).saturating_add(rect.size.h.max(0)));
+    }
+    Some((max_x.max(1) as u32, max_y.max(1) as u32))
+}
+
 /// Computes the X11 virtual screen origin shift needed to keep all outputs at
 /// non-negative X11 root coordinates.
 fn x11_screen_origin(outputs: &[(u32, Rectangle<i32, Logical>)]) -> (i32, i32) {
@@ -494,6 +563,9 @@ pub struct WprsCompositorState {
     pub seat: Seat<WprsState>,
 
     pub outputs: HashMap<u32, (Output, GlobalId)>,
+    pub(crate) raw_outputs: HashMap<u32, OutputInfo>,
+    pub(crate) randr_primary_output_id: Option<u32>,
+    pub(crate) known_x11_windows: HashMap<u32, X11Surface>,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
 
@@ -501,6 +573,7 @@ pub struct WprsCompositorState {
     pub x11_display_number: Option<u32>,
     pub(crate) xauthority_file: Option<XauthorityFile>,
     pub(crate) x11_shape_mirror: Option<X11ShapeMirror>,
+    pub(crate) x11_aux: Option<X11AuxConnection>,
 }
 
 #[cfg(all(test, not(miri)))]
@@ -549,12 +622,16 @@ impl WprsCompositorState {
             decoration_behavior,
             seat,
             outputs: HashMap::new(),
+            raw_outputs: HashMap::new(),
+            randr_primary_output_id: None,
+            known_x11_windows: HashMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             xwm: None,
             x11_display_number: None,
             xauthority_file: None,
             x11_shape_mirror: None,
+            x11_aux: None,
         })
     }
 
@@ -619,6 +696,9 @@ impl WprsCompositorState {
             Self::new_without_xwayland(dh.clone(), decoration_behavior).location(loc!())?;
         let auth_cookie = xauth.as_ref().map(XauthorityFile::cookie);
         let mut extra_args: Vec<OsString> = Vec::new();
+        if xwayland_supports_force_xrandr_emulation() {
+            extra_args.push(OsString::from("-force-xrandr-emulation"));
+        }
         if let Some(auth) = &xauth {
             extra_args.push(OsString::from("-auth"));
             extra_args.push(auth.path().as_os_str().to_os_string());
@@ -730,29 +810,76 @@ impl WprsCompositorState {
             .collect()
     }
 
+    pub(crate) fn global_output_scale(&self) -> f64 {
+        global_output_scale(
+            self.outputs
+                .values()
+                .map(|(output, _)| output.current_scale().fractional_scale()),
+        )
+    }
+
+    fn current_output_origin(&self) -> (i32, i32) {
+        normalize_output_origin(self.raw_outputs.values().map(|info| {
+            let pos = info.logical_position.unwrap_or(info.location);
+            (pos.x, pos.y)
+        }))
+    }
+
+    fn rebalance_normalized_outputs(&mut self, origin: (i32, i32)) {
+        for (&id, raw) in &self.raw_outputs {
+            if let Some((local_output, _)) = self.outputs.get_mut(&id) {
+                let raw_pos = raw.logical_position.unwrap_or(raw.location);
+                let expected: SmithayPoint<i32, Logical> =
+                    (raw_pos.x - origin.0, raw_pos.y - origin.1).into();
+                if local_output.current_location() != expected {
+                    compositor_utils::update_output(
+                        local_output,
+                        normalized_output_info(raw.clone(), origin),
+                    );
+                }
+            }
+        }
+    }
+
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn new_output(&mut self, output: OutputInfo) -> Output {
-        create_or_update_output::<WprsState>(&mut self.outputs, &self.dh, output)
+        self.raw_outputs.insert(output.id, output.clone());
+        let origin = self.current_output_origin();
+        let local_output = create_or_update_output::<WprsState>(
+            &mut self.outputs,
+            &self.dh,
+            normalized_output_info(output, origin),
+        );
+        self.rebalance_normalized_outputs(origin);
+        local_output
     }
 
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn update_output(&mut self, output: OutputInfo) {
-        let (local_output, _) = match self.outputs.entry(output.id) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(_) => {
-                warn!("update to unknown display {:?}", output.id);
-                return;
-            },
-        };
-
-        compositor_utils::update_output(local_output, output);
+        if !self.outputs.contains_key(&output.id) {
+            warn!("update to unknown display {:?}", output.id);
+            return;
+        }
+        let output_id = output.id;
+        self.raw_outputs.insert(output_id, output.clone());
+        let origin = self.current_output_origin();
+        if let Some((local_output, _)) = self.outputs.get_mut(&output_id) {
+            compositor_utils::update_output(local_output, normalized_output_info(output, origin));
+        }
+        self.rebalance_normalized_outputs(origin);
     }
 
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn destroy_output_by_id(&mut self, output_id: u32) -> Option<Output> {
+        self.raw_outputs.remove(&output_id);
+        if self.randr_primary_output_id == Some(output_id) {
+            self.randr_primary_output_id = None;
+        }
         if let Some((_, (local_output, global_id))) = self.outputs.remove_entry(&output_id) {
             local_output.cleanup();
             self.dh.remove_global::<WprsState>(global_id);
+            let origin = self.current_output_origin();
+            self.rebalance_normalized_outputs(origin);
             Some(local_output)
         } else {
             None
@@ -902,7 +1029,14 @@ pub(crate) struct X11ParentForPopup {
 
 #[derive(Debug, Clone)]
 pub(crate) enum X11RoleTarget {
-    Toplevel(Option<X11ParentForToplevel>),
+    Toplevel {
+        parent: Option<X11ParentForToplevel>,
+        fullscreen: bool,
+        splash: bool,
+        inherited_title: Option<String>,
+        inherited_class: Option<String>,
+        fullscreen_output: Option<ClientWlOutput>,
+    },
     Popup(X11ParentForPopup),
 }
 
@@ -1082,15 +1216,13 @@ pub(crate) fn select_x11_parent_id<Id: Eq + Copy>(
         if let Some(first) = focused_same_pid.first() {
             return Some(first.id);
         }
-        if let Some(by_geo) = best_candidate_by_geometry(
+        return best_candidate_by_geometry(
             child_geometry,
             candidates
                 .iter()
                 .filter(valid)
                 .filter(|c| c.pid == Some(pid)),
-        ) {
-            return Some(by_geo);
-        }
+        );
     }
 
     let focused_any = focused_candidates(None);
@@ -1142,7 +1274,7 @@ fn find_toplevel_ancestor(
 
 fn build_popup_parent(state: &WprsState, parent_id: &ObjectId) -> Option<X11ParentForPopup> {
     let parent = state.surfaces.get(parent_id)?;
-    let parent_geo = parent.get_x11_surface().ok()?.geometry();
+    let parent_geo = x11_root_geometry(parent.get_x11_surface().ok()?);
     let parent_loc = Point::from_smithay(parent_geo.loc);
 
     match &parent.role {
@@ -1155,7 +1287,7 @@ fn build_popup_parent(state: &WprsState, parent_id: &ObjectId) -> Option<X11Pare
         Some(Role::XdgPopup(popup)) => Some(X11ParentForPopup {
             surface_id: parent_id.clone(),
             xdg_surface: popup.xdg_surface().clone(),
-            x11_loc: parent_loc,
+            x11_loc: popup.configured_x11_loc,
             frame_offset: (0, 0).into(),
         }),
         Some(Role::Cursor) | None => None,
@@ -1167,13 +1299,12 @@ pub(crate) fn popup_parent_origin(
     parent_id: &ObjectId,
 ) -> Option<(Point<i32>, Point<i32>)> {
     let parent = surfaces.get(parent_id)?;
-    let parent_loc = Point::from_smithay(parent.get_x11_surface().ok()?.geometry().loc);
-    let frame_offset = match &parent.role {
-        Some(Role::XdgToplevel(toplevel)) => toplevel.frame_offset,
-        Some(Role::XdgPopup(_)) => (0, 0).into(),
-        _ => return None,
-    };
-    Some((parent_loc, frame_offset))
+    let parent_loc = Point::from_smithay(x11_root_geometry(parent.get_x11_surface().ok()?).loc);
+    match &parent.role {
+        Some(Role::XdgToplevel(toplevel)) => Some((parent_loc, toplevel.frame_offset)),
+        Some(Role::XdgPopup(popup)) => Some((popup.configured_x11_loc, (0, 0).into())),
+        _ => None,
+    }
 }
 
 fn parent_candidates(state: &WprsState) -> Vec<ParentCandidate<&ObjectId>> {
@@ -1191,11 +1322,68 @@ fn parent_candidates(state: &WprsState) -> Vec<ParentCandidate<&ObjectId>> {
                 id,
                 x11_window_id: x11_surface.window_id(),
                 pid: x11_surface.pid(),
-                geometry: x11_surface.geometry(),
+                geometry: x11_root_geometry(x11_surface),
                 role,
             })
         })
         .collect()
+}
+
+fn resolve_x11_group_leader(state: &WprsState, x11_surface: &X11Surface) -> Option<u32> {
+    if let Some(group) = x11_surface
+        .hints()
+        .and_then(|h| h.window_group)
+        .filter(|&id| id != x11rb::NONE)
+    {
+        return Some(group);
+    }
+    state
+        .compositor_state
+        .x11_aux
+        .as_ref()?
+        .read_wm_client_leader(x11_surface.window_id())
+}
+
+fn find_best_mapped_toplevel_for_group(
+    state: &WprsState,
+    child_id: &ObjectId,
+    leader_id: u32,
+) -> Option<ObjectId> {
+    state
+        .surfaces
+        .iter()
+        .filter(|(id, xws)| *id != child_id && matches!(xws.role, Some(Role::XdgToplevel(_))))
+        .filter_map(|(id, xws)| {
+            let x11 = xws.x11_surface.as_ref()?;
+            let matches = x11.window_id() == leader_id
+                || resolve_x11_group_leader(state, x11) == Some(leader_id);
+            matches.then_some((xws.last_focused_seq, id))
+        })
+        .max_by_key(|(seq, _)| *seq)
+        .map(|(_, id)| id.clone())
+}
+
+fn inherit_title_and_class_from_group(
+    state: &WprsState,
+    x11_surface: &X11Surface,
+) -> (Option<String>, Option<String>) {
+    let need_title = x11_surface.title().is_empty();
+    let need_class = x11_surface.class().is_empty();
+    if !need_title && !need_class {
+        return (None, None);
+    }
+    let Some(leader_id) = resolve_x11_group_leader(state, x11_surface) else {
+        return (None, None);
+    };
+    if leader_id == x11_surface.window_id() {
+        return (None, None);
+    }
+    let Some(leader) = state.compositor_state.known_x11_windows.get(&leader_id) else {
+        return (None, None);
+    };
+    let inherited_title = need_title.then(|| leader.title()).filter(|t| !t.is_empty());
+    let inherited_class = need_class.then(|| leader.class()).filter(|c| !c.is_empty());
+    (inherited_title, inherited_class)
 }
 
 fn find_explicit_transient_parent_id(
@@ -1204,10 +1392,23 @@ fn find_explicit_transient_parent_id(
     x11_surface: &X11Surface,
 ) -> Option<ObjectId> {
     let transient_window_id = x11_surface.is_transient_for()?;
-    parent_candidates(state)
+    if let Some(direct) = parent_candidates(state)
         .into_iter()
         .find(|c| c.id != child_id && c.x11_window_id == transient_window_id)
         .map(|c| c.id.clone())
+    {
+        return Some(direct);
+    }
+    // `WM_TRANSIENT_FOR` targets an unmapped leader window (common in GTK/Qt/
+    // Java/Wine); resolve it to the most recently focused mapped toplevel in
+    // the same `window_group` / `WM_CLIENT_LEADER`.
+    let leader_id = state
+        .compositor_state
+        .known_x11_windows
+        .get(&transient_window_id)
+        .and_then(|leader| resolve_x11_group_leader(state, leader))
+        .unwrap_or(transient_window_id);
+    find_best_mapped_toplevel_for_group(state, child_id, leader_id)
 }
 
 pub(crate) fn resolve_toplevel_parent(
@@ -1235,12 +1436,13 @@ fn resolve_popup_parent(
         child_id,
         x11_surface.is_transient_for(),
         x11_surface.pid(),
-        x11_surface.geometry(),
+        x11_root_geometry(x11_surface),
         last_pointer,
         last_keyboard,
         &candidates,
-    )?
-    .clone();
+    )
+    .cloned()
+    .or_else(|| find_explicit_transient_parent_id(state, child_id, x11_surface))?;
     build_popup_parent(state, &parent_id)
 }
 
@@ -1250,11 +1452,56 @@ pub fn associate_x11_surface(
     surface: &WlSurface,
     x11_surface: X11Surface,
 ) -> Result<()> {
+    associate_x11_surface_inner(state, surface, x11_surface, false)
+}
+
+pub(crate) fn promote_x11_surface_to_toplevel(
+    state: &mut WprsState,
+    surface: &WlSurface,
+    x11_surface: X11Surface,
+) -> Result<()> {
+    associate_x11_surface_inner(state, surface, x11_surface, true)
+}
+
+fn associate_x11_surface_inner(
+    state: &mut WprsState,
+    surface: &WlSurface,
+    x11_surface: X11Surface,
+    force_toplevel: bool,
+) -> Result<()> {
     if !surface.alive() {
         return Ok(());
     }
 
     state.ensure_x11_window_shape_tracked(&x11_surface);
+
+    let initial_bounding_empty = state
+        .compositor_state
+        .x11_shape_mirror
+        .as_ref()
+        .and_then(|mirror| mirror.window_shape(x11_surface.window_id()))
+        .is_some_and(|(bounding, _)| bounding.is_some_and(<[_]>::is_empty));
+    let root_size = x11_root_geometry(&x11_surface).size;
+    let already_has_role = state
+        .surfaces
+        .get(&surface.id())
+        .is_some_and(|s| s.role.is_some());
+    if !already_has_role
+        && is_hidden_dummy_x11_window(
+            (root_size.w, root_size.h),
+            x11_surface.opacity(),
+            initial_bounding_empty,
+        )
+    {
+        let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
+        xwayland_surface.x11_surface = Some(x11_surface.clone());
+        xwayland_surface.hidden_dummy = true;
+        x11_surface.configure(None).log_and_ignore(loc!());
+        return Ok(());
+    }
+    if let Some(xwayland_surface) = state.surfaces.get_mut(&surface.id()) {
+        xwayland_surface.hidden_dummy = false;
+    }
 
     if state.outer.is_none() {
         let client_win = x11_surface.window_id();
@@ -1267,24 +1514,57 @@ pub fn associate_x11_surface(
         return Ok(());
     }
 
-    let role_target = match crate::xwayland_xdg_shell::classify_wayland_window_type(
-        x11_surface.window_type(),
-        x11_surface.is_override_redirect(),
-    ) {
-        crate::xwayland_xdg_shell::WaylandWindowType::Toplevel => {
-            X11RoleTarget::Toplevel(resolve_toplevel_parent(state, &surface.id(), &x11_surface))
-        },
-        crate::xwayland_xdg_shell::WaylandWindowType::Popup => {
-            match resolve_popup_parent(state, &surface.id(), &x11_surface) {
-                Some(popup_parent) => X11RoleTarget::Popup(popup_parent),
-                None => {
-                    debug!(
-                        "creating xdg_toplevel for {x11_surface:?} instead of popup because parent was None"
-                    );
-                    X11RoleTarget::Toplevel(None)
-                },
-            }
-        },
+    let output_sizes: Vec<(i32, i32)> = state
+        .compositor_state
+        .output_logical_rects()
+        .into_iter()
+        .map(|(_, r)| (r.size.w, r.size.h))
+        .collect();
+    let classified = classify_x11_surface_role(&x11_surface, &output_sizes);
+    let make_toplevel = |state: &WprsState,
+                         parent: Option<X11ParentForToplevel>,
+                         fullscreen: bool,
+                         splash: bool| {
+        let (inherited_title, inherited_class) =
+            inherit_title_and_class_from_group(state, &x11_surface);
+        let fullscreen_output = if fullscreen || x11_surface.is_fullscreen() {
+            state.resolve_fullscreen_monitor_output(&x11_surface)
+        } else {
+            None
+        };
+        X11RoleTarget::Toplevel {
+            parent,
+            fullscreen,
+            splash,
+            inherited_title,
+            inherited_class,
+            fullscreen_output,
+        }
+    };
+    let role_target = if force_toplevel {
+        let (fullscreen, splash) = match classified {
+            WaylandWindowRole::Toplevel { fullscreen, splash } => (fullscreen, splash),
+            WaylandWindowRole::Popup => (false, false),
+        };
+        make_toplevel(state, None, fullscreen, splash)
+    } else {
+        match classified {
+            WaylandWindowRole::Toplevel { fullscreen, splash } => {
+                let parent = resolve_toplevel_parent(state, &surface.id(), &x11_surface);
+                make_toplevel(state, parent, fullscreen, splash)
+            },
+            WaylandWindowRole::Popup => {
+                match resolve_popup_parent(state, &surface.id(), &x11_surface) {
+                    Some(popup_parent) => X11RoleTarget::Popup(popup_parent),
+                    None => {
+                        debug!(
+                            "creating xdg_toplevel for {x11_surface:?} instead of popup because parent was None"
+                        );
+                        make_toplevel(state, None, false, false)
+                    },
+                }
+            },
+        }
     };
 
     let assigned_parent_id = {
@@ -1401,6 +1681,18 @@ pub fn commit_inner(
     compositor_utils::cap_surface_damage(&mut surface_attributes.damage);
 
     let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
+    if xwayland_surface.hidden_dummy {
+        surface_attributes.damage.clear();
+        compositor_utils::send_frames(
+            surface,
+            &surface_data.data_map,
+            surface_attributes,
+            state.compositor_state.start_time.elapsed(),
+            Duration::ZERO,
+        )
+        .location(loc!())?;
+        return Ok(());
+    }
     let (bounding_rects, input_rects) = xwayland_surface
         .x11_surface
         .as_ref()
@@ -1496,6 +1788,8 @@ pub fn commit_inner(
 
     match &surface_attributes.buffer {
         Some(BufferAssignment::NewBuffer(buffer)) => {
+            let is_cursor = matches!(xwayland_surface.role, Some(Role::Cursor));
+            let is_ready = xwayland_surface.ready();
             let damage =
                 compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<_> {
                     // Xwayland surfaces have no viewport (`viewport_state` is `None`),
@@ -1509,7 +1803,27 @@ pub fn commit_inner(
                         Some((spec.width, spec.height)),
                     );
                     let pool = outer.client_state.pool.as_mut().location(loc!())?;
-                    if let Some(bounding_rects) = bounding_rects {
+                    let defer_to_retained = is_ready
+                        && !is_cursor
+                        && (xwayland_surface.frame_callback_pending
+                            || xwayland_surface
+                                .buffer
+                                .as_ref()
+                                .is_some_and(|b| !b.has_free_slot(pool)));
+                    if defer_to_retained {
+                        if bounding_rects.is_some() {
+                            xwayland_surface
+                                .update_unmasked_buffer(&spec, data, &damage)
+                                .location(loc!())?;
+                            xwayland_surface.retained_buffer = None;
+                        } else {
+                            xwayland_surface.unmasked_buffer = None;
+                            xwayland_surface
+                                .update_retained_buffer(&spec, data, &damage)
+                                .location(loc!())?;
+                        }
+                        xwayland_surface.pending_frame_commit = true;
+                    } else if let Some(bounding_rects) = bounding_rects {
                         xwayland_surface
                             .update_unmasked_buffer(&spec, data, &damage)
                             .location(loc!())?;
@@ -1522,9 +1836,11 @@ pub fn commit_inner(
                             xwayland_surface.unmasked_buffer = Some(unmasked);
                             res?;
                         }
+                        xwayland_surface.pending_frame_commit = false;
                     } else {
                         xwayland_surface.unmasked_buffer = None;
                         xwayland_surface.update_buffer(&spec, data, &damage, pool)?;
+                        xwayland_surface.pending_frame_commit = false;
                     }
                     Ok(damage)
                 })
@@ -1543,6 +1859,8 @@ pub fn commit_inner(
             xwayland_surface.retained_buffer = None;
             xwayland_surface.unmasked_buffer = None;
             xwayland_surface.buffer_attached = false;
+            xwayland_surface.frame_callback_pending = false;
+            xwayland_surface.pending_frame_commit = false;
             xwayland_surface.damage = FrameDamage::Empty;
             if xwayland_surface.has_client_surface() {
                 xwayland_surface.wl_surface().attach(None, 0, 0);
@@ -1555,6 +1873,7 @@ pub fn commit_inner(
 
     if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role
         && toplevel.configured
+        && !xwayland_surface.pending_frame_commit
         && let Some(frame) = toplevel.window_frame.as_mut()
         && !frame.is_hidden()
         && frame.is_dirty()
@@ -1563,9 +1882,18 @@ pub fn commit_inner(
     }
 
     if xwayland_surface.ready() {
-        xwayland_surface.frame(&outer.client_state.qh);
-        xwayland_surface.try_draw_buffer();
-        xwayland_surface.commit();
+        if xwayland_surface.pending_frame_commit {
+            if !xwayland_surface.frame_callback_pending {
+                xwayland_surface.request_frame(&outer.client_state.qh);
+                xwayland_surface.commit();
+            }
+        } else {
+            if !matches!(xwayland_surface.role, Some(Role::Cursor)) {
+                xwayland_surface.request_frame(&outer.client_state.qh);
+            }
+            xwayland_surface.try_draw_buffer();
+            xwayland_surface.commit();
+        }
     }
 
     if xwayland_surface.x11_surface.is_none() || matches!(xwayland_surface.role, Some(Role::Cursor))

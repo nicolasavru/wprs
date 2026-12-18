@@ -56,7 +56,6 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::selection::SelectionTarget;
-use smithay::xwayland::xwm::WmWindowType;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::DispatchError;
@@ -82,9 +81,9 @@ use crate::serialization::geometry::Rectangle as SerRectangle;
 use crate::serialization::wayland::BufferMetadata;
 use crate::time::BootTime;
 use crate::xwayland_xdg_shell::OuterWaylandSession;
-use crate::xwayland_xdg_shell::WaylandWindowType;
+use crate::xwayland_xdg_shell::WaylandWindowRole;
 use crate::xwayland_xdg_shell::WprsState;
-use crate::xwayland_xdg_shell::classify_wayland_window_type;
+use crate::xwayland_xdg_shell::classify_x11_surface_role;
 use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::client::XwaylandClientState;
 use crate::xwayland_xdg_shell::client::copy_row_bands_or_full;
@@ -193,8 +192,7 @@ pub struct RematerializeNode<Id> {
     pub surface_id: Id,
     pub x11_window_id: u32,
     pub transient_for: Option<u32>,
-    pub window_type: Option<WmWindowType>,
-    pub is_override_redirect: bool,
+    pub is_popup: bool,
 }
 
 /// Orders surviving X11 surfaces deterministically for outer re-materialization:
@@ -262,20 +260,15 @@ pub fn order_surfaces_for_rematerialization<Id>(mut nodes: Vec<RematerializeNode
                 x11_window_id: node.x11_window_id,
                 explicit_parent_window,
             });
+        } else if !node.is_popup {
+            materialized_windows.insert(node.x11_window_id);
+            ordered.push(node.surface_id);
         } else {
-            match classify_wayland_window_type(node.window_type, node.is_override_redirect) {
-                WaylandWindowType::Toplevel => {
-                    materialized_windows.insert(node.x11_window_id);
-                    ordered.push(node.surface_id);
-                },
-                WaylandWindowType::Popup => {
-                    implicit_popups.push(PendingNode {
-                        surface_id: node.surface_id,
-                        x11_window_id: node.x11_window_id,
-                        explicit_parent_window: None,
-                    });
-                },
-            }
+            implicit_popups.push(PendingNode {
+                surface_id: node.surface_id,
+                x11_window_id: node.x11_window_id,
+                explicit_parent_window: None,
+            });
         }
     }
 
@@ -815,9 +808,13 @@ impl WprsState {
             .filter(|id| !keep_ids.contains(id))
             .collect();
         self.stale_cached_output_ids.clear();
+        let pruned_any = !stale.is_empty();
         for output_id in stale {
             let removed = self.compositor_state.destroy_output_by_id(output_id);
             self.remove_output_from_surfaces(output_id, removed.as_ref());
+        }
+        if pruned_any {
+            self.sync_x11_outputs_metadata();
         }
     }
 
@@ -887,9 +884,9 @@ impl WprsState {
         let Some(client_state) = self.client_state_mut() else {
             return;
         };
-        let Some(seat_obj) = client_state.seat_objects.last() else {
+        if client_state.selection_seat().is_none() {
             return;
-        };
+        }
 
         let mut advertised = sanitize_wayland_mimes(mime_types.iter().map(String::as_str));
         let has_string = advertised.iter().any(|m| m == "STRING");
@@ -902,33 +899,37 @@ impl WprsState {
         }
         let own_mime_set = normalize_mime_set(&advertised);
         let advertised_refs: Vec<&str> = advertised.iter().map(String::as_str).collect();
+        let serial = client_state.last_implicit_grab_serial;
 
         let published = match selection {
             SelectionTarget::Clipboard => {
-                client_state.selection_offer = None;
                 let source = client_state
                     .data_device_manager_state
                     .create_copy_paste_source(&client_state.qh, advertised_refs);
-                source.set_selection(
-                    &seat_obj.data_device,
-                    client_state.last_implicit_grab_serial,
-                );
+                if let Some(seat_obj) = client_state.selection_seat() {
+                    source.set_selection(&seat_obj.data_device, serial);
+                }
+                client_state.selection_offer = None;
                 client_state.selection_source = Some(source);
                 client_state.selection_source_mimes = Some(own_mime_set);
                 true
             },
             SelectionTarget::Primary => {
-                client_state.primary_selection_offer = None;
-                if let (Some(primary_selection_manager_state), Some(primary_selection_device)) = (
-                    &client_state.primary_selection_manager_state,
-                    &seat_obj.primary_selection_device,
-                ) {
+                let source = if let Some(primary_selection_manager_state) =
+                    &client_state.primary_selection_manager_state
+                    && let Some(primary_selection_device) = client_state
+                        .selection_seat()
+                        .and_then(|s| s.primary_selection_device.as_ref())
+                {
                     let source = primary_selection_manager_state
                         .create_selection_source(&client_state.qh, advertised_refs);
-                    source.set_selection(
-                        primary_selection_device,
-                        client_state.last_implicit_grab_serial,
-                    );
+                    source.set_selection(primary_selection_device, serial);
+                    Some(source)
+                } else {
+                    None
+                };
+                client_state.primary_selection_offer = None;
+                if let Some(source) = source {
                     client_state.primary_selection_source = Some(source);
                     client_state.primary_selection_source_mimes = Some(own_mime_set);
                     true
@@ -998,7 +999,7 @@ impl WprsState {
             SelectionTarget::Clipboard => {
                 client_state.selection_source_mimes = None;
                 if let Some(source) = client_state.selection_source.take() {
-                    if let Some(seat_obj) = client_state.seat_objects.last() {
+                    if let Some(seat_obj) = client_state.selection_seat() {
                         seat_obj.data_device.unset_selection(serial);
                     }
                     drop(source);
@@ -1007,7 +1008,7 @@ impl WprsState {
             SelectionTarget::Primary => {
                 client_state.primary_selection_source_mimes = None;
                 if let Some(source) = client_state.primary_selection_source.take() {
-                    if let Some(seat_obj) = client_state.seat_objects.last()
+                    if let Some(seat_obj) = client_state.selection_seat()
                         && let Some(primary_selection_device) = &seat_obj.primary_selection_device
                     {
                         primary_selection_device.unset_selection(serial);
@@ -1076,6 +1077,7 @@ impl WprsState {
         // 3. Release pressed keys/buttons and clear inner focus so X11 apps do
         //    not observe stuck input across disconnect.
         self.release_all_pressed_keys().log_and_ignore(loc!());
+        self.clear_depressed_and_latched_modifiers();
         if let Some(pointer) = self.compositor_state.seat.get_pointer() {
             let time = InputTime::from_millis(
                 self.compositor_state.start_time.elapsed().as_millis() as u32,
@@ -1147,19 +1149,23 @@ impl WprsState {
         //    every surviving non-cursor surface and clear all outer surface
         //    resources strictly BEFORE dropping `XwaylandClientState` (`SlotPool`,
         //    seats, managers) and `HostRegistryTeardown`.
-        let mut drop_ids = Vec::new();
-        for (surface_id, xwayland_surface) in &self.surfaces {
-            let inner_alive = self
-                .compositor_surface_from_id(surface_id)
-                .is_some_and(|surface| surface.alive());
-            let x11_dead = xwayland_surface
-                .x11_surface
-                .as_ref()
-                .is_some_and(|surface| !surface.alive());
-            if matches!(xwayland_surface.role, Some(Role::Cursor)) || !inner_alive || x11_dead {
-                drop_ids.push(surface_id.clone());
-            }
-        }
+        let drop_ids: Vec<CompositorObjectId> = self
+            .ordered_surface_ids_for_teardown()
+            .into_iter()
+            .filter(|surface_id| {
+                let Some(xwayland_surface) = self.surfaces.get(surface_id) else {
+                    return false;
+                };
+                let inner_alive = self
+                    .compositor_surface_from_id(surface_id)
+                    .is_some_and(|surface| surface.alive());
+                let x11_dead = xwayland_surface
+                    .x11_surface
+                    .as_ref()
+                    .is_some_and(|surface| !surface.alive());
+                matches!(xwayland_surface.role, Some(Role::Cursor)) || !inner_alive || x11_dead
+            })
+            .collect();
         for surface_id in drop_ids {
             let _ = self.surfaces.remove(&surface_id);
         }
@@ -1187,7 +1193,8 @@ impl WprsState {
                 xwayland_surface.output_ids.clear();
             }
 
-            if let Some(buffer) = &xwayland_surface.buffer
+            if !xwayland_surface.pending_frame_commit
+                && let Some(buffer) = &xwayland_surface.buffer
                 && let Some(pool) = old_pool.as_mut()
             {
                 // TODO: Use a read-only `SlotPool` accessor once upstream
@@ -1210,6 +1217,8 @@ impl WprsState {
             xwayland_surface.local_surface = None;
             xwayland_surface.buffer = None;
             xwayland_surface.buffer_attached = false;
+            xwayland_surface.frame_callback_pending = false;
+            xwayland_surface.pending_frame_commit = false;
             xwayland_surface.parent_id = None;
             xwayland_surface.children.clear();
             xwayland_surface.damage = FrameDamage::Empty;
@@ -1254,17 +1263,29 @@ impl WprsState {
             let _ = self.surfaces.remove(&surface_id);
         }
 
+        let output_sizes: Vec<(i32, i32)> = self
+            .compositor_state
+            .output_logical_rects()
+            .into_iter()
+            .map(|(_, r)| (r.size.w, r.size.h))
+            .collect();
         let nodes: Vec<RematerializeNode<CompositorObjectId>> = self
             .surfaces
             .iter()
             .filter_map(|(surface_id, xwayland_surface)| {
+                if xwayland_surface.hidden_dummy {
+                    return None;
+                }
                 let x11_surface = xwayland_surface.x11_surface.as_ref()?;
+                let is_popup = matches!(
+                    classify_x11_surface_role(x11_surface, &output_sizes),
+                    WaylandWindowRole::Popup
+                );
                 Some(RematerializeNode {
                     surface_id: surface_id.clone(),
                     x11_window_id: x11_surface.window_id(),
                     transient_for: x11_surface.is_transient_for(),
-                    window_type: x11_surface.window_type(),
-                    is_override_redirect: x11_surface.is_override_redirect(),
+                    is_popup,
                 })
             })
             .collect();
