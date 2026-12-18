@@ -2113,9 +2113,9 @@ impl WprsClientState {
         let globals =
             WaylandGlobals::bind(host_registry_teardown.globals(), &conn, &qh).location(loc!())?;
 
-        // size doesn't really matter, the pool will be automatically grown as
-        // necessary.
-        let pool = ShmSlotPool::new(3840 * 2160, &globals.shm_state)
+        // Start with a 2 MiB-aligned 4 MiB pool (for shmem THP alignment); the
+        // pool grows on demand as larger frames arrive.
+        let pool = ShmSlotPool::new(4 * 1024 * 1024, &globals.shm_state)
             .context(loc!(), "failed to create pool")?;
         let decompressor = ShardingDecompressor::new(default_worker_count()).location(loc!())?;
         let tile_cache = filtering::ClientTileCache::with_budgets(
