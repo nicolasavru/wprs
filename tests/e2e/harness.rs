@@ -43,6 +43,7 @@ use smithay::reexports::wayland_server::Display;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+use wprs::args::DmabufConfig;
 use wprs::client::ClientOptions;
 use wprs::client::ReconnectConfig;
 use wprs::client::WprsClientState;
@@ -120,6 +121,20 @@ impl WprsdNode {
         server_options: ServerOptions,
         state_dir: Option<PathBuf>,
     ) -> Self {
+        Self::new_with_options_state_dir_and_dmabuf(
+            socket_path,
+            server_options,
+            state_dir,
+            DmabufConfig::off(),
+        )
+    }
+
+    pub fn new_with_options_state_dir_and_dmabuf(
+        socket_path: &Path,
+        server_options: ServerOptions,
+        state_dir: Option<PathBuf>,
+        dmabuf_config: DmabufConfig,
+    ) -> Self {
         let mut serializer: Serializer<Request, Event> =
             Serializer::new_server_with_options(socket_path, server_options)
                 .expect("Failed to start wprsd Serializer.");
@@ -132,7 +147,7 @@ impl WprsdNode {
         let display: Display<WprsServerState> =
             Display::new().expect("Failed to create wprsd Wayland Display.");
 
-        let state = WprsServerState::new(
+        let state = WprsServerState::new_with_dmabuf(
             display.handle(),
             event_loop.handle(),
             serializer,
@@ -140,6 +155,7 @@ impl WprsdNode {
             Duration::from_millis(16),
             false,
             state_dir,
+            dmabuf_config,
         )
         .expect("Failed to create WprsServerState.");
 
@@ -579,6 +595,7 @@ impl Drop for WanThrottleProxy {
 pub struct E2eConfig {
     pub supported_video_codecs: Vec<VideoCodec>,
     pub allow_local_shm: bool,
+    pub dmabuf_config: DmabufConfig,
 }
 
 impl Default for E2eConfig {
@@ -586,6 +603,7 @@ impl Default for E2eConfig {
         Self {
             supported_video_codecs: video::supported_video_codecs(),
             allow_local_shm: false,
+            dmabuf_config: DmabufConfig::off(),
         }
     }
 }
@@ -753,13 +771,15 @@ impl E2eHarness {
         use_wan_proxy: bool,
         allow_local_shm: bool,
         use_raw_byte_proxy: bool,
+        dmabuf_config: DmabufConfig,
     ) -> Self {
         let temp_dir = TempSocketDir::new(tag);
         let socket_path = temp_dir.path().join("wprs.sock");
-        let server = WprsdNode::new_with_options_and_state_dir(
+        let server = WprsdNode::new_with_options_state_dir_and_dmabuf(
             &socket_path,
             server_options,
             server_state_dir,
+            dmabuf_config,
         );
 
         let (server_app_sock, client_app_sock) =
@@ -829,24 +849,41 @@ impl E2eHarness {
             false,
             config.allow_local_shm,
             false,
+            config.dmabuf_config,
         )
     }
 
     pub fn with_raw_byte_proxy(tag: &str, options: ClientOptions, allow_local_shm: bool) -> Self {
+        Self::with_raw_byte_proxy_config(
+            tag,
+            options,
+            E2eConfig {
+                allow_local_shm,
+                ..E2eConfig::default()
+            },
+        )
+    }
+
+    pub fn with_raw_byte_proxy_config(
+        tag: &str,
+        options: ClientOptions,
+        config: E2eConfig,
+    ) -> Self {
         Self::with_mock_host_focus(
             tag,
             options,
             ServerOptions {
-                allow_local_shm,
+                allow_local_shm: config.allow_local_shm,
                 ..ServerOptions::default()
             },
             None,
             MockHost::new(),
             true,
-            video::supported_video_codecs(),
+            config.supported_video_codecs,
             false,
-            allow_local_shm,
+            config.allow_local_shm,
             true,
+            config.dmabuf_config,
         )
     }
 
@@ -862,6 +899,7 @@ impl E2eHarness {
             false,
             false,
             false,
+            DmabufConfig::off(),
         )
     }
 
@@ -882,6 +920,7 @@ impl E2eHarness {
             false,
             false,
             false,
+            DmabufConfig::off(),
         )
     }
 
@@ -897,6 +936,7 @@ impl E2eHarness {
             false,
             false,
             false,
+            DmabufConfig::off(),
         )
     }
 
@@ -912,6 +952,7 @@ impl E2eHarness {
             true,
             false,
             false,
+            DmabufConfig::off(),
         )
     }
 
@@ -938,6 +979,7 @@ impl E2eHarness {
             false,
             false,
             false,
+            DmabufConfig::off(),
         )
     }
 
@@ -996,6 +1038,7 @@ impl E2eHarness {
             Duration::from_millis(20),
             None,
             config.allow_local_shm,
+            config.dmabuf_config,
         )
     }
 
@@ -1015,9 +1058,11 @@ impl E2eHarness {
             initial_backoff,
             server_state_dir,
             false,
+            DmabufConfig::off(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_auto_reconnect_full(
         tag: &str,
         options: ClientOptions,
@@ -1026,19 +1071,21 @@ impl E2eHarness {
         initial_backoff: Duration,
         server_state_dir: Option<PathBuf>,
         allow_local_shm: bool,
+        dmabuf_config: DmabufConfig,
     ) -> Self {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
 
         let temp_dir = TempSocketDir::new(tag);
         let socket_path = temp_dir.path().join("wprs.sock");
-        let server = WprsdNode::new_with_options_and_state_dir(
+        let server = WprsdNode::new_with_options_state_dir_and_dmabuf(
             &socket_path,
             ServerOptions {
                 allow_local_shm,
                 ..ServerOptions::default()
             },
             server_state_dir,
+            dmabuf_config,
         );
 
         let (server_app_sock, client_app_sock) =

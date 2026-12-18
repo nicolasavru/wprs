@@ -712,7 +712,10 @@ fn test_fd_channel_seqpacket_send_recv_and_eof() {
         pool_id,
         initial_size,
         fd,
-    } = msg;
+    } = msg
+    else {
+        panic!("expected LocalShmPool, got {msg:?}");
+    };
     assert_eq!(pool_id, 1);
     assert_eq!(initial_size, 8192);
     let mut read_back = [0u8; 16];
@@ -1029,7 +1032,7 @@ fn test_local_shm_server_pool_reclaim_punches_hole_and_reallocates() {
     set_fd_nonblocking(server_chan.as_fd()).unwrap();
     set_fd_nonblocking(client_chan.as_fd()).unwrap();
 
-    let mut pool = LocalShmServerPool::new(server_chan);
+    let mut pool = LocalShmServerPool::new(LocalFdChannel::new(server_chan));
     let width = 1024i32;
     let height = 1024i32; // 4 MiB per slot
     let stride = width * 4;

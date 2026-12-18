@@ -189,6 +189,16 @@ pub enum Request {
         pool_id: u32,
         new_size: u32,
     },
+    /// Releases and destroys a cached host `wl_buffer` previously imported
+    /// over the local `SCM_RIGHTS` side-channel.
+    LocalDmabufDestroyBuffer {
+        local_buf_id: u64,
+    },
+    /// Destroys a cached host `wp_linux_drm_syncobj_timeline_v1` previously
+    /// imported over the local `SCM_RIGHTS` side-channel.
+    LocalDmabufDestroyTimeline {
+        timeline_id: u64,
+    },
     HeartbeatAck {
         seq: u64,
         uplink_congested: bool,
@@ -224,6 +234,24 @@ pub enum Event {
     LocalShmSlotReleased {
         pool_id: u32,
         slot_id: u32,
+    },
+    /// Host compositor `zwp_linux_dmabuf_v1` formats and explicit-sync support
+    /// advertised by `wprsc` over a local same-kernel connection.
+    LocalDmabufHostCaps(wayland::LocalDmabufHostCaps),
+    /// Per-surface host `zwp_linux_dmabuf_feedback_v1` update forwarded by
+    /// `wprsc` for a mapped toplevel.
+    LocalDmabufSurfaceFeedback(wayland::LocalDmabufSurfaceFeedback),
+    /// Notification that the host compositor fired `wl_buffer.release` for a
+    /// cached local-passthrough `dmabuf` commit, or that `wprsc` dropped the
+    /// commit before committing it to the host compositor.
+    LocalDmabufBufferReleased {
+        local_buf_id: u64,
+        commit_seq: u64,
+        /// `true` when `wprsc` discarded or dropped a commit that carried an
+        /// explicit `release_sync` point without ever committing
+        /// `wp_linux_drm_syncobj_surface_v1.set_release_point` +
+        /// `wl_surface.commit()` on the host compositor.
+        release_sync_abandoned: bool,
     },
     FrameAck {
         seq: u64,
@@ -545,7 +573,9 @@ impl Serializable for Request {
             | Self::RemoveAppSessionKeys(_)
             | Self::ActiveAppSessionKeys(_)
             | Self::InitialSyncComplete
-            | Self::LocalShmPoolResize { .. } => OutboundPriority::Normal,
+            | Self::LocalShmPoolResize { .. }
+            | Self::LocalDmabufDestroyBuffer { .. }
+            | Self::LocalDmabufDestroyTimeline { .. } => OutboundPriority::Normal,
         }
     }
 }
@@ -596,6 +626,9 @@ impl Serializable for Event {
             | Self::ToplevelIconSizes(_)
             | Self::ActivationTokenDone { .. }
             | Self::LocalShmSlotReleased { .. }
+            | Self::LocalDmabufHostCaps(_)
+            | Self::LocalDmabufSurfaceFeedback(_)
+            | Self::LocalDmabufBufferReleased { .. }
             | Self::FrameAck { .. }
             | Self::Heartbeat { .. }
             | Self::SessionLocked(_)

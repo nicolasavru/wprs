@@ -80,6 +80,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::x
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
+use smithay_client_toolkit::dmabuf::DmabufState;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 use smithay_client_toolkit::registry::RegistryState;
@@ -113,6 +114,17 @@ use crate::client_utils::tile_rects_in_bounds_and_disjoint;
 use crate::constants;
 use crate::filtering;
 use crate::filtering::SlotCopyRegion;
+use crate::local_dmabuf::DmabufV3SyncData;
+use crate::local_dmabuf::HostDmabufDefaultFeedback;
+use crate::local_dmabuf::HostDmabufParamsFactory;
+use crate::local_dmabuf::HostDmabufSurfaceFeedback;
+use crate::local_dmabuf::HostSyncobjManager;
+use crate::local_dmabuf::HostSyncobjSurface;
+use crate::local_dmabuf::LocalDmabufClientState;
+use crate::local_dmabuf::LocalDmabufSurfaceBuffer;
+use crate::local_dmabuf::LocalFdChannel;
+#[cfg(target_os = "linux")]
+use crate::local_shm::FdChannelMsg;
 use crate::local_shm::LocalShmBuffer;
 use crate::local_shm::LocalShmClientState;
 use crate::pipe_pump::PipePump;
@@ -153,6 +165,10 @@ use crate::serialization::wayland::IdleNotifyEvent;
 use crate::serialization::wayland::IdleNotifyKey;
 use crate::serialization::wayland::KeyboardEvent;
 use crate::serialization::wayland::KeyboardShortcutsInhibitEvent;
+#[cfg(target_os = "linux")]
+use crate::serialization::wayland::LocalDmabufFormat;
+use crate::serialization::wayland::LocalDmabufHostCaps;
+use crate::serialization::wayland::LocalDmabufSurfaceFeedback;
 use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::MAX_TOPLEVEL_ICON_SIZES;
 use crate::serialization::wayland::OutputEvent;
@@ -607,6 +623,10 @@ pub(crate) struct WaylandGlobals {
     pub(crate) compositor_state: CompositorState,
     pub(crate) subcompositor: WlSubcompositor,
     pub(crate) shm_state: Shm,
+    pub(crate) dmabuf_default_feedback: Option<HostDmabufDefaultFeedback>,
+    pub(crate) dmabuf_params_factory: Option<HostDmabufParamsFactory>,
+    pub(crate) dmabuf_state: DmabufState,
+    pub(crate) syncobj_manager: Option<HostSyncobjManager>,
     pub(crate) xdg_shell_state: XdgShell,
     pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
     pub(crate) wp_content_type_manager: Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
@@ -639,10 +659,28 @@ pub(crate) struct WaylandGlobals {
 }
 
 impl WaylandGlobals {
-    fn bind(globals: &GlobalList, qh: &QueueHandle<WprsClientState>) -> Result<Self> {
+    fn bind(
+        globals: &GlobalList,
+        conn: &Connection,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> Result<Self> {
         let xdg_shell_state =
             XdgShell::bind(globals, qh).context(loc!(), "xdg shell is not available")?;
         let xdg_dialog_manager = HostXdgWmDialog::bind(globals, &xdg_shell_state, qh);
+        let dmabuf_state = DmabufState::new(globals, qh);
+        let dmabuf_params_factory = HostDmabufParamsFactory::bind(globals, qh);
+        let dmabuf_default_feedback = if dmabuf_state.version() >= Some(4) {
+            dmabuf_state
+                .get_default_feedback(qh)
+                .ok()
+                .map(HostDmabufDefaultFeedback::new)
+        } else {
+            if dmabuf_state.version() == Some(3) {
+                let _ = conn.display().sync(qh, DmabufV3SyncData);
+            }
+            None
+        };
+        let syncobj_manager = HostSyncobjManager::bind(globals, qh);
         Ok(Self {
             registry_state: RegistryState::new(globals),
             seat_state: SeatState::new(globals, qh),
@@ -653,6 +691,10 @@ impl WaylandGlobals {
                 .bind(qh, 1..=1, SubCompositorData)
                 .context(loc!(), "wl_subcompositor is not available")?,
             shm_state: Shm::bind(globals, qh).context(loc!(), "wl_shm is not available")?,
+            dmabuf_default_feedback,
+            dmabuf_params_factory,
+            dmabuf_state,
+            syncobj_manager,
             xdg_shell_state,
             wp_viewporter: SimpleGlobal::<WpViewporter, 1>::bind(globals, qh)
                 .context(loc!(), "wp_viewporter is not available")
@@ -1666,6 +1708,7 @@ fn collect_preserved_surfaces(clients: &HashMap<ClientId, RemoteClient>) -> Hash
 fn teardown_non_preserved_surfaces_ordered(
     remote_display: &mut RemoteDisplay,
     object_bimap: &mut ObjectBimap,
+    dmabuf_surface_feedback_map: &mut HashMap<SctkObjectId, ClientSurface>,
     preserved: &HashSet<ClientSurface>,
     mut host_session: Option<&mut HostXdgSession>,
 ) {
@@ -1714,6 +1757,10 @@ fn teardown_non_preserved_surfaces_ordered(
             surface.clear_host_tearing_control();
             surface.clear_staged_playout();
             surface.clear_host_background_effect();
+            surface.clear_host_syncobj_surface();
+            if let Some(fb_id) = surface.clear_host_dmabuf_feedback() {
+                dmabuf_surface_feedback_map.remove(&fb_id);
+            }
             if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
                 if let Some(name) = toplevel.clear_host_toplevel_session()
                     && let Some(session) = host_session.as_deref_mut()
@@ -1909,7 +1956,11 @@ pub struct WprsClientState {
     // channels and joins `"wprsc-decode"`, while `ShmSlotPool` still drops
     // before `wl_fixes.destroy_registry`.
     decode_pipeline: DecodePipeline,
+    pub(crate) host_dmabuf_caps: Option<LocalDmabufHostCaps>,
+    pub(crate) dmabuf_surface_feedback_map: HashMap<SctkObjectId, ClientSurface>,
+    pub(crate) local_fd_channel: Option<LocalFdChannel>,
     pub(crate) local_shm: LocalShmClientState,
+    pub(crate) local_dmabuf: LocalDmabufClientState,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
     // the final `Connection::flush` run strictly after every child proxy,
@@ -1936,7 +1987,7 @@ impl WprsClientState {
         options.tile_cache_l2.validate().location(loc!())?;
         let host_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
         let globals =
-            WaylandGlobals::bind(host_registry_teardown.globals(), &qh).location(loc!())?;
+            WaylandGlobals::bind(host_registry_teardown.globals(), &conn, &qh).location(loc!())?;
 
         // size doesn't really matter, the pool will be automatically grown as
         // necessary.
@@ -1949,7 +2000,9 @@ impl WprsClientState {
         );
         let decode_pipeline =
             DecodePipeline::new(pool, decompressor, tile_cache).location(loc!())?;
-        let local_shm = LocalShmClientState::new(serializer.take_local_fd_channel());
+        let local_fd_channel = serializer.take_local_fd_channel().map(LocalFdChannel::new);
+        let local_shm = LocalShmClientState::new();
+        let local_dmabuf = LocalDmabufClientState::new();
         let initially_connected = serializer.other_end_connected();
         let desktop_env = normalize_desktop_env(&options.desktop_env);
         let host_session_store = HostSessionStore::load_from_dir(options.state_dir.as_deref());
@@ -2018,7 +2071,11 @@ impl WprsClientState {
             tile_cache_dirty: false,
             last_connect_tile_cache_resumed: false,
             decode_pipeline,
+            host_dmabuf_caps: None,
+            dmabuf_surface_feedback_map: HashMap::new(),
+            local_fd_channel,
             local_shm,
+            local_dmabuf,
             _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
@@ -2147,6 +2204,12 @@ impl WprsClientState {
         self.clear_all_host_alpha_modifiers();
         self.clear_all_host_tearing_controls();
         self.clear_all_host_background_effects();
+        self.clear_all_host_syncobj_surfaces();
+        self.clear_all_host_dmabuf_surface_feedbacks();
+        self.disarm_all_staged_local_dmabuf_buffers();
+        self.local_fd_channel = None;
+        self.local_dmabuf.clear();
+        self.local_shm.clear();
         self.clear_all_host_xdg_toplevel_sessions();
         self.clear_all_host_xdg_dialogs();
         clear_remote_display_ordered(&mut self.remote_display, &mut self.object_bimap);
@@ -3821,6 +3884,244 @@ impl WprsClientState {
         }
     }
 
+    fn clear_all_host_syncobj_surfaces(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                surface.clear_host_syncobj_surface();
+            }
+        }
+    }
+
+    fn clear_all_host_dmabuf_surface_feedbacks(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                let _ = surface.clear_host_dmabuf_feedback();
+            }
+        }
+        self.dmabuf_surface_feedback_map.clear();
+    }
+
+    pub(crate) fn ensure_host_dmabuf_surface_feedback(&mut self, target: ClientSurface) {
+        if self.globals.dmabuf_state.version() < Some(4) {
+            return;
+        }
+        let Some(client) = self.remote_display.clients.get_mut(&target.client) else {
+            return;
+        };
+        let Some(surface) = client.surfaces.get_mut(&target.surface) else {
+            return;
+        };
+        if surface.dmabuf_surface_feedback.is_some() {
+            return;
+        }
+        let wl_surface = surface.wl_surface().clone();
+        match self
+            .globals
+            .dmabuf_state
+            .get_surface_feedback(&wl_surface, &self.qh)
+        {
+            Ok(proxy) => {
+                let proxy_id = proxy.id();
+                surface.dmabuf_surface_feedback = Some(HostDmabufSurfaceFeedback::new(proxy));
+                self.dmabuf_surface_feedback_map.insert(proxy_id, target);
+            },
+            Err(err) => {
+                debug!(
+                    surface = target.surface.0,
+                    "Host zwp_linux_dmabuf_v1.get_surface_feedback unavailable: {err}"
+                );
+            },
+        }
+    }
+
+    pub(crate) fn update_host_surface_dmabuf_feedback(
+        &mut self,
+        target: ClientSurface,
+        surface_fb: LocalDmabufSurfaceFeedback,
+    ) {
+        let Some(client) = self.remote_display.clients.get_mut(&target.client) else {
+            return;
+        };
+        let Some(surface) = client.surfaces.get_mut(&target.surface) else {
+            return;
+        };
+        if surface.last_dmabuf_surface_feedback.as_ref() == Some(&surface_fb) {
+            return;
+        }
+        surface.last_dmabuf_surface_feedback = Some(surface_fb.clone());
+        if self.local_fd_channel.is_some()
+            && !self.transport_closed
+            && !self.preserved_surfaces.contains(&target)
+        {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::LocalDmabufSurfaceFeedback(
+                    surface_fb,
+                )));
+        }
+    }
+
+    fn send_preserved_dmabuf_surface_feedbacks_if_ready(&self) {
+        if self.local_fd_channel.is_none() || self.transport_closed {
+            return;
+        }
+        let writer = self.serializer.writer();
+        for client in self.remote_display.clients.values() {
+            for surface in client.surfaces.values() {
+                if let Some(fb) = &surface.last_dmabuf_surface_feedback {
+                    writer.send(SendType::Object(Event::LocalDmabufSurfaceFeedback(
+                        fb.clone(),
+                    )));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_host_dmabuf_format_advertised(&self, wire_fmt: LocalDmabufFormat) -> bool {
+        let Some(caps) = &self.host_dmabuf_caps else {
+            return false;
+        };
+        if caps.formats.contains(&wire_fmt)
+            || caps
+                .tranches
+                .iter()
+                .any(|tranche| tranche.formats.contains(&wire_fmt))
+        {
+            return true;
+        }
+        self.remote_display.clients.values().any(|client| {
+            client.surfaces.values().any(|surface| {
+                surface
+                    .last_dmabuf_surface_feedback
+                    .as_ref()
+                    .is_some_and(|fb| {
+                        fb.tranches
+                            .iter()
+                            .any(|tranche| tranche.formats.contains(&wire_fmt))
+                    })
+            })
+        })
+    }
+
+    fn disarm_all_staged_local_dmabuf_buffers(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                if let Some(buf) = surface.local_dmabuf_buffer.as_mut() {
+                    buf.disarm_for_disconnect();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn send_local_dmabuf_host_caps_if_ready(&self) {
+        if self.local_fd_channel.is_some()
+            && !self.transport_closed
+            && let Some(caps) = &self.host_dmabuf_caps
+        {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::LocalDmabufHostCaps(caps.clone())));
+        }
+    }
+
+    pub(crate) fn update_host_dmabuf_caps(&mut self, caps: LocalDmabufHostCaps) {
+        if self.host_dmabuf_caps.as_ref() == Some(&caps) {
+            return;
+        }
+        self.host_dmabuf_caps = Some(caps);
+        self.send_local_dmabuf_host_caps_if_ready();
+    }
+
+    pub(crate) fn on_syncobj_manager_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.syncobj_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostSyncobjManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.syncobj_manager = Some(manager);
+        if let Some(caps) = self.host_dmabuf_caps.as_mut()
+            && !caps.supports_explicit_sync
+        {
+            caps.supports_explicit_sync = true;
+            self.send_local_dmabuf_host_caps_if_ready();
+        }
+    }
+
+    pub(crate) fn on_syncobj_manager_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .syncobj_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        self.clear_all_host_syncobj_surfaces();
+        self.local_dmabuf.clear_timelines();
+        self.globals.syncobj_manager = None;
+        if let Some(caps) = self.host_dmabuf_caps.as_mut()
+            && caps.supports_explicit_sync
+        {
+            caps.supports_explicit_sync = false;
+            self.send_local_dmabuf_host_caps_if_ready();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn drain_local_fd_channel(&mut self) {
+        loop {
+            let Some(chan) = self.local_fd_channel.as_ref() else {
+                return;
+            };
+            match chan.try_recv() {
+                Ok(None) => return,
+                Ok(Some(FdChannelMsg::LocalShmPool {
+                    pool_id,
+                    initial_size,
+                    fd,
+                })) => {
+                    self.local_shm
+                        .import_pool(pool_id, initial_size, fd, &self.globals.shm_state);
+                },
+                Ok(Some(FdChannelMsg::LocalDmabufBuffer { header, plane_fds })) => {
+                    let format_advertised =
+                        self.is_host_dmabuf_format_advertised(LocalDmabufFormat {
+                            fourcc: header.fourcc,
+                            modifier: header.modifier,
+                        });
+                    self.local_dmabuf.import_buffer(
+                        header,
+                        plane_fds,
+                        self.globals.dmabuf_params_factory.as_ref(),
+                        format_advertised,
+                        &self.qh,
+                        self.serializer.writer(),
+                    );
+                },
+                Ok(Some(FdChannelMsg::LocalDmabufTimeline { timeline_id, fd })) => {
+                    self.local_dmabuf.import_timeline(
+                        timeline_id,
+                        fd,
+                        self.globals.syncobj_manager.as_ref(),
+                        &self.qh,
+                    );
+                },
+                Err(err) => {
+                    warn!("Closing local descriptor side-channel after recv error: {err}");
+                    self.local_fd_channel = None;
+                    return;
+                },
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn drain_local_fd_channel(&mut self) {}
+
     fn clear_all_host_alpha_modifiers(&mut self) {
         for client in self.remote_display.clients.values_mut() {
             for surface in client.surfaces.values_mut() {
@@ -4816,6 +5117,13 @@ impl WprsClientState {
                 OutputInfo::from_sctk(info),
             ))));
         }
+        // Advertise local DMA-BUF host capabilities (and any cached per-surface
+        // feedback for preserved toplevels) strictly BEFORE
+        // `OutputEvent::SyncComplete` so `wprsd`'s deferred `sync_surface_tree`
+        // sees `session.local_dmabuf == Some(...)` and delivers zero-copy
+        // `BufferAssignment::LocalDmabuf` commits on reconnect.
+        self.send_local_dmabuf_host_caps_if_ready();
+        self.send_preserved_dmabuf_surface_feedbacks_if_ready();
         writer.send(SendType::Object(Event::Output(OutputEvent::SyncComplete)));
         self.initial_output_sync_sent = true;
 
@@ -4944,6 +5252,11 @@ impl WprsClientState {
         self.idle_notify.clear();
         self.keyboard_shortcuts_inhibit.clear();
         self.tablet.reset_focus_for_disconnect();
+        self.clear_all_host_syncobj_surfaces();
+        self.disarm_all_staged_local_dmabuf_buffers();
+        self.local_fd_channel = None;
+        self.local_dmabuf.clear();
+        self.local_shm.clear();
         if let Some(activation) = self.globals.xdg_activation.as_mut() {
             let _ = activation.cancel_all_pending();
         }
@@ -4981,6 +5294,7 @@ impl WprsClientState {
             teardown_non_preserved_surfaces_ordered(
                 &mut self.remote_display,
                 &mut self.object_bimap,
+                &mut self.dmabuf_surface_feedback_map,
                 &preserved,
                 self.host_session.as_mut(),
             );
@@ -5016,8 +5330,9 @@ impl WprsClientState {
     /// touch, tablets, icon sizes, lock state, and local selections) to `wprsd`.
     #[instrument(skip(self, serializer), level = "debug")]
     pub fn on_transport_reconnected(&mut self, mut serializer: Serializer<Event, Request>) {
-        self.local_shm
-            .reset_with_channel(serializer.take_local_fd_channel());
+        self.local_fd_channel = serializer.take_local_fd_channel().map(LocalFdChannel::new);
+        self.local_shm.clear();
+        self.local_dmabuf.clear();
         self.serializer = serializer;
         self.last_disconnect_reason = None;
         self.transport_closed = false;
@@ -5062,6 +5377,12 @@ impl Drop for WprsClientState {
         self.clear_all_host_tearing_controls();
         self.clear_all_host_background_effects();
         self.host_session_writer.flush_now();
+        self.clear_all_host_syncobj_surfaces();
+        self.clear_all_host_dmabuf_surface_feedbacks();
+        self.disarm_all_staged_local_dmabuf_buffers();
+        self.local_fd_channel = None;
+        self.local_dmabuf.clear();
+        self.local_shm.clear();
         self.clear_all_host_xdg_toplevel_sessions();
         self.host_session = None;
         self.clear_all_host_xdg_dialogs();
@@ -5753,6 +6074,7 @@ pub struct RemoteSurface {
     pub id: WlSurfaceId,
     pub buffer: Option<RemoteBuffer>,
     pub(crate) local_shm_buffer: Option<LocalShmSurfaceBuffer>,
+    pub(crate) local_dmabuf_buffer: Option<LocalDmabufSurfaceBuffer>,
     /// True while this surface's `RemoteBuffer` is checked out to the
     /// `"wprsc-decode"` worker thread for an in-flight `RawBuffer`.
     pub(crate) decoding: bool,
@@ -5772,6 +6094,13 @@ pub struct RemoteSurface {
     pub(crate) background_effect_surface: Option<HostBackgroundEffectSurface>,
     pub(crate) desired_blur_region: Option<Region>,
     pub(crate) applied_blur_region: Option<Region>,
+    // Declared ahead of `local_surface` and `role` (and also dropped explicitly
+    // first in `Drop`) so `wp_linux_drm_syncobj_surface_v1.destroy` and
+    // per-surface `zwp_linux_dmabuf_feedback_v1.destroy` always precede
+    // `wl_surface.destroy`.
+    pub(crate) syncobj_surface: Option<HostSyncobjSurface>,
+    pub(crate) dmabuf_surface_feedback: Option<HostDmabufSurfaceFeedback>,
+    pub(crate) last_dmabuf_surface_feedback: Option<LocalDmabufSurfaceFeedback>,
     // None when the surface is owned by a role object (e.g., a Window).
     pub local_surface: Option<Surface>,
     pub role: Option<Role>,
@@ -5835,6 +6164,7 @@ impl RemoteSurface {
             id,
             buffer: None,
             local_shm_buffer: None,
+            local_dmabuf_buffer: None,
             decoding: false,
             single_pixel_buffer: None,
             alpha_modifier_surface: None,
@@ -5847,6 +6177,9 @@ impl RemoteSurface {
             background_effect_surface: None,
             desired_blur_region: None,
             applied_blur_region: None,
+            syncobj_surface: None,
+            dmabuf_surface_feedback: None,
+            last_dmabuf_surface_feedback: None,
             local_surface: Some(local_surface),
             role: None,
             buffer_scale: 1,
@@ -5892,6 +6225,10 @@ impl RemoteSurface {
             .as_ref()
             .is_some_and(|buffer| buffer.state == RemoteBufferState::Dirty)
             || self.local_shm_buffer.as_ref().is_some_and(|buf| buf.dirty)
+            || self
+                .local_dmabuf_buffer
+                .as_ref()
+                .is_some_and(|buf| buf.dirty)
             || self
                 .single_pixel_buffer
                 .as_ref()
@@ -5996,6 +6333,7 @@ impl RemoteSurface {
     pub(crate) fn drop_buffer(&mut self) {
         self.buffer = None;
         self.local_shm_buffer = None;
+        self.local_dmabuf_buffer = None;
         self.pending_decoded_damage = None;
         self.clear_staged_playout();
     }
@@ -6005,7 +6343,9 @@ impl RemoteSurface {
         let wl_surface = self.wl_surface().clone();
         self.buffer = None;
         self.local_shm_buffer = None;
+        self.local_dmabuf_buffer = None;
         self.single_pixel_buffer = None;
+        self.syncobj_surface = None;
         self.frame_damage = FrameDamage::Empty;
         self.pending_decoded_damage = None;
         self.clear_staged_playout();
@@ -6047,6 +6387,8 @@ impl RemoteSurface {
     ) -> Result<()> {
         self.buffer = None;
         self.local_shm_buffer = None;
+        self.local_dmabuf_buffer = None;
+        self.syncobj_surface = None;
         self.frame_damage = FrameDamage::Empty;
         self.pending_decoded_damage = None;
 
@@ -6105,7 +6447,9 @@ impl RemoteSurface {
         &mut self,
         new_buffer: Option<BufferAssignment>,
         local_shm_buffer: Option<LocalShmBuffer>,
+        local_dmabuf_buffer: Option<LocalDmabufSurfaceBuffer>,
         single_pixel_manager: Option<&WpSinglePixelBufferManagerV1>,
+        syncobj_manager: Option<&HostSyncobjManager>,
         qh: &QueueHandle<WprsClientState>,
         decode_pipeline: &DecodePipeline,
     ) -> Result<Option<bool>> {
@@ -6126,23 +6470,59 @@ impl RemoteSurface {
                 }
                 buffer.state = RemoteBufferState::Dirty;
                 self.local_shm_buffer = None;
+                self.local_dmabuf_buffer = None;
                 self.single_pixel_buffer = None;
+                self.syncobj_surface = None;
                 Ok(None)
             },
             Some(BufferAssignment::LocalShm(_)) => {
                 let buffer = local_shm_buffer
                     .context(loc!(), "LocalShm commit missing imported host wl_buffer.")?;
-                if self.buffer.take().is_some() || self.single_pixel_buffer.take().is_some() {
+                if self.buffer.take().is_some()
+                    || self.single_pixel_buffer.take().is_some()
+                    || self.local_dmabuf_buffer.take().is_some()
+                {
                     decode_pipeline
                         .drop_video_decoder(self.client, self.id)
                         .log_and_ignore(loc!());
                 }
+                self.syncobj_surface = None;
                 self.pending_decoded_damage = None;
                 self.clear_staged_playout();
                 self.local_shm_buffer = Some(LocalShmSurfaceBuffer {
                     buffer,
                     dirty: true,
                 });
+                Ok(None)
+            },
+            Some(BufferAssignment::LocalDmabuf(_)) => {
+                let dmabuf_buf = local_dmabuf_buffer.context(
+                    loc!(),
+                    "LocalDmabuf commit missing imported host wl_buffer.",
+                )?;
+                if self.buffer.take().is_some()
+                    || self.local_shm_buffer.take().is_some()
+                    || self.single_pixel_buffer.take().is_some()
+                {
+                    decode_pipeline
+                        .drop_video_decoder(self.client, self.id)
+                        .log_and_ignore(loc!());
+                }
+                self.pending_decoded_damage = None;
+                if dmabuf_buf.acquire_sync.is_some()
+                    && dmabuf_buf.release_sync.is_some()
+                    && let Some(manager) = syncobj_manager
+                {
+                    let wl_surface = self.wl_surface().clone();
+                    self.syncobj_surface
+                        .get_or_insert_with(|| manager.get_surface(&wl_surface, qh));
+                } else {
+                    // Per `linux-drm-syncobj-v1`, a live syncobj surface proxy
+                    // requires explicit acquire/release points on every buffer
+                    // commit; destroy it before implicit-sync commits.
+                    self.syncobj_surface = None;
+                }
+                self.local_dmabuf_buffer = Some(dmabuf_buf);
                 Ok(None)
             },
             Some(BufferAssignment::SinglePixel(spb)) => {
@@ -6215,6 +6595,48 @@ impl RemoteSurface {
             self.frame_damage.apply_and_clear(wl_surface);
             local_buf.dirty = false;
             true
+        } else if let Some(dmabuf_buf) = &mut self.local_dmabuf_buffer
+            && dmabuf_buf.dirty
+        {
+            dmabuf_buf.dirty = false;
+            if !dmabuf_buf.buffer.is_alive() {
+                dmabuf_buf
+                    .buffer_data
+                    .send_released(dmabuf_buf.commit_seq, dmabuf_buf.had_release_sync);
+                false
+            } else {
+                let (dx, dy) = if use_surface_offset {
+                    (0, 0)
+                } else {
+                    buffer_delta.map_or((0, 0), |delta| (delta.x, delta.y))
+                };
+                wl_surface.attach(Some(&dmabuf_buf.buffer), dx, dy);
+                self.frame_damage.apply_and_clear(wl_surface);
+                let host_committed_explicit_sync =
+                    if let (Some((acq_tl, acq_pt)), Some((rel_tl, rel_pt))) = (
+                        dmabuf_buf.acquire_sync.take(),
+                        dmabuf_buf.release_sync.take(),
+                    ) && acq_tl.is_alive()
+                        && rel_tl.is_alive()
+                        && let Some(syncobj_surface) = &self.syncobj_surface
+                    {
+                        syncobj_surface.set_acquire_point(&acq_tl, acq_pt);
+                        syncobj_surface.set_release_point(&rel_tl, rel_pt);
+                        true
+                    } else {
+                        // Destroy any lingering syncobj surface proxy if a timeline
+                        // was destroyed before commit (e.g., deferred unconfigured
+                        // surface) so attaching a buffer never triggers
+                        // `wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint`.
+                        self.syncobj_surface = None;
+                        false
+                    };
+                dmabuf_buf.buffer_data.record_commit(
+                    dmabuf_buf.commit_seq,
+                    dmabuf_buf.had_release_sync && !host_committed_explicit_sync,
+                );
+                true
+            }
         } else if let Some(spb_buf) = &mut self.single_pixel_buffer
             && spb_buf.dirty
         {
@@ -6395,6 +6817,11 @@ impl RemoteSurface {
             buffer.state = RemoteBufferState::Clean;
         }
         self.local_shm_buffer = None;
+        if let Some(buf) = self.local_dmabuf_buffer.as_mut() {
+            buf.disarm_for_disconnect();
+        }
+        self.local_dmabuf_buffer = None;
+        self.syncobj_surface = None;
         if let Some(spb) = &mut self.single_pixel_buffer {
             spb.dirty = false;
         }
@@ -6513,6 +6940,17 @@ impl RemoteSurface {
         self.applied_blur_region = None;
     }
 
+    pub(crate) fn clear_host_syncobj_surface(&mut self) {
+        self.syncobj_surface = None;
+    }
+
+    pub(crate) fn clear_host_dmabuf_feedback(&mut self) -> Option<SctkObjectId> {
+        self.last_dmabuf_surface_feedback = None;
+        self.dmabuf_surface_feedback
+            .take()
+            .map(|fb| fb.proxy().id())
+    }
+
     pub fn set_input_region(
         &mut self,
         region: Option<Region>,
@@ -6616,6 +7054,8 @@ impl Drop for RemoteSurface {
         self.alpha_modifier_surface = None;
         self.tearing_control_surface = None;
         self.background_effect_surface = None;
+        self.syncobj_surface = None;
+        self.dmabuf_surface_feedback = None;
         if let Some(viewport) = &self.viewport {
             viewport.destroy();
         }
@@ -6631,6 +7071,7 @@ impl Drop for RemoteSurface {
         // compositor omits `wl_buffer.release` after `wl_surface.destroy`.
         self.role = None;
         self.local_surface = None;
+        self.local_dmabuf_buffer = None;
         if let Some(spb_buf) = self.single_pixel_buffer.take() {
             spb_buf.destroy_now_if_native();
         }

@@ -28,6 +28,9 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use smithay::backend::allocator::Format;
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::Modifier;
 use smithay::backend::input::Axis;
 use smithay::input::dnd::DndAction as SmithayDndAction;
 use smithay::input::pointer::CursorIcon;
@@ -58,6 +61,8 @@ use wayland_protocols_experimental::session_management::v1::client::xx_session_m
 use wayland_protocols_experimental::session_management::v1::client::xx_session_manager_v1::Reason as ClientXxSessionReason;
 use wayland_protocols_experimental::session_management::v1::client::xx_session_v1::Error as ClientXxSessionError;
 use wprs::args::AdaptiveHybridConfig;
+use wprs::args::DmabufConfig;
+use wprs::args::DmabufMode;
 use wprs::args::FramerateSetting;
 use wprs::args::VideoModeConfig;
 use wprs::client::ClientOptions;
@@ -20626,4 +20631,549 @@ fn e2e_local_scm_rights_shm_auto_reconnect_preserves_windows() {
     assert!(final_stats.slot_reuses >= 1);
     assert!(final_stats.partial_damage_frames >= 1);
     assert_eq!(final_stats.speshka_fallbacks, 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_local_dmabuf_zero_copy_passthrough_syncobj_and_disconnect() {
+    let mut h = E2eHarness::with_config(
+        "local-dmabuf-passthrough",
+        ClientOptions::default(),
+        E2eConfig {
+            allow_local_shm: true,
+            dmabuf_config: DmabufConfig {
+                mode: DmabufMode::Auto,
+                // Deterministic headless local-passthrough-only mode on any host
+                // (with or without `/dev/dri/renderD*`).
+                drm_render_node: Some(PathBuf::from("/dev/dri/wprs_e2e_no_hardware_node")),
+            },
+            ..E2eConfig::default()
+        },
+    );
+
+    // 1. Local attach delivers `Event::LocalDmabufHostCaps`, activating local
+    //    passthrough on `wprsd` and advertising `zwp_linux_dmabuf_v1` to
+    //    `RemoteApp`. Because no DRM render node is accessible here, `wprsd`
+    //    withholds `wp_linux_drm_syncobj_manager_v1` so it never accepts
+    //    unvalidated timeline FDs or strands explicit-sync release points.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd activates local dmabuf passthrough and advertises dmabuf global to RemoteApp",
+        |h| h.server.state().local_dmabuf_stats().active && h.app.has_dmabuf(),
+    );
+    assert!(
+        !h.app.has_syncobj(),
+        "wp_linux_drm_syncobj_manager_v1 must not be advertised without an accessible DRM render node"
+    );
+
+    // Map an xdg_toplevel first via configure handshake.
+    let toplevel = h
+        .app
+        .create_toplevel("Local DMABUF Window", "org.wprs.e2e.dmabuf", None);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "initial configure for dmabuf toplevel",
+        |h| {
+            h.app
+                .state
+                .toplevel_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == toplevel.xdg_surface.id())
+        },
+    );
+    let init_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == toplevel.xdg_surface.id())
+        .unwrap()
+        .serial;
+    toplevel.xdg_surface.ack_configure(init_serial);
+
+    // 2. Frame 1: create 1 dmabuf buffer and commit with sub-rect damage.
+    let mut magic_payload = vec![0xA5u8; 4 * 4 * 4];
+    magic_payload[..24].copy_from_slice(b"WPRS-ZERO-COPY-DMABUF-01");
+    let (buf1, _buf1_fd, buf1_releases) = h.app.create_dmabuf_buffer(
+        4,
+        4,
+        Fourcc::Argb8888 as u32,
+        u64::from(Modifier::Linear),
+        &magic_payload,
+    );
+    h.app
+        .commit_dmabuf(&toplevel.surface, &buf1, None, Some((1, 1, 2, 2)));
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives zero-copy dmabuf Frame 1",
+        |h| {
+            h.host
+                .toplevel_dmabuf(0)
+                .is_some_and(|snap| snap.commit_count == 1)
+        },
+    );
+    let snap1 = h.host.toplevel_dmabuf(0).unwrap().clone();
+    assert_eq!(snap1.width, 4);
+    assert_eq!(snap1.height, 4);
+    assert_eq!(snap1.fourcc, Fourcc::Argb8888 as u32);
+    assert_eq!(snap1.modifier, u64::from(Modifier::Linear));
+    assert_eq!(snap1.plane0_bytes, magic_payload);
+    assert_eq!(snap1.acquire_point, None);
+    assert_eq!(snap1.release_point, None);
+    assert_eq!(
+        snap1.buffer_damage,
+        vec![Rectangle::new((0, 0).into(), (i32::MAX, i32::MAX).into())],
+        "initial dmabuf attach must damage full surface"
+    );
+    assert_eq!(h.host.state.dmabuf_buffers_imported, 1);
+    assert_eq!(h.host.state.syncobj_timelines_imported, 0);
+    let stats1 = h.server.state().local_dmabuf_stats();
+    assert_eq!(stats1.buffers_imported, 1);
+    assert_eq!(stats1.timelines_imported, 0);
+    assert_eq!(stats1.gles_readbacks_dispatched, 0);
+
+    // 3. Frame 2: reuse the exact same dmabuf wl_buffer with sub-rect damage —
+    //    must hit cache with zero re-imports, exact sub-rect damage, and zero GLES readbacks.
+    h.app
+        .commit_dmabuf(&toplevel.surface, &buf1, None, Some((1, 1, 2, 2)));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives cached dmabuf Frame 2",
+        |h| {
+            h.host
+                .toplevel_dmabuf(0)
+                .is_some_and(|snap| snap.commit_count == 2)
+        },
+    );
+    let snap2 = h.host.toplevel_dmabuf(0).unwrap().clone();
+    assert_eq!(snap2.acquire_point, None);
+    assert_eq!(snap2.release_point, None);
+    assert_eq!(
+        snap2.buffer_damage,
+        vec![Rectangle::new((1, 1).into(), (2, 2).into())]
+    );
+    assert_eq!(h.host.state.dmabuf_buffers_imported, 1);
+    let stats2 = h.server.state().local_dmabuf_stats();
+    assert_eq!(stats2.buffers_imported, 1);
+    assert_eq!(stats2.gles_readbacks_dispatched, 0);
+
+    // 4. Host `wl_buffer.release` relays back to `RemoteApp`.
+    assert!(h.host.release_toplevel_active_buffer(0));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "RemoteApp observes wl_buffer.release relayed from MockHost",
+        |_| buf1_releases.load(Ordering::Acquire) >= 1,
+    );
+
+    // 5. Destroy `buf1` (verifying host buffer destruction), switch to a second
+    //    dmabuf (`Xrgb8888`), then switch seamlessly to `wl_shm`.
+    buf1.destroy();
+    let mut magic_payload2 = vec![0x3Cu8; 4 * 4 * 4];
+    magic_payload2[..24].copy_from_slice(b"WPRS-ZERO-COPY-DMABUF-02");
+    let (buf2, _buf2_fd, buf2_releases) = h.app.create_dmabuf_buffer(
+        4,
+        4,
+        Fourcc::Xrgb8888 as u32,
+        u64::from(Modifier::Linear),
+        &magic_payload2,
+    );
+    h.app.commit_dmabuf(&toplevel.surface, &buf2, None, None);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives implicit-sync dmabuf Frame 3 and destroys buf1",
+        |h| {
+            h.host
+                .toplevel_dmabuf(0)
+                .is_some_and(|snap| snap.commit_count == 3)
+                && h.host.state.dmabuf_buffers_destroyed >= 1
+        },
+    );
+    let snap3 = h.host.toplevel_dmabuf(0).unwrap().clone();
+    assert_eq!(snap3.fourcc, Fourcc::Xrgb8888 as u32);
+    assert_eq!(snap3.plane0_bytes, magic_payload2);
+    assert_eq!(snap3.acquire_point, None);
+    assert_eq!(snap3.release_point, None);
+    assert_eq!(h.host.state.syncobj_protocol_violations, 0);
+    assert_eq!(
+        h.server
+            .state()
+            .local_dmabuf_stats()
+            .gles_readbacks_dispatched,
+        0
+    );
+
+    // Commit a `wl_shm` frame on the same surface, verifying seamless dmabuf -> shm switch.
+    let shm_pixels = make_pattern_frame(4, 4, 29);
+    let shm_buf = commit_toplevel_frame(&mut h, &toplevel, 4, 4, (0, 0, 4, 4), &shm_pixels, 4);
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, shm_pixels);
+    assert_eq!(h.host.state.syncobj_protocol_violations, 0);
+    drop(shm_buf);
+
+    // 6. Commit a third dmabuf buffer (held by MockHost without releasing it)
+    //    and disconnect `wprsc`: `wprsd` MUST immediately release `buf3` to
+    //    `RemoteApp` and withdraw the session-scoped globals.
+    let mut magic_payload3 = vec![0x7Eu8; 4 * 4 * 4];
+    magic_payload3[..24].copy_from_slice(b"WPRS-ZERO-COPY-DMABUF-03");
+    let (buf3, _buf3_fd, buf3_releases) = h.app.create_dmabuf_buffer(
+        4,
+        4,
+        Fourcc::Argb8888 as u32,
+        u64::from(Modifier::Linear),
+        &magic_payload3,
+    );
+    h.app.commit_dmabuf(&toplevel.surface, &buf3, None, None);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives dmabuf Frame 5 before disconnect",
+        |h| {
+            h.host
+                .toplevel_dmabuf(0)
+                .is_some_and(|snap| snap.commit_count == 5)
+        },
+    );
+    assert_eq!(
+        buf3_releases.load(Ordering::Acquire),
+        0,
+        "buf3 must still be held by host before disconnect"
+    );
+
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd immediately releases held dmabuf buffer and removes session globals on disconnect",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && !h.server.state().local_dmabuf_stats().active
+                && buf3_releases.load(Ordering::Acquire) >= 1
+                && h.app.state.dmabuf_removed
+        },
+    );
+    assert_eq!(
+        h.host.state.syncobj_surface_destroyed_after_surface, 0,
+        "wprsc must always destroy wp_linux_drm_syncobj_surface_v1 before wl_surface"
+    );
+    assert_eq!(h.host.state.syncobj_protocol_violations, 0);
+    let _ = buf2_releases;
+    buf2.destroy();
+    buf3.destroy();
+    toplevel.destroy();
+    h.app.flush();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_local_dmabuf_remote_ssh_proxy_fallback() {
+    let mut h = E2eHarness::with_raw_byte_proxy_config(
+        "local-dmabuf-ssh-proxy",
+        ClientOptions::default(),
+        E2eConfig {
+            allow_local_shm: true,
+            dmabuf_config: DmabufConfig {
+                mode: DmabufMode::Auto,
+                drm_render_node: Some(PathBuf::from("/dev/dri/wprs_e2e_no_hardware_node")),
+            },
+            ..E2eConfig::default()
+        },
+    );
+
+    // Over a byte-only proxy (`ssh -L`), `SCM_RIGHTS` is stripped during handshake,
+    // so local dmabuf passthrough stays inactive and `wl_shm` + `speshka` works cleanly.
+    assert!(!h.server.state().local_dmabuf_stats().active);
+    assert!(!h.app.has_dmabuf());
+    assert!(!h.app.has_syncobj());
+
+    let frame = make_pattern_frame(64, 48, 17);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Remote SSH Proxy Window",
+        "org.wprs.e2e.dmabuf.ssh",
+        None,
+        64,
+        48,
+        &frame,
+    );
+    let snap = h
+        .host
+        .toplevel_buffer(0)
+        .expect("host received wl_shm frame");
+    assert_eq!(snap.pixels, frame);
+    assert!(!h.server.state().local_dmabuf_stats().active);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down SSH proxy window", |h| {
+        h.host.toplevel_count() == 0
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_local_dmabuf_per_surface_scanout_feedback_isolated() {
+    let mut h = E2eHarness::with_config(
+        "local-dmabuf-surface-fb",
+        ClientOptions::default(),
+        E2eConfig {
+            allow_local_shm: true,
+            dmabuf_config: DmabufConfig {
+                mode: DmabufMode::Auto,
+                drm_render_node: Some(PathBuf::from("/dev/dri/wprs_e2e_no_hardware_node")),
+            },
+            ..E2eConfig::default()
+        },
+    );
+    h.pump_until(DEFAULT_TIMEOUT, "dmabuf global advertised", |h| {
+        h.server.state().local_dmabuf_stats().active && h.app.has_dmabuf()
+    });
+
+    let frame = make_pattern_frame(8, 8, 11);
+    let (tl_a, _buf_a) =
+        map_initial_toplevel(&mut h, "Window A", "org.wprs.e2e.fb.a", None, 8, 8, &frame);
+    let (tl_b, _buf_b) =
+        map_initial_toplevel(&mut h, "Window B", "org.wprs.e2e.fb.b", None, 8, 8, &frame);
+    assert_eq!(h.host.toplevel_count(), 2);
+
+    let fb_a = h.app.subscribe_dmabuf_surface_feedback(&tl_a.surface);
+    let fb_b = h.app.subscribe_dmabuf_surface_feedback(&tl_b.surface);
+    h.pump_until(DEFAULT_TIMEOUT, "initial surface feedbacks received", |h| {
+        h.app
+            .surface_dmabuf_feedback(&tl_a.surface)
+            .is_some_and(|s| s.done_count >= 1)
+            && h.app
+                .surface_dmabuf_feedback(&tl_b.surface)
+                .is_some_and(|s| s.done_count >= 1)
+    });
+    // Wait until wprsc has also subscribed to MockHost's per-surface feedback proxies
+    // and any initial host default-as-surface feedback has been delivered.
+    h.pump_until(DEFAULT_TIMEOUT, "wprsc binds host surface feedback", |h| {
+        h.host.state.surface_dmabuf_feedback_subscriptions >= 2
+    });
+    for _ in 0..8 {
+        h.pump_once();
+    }
+    let a_done_before = h
+        .app
+        .surface_dmabuf_feedback(&tl_a.surface)
+        .unwrap()
+        .done_count;
+    let b_done_before = h
+        .app
+        .surface_dmabuf_feedback(&tl_b.surface)
+        .unwrap()
+        .done_count;
+
+    let scanout_mod = 0x0100_0000_0000_0007u64;
+    let scanout_dev = 0x2002u64;
+    let scanout_fmt = [Format {
+        code: Fourcc::Argb8888,
+        modifier: Modifier::from(scanout_mod),
+    }];
+    let fallback_fmts = [
+        Format {
+            code: Fourcc::Argb8888,
+            modifier: Modifier::Linear,
+        },
+        Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::Linear,
+        },
+    ];
+    h.host
+        .set_toplevel_dmabuf_feedback(0, 1, scanout_dev, true, &scanout_fmt, &fallback_fmts);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "RemoteApp receives per-surface SCANOUT feedback on Window A",
+        |h| {
+            h.app
+                .surface_dmabuf_feedback(&tl_a.surface)
+                .is_some_and(|s| s.done_count > a_done_before)
+        },
+    );
+    for _ in 0..8 {
+        h.pump_once();
+    }
+
+    let snap_a = h
+        .app
+        .surface_dmabuf_feedback(&tl_a.surface)
+        .unwrap()
+        .clone();
+    let snap_b = h
+        .app
+        .surface_dmabuf_feedback(&tl_b.surface)
+        .unwrap()
+        .clone();
+    assert!(
+        snap_a
+            .tranches
+            .iter()
+            .any(|t| t.scanout && t.target_device == scanout_dev),
+        "Window A must receive SCANOUT tranche on {scanout_dev:#x}, got {:?}",
+        snap_a.tranches
+    );
+    assert_eq!(snap_b.done_count, b_done_before);
+    assert!(!snap_b.tranches.iter().any(|t| t.scanout));
+
+    // Also verify Window A can immediately import & commit a buffer using the
+    // surface-only SCANOUT modifier end-to-end without rejection.
+    let mut payload = vec![0x99u8; 4 * 4 * 4];
+    payload[..24].copy_from_slice(b"WPRS-SCANOUT-MOD-DMABUF!");
+    let (scanout_buf, _scanout_fd, _) =
+        h.app
+            .create_dmabuf_buffer(4, 4, Fourcc::Argb8888 as u32, scanout_mod, &payload);
+    h.app.commit_dmabuf(&tl_a.surface, &scanout_buf, None, None);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives SCANOUT-modifier dmabuf on Window A",
+        |h| {
+            h.host
+                .toplevel_dmabuf(0)
+                .is_some_and(|snap| snap.modifier == scanout_mod && snap.plane0_bytes == payload)
+        },
+    );
+
+    fb_a.destroy();
+    fb_b.destroy();
+    scanout_buf.destroy();
+    tl_a.destroy();
+    tl_b.destroy();
+    h.app.flush();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_local_dmabuf_reconnect_delivers_pending_buffer_before_sync_complete() {
+    let mut h = E2eHarness::with_auto_reconnect_config(
+        "local-dmabuf-reconnect",
+        ClientOptions::default(),
+        true,
+        E2eConfig {
+            allow_local_shm: true,
+            dmabuf_config: DmabufConfig {
+                mode: DmabufMode::Auto,
+                drm_render_node: Some(PathBuf::from("/dev/dri/wprs_e2e_no_hardware_node")),
+            },
+            ..E2eConfig::default()
+        },
+    );
+    h.pump_until(DEFAULT_TIMEOUT, "dmabuf global advertised", |h| {
+        h.server.state().local_dmabuf_stats().active && h.app.has_dmabuf()
+    });
+
+    let toplevel = h.app.create_toplevel(
+        "Reconnect DMABUF Window",
+        "org.wprs.e2e.dmabuf.reconnect",
+        None,
+    );
+    h.pump_until(DEFAULT_TIMEOUT, "initial configure", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == toplevel.xdg_surface.id())
+    });
+    let init_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == toplevel.xdg_surface.id())
+        .unwrap()
+        .serial;
+    toplevel.xdg_surface.ack_configure(init_serial);
+
+    let mut payload1 = vec![0x11u8; 4 * 4 * 4];
+    payload1[..24].copy_from_slice(b"WPRS-RECONNECT-FRAME-001");
+    let (buf1, _fd1, _) = h.app.create_dmabuf_buffer(
+        4,
+        4,
+        Fourcc::Argb8888 as u32,
+        u64::from(Modifier::Linear),
+        &payload1,
+    );
+    // Pre-create `buf2` before disconnect so the app can commit it while detached
+    // (after `wprsd` withdraws the session-scoped `zwp_linux_dmabuf_v1` global).
+    let mut payload2 = vec![0x22u8; 4 * 4 * 4];
+    payload2[..24].copy_from_slice(b"WPRS-RECONNECT-FRAME-002");
+    let (buf2, _fd2, buf2_releases) = h.app.create_dmabuf_buffer(
+        4,
+        4,
+        Fourcc::Argb8888 as u32,
+        u64::from(Modifier::Linear),
+        &payload2,
+    );
+    h.app.commit_dmabuf(&toplevel.surface, &buf1, None, None);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives initial dmabuf frame",
+        |h| {
+            h.host
+                .toplevel_dmabuf(0)
+                .is_some_and(|snap| snap.plane0_bytes == payload1)
+        },
+    );
+
+    // Trigger retryable StallTimeout disconnect so `wprsc` preserves the window and
+    // auto-reconnects via `send_initial_session_state()`.
+    let t0 = BootTime::now();
+    assert_eq!(
+        h.client.as_mut().unwrap().state.drive_heartbeat_tick(t0),
+        HeartbeatTickAction::Continue,
+    );
+    assert_eq!(
+        h.client
+            .as_mut()
+            .unwrap()
+            .state
+            .drive_heartbeat_tick(t0 + constants::STALL_TIMEOUT),
+        HeartbeatTickAction::TimedOut,
+    );
+
+    // Wait for `wprsd` to observe the disconnect before pumping `wprsc`'s reconnect.
+    h.pump_app_and_server_until(DEFAULT_TIMEOUT, "wprsd observes client disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+
+    // Commit `buf2` while detached so `wprsd` queues it in `pending_dmabuf`.
+    h.app.commit_dmabuf(&toplevel.surface, &buf2, None, None);
+    h.pump_app_and_server_until(
+        DEFAULT_TIMEOUT,
+        "wprsd accepts detached buf2 commit",
+        |_| true,
+    );
+    for _ in 0..8 {
+        h.server.pump();
+    }
+    assert_eq!(
+        buf2_releases.load(Ordering::Acquire),
+        0,
+        "buf2 must remain queued in pending_dmabuf while detached"
+    );
+
+    // Resume full pumping: `wprsc` reconnects, sends `LocalDmabufHostCaps` strictly
+    // BEFORE `OutputEvent::SyncComplete`, and `wprsd`'s deferred `sync_surface_tree`
+    // delivers `buf2` zero-copy on initial sync instead of dropping it.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "auto-reconnect delivers pending dmabuf frame zero-copy on initial sync",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.connected_sessions() == 2
+                && !client.state.is_transport_closed()
+                && client.state.initial_sync_completed_sessions() >= 2
+                && h.host
+                    .toplevel_dmabuf(0)
+                    .is_some_and(|snap| snap.plane0_bytes == payload2)
+        },
+    );
+    let stats = h.server.state().local_dmabuf_stats();
+    assert!(stats.active);
+    assert_eq!(stats.frames_sent, 1);
+    assert_eq!(stats.gles_readbacks_dispatched, 0);
+
+    buf1.destroy();
+    buf2.destroy();
+    toplevel.destroy();
+    h.app.flush();
 }
