@@ -1303,11 +1303,17 @@ pub struct TextInputSurroundingText {
     pub anchor: u32,
 }
 
+/// Validates `text` (no NUL) and UTF-8 char-boundary byte offsets
+/// `0 <= cursor, anchor <= text.len()`. When `text.len() > MAX_TEXT_INPUT_STRING_LEN`,
+/// window-truncates `text` on valid UTF-8 char boundaries around
+/// `[min(cursor, anchor), max(cursor, anchor)]` (or anchored at `cursor` when
+/// the selection itself exceeds `MAX_TEXT_INPUT_STRING_LEN`) and rebases both
+/// offsets relative to the window start.
 impl TextInputSurroundingText {
-    /// Validates `text` (`<= MAX_TEXT_INPUT_STRING_LEN`, no NUL) and UTF-8
-    /// char-boundary byte offsets `0 <= cursor, anchor <= text.len()`.
     pub fn sanitize(text: String, cursor: i32, anchor: i32) -> Option<Self> {
-        let text = sanitize_text_input_string(text)?;
+        if text.contains('\0') {
+            return None;
+        }
         let cursor = usize::try_from(cursor).ok()?;
         let anchor = usize::try_from(anchor).ok()?;
         if cursor > text.len()
@@ -1317,10 +1323,42 @@ impl TextInputSurroundingText {
         {
             return None;
         }
+        if text.len() <= MAX_TEXT_INPUT_STRING_LEN {
+            return Some(Self {
+                text,
+                cursor: cursor as u32,
+                anchor: anchor as u32,
+            });
+        }
+        let sel_start = cursor.min(anchor);
+        let sel_end = cursor.max(anchor);
+        let sel_len = sel_end - sel_start;
+        let (win_start, win_end, new_cursor, new_anchor) = if sel_len <= MAX_TEXT_INPUT_STRING_LEN {
+            let slack = MAX_TEXT_INPUT_STRING_LEN - sel_len;
+            let half = slack / 2;
+            let mut raw_start = sel_start.saturating_sub(half);
+            let before_used = sel_start - raw_start;
+            let raw_end = (sel_end + (slack - before_used)).min(text.len());
+            if raw_end == text.len() {
+                raw_start = raw_end.saturating_sub(MAX_TEXT_INPUT_STRING_LEN);
+            }
+            let start = text.ceil_char_boundary(raw_start);
+            let end = text.floor_char_boundary((start + MAX_TEXT_INPUT_STRING_LEN).min(text.len()));
+            (start, end, cursor - start, anchor - start)
+        } else if cursor <= anchor {
+            let start = cursor;
+            let end = text.floor_char_boundary((start + MAX_TEXT_INPUT_STRING_LEN).min(text.len()));
+            (start, end, 0, end - start)
+        } else {
+            let end = cursor;
+            let start = text.ceil_char_boundary(end.saturating_sub(MAX_TEXT_INPUT_STRING_LEN));
+            (start, end, end - start, 0)
+        };
+        let window = text[win_start..win_end].to_string();
         Some(Self {
-            text,
-            cursor: cursor as u32,
-            anchor: anchor as u32,
+            text: window,
+            cursor: new_cursor as u32,
+            anchor: new_anchor as u32,
         })
     }
 
@@ -1412,19 +1450,29 @@ pub struct TextInputPreedit {
 
 impl TextInputPreedit {
     /// Validates optional `text` (`<= MAX_TEXT_INPUT_STRING_LEN`, no NUL) and
-    /// cursor offsets (either both `-1` to hide the cursor, or valid UTF-8
-    /// char-boundary byte offsets in `0..=text.len()`).
+    /// cursor offsets. If `(cursor_begin, cursor_end)` is neither `(-1, -1)`
+    /// nor a pair of valid UTF-8 char-boundary byte offsets within `text`,
+    /// normalizes both to `(-1, -1)` (hidden cursor) so composing text is
+    /// preserved instead of erased.
     pub fn sanitize(text: Option<String>, cursor_begin: i32, cursor_end: i32) -> Option<Self> {
         let text = match text {
             Some(s) => Some(sanitize_text_input_string(s)?),
             None => None,
         };
-        let preedit = Self {
+        let candidate = Self {
             text,
             cursor_begin,
             cursor_end,
         };
-        preedit.is_valid().then_some(preedit)
+        if candidate.is_valid() {
+            Some(candidate)
+        } else {
+            Some(Self {
+                text: candidate.text,
+                cursor_begin: -1,
+                cursor_end: -1,
+            })
+        }
     }
 
     pub fn is_valid(&self) -> bool {

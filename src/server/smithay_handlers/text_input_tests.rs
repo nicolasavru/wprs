@@ -313,6 +313,26 @@ enum WireTextInputEvent {
     Done(u32),
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum WireV1TextInputEvent {
+    Enter(u32),
+    Leave,
+    PreeditCursor(i32),
+    PreeditString {
+        serial: u32,
+        text: String,
+        commit: String,
+    },
+    CommitString {
+        serial: u32,
+        text: String,
+    },
+    DeleteSurrounding {
+        index: i32,
+        length: u32,
+    },
+}
+
 #[derive(Default)]
 struct TiClientData {
     compositor: Option<smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor>,
@@ -321,8 +341,13 @@ struct TiClientData {
     >,
     seat: Option<smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat>,
     text_input_global: Option<(u32, u32)>,
+    text_input_v1_global: Option<(u32, u32)>,
+    removed_globals: Vec<u32>,
     text_input_manager: Option<
         smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    >,
+    text_input_manager_v1: Option<
+        smithay_client_toolkit::reexports::protocols::wp::text_input::zv1::client::zwp_text_input_manager_v1::ZwpTextInputManagerV1,
     >,
 }
 
@@ -340,13 +365,12 @@ impl
         _conn: &smithay_client_toolkit::reexports::client::Connection,
         qh: &smithay_client_toolkit::reexports::client::QueueHandle<Self>,
     ) {
-        if let smithay_client_toolkit::reexports::client::protocol::wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
+        match event {
+            smithay_client_toolkit::reexports::client::protocol::wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 },
@@ -360,8 +384,18 @@ impl
                     state.text_input_global = Some((name, version));
                     state.text_input_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 },
+                "zwp_text_input_manager_v1" => {
+                    state.text_input_v1_global = Some((name, version));
+                    state.text_input_manager_v1 = Some(registry.bind(name, version.min(1), qh, ()));
+                },
                 _ => {},
-            }
+            },
+            smithay_client_toolkit::reexports::client::protocol::wl_registry::Event::GlobalRemove {
+                name,
+            } => {
+                state.removed_globals.push(name);
+            },
+            _ => {},
         }
     }
 }
@@ -410,6 +444,72 @@ smithay_client_toolkit::reexports::client::delegate_noop!(
 smithay_client_toolkit::reexports::client::delegate_noop!(
     TiClientData: ignore smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3
 );
+smithay_client_toolkit::reexports::client::delegate_noop!(
+    TiClientData: ignore smithay_client_toolkit::reexports::protocols::wp::text_input::zv1::client::zwp_text_input_manager_v1::ZwpTextInputManagerV1
+);
+
+impl
+    smithay_client_toolkit::reexports::client::Dispatch<
+        smithay_client_toolkit::reexports::protocols::wp::text_input::zv1::client::zwp_text_input_v1::ZwpTextInputV1,
+        std::sync::Arc<std::sync::Mutex<Vec<WireV1TextInputEvent>>>,
+    > for TiClientData
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &smithay_client_toolkit::reexports::protocols::wp::text_input::zv1::client::zwp_text_input_v1::ZwpTextInputV1,
+        event: smithay_client_toolkit::reexports::protocols::wp::text_input::zv1::client::zwp_text_input_v1::Event,
+        events: &std::sync::Arc<std::sync::Mutex<Vec<WireV1TextInputEvent>>>,
+        _conn: &smithay_client_toolkit::reexports::client::Connection,
+        _qh: &smithay_client_toolkit::reexports::client::QueueHandle<Self>,
+    ) {
+        use smithay_client_toolkit::reexports::client::Proxy;
+        use smithay_client_toolkit::reexports::protocols::wp::text_input::zv1::client::zwp_text_input_v1;
+        match event {
+            zwp_text_input_v1::Event::Enter { surface } => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireV1TextInputEvent::Enter(surface.id().protocol_id()));
+            },
+            zwp_text_input_v1::Event::Leave => {
+                events.lock().unwrap().push(WireV1TextInputEvent::Leave);
+            },
+            zwp_text_input_v1::Event::PreeditCursor { index } => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireV1TextInputEvent::PreeditCursor(index));
+            },
+            zwp_text_input_v1::Event::PreeditString {
+                serial,
+                text,
+                commit,
+            } => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireV1TextInputEvent::PreeditString {
+                        serial,
+                        text,
+                        commit,
+                    });
+            },
+            zwp_text_input_v1::Event::CommitString { serial, text } => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireV1TextInputEvent::CommitString { serial, text });
+            },
+            zwp_text_input_v1::Event::DeleteSurroundingText { index, length } => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireV1TextInputEvent::DeleteSurrounding { index, length });
+            },
+            _ => {},
+        }
+    }
+}
 
 impl
     smithay_client_toolkit::reexports::client::Dispatch<
@@ -1151,4 +1251,400 @@ fn test_text_input_disconnect_destroy_and_surface_destroy_ordering_wire() {
     ti2.destroy();
     h.roundtrip();
     assert_eq!(h.state.live_text_input_count(), 0);
+}
+
+#[test]
+fn test_registry_pre_enter_enable_stash_and_v1_lifecycle() {
+    let mut reg = TextInputRegistry::new();
+    let c1 = ClientId(1);
+    let s1 = ClientSurface {
+        client: c1,
+        surface: WlSurfaceId(101),
+    };
+    let (ti_v3, _) = reg.create(c1, "v3", true);
+
+    // G4: `Enable + Commit` arriving while `wl_keyboard` focuses `s1` before
+    // `TextInputEvent::Enter(s1)` arrives is stashed, merged with follow-up
+    // pre-enter field updates, and replayed immediately on `on_host_enter(s1)`.
+    reg.enable(ti_v3);
+    assert!(reg.set_surrounding_text(ti_v3, "hello".to_string(), 5, 5));
+    assert_eq!(reg.commit_with_kbd_focus(ti_v3, true, Some(s1)), None);
+    assert!(reg.set_cursor_rectangle(ti_v3, Rectangle::new(4, 8, 2, 16)));
+    assert_eq!(reg.commit_with_kbd_focus(ti_v3, true, Some(s1)), None);
+    assert_eq!(reg.active_text_input(), None);
+
+    let tr = reg.on_host_enter(s1, false);
+    assert_eq!(tr.enters, vec!["v3"]);
+    assert_eq!(
+        tr.deferred_enable,
+        Some(TextInputRequest::Commit {
+            id: ti_v3,
+            surface: s1,
+            commit_serial: 2,
+            action: TextInputCommitAction::Enable(TextInputStateUpdate {
+                surrounding_text: TextInputSurroundingText::sanitize("hello".to_string(), 5, 5),
+                text_change_cause: None,
+                content_type: None,
+                cursor_rectangle: Some(Rectangle::new(4, 8, 2, 16)),
+            }),
+        }),
+    );
+    assert_eq!(reg.active_text_input(), Some(ti_v3));
+
+    // Disable v3 so v1 can activate on `s1`.
+    reg.disable(ti_v3);
+    assert!(matches!(
+        reg.commit(ti_v3, true),
+        Some(TextInputRequest::Commit {
+            action: TextInputCommitAction::Disable,
+            ..
+        })
+    ));
+
+    // C5: v1 object stays unentered until `v1_activate`, echoes client-supplied
+    // `commit_state(serial)`, tracks `v1_had_preedit`, and leaves cleanly.
+    let ti_v1 = reg.create_v1(c1, "v1");
+    assert!(reg.set_cursor_rectangle(ti_v1, Rectangle::new(1, 2, 3, 4)));
+    let act = reg.v1_activate(ti_v1, s1, true);
+    assert!(act.send_enter);
+    assert!(matches!(
+        act.request,
+        Some(TextInputRequest::Commit {
+            id,
+            surface,
+            commit_serial: 0,
+            action: TextInputCommitAction::Enable(_),
+        }) if id == ti_v1 && surface == s1
+    ));
+    let upd = reg
+        .v1_commit_state(ti_v1, 42, true)
+        .expect("v1 commit_state must emit Update with client serial");
+    assert!(matches!(
+        upd,
+        TextInputRequest::Commit {
+            id,
+            commit_serial: 42,
+            action: TextInputCommitAction::Update(_),
+            ..
+        } if id == ti_v1
+    ));
+    let done_preedit = TextInputDone {
+        target_id: ti_v1,
+        serial: 42,
+        preedit: TextInputPreedit::sanitize(Some("漢".to_string()), 0, 3),
+        commit_string: None,
+        delete_surrounding: None,
+    };
+    assert_eq!(
+        reg.on_host_done_with_v1_state(&done_preedit, false),
+        Some(("v1", false))
+    );
+    let done_clear = TextInputDone {
+        target_id: ti_v1,
+        serial: 42,
+        preedit: None,
+        commit_string: None,
+        delete_surrounding: None,
+    };
+    assert_eq!(
+        reg.on_host_done_with_v1_state(&done_clear, false),
+        Some(("v1", true))
+    );
+    let deact = reg.v1_deactivate(ti_v1);
+    assert!(deact.send_leave);
+    assert!(matches!(
+        deact.request,
+        Some(TextInputRequest::Commit {
+            id,
+            action: TextInputCommitAction::Disable,
+            ..
+        }) if id == ti_v1
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_keyboard_before_text_input_enter_v1_adapter_and_cap_gating_wire() {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use smithay_client_toolkit::reexports::client::Proxy;
+    use smithay_client_toolkit::reexports::protocols::wp::text_input::zv1::client::zwp_text_input_v1;
+
+    use crate::serialization::Event;
+    use crate::serialization::HostProtocolCaps;
+    use crate::serialization::RecvType;
+    use crate::serialization::wayland::KeyboardEvent;
+
+    let mut h = TiWireHarness::new(true);
+    let (v3_name, _) = h
+        .client_data
+        .text_input_global
+        .expect("zwp_text_input_manager_v3 must be advertised initially");
+    let (v1_name, _) = h
+        .client_data
+        .text_input_v1_global
+        .expect("zwp_text_input_manager_v1 must be advertised initially");
+
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+    let seat = h.client_data.seat.clone().unwrap();
+    let mgr_v3 = h.client_data.text_input_manager.clone().unwrap();
+    let mgr_v1 = h.client_data.text_input_manager_v1.clone().unwrap();
+
+    let surf = compositor.create_surface(&h.qh, ());
+    let xdg = wm_base.get_xdg_surface(&surf, &h.qh, ());
+    let tl = xdg.get_toplevel(&h.qh, ());
+    let surf_proto = surf.id().protocol_id();
+    surf.commit();
+    h.roundtrip();
+    let cs = last_committed_client_surface(&h.drain_requests());
+
+    // 1. G4 wire test: `KeyboardEvent::Enter` arrives BEFORE `TextInputEvent::Enter`;
+    //    Qt6/GTK4 immediately calls `enable() + set_surrounding_text(>4000 B) + commit()`.
+    //    `wprsd` stashes it and replays `Enable` with truncated UTF-8 surrounding text
+    //    as soon as `TextInputEvent::Enter` catches up!
+    let v3_events = Arc::new(Mutex::new(Vec::new()));
+    let ti_v3 = mgr_v3.get_text_input(&seat, &h.qh, Arc::clone(&v3_events));
+    h.roundtrip();
+
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
+            serial: 1,
+            surface_id: cs.surface,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        })),
+    );
+    h.roundtrip();
+
+    // 4020 bytes: strictly > `MAX_TEXT_INPUT_STRING_LEN` (4000 B) while staying
+    // inside Wayland's 4096-byte wire message buffer limit.
+    let overlong = format!("{}{}{}", "あ".repeat(669), "選択", "い".repeat(669));
+    let sel_start = "あ".repeat(669).len() as i32;
+    let sel_end = sel_start + "選択".len() as i32;
+    ti_v3.enable();
+    ti_v3.set_surrounding_text(overlong, sel_start, sel_end);
+    ti_v3.commit();
+    h.roundtrip();
+    assert!(
+        h.drain_requests().is_empty(),
+        "Pre-enter Enable must stay stashed until TextInputEvent::Enter arrives."
+    );
+
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::TextInput(TextInputEvent::Enter { surface: cs })),
+    );
+    h.roundtrip();
+    assert_eq!(
+        *v3_events.lock().unwrap(),
+        vec![WireTextInputEvent::Enter(surf_proto)]
+    );
+    let replayed = h.drain_requests();
+    match replayed.as_slice() {
+        [
+            Request::TextInput(TextInputRequest::Commit {
+                surface,
+                commit_serial: 1,
+                action: TextInputCommitAction::Enable(update),
+                ..
+            }),
+        ] => {
+            assert_eq!(*surface, cs);
+            let st = update
+                .surrounding_text
+                .as_ref()
+                .expect("truncated surrounding text must be preserved");
+            assert!(st.is_valid());
+            assert!(st.text.len() <= MAX_TEXT_INPUT_STRING_LEN);
+            assert_eq!(&st.text[st.cursor as usize..st.anchor as usize], "選択");
+        },
+        other => panic!("Expected replayed Enable commit on TextInputEvent::Enter, got {other:?}"),
+    }
+
+    // Disable v3 to test v1 cleanly on the same focused surface.
+    ti_v3.disable();
+    ti_v3.commit();
+    h.roundtrip();
+    let _ = h.drain_requests();
+
+    // 2. C5 wire test: `zwp_text_input_v1` full activate -> state -> Done -> deactivate.
+    let v1_events = Arc::new(Mutex::new(Vec::new()));
+    let ti_v1 = mgr_v1.create_text_input(&h.qh, Arc::clone(&v1_events));
+    ti_v1.activate(&seat, &surf);
+    h.roundtrip();
+    assert_eq!(
+        *v1_events.lock().unwrap(),
+        vec![WireV1TextInputEvent::Enter(surf_proto)]
+    );
+    let v1_id = match h.drain_requests().as_slice() {
+        [
+            Request::TextInput(TextInputRequest::Commit {
+                id,
+                surface,
+                action: TextInputCommitAction::Enable(_),
+                ..
+            }),
+        ] => {
+            assert_eq!(*surface, cs);
+            *id
+        },
+        other => panic!("Expected Enable from v1 activate, got {other:?}"),
+    };
+
+    ti_v1.set_surrounding_text("日本語abc".to_string(), 3, 9);
+    ti_v1.set_content_type(
+        zwp_text_input_v1::ContentHint::Multiline | zwp_text_input_v1::ContentHint::SensitiveData,
+        zwp_text_input_v1::ContentPurpose::Terminal,
+    );
+    ti_v1.set_cursor_rectangle(10, 20, 4, 18);
+    ti_v1.commit_state(77);
+    h.roundtrip();
+    match h.drain_requests().as_slice() {
+        [
+            Request::TextInput(TextInputRequest::Commit {
+                id,
+                commit_serial: 77,
+                action: TextInputCommitAction::Update(update),
+                ..
+            }),
+        ] => {
+            assert_eq!(*id, v1_id);
+            assert_eq!(
+                update.surrounding_text,
+                TextInputSurroundingText::sanitize("日本語abc".to_string(), 3, 9)
+            );
+            assert_eq!(
+                update.content_type,
+                Some(TextInputContentType {
+                    hint: 0x280,
+                    purpose: TextInputContentPurpose::Terminal,
+                })
+            );
+            assert_eq!(update.cursor_rectangle, Some(Rectangle::new(10, 20, 4, 18)));
+        },
+        other => panic!("Expected Update(serial=77) from v1 commit_state, got {other:?}"),
+    }
+
+    // Host Done -> v1 preedit_cursor + preedit_string, then empty Done clears preedit,
+    // then delete_surrounding + commit_string translates signed index + length.
+    v1_events.lock().unwrap().clear();
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::TextInput(TextInputEvent::Done(TextInputDone {
+            target_id: v1_id,
+            serial: 77,
+            preedit: TextInputPreedit::sanitize(Some("にほん".to_string()), 3, 6),
+            commit_string: None,
+            delete_surrounding: None,
+        }))),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::TextInput(TextInputEvent::Done(TextInputDone {
+            target_id: v1_id,
+            serial: 77,
+            preedit: None,
+            commit_string: None,
+            delete_surrounding: None,
+        }))),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::TextInput(TextInputEvent::Done(TextInputDone {
+            target_id: v1_id,
+            serial: 77,
+            preedit: None,
+            commit_string: TextInputCommitString::sanitize(Some("日本".to_string())),
+            delete_surrounding: Some(TextInputDeleteSurrounding {
+                before_length: 6,
+                after_length: 3,
+            }),
+        }))),
+    );
+    h.roundtrip();
+    assert_eq!(
+        *v1_events.lock().unwrap(),
+        vec![
+            WireV1TextInputEvent::PreeditCursor(3),
+            WireV1TextInputEvent::PreeditString {
+                serial: 77,
+                text: "にほん".to_string(),
+                commit: String::new(),
+            },
+            WireV1TextInputEvent::PreeditCursor(-1),
+            WireV1TextInputEvent::PreeditString {
+                serial: 77,
+                text: String::new(),
+                commit: String::new(),
+            },
+            WireV1TextInputEvent::DeleteSurrounding {
+                index: -6,
+                length: 9,
+            },
+            WireV1TextInputEvent::CommitString {
+                serial: 77,
+                text: "日本".to_string(),
+            },
+        ],
+    );
+
+    v1_events.lock().unwrap().clear();
+    ti_v1.deactivate(&seat);
+    h.roundtrip();
+    assert_eq!(
+        *v1_events.lock().unwrap(),
+        vec![WireV1TextInputEvent::Leave]
+    );
+    assert!(matches!(
+        h.drain_requests().as_slice(),
+        [Request::TextInput(TextInputRequest::Commit {
+            id,
+            action: TextInputCommitAction::Disable,
+            ..
+        })] if *id == v1_id
+    ));
+
+    // 3. C5 capability gating: removing `HostProtocolCaps::TEXT_INPUT_V3`
+    //    withdraws BOTH `zwp_text_input_manager_v3` AND `zwp_text_input_manager_v1`,
+    //    and restoring it re-advertises both.
+    h.client_data.removed_globals.clear();
+    h.client_data.text_input_global = None;
+    h.client_data.text_input_v1_global = None;
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::HostProtocolCaps(
+            HostProtocolCaps::from_bits_truncate(
+                HostProtocolCaps::ALL.bits() & !HostProtocolCaps::TEXT_INPUT_V3.bits(),
+            ),
+        )),
+    );
+    h.roundtrip();
+    assert!(
+        h.client_data.removed_globals.contains(&v3_name),
+        "Removing TEXT_INPUT_V3 must withdraw zwp_text_input_manager_v3: {:?}",
+        h.client_data.removed_globals,
+    );
+    assert!(
+        h.client_data.removed_globals.contains(&v1_name),
+        "Removing TEXT_INPUT_V3 must withdraw zwp_text_input_manager_v1: {:?}",
+        h.client_data.removed_globals,
+    );
+
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::HostProtocolCaps(HostProtocolCaps::ALL)),
+    );
+    h.roundtrip();
+    assert!(h.client_data.text_input_global.is_some());
+    assert!(h.client_data.text_input_v1_global.is_some());
+
+    ti_v3.destroy();
+    tl.destroy();
+    xdg.destroy();
+    surf.destroy();
+    drop(ti_v1);
+    h.roundtrip();
 }

@@ -10961,13 +10961,14 @@ fn test_host_protocol_caps_gating_and_decoration_intent_wire() {
     use crate::server::WprsServerState;
     use crate::server::smithay_handlers::ClientState;
 
-    const GATED_INTERFACES: [&str; 6] = [
+    const GATED_INTERFACES: [&str; 7] = [
         "wp_pointer_warp_v1",
         "ext_background_effect_manager_v1",
         "xdg_system_bell_v1",
         "wp_cursor_shape_manager_v1",
         "xdg_toplevel_drag_manager_v1",
         "zwp_text_input_manager_v3",
+        "zwp_text_input_manager_v1",
     ];
 
     #[derive(Default)]
@@ -11204,7 +11205,7 @@ fn test_host_protocol_caps_gating_and_decoration_intent_wire() {
     }
     assert_eq!(state.capabilities(), BackgroundEffectCapability::Blur);
 
-    // 1. Clearing all host protocol caps retires all 6 gated globals through the
+    // 1. Clearing all host protocol caps retires all 7 gated globals through the
     //    5s grace queue, hides them from new clients, drops blur capability for
     //    in-flight binds, and rejects `xdg_toplevel_drag`.
     let before_retire = Instant::now();
@@ -11219,7 +11220,7 @@ fn test_host_protocol_caps_gating_and_decoration_intent_wire() {
     assert!(state.host_protocol_caps_received());
     assert_eq!(state.host_protocol_caps(), HostProtocolCaps::EMPTY);
     assert_eq!(state.capabilities(), BackgroundEffectCapability::empty());
-    assert_eq!(state.retired_globals.len(), 6);
+    assert_eq!(state.retired_globals.len(), 7);
     assert_eq!(state.flush_expired_retired_globals(before_retire), 0);
 
     let fresh_empty = probe_globals(&mut display, &mut state);
@@ -11250,10 +11251,10 @@ fn test_host_protocol_caps_gating_and_decoration_intent_wire() {
         state.flush_expired_retired_globals(
             before_retire + RETIRED_GLOBAL_GRACE + Duration::from_secs(1)
         ),
-        6
+        7
     );
 
-    // 2. Re-enabling caps re-advertises all 6 globals and restores blur capability.
+    // 2. Re-enabling caps re-advertises all 7 globals and restores blur capability.
     state.handle_event(
         conn_id,
         RecvType::Object(Event::HostProtocolCaps(HostProtocolCaps::ALL)),

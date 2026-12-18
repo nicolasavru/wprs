@@ -2346,12 +2346,15 @@ impl WprsServerState {
         }
 
         if caps.contains(HostProtocolCaps::TEXT_INPUT_V3) {
-            if self.text_input_manager_state.ensure_global(&self.dh) {
+            if self.text_input_manager_state.ensure_globals(&self.dh) {
                 changed = true;
             }
-        } else if let Some(id) = self.text_input_manager_state.take_global() {
-            to_retire.push(id);
-            changed = true;
+        } else {
+            let retired = self.text_input_manager_state.take_globals();
+            if !retired.is_empty() {
+                to_retire.extend(retired);
+                changed = true;
+            }
         }
 
         for id in to_retire {

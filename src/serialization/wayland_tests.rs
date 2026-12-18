@@ -1255,32 +1255,99 @@ fn test_text_input_wire_sanitization_redaction_and_non_string_rkyv() {
     assert!(valid_st.is_valid());
     // Empty text with (0, 0) is valid.
     assert!(TextInputSurroundingText::sanitize(String::new(), 0, 0).is_some());
-    // Negative, out-of-range, mid-UTF-8 codepoint, oversized, and NUL rejected.
+    // Negative, out-of-range, mid-UTF-8 codepoint, and NUL rejected.
     assert!(TextInputSurroundingText::sanitize(utf8.clone(), -1, 0).is_none());
     assert!(TextInputSurroundingText::sanitize(utf8.clone(), 0, -1).is_none());
     assert!(TextInputSurroundingText::sanitize(utf8.clone(), 8, 0).is_none());
     assert!(TextInputSurroundingText::sanitize(utf8.clone(), 0, 8).is_none());
     assert!(TextInputSurroundingText::sanitize(utf8.clone(), 1, 4).is_none());
     assert!(TextInputSurroundingText::sanitize(utf8, 4, 5).is_none());
-    assert!(
-        TextInputSurroundingText::sanitize("x".repeat(MAX_TEXT_INPUT_STRING_LEN + 1), 0, 0)
-            .is_none()
-    );
     assert!(TextInputSurroundingText::sanitize("ab\0c".to_string(), 0, 0).is_none());
 
-    // Preedit string validation: (-1, -1) hidden cursor, (0, 0) on None/empty,
-    // valid UTF-8 char boundaries pass; mixed -1, out-of-bounds, mid-UTF-8 fail.
-    assert!(TextInputPreedit::sanitize(None, 0, 0).is_some());
-    assert!(TextInputPreedit::sanitize(None, -1, -1).is_some());
-    assert!(TextInputPreedit::sanitize(None, 1, 1).is_none());
+    // Overlong surrounding text (> 4000 bytes, including multi-byte CJK) is
+    // window-truncated on UTF-8 char boundaries around `[cursor, anchor]`.
+    let cjk_prefix = "あ".repeat(900); // 2700 bytes
+    let cjk_sel = "漢字選択"; // 12 bytes
+    let cjk_suffix = "い".repeat(1200); // 3600 bytes
+    let big_cjk = format!("{cjk_prefix}{cjk_sel}{cjk_suffix}");
+    assert!(big_cjk.len() > MAX_TEXT_INPUT_STRING_LEN);
+    let sel_start = cjk_prefix.len();
+    let sel_end = sel_start + cjk_sel.len();
+    let trunc =
+        TextInputSurroundingText::sanitize(big_cjk.clone(), sel_start as i32, sel_end as i32)
+            .expect("overlong surrounding text must window-truncate cleanly");
+    assert!(trunc.is_valid());
+    assert!(trunc.text.len() <= MAX_TEXT_INPUT_STRING_LEN);
+    assert_eq!(
+        &trunc.text[trunc.cursor as usize..trunc.anchor as usize],
+        cjk_sel,
+    );
+    // Reversed anchor < cursor and selection > 4000 B both stay valid and in bounds.
+    let trunc_rev =
+        TextInputSurroundingText::sanitize(big_cjk.clone(), sel_end as i32, sel_start as i32)
+            .expect("reversed cursor/anchor overlong surrounding text must truncate cleanly");
+    assert!(trunc_rev.is_valid());
+    assert_eq!(
+        &trunc_rev.text[trunc_rev.anchor as usize..trunc_rev.cursor as usize],
+        cjk_sel,
+    );
+    let trunc_huge_sel =
+        TextInputSurroundingText::sanitize(big_cjk.clone(), 0, big_cjk.len() as i32)
+            .expect("selection > 4000 B must anchor at cursor cleanly");
+    assert!(trunc_huge_sel.is_valid());
+    assert_eq!(trunc_huge_sel.cursor, 0);
+    assert_eq!(trunc_huge_sel.anchor as usize, trunc_huge_sel.text.len());
+    let trunc_huge_sel_rev =
+        TextInputSurroundingText::sanitize(big_cjk.clone(), big_cjk.len() as i32, 0)
+            .expect("reversed selection > 4000 B must anchor at cursor cleanly");
+    assert!(trunc_huge_sel_rev.is_valid());
+    assert_eq!(trunc_huge_sel_rev.anchor, 0);
+    assert_eq!(
+        trunc_huge_sel_rev.cursor as usize,
+        trunc_huge_sel_rev.text.len()
+    );
+
+    // Preedit string validation: valid cursor indices are preserved; invalid
+    // (one-sided negative, out-of-range, mid-UTF-8) cursor indices normalize to
+    // `(-1, -1)` without dropping composing text; NUL and >4000 B still fail.
+    assert_eq!(
+        TextInputPreedit::sanitize(None, 0, 0),
+        Some(TextInputPreedit {
+            text: None,
+            cursor_begin: 0,
+            cursor_end: 0,
+        })
+    );
+    assert_eq!(
+        TextInputPreedit::sanitize(None, -1, -1),
+        Some(TextInputPreedit {
+            text: None,
+            cursor_begin: -1,
+            cursor_end: -1,
+        })
+    );
+    assert_eq!(
+        TextInputPreedit::sanitize(None, 1, 1),
+        Some(TextInputPreedit {
+            text: None,
+            cursor_begin: -1,
+            cursor_end: -1,
+        })
+    );
     assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), -1, -1).is_some());
     assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), 0, 3).is_some());
     assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), 3, 4).is_some());
-    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), -1, 0).is_none());
-    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), 0, -1).is_none());
-    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), -2, -2).is_none());
-    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), 1, 3).is_none());
-    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), 0, 5).is_none());
+    for (begin, end) in [(-1, 0), (0, -1), (-2, -2), (1, 3), (0, 5), (999, 999)] {
+        assert_eq!(
+            TextInputPreedit::sanitize(Some("漢a".to_string()), begin, end),
+            Some(TextInputPreedit {
+                text: Some("漢a".to_string()),
+                cursor_begin: -1,
+                cursor_end: -1,
+            }),
+            "invalid preedit cursor ({begin}, {end}) must normalize to (-1, -1)",
+        );
+    }
     assert!(TextInputPreedit::sanitize(Some("a\0b".to_string()), 0, 0).is_none());
     assert!(
         TextInputPreedit::sanitize(Some("z".repeat(MAX_TEXT_INPUT_STRING_LEN + 1)), 0, 0).is_none()
