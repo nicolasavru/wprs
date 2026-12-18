@@ -1,0 +1,11 @@
+[Unit]
+Description=audiofwdd Opus audio forwarding socket
+Documentation=https://github.com/wayland-transpositor/wprs
+
+[Socket]
+ListenStream=%t/audiofwd.sock
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

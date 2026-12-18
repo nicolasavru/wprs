@@ -1,0 +1,20 @@
+[Unit]
+Description=audiofwdd Opus audio forwarding daemon
+Documentation=https://github.com/wayland-transpositor/wprs
+Requires=audiofwdd.socket
+Wants=pipewire-pulse.socket
+After=audiofwdd.socket pipewire-pulse.socket pulseaudio.socket pipewire-pulse.service pulseaudio.service
+StartLimitIntervalSec=30
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/audiofwdd
+Environment="RUST_BACKTRACE=1"
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
