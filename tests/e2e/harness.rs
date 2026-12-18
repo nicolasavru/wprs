@@ -221,6 +221,7 @@ impl WprsdNode {
         display
             .dispatch_clients(state)
             .expect("wprsd dispatch_clients failed.");
+        state.reconcile_destroyed_subsurfaces();
         event_loop
             .dispatch(Some(Duration::ZERO), state)
             .expect("wprsd event_loop dispatch failed.");

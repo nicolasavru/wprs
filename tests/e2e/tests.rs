@@ -2395,9 +2395,18 @@ fn e2e_initial_window_geometry_atomic_and_configure_bounds() {
     //    atomically on the first mapped commit after `ack_configure` and
     //    forward `configure_bounds(1600, 900)`.
     h.disconnect_client();
-    h.pump_until(DEFAULT_TIMEOUT, "wprsd transitions to detached", |h| {
-        !h.server.state().serializer.other_end_connected()
-    });
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd detaches and suspends mapped toplevel",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.app
+                    .state
+                    .toplevel_configures
+                    .last()
+                    .is_some_and(|c| c.states.contains(&client_xdg_toplevel::State::Suspended))
+        },
+    );
     h.roundtrip_app();
     let cfg_count_before_reconnect = h.app.state.toplevel_configures.len();
 
@@ -2412,7 +2421,9 @@ fn e2e_initial_window_geometry_atomic_and_configure_bounds() {
         |h| {
             h.host.toplevel_count() == 1
                 && h.host.toplevel_buffer(0).is_some()
-                && h.app.state.toplevel_configures.len() > cfg_count_before_reconnect
+                && h.app.state.toplevel_configures[cfg_count_before_reconnect..]
+                    .iter()
+                    .any(|c| c.configure_bounds == Some((1600, 900)))
         },
     );
 

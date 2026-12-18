@@ -1249,6 +1249,7 @@ impl WprsServerState {
         }
         if let Some(keyboard) = self.seat.get_keyboard()
             && keyboard.current_focus().as_ref() == Some(surface)
+            && !self.transfer_keyboard_focus_to_parent_if_focused(surface)
         {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
             if self.session.is_some() {
@@ -2294,19 +2295,38 @@ impl WprsServerState {
             let toplevels: Vec<ToplevelSurface> =
                 self.toplevel_surfaces.values().cloned().collect();
             for toplevel in &toplevels {
-                if toplevel.is_initial_configure_sent() {
-                    continue;
-                }
-                let committed_awaiting = compositor::with_states(toplevel.wl_surface(), |data| {
-                    data.data_map
-                        .get::<LockedSurfaceState>()
-                        .is_some_and(|locked| {
-                            let tracked = locked.0.lock().unwrap();
-                            tracked.has_committed && !tracked.last_commit_unmapped_xdg
-                        })
-                });
-                if committed_awaiting {
-                    self.send_detached_toplevel_configure(toplevel);
+                let (committed_awaiting, is_mapped) =
+                    compositor::with_states(toplevel.wl_surface(), |data| {
+                        data.data_map
+                            .get::<LockedSurfaceState>()
+                            .map_or((false, false), |locked| {
+                                let tracked = locked.0.lock().unwrap();
+                                let active =
+                                    tracked.has_committed && !tracked.last_commit_unmapped_xdg;
+                                let mapped = active
+                                    && (tracked.state.buffer.is_some()
+                                        || tracked
+                                            .state
+                                            .z_ordered_children
+                                            .iter()
+                                            .any(|c| c.id != tracked.state.id));
+                                (active, mapped)
+                            })
+                    });
+                if !toplevel.is_initial_configure_sent() {
+                    if committed_awaiting {
+                        self.send_detached_toplevel_configure(toplevel);
+                        sent_fallback_configure = true;
+                    }
+                } else if is_mapped {
+                    // Mark mapped toplevels `Suspended` (and clear `Activated`)
+                    // while detached so remote toolkits pause frame clocks and
+                    // animations until a client attaches and sends its live configure.
+                    toplevel.with_pending_state(|state| {
+                        state.states.set(xdg_toplevel::State::Suspended);
+                        state.states.unset(xdg_toplevel::State::Activated);
+                    });
+                    toplevel.send_configure();
                     sent_fallback_configure = true;
                 }
             }

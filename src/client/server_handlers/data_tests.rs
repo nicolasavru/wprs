@@ -16989,3 +16989,257 @@ fn test_wprsc_pointer_constraint_cursor_hint_destroy_order_subsurface_and_unconf
         "Unconfigured xdg_toplevel must not commit early on SetCursorPositionHint.",
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_staged_attributes_sync_child_frame_and_resize_pacer_wire() {
+    use std::num::NonZeroU32;
+
+    use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
+    use smithay_client_toolkit::shell::xdg::window::DecorationMode as SctkDecorationMode;
+    use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
+
+    use crate::client::proto_conv::ToplevelConfigureExt;
+    use crate::serialization::Event;
+    use crate::serialization::wayland::BufferAssignment;
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::SinglePixelBuffer;
+    use crate::serialization::wayland::SubSurfaceState;
+    use crate::serialization::wayland::SubsurfacePosition;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::wayland::SurfaceState;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
+    use crate::serialization::xdg_shell::XdgToplevelState;
+
+    let mut h = ClientDndHarness::new_with_pointer_constraints(Some(2), true);
+
+    // 1. G3: Double-buffered attributes (`buffer_scale`, etc.) are staged while
+    //    `decoding == true` and discarded cleanly by `prepare_for_reconnect_preserve`
+    //    without emitting host `set_buffer_scale`, preventing `invalid_size` on
+    //    detached commits.
+    let surf_a = h.create_remote_surface(1, 1001);
+    let proto_a = surf_a.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1001),
+    };
+    h.host.commit_state_reqs.clear();
+    h.client
+        .remote_display
+        .client(&ClientId(1))
+        .surface(&WlSurfaceId(1001))
+        .unwrap()
+        .decoding = true;
+
+    let mut scale2_commit = SurfaceState::new(ClientId(1), WlSurfaceId(1001), None);
+    scale2_commit.buffer_scale = 2;
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_a,
+            payload: SurfaceRequestPayload::Commit(scale2_commit.clone()),
+        })));
+    h.sync();
+    assert!(
+        !h.host.commit_state_reqs.iter().any(|r| matches!(
+            r,
+            HostCommitStateReq::SetBufferScale { surface_id, .. } if *surface_id == proto_a
+        )),
+        "buffer_scale must stay staged while decoding == true: {:?}",
+        h.host.commit_state_reqs,
+    );
+
+    // Preserving for reconnect clears staged attributes so no stale scale leaks.
+    h.client
+        .remote_display
+        .client(&ClientId(1))
+        .surface(&WlSurfaceId(1001))
+        .unwrap()
+        .prepare_for_reconnect_preserve();
+    assert!(
+        h.client
+            .remote_display
+            .client(&ClientId(1))
+            .surface(&WlSurfaceId(1001))
+            .unwrap()
+            .pending_attrs
+            .is_empty(),
+    );
+
+    // Once idle, a fresh `buffer_scale = 2` commit flushes atomically.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_a,
+            payload: SurfaceRequestPayload::Commit(scale2_commit),
+        })));
+    h.sync();
+    assert!(
+        h.host.commit_state_reqs.iter().any(|r| matches!(
+            r,
+            HostCommitStateReq::SetBufferScale {
+                surface_id,
+                scale: 2,
+            } if *surface_id == proto_a
+        )),
+        "buffer_scale must flush on commit once not decoding: {:?}",
+        h.host.commit_state_reqs,
+    );
+
+    // 2. C1 + C2a: Bufferless toplevel root + sync child subsurface attach arms
+    //    host `wl_surface.frame` & `pause_tracker` on the root and flushes
+    //    queued `DragResizePacer` configures on the parent's bufferless commit.
+    let parent_id = WlSurfaceId(1010);
+    let child_id = WlSurfaceId(1011);
+    let cs_parent = ClientSurface {
+        client: ClientId(1),
+        surface: parent_id,
+    };
+    let cs_child = ClientSurface {
+        client: ClientId(1),
+        surface: child_id,
+    };
+    let mut parent_init = SurfaceState::new(ClientId(1), parent_id, None);
+    parent_init.role = Some(Role::XdgToplevel(XdgToplevelState::default()));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_parent,
+            payload: SurfaceRequestPayload::Commit(parent_init),
+        })));
+    h.sync();
+    // Mark parent toplevel configured and arm DragResizePacer with an in-flight
+    // resize + queued resize.
+    let make_resize = |w: u32, h: u32, serial: u32| -> ToplevelConfigure {
+        let mut cfg = WindowConfigure::default();
+        cfg.new_size = (NonZeroU32::new(w), NonZeroU32::new(h));
+        cfg.decoration_mode = SctkDecorationMode::Server;
+        cfg.state = CsdWindowState::ACTIVATED | CsdWindowState::RESIZING;
+        ToplevelConfigure::from_sctk_configure(&parent_id, cfg, serial)
+    };
+    let r1 = make_resize(500, 400, 10);
+    let r2 = make_resize(560, 440, 11);
+    {
+        let surf = h
+            .client
+            .remote_display
+            .client(&ClientId(1))
+            .surface(&parent_id)
+            .unwrap();
+        let tl = surf.role.as_mut().unwrap().as_xdg_toplevel_mut().unwrap();
+        tl.configured = true;
+        let now = Instant::now();
+        assert_eq!(tl.resize_pacer.on_configure(r1, true, false, now), Some(r1));
+        assert_eq!(tl.resize_pacer.on_configure(r2, true, false, now), None);
+    }
+    h.drain_events();
+    h.host.pending_frame_callbacks.clear();
+
+    // Commit a sync child with a SinglePixelBuffer, then commit bufferless parent.
+    let mut child_commit = SurfaceState::new(
+        ClientId(1),
+        child_id,
+        Some(BufferAssignment::SinglePixel(SinglePixelBuffer {
+            r: 0,
+            g: 0,
+            b: u32::MAX,
+            a: u32::MAX,
+        })),
+    );
+    child_commit.role = Some(Role::SubSurface(SubSurfaceState {
+        parent: parent_id,
+        location: (0, 0).into(),
+        sync: true,
+    }));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_child,
+            payload: SurfaceRequestPayload::Commit(child_commit),
+        })));
+    let mut parent_commit = SurfaceState::new(ClientId(1), parent_id, None);
+    parent_commit.role = Some(Role::XdgToplevel(XdgToplevelState::default()));
+    parent_commit.z_ordered_children = vec![
+        SubsurfacePosition {
+            id: parent_id,
+            position: (0, 0).into(),
+        },
+        SubsurfacePosition {
+            id: child_id,
+            position: (0, 0).into(),
+        },
+    ];
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_parent,
+            payload: SurfaceRequestPayload::Commit(parent_commit),
+        })));
+    h.sync();
+
+    assert!(
+        !h.host.pending_frame_callbacks.is_empty(),
+        "Bufferless root with attached sync child must request host wl_surface.frame.",
+    );
+    assert!(
+        !h.client
+            .remote_display
+            .client(&ClientId(1))
+            .surface(&parent_id)
+            .unwrap()
+            .frame_callback_completed,
+        "Parent frame_callback_completed must flip false when sync child attaches.",
+    );
+    let events = h.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, Event::Toplevel(ToplevelEvent::Configure(cfg)) if *cfg == r2)),
+        "Bufferless parent commit with attached sync child must flush queued resize r2: {events:?}",
+    );
+
+    // 3. FF1: Detaching a withheld-paused subsurface via `Commit(role: None)`
+    //    resets `frame_callback_completed` and emits `Paused(false)`.
+    {
+        let child = h
+            .client
+            .remote_display
+            .client(&ClientId(1))
+            .surface(&child_id)
+            .unwrap();
+        child.frame_callback_completed = false;
+        let t0 = Instant::now();
+        child.pause_tracker.on_frame_requested(t0);
+        assert_eq!(
+            child
+                .pause_tracker
+                .check_frame_withheld(t0 + Duration::from_secs(1)),
+            Some(true),
+        );
+    }
+    let detach_child = SurfaceState::new(ClientId(1), child_id, None);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_child,
+            payload: SurfaceRequestPayload::Commit(detach_child),
+        })));
+    h.sync();
+    assert!(
+        h.client
+            .remote_display
+            .client(&ClientId(1))
+            .surface(&child_id)
+            .unwrap()
+            .frame_callback_completed,
+    );
+    let detach_events = h.drain_events();
+    assert!(
+        detach_events.iter().any(|ev| matches!(
+            ev,
+            Event::Surface(SurfaceEvent {
+                surface_id,
+                payload: SurfaceEventPayload::Paused(false),
+            }) if *surface_id == child_id
+        )),
+        "Detaching a paused subsurface must emit Paused(false): {detach_events:?}",
+    );
+}

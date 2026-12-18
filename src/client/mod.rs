@@ -1877,7 +1877,7 @@ fn teardown_non_preserved_surfaces_ordered(
             .collect();
         non_preserved_subs.sort_unstable_by_key(|id| id.0);
         for sub_id in non_preserved_subs {
-            subsurface::detach_subsurface(sub_id, &mut client.surfaces);
+            let _ = subsurface::detach_subsurface(sub_id, &mut client.surfaces);
         }
 
         // Destroy popups deepest-child-first.
@@ -1894,7 +1894,7 @@ fn teardown_non_preserved_surfaces_ordered(
             .collect();
         popups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
         for (_, popup_id) in popups {
-            subsurface::destroy_surface(popup_id, &mut client.surfaces);
+            let _ = subsurface::destroy_surface(popup_id, &mut client.surfaces);
             object_bimap.remove_by_left(&ClientSurface {
                 client: client_id,
                 surface: popup_id,
@@ -1916,7 +1916,7 @@ fn teardown_non_preserved_surfaces_ordered(
             .collect();
         remaining.sort_unstable_by_key(|id| id.0);
         for surface_id in remaining {
-            subsurface::destroy_surface(surface_id, &mut client.surfaces);
+            let _ = subsurface::destroy_surface(surface_id, &mut client.surfaces);
             object_bimap.remove_by_left(&ClientSurface {
                 client: client_id,
                 surface: surface_id,
@@ -2605,6 +2605,7 @@ impl WprsClientState {
         self.lh
             .insert_source(Timer::from_duration(wait), move |_, _, state| {
                 let fired_at = Instant::now();
+                let flush_ctx = SurfaceFlushContext::from_globals(&state.globals, &state.qh);
                 let next = state
                     .remote_display
                     .clients
@@ -2616,7 +2617,7 @@ impl WprsClientState {
                         {
                             return None;
                         }
-                        match surface.flush_staged_playout_frames(&state.qh, Some(fired_at)) {
+                        match surface.flush_staged_playout_frames(flush_ctx, Some(fired_at)) {
                             Ok(Some(next_deadline)) => {
                                 let next_gen = surface.playout_pacer.arm_next(next_deadline);
                                 Some((next_gen, next_deadline))
@@ -6352,6 +6353,70 @@ pub(crate) struct LocalShmSurfaceBuffer {
     dirty: bool,
 }
 
+/// Borrowed host globals needed to flush staged double-buffered
+/// `wl_surface` attributes atomically inside [`RemoteSurface::draw_buffer_impl`].
+#[derive(Copy, Clone)]
+pub(crate) struct SurfaceFlushContext<'a> {
+    pub(crate) compositor_state: &'a CompositorState,
+    pub(crate) wp_viewporter: &'a Option<SimpleGlobal<WpViewporter, 1>>,
+    pub(crate) wp_content_type_manager: &'a Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
+    pub(crate) alpha_modifier_manager: Option<&'a HostAlphaModifierManager>,
+    pub(crate) tearing_control_manager: Option<&'a HostTearingControlManager>,
+    pub(crate) background_effect_manager: Option<&'a HostBackgroundEffectManager>,
+    pub(crate) qh: &'a QueueHandle<WprsClientState>,
+}
+
+impl<'a> SurfaceFlushContext<'a> {
+    pub(crate) fn from_globals(
+        globals: &'a WaylandGlobals,
+        qh: &'a QueueHandle<WprsClientState>,
+    ) -> Self {
+        Self {
+            compositor_state: &globals.compositor_state,
+            wp_viewporter: &globals.wp_viewporter,
+            wp_content_type_manager: &globals.wp_content_type_manager,
+            alpha_modifier_manager: globals.alpha_modifier_manager.as_ref(),
+            tearing_control_manager: globals.tearing_control_manager.as_ref(),
+            background_effect_manager: globals.background_effect_manager.as_ref(),
+            qh,
+        }
+    }
+}
+
+/// Staged double-buffered `wl_surface` attributes awaiting atomic emission
+/// alongside `wl_surface.attach` and `wl_surface.commit`.
+///
+/// Keeping buffer-coupled attributes (`buffer_scale`, `buffer_transform`,
+/// `viewport_state`) staged until commit guarantees `prepare_for_reconnect_preserve`
+/// can discard them cleanly without leaving uncommitted host state that would
+/// raise `invalid_size` or `out_of_buffer` on a subsequent detached commit.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct PendingSurfaceAttributes {
+    pub(crate) buffer_scale: Option<i32>,
+    pub(crate) buffer_transform: Option<Transform>,
+    pub(crate) viewport_state: Option<ViewportState>,
+    pub(crate) content_type: Option<ContentType>,
+    pub(crate) alpha_multiplier: Option<Option<u32>>,
+    pub(crate) presentation_hint: Option<PresentationHint>,
+    pub(crate) blur_region: Option<Option<Region>>,
+    pub(crate) input_region: Option<Option<Region>>,
+    pub(crate) opaque_region: Option<Option<Region>>,
+}
+
+impl PendingSurfaceAttributes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buffer_scale.is_none()
+            && self.buffer_transform.is_none()
+            && self.viewport_state.is_none()
+            && self.content_type.is_none()
+            && self.alpha_multiplier.is_none()
+            && self.presentation_hint.is_none()
+            && self.blur_region.is_none()
+            && self.input_region.is_none()
+            && self.opaque_region.is_none()
+    }
+}
+
 #[derive(Debug)]
 pub struct RemoteSurface {
     pub client: ClientId,
@@ -6413,6 +6478,7 @@ pub struct RemoteSurface {
     pub(crate) fractional_scale_tracker: FractionalScaleTracker,
     pub(crate) last_preferred_buffer_scale: Option<i32>,
     pub(crate) last_preferred_buffer_transform: Option<crate::serialization::wayland::Transform>,
+    pub(crate) pending_attrs: PendingSurfaceAttributes,
 }
 
 impl RemoteSurface {
@@ -6493,6 +6559,7 @@ impl RemoteSurface {
             fractional_scale_tracker: FractionalScaleTracker::default(),
             last_preferred_buffer_scale: None,
             last_preferred_buffer_transform: None,
+            pending_attrs: PendingSurfaceAttributes::default(),
         })
     }
 
@@ -6552,13 +6619,106 @@ impl RemoteSurface {
         self.playout_pacer.reset();
     }
 
+    pub(crate) fn has_pending_attrs(&self) -> bool {
+        !self.pending_attrs.is_empty()
+    }
+
+    pub(crate) fn effective_content_type(&self) -> ContentType {
+        self.pending_attrs
+            .content_type
+            .unwrap_or(self.current_content_type)
+    }
+
+    pub(crate) fn effective_viewport_state(&self) -> ViewportState {
+        self.pending_attrs
+            .viewport_state
+            .unwrap_or(self.current_viewport_state)
+    }
+
+    /// Stages double-buffered `wl_surface` attributes from an incoming remote
+    /// commit and returns `true` if `viewport_state` changed.
+    pub(crate) fn stage_surface_attributes(&mut self, attrs: PendingSurfaceAttributes) -> bool {
+        let viewport_changed = attrs
+            .viewport_state
+            .is_some_and(|desired| self.effective_viewport_state() != desired);
+        // Keep desired extension states synchronized immediately (without
+        // emitting any host Wayland requests) so dynamic global
+        // re-advertisement reflects pending updates on synchronized
+        // subsurfaces even before their parent commits.
+        if let Some(alpha_multiplier) = attrs.alpha_multiplier {
+            self.desired_alpha_multiplier = normalize_alpha_multiplier(alpha_multiplier);
+        }
+        if let Some(presentation_hint) = attrs.presentation_hint {
+            self.desired_presentation_hint = presentation_hint;
+        }
+        if let Some(blur_region) = &attrs.blur_region {
+            self.desired_blur_region = normalize_blur_region(blur_region.clone());
+        }
+        self.pending_attrs = attrs;
+        viewport_changed
+    }
+
+    /// Flushes staged non-buffer-coupled attributes (used on initial
+    /// unconfigured `xdg_toplevel`/`xdg_popup` commits while keeping
+    /// `buffer_scale`/`buffer_transform`/`viewport_state` staged for the first
+    /// buffer attachment).
+    pub(crate) fn flush_pending_non_buffer_attributes(
+        &mut self,
+        ctx: SurfaceFlushContext<'_>,
+    ) -> Result<()> {
+        if let Some(content_type) = self.pending_attrs.content_type.take() {
+            self.set_content_type(content_type, ctx.wp_content_type_manager, ctx.qh);
+        }
+        if let Some(alpha_multiplier) = self.pending_attrs.alpha_multiplier.take() {
+            self.set_alpha_multiplier(alpha_multiplier, ctx.alpha_modifier_manager, ctx.qh);
+        }
+        if let Some(presentation_hint) = self.pending_attrs.presentation_hint.take() {
+            self.set_presentation_hint(presentation_hint, ctx.tearing_control_manager, ctx.qh);
+        }
+        if let Some(blur_region) = self.pending_attrs.blur_region.take() {
+            self.set_blur_region(
+                blur_region,
+                ctx.background_effect_manager,
+                ctx.compositor_state,
+                ctx.qh,
+            )
+            .location(loc!())?;
+        }
+        if let Some(input_region) = self.pending_attrs.input_region.take() {
+            self.set_input_region(input_region, ctx.compositor_state)
+                .location(loc!())?;
+        }
+        if let Some(opaque_region) = self.pending_attrs.opaque_region.take() {
+            self.set_opaque_region(opaque_region, ctx.compositor_state)
+                .location(loc!())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_pending_attributes(&mut self, ctx: SurfaceFlushContext<'_>) -> Result<()> {
+        let pending_scale = self.pending_attrs.buffer_scale.take();
+        let pending_transform = self.pending_attrs.buffer_transform.take();
+        if pending_scale.is_some() || pending_transform.is_some() {
+            self.set_transformation(
+                pending_scale.unwrap_or(self.buffer_scale),
+                Some(pending_transform.unwrap_or(self.buffer_transform)),
+            );
+        }
+        if let Some(viewport_state) = self.pending_attrs.viewport_state.take() {
+            self.set_viewport_state(Some(viewport_state), ctx.wp_viewporter, ctx.qh);
+        }
+        self.flush_pending_non_buffer_attributes(ctx)
+            .location(loc!())?;
+        Ok(())
+    }
+
     /// Commits staged full-surface video frames whose deadline has elapsed
     /// (`now = Some(t)`) or all staged frames (`now = None`), collapsing
     /// multiple due frames into the latest one. Returns the next remaining
     /// staged frame's deadline, if any.
     pub(crate) fn flush_staged_playout_frames(
         &mut self,
-        qh: &QueueHandle<WprsClientState>,
+        flush_ctx: SurfaceFlushContext<'_>,
         now: Option<Instant>,
     ) -> Result<Option<Instant>> {
         let mut latest = None;
@@ -6574,14 +6734,14 @@ impl RemoteSurface {
             self.local_shm_buffer = None;
             self.single_pixel_buffer = None;
             self.frame_damage = FrameDamage::Full;
-            self.draw_buffer_send_frame(qh)?;
+            let _ = self.draw_buffer_send_frame(flush_ctx)?;
         }
         Ok(self.staged_playout.front().map(|f| f.deadline))
     }
 
     pub(crate) fn flush_staged_playout_preserving_incoming(
         &mut self,
-        qh: &QueueHandle<WprsClientState>,
+        flush_ctx: SurfaceFlushContext<'_>,
         now: Option<Instant>,
     ) -> Result<Option<Instant>> {
         if self.staged_playout.is_empty() {
@@ -6593,7 +6753,7 @@ impl RemoteSurface {
         let incoming_dmg = incoming_is_prepared
             .then(|| self.pending_decoded_damage.take())
             .flatten();
-        let next = self.flush_staged_playout_frames(qh, now);
+        let next = self.flush_staged_playout_frames(flush_ctx, now);
         if let Some(buf) = incoming_buf {
             self.buffer = Some(buf);
         }
@@ -6605,7 +6765,7 @@ impl RemoteSurface {
 
     pub(crate) fn flush_oldest_staged_playout(
         &mut self,
-        qh: &QueueHandle<WprsClientState>,
+        flush_ctx: SurfaceFlushContext<'_>,
     ) -> Result<Option<Instant>> {
         if let Some(mut frame) = self.staged_playout.pop_front() {
             frame.buffer.state = RemoteBufferState::Dirty;
@@ -6613,7 +6773,7 @@ impl RemoteSurface {
             self.local_shm_buffer = None;
             self.single_pixel_buffer = None;
             self.frame_damage = FrameDamage::Full;
-            self.draw_buffer_send_frame(qh)?;
+            let _ = self.draw_buffer_send_frame(flush_ctx)?;
         }
         Ok(self.staged_playout.front().map(|f| f.deadline))
     }
@@ -6834,14 +6994,20 @@ impl RemoteSurface {
         }
     }
 
-    fn draw_buffer_impl(&mut self, frame_qh: Option<&QueueHandle<WprsClientState>>) -> Result<()> {
+    fn draw_buffer_impl(
+        &mut self,
+        frame_qh: Option<&QueueHandle<WprsClientState>>,
+        any_child_attached: bool,
+        flush_ctx: SurfaceFlushContext<'_>,
+    ) -> Result<bool> {
         // Don't commit while a `RawBuffer` is decoding or a decoded `Prepared`
         // buffer awaits its `Request::Surface(Commit)`: a bare commit would
         // consume `pending_buffer_delta` or apply pending state on top of the
         // previously attached buffer.
         if self.has_in_flight_buffer() {
-            return Ok(());
+            return Ok(false);
         }
+        self.flush_pending_attributes(flush_ctx).location(loc!())?;
         let wl_surface = &self.wl_surface().clone();
         let buffer_delta = self
             .pending_buffer_delta
@@ -6958,7 +7124,7 @@ impl RemoteSurface {
             self.has_committed_buffer = true;
         }
         self.flush_pending_window_geometry();
-        if attached
+        if (attached || any_child_attached)
             && self.frame_callback_completed
             && let Some(qh) = frame_qh
         {
@@ -6967,15 +7133,26 @@ impl RemoteSurface {
             self.pause_tracker.on_frame_requested(Instant::now());
         }
         self.commit();
-        Ok(())
+        Ok(attached)
     }
 
-    pub fn draw_buffer(&mut self) -> Result<()> {
-        self.draw_buffer_impl(None)
+    pub(crate) fn draw_buffer(&mut self, flush_ctx: SurfaceFlushContext<'_>) -> Result<bool> {
+        self.draw_buffer_impl(None, false, flush_ctx)
     }
 
-    pub fn draw_buffer_send_frame(&mut self, qh: &QueueHandle<WprsClientState>) -> Result<()> {
-        self.draw_buffer_impl(Some(qh))
+    pub(crate) fn draw_buffer_send_frame(
+        &mut self,
+        flush_ctx: SurfaceFlushContext<'_>,
+    ) -> Result<bool> {
+        self.draw_buffer_impl(Some(flush_ctx.qh), false, flush_ctx)
+    }
+
+    pub(crate) fn draw_buffer_send_frame_with_child_attached(
+        &mut self,
+        flush_ctx: SurfaceFlushContext<'_>,
+        any_child_attached: bool,
+    ) -> Result<bool> {
+        self.draw_buffer_impl(Some(flush_ctx.qh), any_child_attached, flush_ctx)
     }
 
     pub fn set_transformation(&mut self, scale: i32, transform: Option<Transform>) {
@@ -7122,6 +7299,7 @@ impl RemoteSurface {
         self.frame_damage = FrameDamage::Empty;
         self.pending_decoded_damage = None;
         self.pending_buffer_delta = None;
+        self.pending_attrs = PendingSurfaceAttributes::default();
         self.frame_callback_completed = true;
         self.pause_tracker = SurfacePauseTracker::default();
         if let Some(Role::XdgToplevel(toplevel)) = &mut self.role {

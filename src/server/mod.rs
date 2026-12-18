@@ -102,10 +102,12 @@ use crate::serialization::TileCacheConfig;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferAssignment;
-use crate::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
 use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::ContentType;
+use crate::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
 use crate::serialization::wayland::PointerGestureKind;
+use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
@@ -1598,7 +1600,7 @@ pub(crate) fn best_output_fractional_scale(outputs: &HashMap<u32, (Output, Globa
         .fold(1.0_f64, f64::max)
 }
 
-fn parent_surface_for_scale(surface: &WlSurface) -> Option<WlSurface> {
+pub(crate) fn parent_surface(surface: &WlSurface) -> Option<WlSurface> {
     if let Some(parent) = compositor::get_parent(surface) {
         return Some(parent);
     }
@@ -1888,6 +1890,10 @@ pub struct WprsServerState {
     /// O(1) index of live `PopupSurface` handles keyed by `wl_surface.id()`,
     /// kept in sync with `xdg_shell_state` via `XdgShellHandler`.
     pub(crate) popup_surfaces: HashMap<ObjectId, PopupSurface>,
+    /// Live `wl_subsurface` attachments `(child_surface, parent_surface)`
+    /// tracked so `reconcile_destroyed_subsurfaces` can detect `wl_subsurface.destroy()`
+    /// immediately after `dispatch_clients` without requiring a follow-up commit.
+    pub(crate) active_subsurfaces: HashMap<WlSurfaceId, (WlSurface, WlSurface)>,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
     pub(crate) retired_globals: VecDeque<(Instant, RetiredGlobal)>,
     retired_globals_timer_armed: bool,
@@ -2133,6 +2139,7 @@ impl WprsServerState {
             object_map: HashMap::new(),
             toplevel_surfaces: HashMap::new(),
             popup_surfaces: HashMap::new(),
+            active_subsurfaces: HashMap::new(),
             outputs: HashMap::new(),
             retired_globals: VecDeque::new(),
             retired_globals_timer_armed: false,
@@ -3272,7 +3279,7 @@ impl WprsServerState {
                 break;
             }
             depth += 1;
-            cur = parent_surface_for_scale(&candidate).filter(Resource::is_alive);
+            cur = parent_surface(&candidate).filter(Resource::is_alive);
         }
 
         if let Some(focused) = self
@@ -3300,6 +3307,155 @@ impl WprsServerState {
             return scale;
         }
         best_output_fractional_scale(&self.outputs)
+    }
+
+    /// Walks parent links (`wl_subsurface` / `xdg_popup`, plus tracked
+    /// `active_subsurfaces` if `wl_subsurface.destroy()` ran in the same batch)
+    /// to find the nearest live ancestor surface belonging to the same Wayland
+    /// client as `surface`. Must be called outside `compositor::with_states`.
+    pub(crate) fn live_same_client_focus_ancestor(&self, surface: &WlSurface) -> Option<WlSurface> {
+        const MAX_ANCESTOR_DEPTH: usize = 64;
+        let target_client = surface.client()?;
+        let next_parent = |cur: &WlSurface| -> Option<WlSurface> {
+            parent_surface(cur).or_else(|| {
+                let id = compositor::with_states(cur, |data| {
+                    data.data_map.get::<WlSurfaceId>().copied()
+                })?;
+                self.active_subsurfaces.get(&id).map(|(_, p)| p.clone())
+            })
+        };
+
+        let mut cur = next_parent(surface);
+        for _ in 0..MAX_ANCESTOR_DEPTH {
+            let candidate = cur?;
+            if candidate == *surface {
+                return None;
+            }
+            if candidate.is_alive() && candidate.client().as_ref() == Some(&target_client) {
+                return Some(candidate);
+            }
+            cur = next_parent(&candidate);
+        }
+        None
+    }
+
+    /// If `surface` currently holds keyboard focus and has a live same-client
+    /// ancestor (`xdg_popup` or `wl_subsurface` parent), immediately transfers
+    /// keyboard and selection focus to that ancestor without altering
+    /// `pressed_keys`. Returns `true` when focus was transferred.
+    pub(crate) fn transfer_keyboard_focus_to_parent_if_focused(
+        &mut self,
+        surface: &WlSurface,
+    ) -> bool {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return false;
+        };
+        if keyboard.current_focus().as_ref() != Some(surface) {
+            return false;
+        }
+        let Some(ancestor) = self.live_same_client_focus_ancestor(surface) else {
+            return false;
+        };
+        let ancestor_client = ancestor.client();
+        keyboard.set_focus(self, Some(ancestor), SERIAL_COUNTER.next_serial());
+        self.data_device_state
+            .set_selection_focus(&self.dh, ancestor_client);
+        true
+    }
+
+    /// Detects `wl_subsurface.destroy()` calls that unmapped a live
+    /// `wl_surface` without a subsequent `wl_surface.commit()` and emits a
+    /// detach `Commit(role: None)` to `wprsc` so the host `wl_subsurface` is
+    /// torn down immediately.
+    ///
+    /// TODO(smithay): replace post-`dispatch_clients` reconciliation with a
+    /// direct `CompositorHandler` hook once Smithay exposes a callback from
+    /// `SubsurfaceUserData::destroyed`.
+    pub fn reconcile_destroyed_subsurfaces(&mut self) {
+        if self.active_subsurfaces.is_empty() {
+            return;
+        }
+        let mut detached = Vec::new();
+        self.active_subsurfaces
+            .retain(|&child_id, (child, parent)| {
+                if !child.is_alive() {
+                    return false;
+                }
+                if compositor::get_parent(child).is_some() {
+                    return true;
+                }
+                detached.push((child_id, child.clone(), parent.clone()));
+                false
+            });
+        for (child_id, child, parent) in detached {
+            if let Some(keyboard) = self.seat.get_keyboard()
+                && keyboard.current_focus().as_ref() == Some(&child)
+                && parent.is_alive()
+                && parent.client() == child.client()
+            {
+                let parent_client = parent.client();
+                keyboard.set_focus(self, Some(parent.clone()), SERIAL_COUNTER.next_serial());
+                self.data_device_state
+                    .set_selection_focus(&self.dh, parent_client);
+            }
+            let removed_from_parent = if parent.is_alive() {
+                compositor::with_states(&parent, |data| {
+                    data.data_map
+                        .get::<LockedSurfaceState>()
+                        .is_some_and(|locked| {
+                            let mut tracked = locked.0.lock().unwrap();
+                            let before = tracked.state.z_ordered_children.len();
+                            tracked
+                                .state
+                                .z_ordered_children
+                                .retain(|c| c.id != child_id);
+                            tracked.state.z_ordered_children.len() != before
+                        })
+                })
+            } else {
+                false
+            };
+
+            let (had_tracked_state, had_subsurface_role, mut detached_state) =
+                compositor::with_states(&child, |data| {
+                    if let Some(locked) = data.data_map.get::<LockedSurfaceState>() {
+                        let mut tracked = locked.0.lock().unwrap();
+                        let was_sub = matches!(tracked.state.role, Some(Role::SubSurface(_)));
+                        if was_sub {
+                            tracked.state.role = None;
+                        }
+                        let mut state = tracked.state.clone();
+                        state.buffer = None;
+                        state.damage = None;
+                        state.buffer_delta = None;
+                        state.role = None;
+                        (true, was_sub, Some(state))
+                    } else {
+                        (false, false, None)
+                    }
+                });
+
+            let needs_detach_commit =
+                had_subsurface_role || (!had_tracked_state && removed_from_parent);
+            if needs_detach_commit
+                && self.is_connected()
+                && let Some(client) = child.client()
+            {
+                let client_id = ClientId::from_client(&client);
+                let surface_state = detached_state
+                    .take()
+                    .unwrap_or_else(|| SurfaceState::new(client_id, child_id, None));
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Surface(SurfaceRequest {
+                        surface: ClientSurface {
+                            client: client_id,
+                            surface: child_id,
+                        },
+                        payload: SurfaceRequestPayload::Commit(surface_state),
+                    })));
+            }
+        }
     }
 
     /// Returns whether `surface` or any `wl_subsurface` ancestor is paused in

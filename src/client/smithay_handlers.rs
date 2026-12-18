@@ -168,6 +168,7 @@ use crate::client::InitialOutputSyncData;
 use crate::client::RemoteClient;
 use crate::client::Role;
 use crate::client::SinglePixelBufferData;
+use crate::client::SurfaceFlushContext;
 use crate::client::WprsClientState;
 use crate::client::pointer_coalescer::PointerCoalesceContext;
 use crate::client::proto_conv::FromSctk;
@@ -265,12 +266,22 @@ impl WprsClientState {
 fn commit_children_and_draw(
     client: &mut RemoteClient,
     surface_id: WlSurfaceId,
-    qh: &QueueHandle<WprsClientState>,
+    flush_ctx: SurfaceFlushContext<'_>,
 ) {
-    subsurface::commit_sync_children(surface_id, &mut client.surfaces).log_and_ignore(loc!());
+    let any_child_attached =
+        match subsurface::commit_sync_children(surface_id, &mut client.surfaces, flush_ctx) {
+            Ok(attached) => attached,
+            Err(err) => {
+                Err::<(), _>(err).log_and_ignore(loc!());
+                false
+            },
+        };
     client
         .surface(&surface_id)
-        .and_then(|surface| surface.draw_buffer_send_frame(qh))
+        .and_then(|surface| {
+            surface.draw_buffer_send_frame_with_child_attached(flush_ctx, any_child_attached)
+        })
+        .map(|_| ())
         .log_and_ignore(loc!());
 }
 
@@ -377,20 +388,25 @@ impl CompositorHandler for WprsClientState {
             return;
         };
         let is_detached = self.is_surface_detached(client_id, surface_id);
+        let flush_ctx = SurfaceFlushContext::from_globals(&self.globals, qh);
         let Some(client) = self.remote_display.clients.get_mut(&client_id) else {
             return;
         };
 
-        let committed_sync_children = if !is_detached {
-            match subsurface::commit_dirty_sync_children(surface_id, &mut client.surfaces) {
-                Ok(committed) => committed,
+        let sync_outcome = if !is_detached {
+            match subsurface::commit_dirty_sync_children(
+                surface_id,
+                &mut client.surfaces,
+                flush_ctx,
+            ) {
+                Ok(outcome) => outcome,
                 Err(err) => {
                     Err::<(), _>(err).log_and_ignore(loc!());
-                    false
+                    subsurface::SyncCommitOutcome::default()
                 },
             }
         } else {
-            false
+            subsurface::SyncCommitOutcome::default()
         };
 
         let Ok(surface) = client.surface(&surface_id) else {
@@ -405,8 +421,17 @@ impl CompositorHandler for WprsClientState {
         let mut committed = false;
         match &surface.role {
             Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
-            _ if surface.has_dirty_buffer() || committed_sync_children => {
-                surface.draw_buffer_send_frame(qh).log_and_ignore(loc!());
+            _ if surface.has_dirty_buffer()
+                || surface.has_pending_attrs()
+                || sync_outcome.any_committed =>
+            {
+                surface
+                    .draw_buffer_send_frame_with_child_attached(
+                        flush_ctx,
+                        sync_outcome.any_attached,
+                    )
+                    .map(|_| ())
+                    .log_and_ignore(loc!());
                 committed = true;
             },
             _ => {},
@@ -579,7 +604,8 @@ impl WindowHandler for WprsClientState {
             .flatten();
         let pause_transition = surface.pause_tracker.on_suspended(is_suspended);
         if !was_configured {
-            commit_children_and_draw(client, surface_id, qh);
+            let flush_ctx = SurfaceFlushContext::from_globals(&self.globals, qh);
+            commit_children_and_draw(client, surface_id, flush_ctx);
             self.flush_committed_pointer_constraints_for_tree(client_id, surface_id);
         }
 
@@ -632,7 +658,8 @@ impl popup::PopupHandler for WprsClientState {
             return;
         };
         if !std::mem::replace(&mut remote_popup.configured, true) {
-            commit_children_and_draw(client, surface_id, qh);
+            let flush_ctx = SurfaceFlushContext::from_globals(&self.globals, qh);
+            commit_children_and_draw(client, surface_id, flush_ctx);
             self.flush_committed_pointer_constraints_for_tree(client_id, surface_id);
         }
 

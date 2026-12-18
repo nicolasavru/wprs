@@ -338,6 +338,12 @@ impl CompositorHandler for WprsServerState {
         }
     }
 
+    fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        let surface_id = WlSurfaceId::from_surface(surface);
+        self.active_subsurfaces
+            .insert(surface_id, (surface.clone(), parent.clone()));
+    }
+
     #[instrument(skip(self), level = "debug")]
     fn commit(&mut self, surface: &WlSurface) {
         commit(surface, self).log_and_ignore(loc!());
@@ -350,9 +356,9 @@ impl CompositorHandler for WprsServerState {
         // from a destruction hook removes that hook too late (after `cleanup`
         // already cloned the hook list), emitting a duplicate
         // `wl_keyboard.leave` for the same surface.
-        if let Some(surface_id) =
-            compositor::with_states(surface, |data| data.data_map.get::<WlSurfaceId>().copied())
-        {
+        let destroyed_surface_id =
+            compositor::with_states(surface, |data| data.data_map.get::<WlSurfaceId>().copied());
+        if let Some(surface_id) = destroyed_surface_id {
             self.cancel_dmabuf_fence_blockers_for_surface(surface_id);
             // Cancel any active pointer gesture before `on_seat_surface_destroyed`
             // clears pointer focus so the cancellation `end` still reaches the
@@ -360,6 +366,9 @@ impl CompositorHandler for WprsServerState {
             self.cancel_active_pointer_gesture_for_surface(surface_id);
         }
         self.on_seat_surface_destroyed(surface);
+        if let Some(surface_id) = destroyed_surface_id {
+            self.active_subsurfaces.remove(&surface_id);
+        }
         if self.seat.get_keyboard().is_some_and(|kbd| {
             kbd.current_focus()
                 .is_none_or(|f| &f == surface || !f.is_alive())

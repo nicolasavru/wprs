@@ -417,12 +417,13 @@ impl WprsClientState {
         let surface_id = buffer_stream.header.surface;
         let frame_seq = buffer_stream.header.frame_seq;
 
+        let flush_ctx = crate::client::SurfaceFlushContext::from_globals(&self.globals, &self.qh);
         let mut flushed_playout = false;
         let prev_buffer = if let Some(client) = self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
         {
             if !remote_surface.staged_playout.is_empty() {
-                if let Err(err) = remote_surface.flush_staged_playout_frames(&self.qh, None) {
+                if let Err(err) = remote_surface.flush_staged_playout_frames(flush_ctx, None) {
                     Err::<(), _>(err).log_and_ignore(loc!());
                 } else {
                     flushed_playout = true;
@@ -491,6 +492,7 @@ impl WprsClientState {
         let frame_seq = video_frame.frame_seq;
         let is_full_video = video_frame.is_full_surface();
 
+        let flush_ctx = crate::client::SurfaceFlushContext::from_globals(&self.globals, &self.qh);
         let mut flushed_playout = false;
         let (prev_buffer, rearm_playout) = if let Some(client) =
             self.remote_display.clients.get_mut(&client_id)
@@ -500,7 +502,7 @@ impl WprsClientState {
             let prev = if !remote_surface.staged_playout.is_empty() {
                 if is_full_video {
                     if remote_surface.staged_playout.len() >= MAX_STAGED_PLAYOUT_FRAMES {
-                        match remote_surface.flush_oldest_staged_playout(&self.qh) {
+                        match remote_surface.flush_oldest_staged_playout(flush_ctx) {
                             Ok(Some(next_deadline)) => {
                                 flushed_playout = true;
                                 let timer_gen =
@@ -521,7 +523,7 @@ impl WprsClientState {
                     // untouched so a burst frame decodes into a fresh slot.
                     None
                 } else {
-                    if let Err(err) = remote_surface.flush_staged_playout_frames(&self.qh, None) {
+                    if let Err(err) = remote_surface.flush_staged_playout_frames(flush_ctx, None) {
                         Err::<(), _>(err).log_and_ignore(loc!());
                     } else {
                         flushed_playout = true;
@@ -958,6 +960,8 @@ impl WprsClientState {
             })()
             .map_err(DecodeError::Resync),
             Err(err) => {
+                let flush_ctx =
+                    crate::client::SurfaceFlushContext::from_globals(&self.globals, &self.qh);
                 let mut rearm = None;
                 let mut flushed_playout = false;
                 if let Some(client) = self.remote_display.clients.get_mut(&client_id)
@@ -968,7 +972,7 @@ impl WprsClientState {
                         && !remote_surface.has_in_flight_buffer()
                     {
                         let now = Instant::now();
-                        match remote_surface.flush_staged_playout_frames(&self.qh, Some(now)) {
+                        match remote_surface.flush_staged_playout_frames(flush_ctx, Some(now)) {
                             Ok(Some(next_deadline)) => {
                                 flushed_playout = true;
                                 let timer_gen =
