@@ -1528,6 +1528,8 @@ fn test_record_transport_stats_delivery_rate_and_notsent_bytes() {
             rtt: Some(Duration::from_millis(24)),
             min_rtt: Some(Duration::from_millis(20)),
             delivery_rate_bps: Some(80_000_000),
+            bandwidth_ceiling_bps: None,
+            congestion_signal: false,
             notsent_bytes: Some(0),
         },
         t0,
@@ -1544,6 +1546,8 @@ fn test_record_transport_stats_delivery_rate_and_notsent_bytes() {
             rtt: Some(Duration::from_millis(30)),
             min_rtt: None,
             delivery_rate_bps: None,
+            bandwidth_ceiling_bps: None,
+            congestion_signal: false,
             notsent_bytes: Some(100_000), // 100 KB @ 80 Mbps = 10 ms >= 5 ms
         },
         t0 + Duration::from_millis(100),
@@ -1551,4 +1555,77 @@ fn test_record_transport_stats_delivery_rate_and_notsent_bytes() {
     assert_eq!(est.status(0, 0).estimated_bps, Some(80_000_000));
     assert!(est.in_flight_wire_byte_budget().unwrap() < budget_empty_queue);
     assert!(!est.should_use_fast_link());
+}
+
+#[test]
+fn test_transport_bandwidth_ceiling_is_hint_only_and_congestion_backs_off() {
+    let t0 = Instant::now();
+    let mut est = LinkEstimator::new(
+        AdaptiveHybridConfig::default(),
+        CompressionMode::hybrid_default(),
+        4,
+        60,
+        3,
+    );
+
+    // Ceiling hint alone never seeds `estimated_bps` when unmeasured.
+    est.record_transport_stats(
+        TransportLinkStats {
+            rtt: Some(Duration::from_millis(15)),
+            bandwidth_ceiling_bps: Some(500_000_000),
+            ..TransportLinkStats::default()
+        },
+        t0,
+    );
+    assert_eq!(est.status(0, 0).min_rtt, Some(Duration::from_millis(15)));
+    assert_eq!(est.status(0, 0).estimated_bps, None);
+
+    // Seed at 50 Mbps; a higher ceiling hint does not raise it, a lower ceiling clamps it.
+    est.record_transport_stats(
+        TransportLinkStats {
+            delivery_rate_bps: Some(50_000_000),
+            bandwidth_ceiling_bps: Some(200_000_000),
+            ..TransportLinkStats::default()
+        },
+        t0 + Duration::from_millis(100),
+    );
+    assert_eq!(est.status(0, 0).estimated_bps, Some(50_000_000));
+
+    est.record_transport_stats(
+        TransportLinkStats {
+            bandwidth_ceiling_bps: Some(20_000_000),
+            ..TransportLinkStats::default()
+        },
+        t0 + Duration::from_millis(200),
+    );
+    assert_eq!(est.status(0, 0).estimated_bps, Some(20_000_000));
+
+    // Congestion signal applies 0.85x backoff and respects OVERUSE_BACKOFF_COOLDOWN (200 ms).
+    est.record_transport_stats(
+        TransportLinkStats {
+            congestion_signal: true,
+            ..TransportLinkStats::default()
+        },
+        t0 + Duration::from_millis(300),
+    );
+    let after_first = est.status(0, 0).estimated_bps.unwrap();
+    assert_eq!(after_first, 17_000_000);
+
+    est.record_transport_stats(
+        TransportLinkStats {
+            congestion_signal: true,
+            ..TransportLinkStats::default()
+        },
+        t0 + Duration::from_millis(400),
+    );
+    assert_eq!(est.status(0, 0).estimated_bps, Some(after_first));
+
+    est.record_transport_stats(
+        TransportLinkStats {
+            congestion_signal: true,
+            ..TransportLinkStats::default()
+        },
+        t0 + Duration::from_millis(500),
+    );
+    assert!(est.status(0, 0).estimated_bps.unwrap() < after_first);
 }

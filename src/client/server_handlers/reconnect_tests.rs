@@ -2409,3 +2409,89 @@ fn test_wire_record_zero_surfaces_resyncs_sentinel_and_restarts_warm_dial() {
     let _ = fs::remove_file(&trace_b);
     let _ = fs::remove_file(&sock_path);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_on_system_resumed_notifies_quic_dialer_network_change() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use crate::client::ReconnectConfig;
+    use crate::prelude::Result as WprsResult;
+    use crate::prelude::bail;
+    use crate::serialization::ClientConnectOptions;
+    use crate::time::BootTime;
+    use crate::transport::MultiStreamConnection;
+    use crate::transport::MultiStreamDialer;
+    use crate::transport::QuicEndpoint;
+    use crate::transport::QuicHostPort;
+    use crate::transport::TransportEndpoint;
+
+    #[derive(Debug, Default)]
+    struct CountingDialer {
+        network_changes: AtomicUsize,
+    }
+
+    impl MultiStreamDialer for CountingDialer {
+        fn connect(
+            &self,
+            _endpoint: &QuicEndpoint,
+            _initial_primary_payload: &[u8],
+            _timeout: Duration,
+        ) -> WprsResult<MultiStreamConnection> {
+            bail!("not expected to connect in resume test")
+        }
+
+        fn network_change(&self) {
+            self.network_changes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let dialer = Arc::new(CountingDialer::default());
+    let mut h = ClientDndHarness::new();
+    let (serializer, _rx, _read_tx) = Serializer::new_test_client_with_reader();
+    h.client.serializer = serializer;
+    let t0 = BootTime::from_duration(Duration::from_secs(1_000));
+    h.client.heartbeat.reset(t0);
+
+    let quic_ep = TransportEndpoint::Quic(
+        QuicEndpoint::connect(
+            &"ab".repeat(32),
+            vec![QuicHostPort {
+                host: "127.0.0.1".to_string(),
+                port: 4443,
+            }],
+        )
+        .unwrap(),
+    );
+    let cfg = ReconnectConfig::new(quic_ep, ClientConnectOptions::default(), true)
+        .with_quic_dialer(Some(Arc::clone(&dialer) as Arc<dyn MultiStreamDialer>));
+    h.client
+        .start_connected_transport(cfg, None, t0)
+        .expect("start_connected_transport");
+
+    h.client.on_system_resumed(t0 + Duration::from_secs(1));
+    assert_eq!(dialer.network_changes.load(Ordering::SeqCst), 1);
+
+    // Non-QUIC endpoint must NOT notify the QUIC dialer on resume (e.g. after fallback).
+    let mut h_unix = ClientDndHarness::new();
+    let (serializer_u, _rx_u, _read_tx_u) = Serializer::new_test_client_with_reader();
+    h_unix.client.serializer = serializer_u;
+    h_unix.client.heartbeat.reset(t0);
+    let unix_cfg = ReconnectConfig::new(
+        std::path::PathBuf::from("/nonexistent/wprs-resume-unix.sock"),
+        ClientConnectOptions::default(),
+        true,
+    )
+    .with_quic_dialer(Some(Arc::clone(&dialer) as Arc<dyn MultiStreamDialer>));
+    h_unix
+        .client
+        .start_connected_transport(unix_cfg, None, t0)
+        .expect("start_connected_transport");
+    h_unix.client.on_system_resumed(t0 + Duration::from_secs(1));
+    assert_eq!(dialer.network_changes.load(Ordering::SeqCst), 1);
+
+    h.client.stop_for_shutdown();
+    h_unix.client.stop_for_shutdown();
+}

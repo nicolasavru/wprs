@@ -9841,6 +9841,7 @@ class DirectTransportTest(_WprsTestCase):
         'tcp://127.0.0.1:4444',
         'unix:///tmp/wprs.sock',
         'vsock://3:4444',
+        f'quic://{"a" * 64}@127.0.0.1:4443',
     ):
       run_args = self.parse_args([dest, 'run', 'foot'])
       with self.assertRaisesRegex(
@@ -9882,6 +9883,736 @@ class DirectTransportTest(_WprsTestCase):
     wprs.detach(self.parse_args(['tcp://127.0.0.1:4444', 'detach']))
     self.assertEqual(len(mock_stop_wprsc.mock_calls), 1)
     self.assertEqual(mock_stop_ssh.mock_calls, [])
+
+  def test_quic_direct_transport_parsing_canonicalization_and_attach(
+      self,
+  ) -> None:
+    server_id = '0123456789abcdef' * 4
+    raw_dest = (
+        f'QUIC://{server_id.upper()}@MyHost.Example:4443'
+        '?relay=https://Relay.Example.Com/Path&mdns=true'
+    )
+    expected_canonical = (
+        f'quic://{server_id}@myhost.example:4443'
+        '?relay=https://Relay.Example.Com/Path&mdns=true'
+    )
+    args = self.parse_args([raw_dest, 'attach'])
+    self.assertTrue(wprs.is_direct_transport_destination(args))
+    self.assertFalse(wprs.is_local_destination(args))
+    self.assertEqual(
+        wprs._canonical_direct_destination(raw_dest), expected_canonical
+    )
+    self.assertEqual(wprs.get_wprs_socket_path(args), expected_canonical)
+
+    # Whitespace in quic:// destinations is rejected as non-direct.
+    bad_args = self.parse_args([f'quic://{server_id}@host :4443', 'attach'])
+    self.assertFalse(wprs.is_direct_transport_destination(bad_args))
+
+    mock_ssh = self.enter_context(
+        mock.patch.object(wprs, 'start_ssh_tunnel', autospec=True)
+    )
+    mock_start_wprsc = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'start_wprsc',
+            autospec=True,
+            side_effect=lambda a, cmd, wd: wprs.SessionRecord(
+                version=1,
+                destination=a.destination,
+                destination_hash=wprs.get_hashed_destination_params(a),
+                supervisor='detached',
+                unit_name=None,
+                pid=999,
+                log_file=None,
+                socket_path=expected_canonical,
+                control_socket_path=wprs.get_wprs_control_socket_path(a),
+                wprsc_cmd=list(cmd),
+                wprsc_env={},
+                ssh_tunnel_args=[],
+                started_at='2026-01-01T00:00:00Z',
+                transport='direct',
+            ),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'query_capabilities',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+
+    caps = wprs.attach(args)
+    self.assertEqual(caps, wprs.Capabilities(xwayland=False))
+    self.assertEqual(mock_ssh.mock_calls, [])
+    self.assertEqual(len(mock_start_wprsc.mock_calls), 1)
+    launched_cmd = mock_start_wprsc.call_args.args[1]
+    self.assertIn(f'--socket={expected_canonical}', launched_cmd)
+
+  def test_quic_cli_flags_and_argv_normalization(self) -> None:
+    parsed_short = self.parse_args(['--quic', 'myhost', 'attach'])
+    self.assertEqual(parsed_short.subcommands, 'attach')
+    self.assertEqual(parsed_short.destination, 'myhost')
+    self.assertEqual(parsed_short.transport, 'quic')
+    self.assertTrue(parsed_short.quic_fallback)
+
+    parsed_long = self.parse_args([
+        '--transport=quic',
+        '--quic-fallback=false',
+        'myhost',
+        'attach',
+    ])
+    self.assertEqual(parsed_long.subcommands, 'attach')
+    self.assertEqual(parsed_long.destination, 'myhost')
+    self.assertEqual(parsed_long.transport, 'quic')
+    self.assertFalse(parsed_long.quic_fallback)
+
+    parsed_auto = self.parse_args(['--transport', 'auto', 'myhost', 'run', 'foot'])
+    self.assertEqual(parsed_auto.subcommands, 'run')
+    self.assertEqual(parsed_auto.destination, 'myhost')
+    self.assertEqual(parsed_auto.transport, 'auto')
+    self.assertEqual(parsed_auto.remote_command, 'foot')
+
+    # `--quic` and `--transport` are mutually exclusive.
+    with contextlib.redirect_stderr(io.StringIO()):
+      with self.assertRaises(SystemExit):
+        self.parse_args(['--quic', '--transport=ssh', 'myhost', 'attach'])
+
+  def test_quic_uri_builder_and_addr_rewriting(self) -> None:
+    server_id = 'ab' * 32
+    self.assertEqual(
+        wprs._extract_wprsc_quic_key_args(
+            ['--title-prefix=hi', '--quic-key', '/a/key', '--quic-key=/b/key']
+        ),
+        ['--quic-key=/b/key'],
+    )
+    self.assertEqual(
+        wprs._extract_wprsc_quic_key_args(['--quic-key', '/a/key']),
+        ['--quic-key', '/a/key'],
+    )
+
+    # By default, all remote direct_addrs hosts are pinned to ssh_hostname (SSRF guard)
+    # and deduplicated; explicit allow_remote_hosts=True preserves distinct literal hosts.
+    self.assertEqual(
+        wprs._rewrite_quic_direct_addrs(
+            ['0.0.0.0:4443', '[::]:4443', '10.0.0.5:4443', '169.254.169.254:4443'],
+            'devbox.example.com',
+        ),
+        ['devbox.example.com:4443'],
+    )
+    self.assertEqual(
+        wprs._rewrite_quic_direct_addrs(
+            ['0.0.0.0:4443', '[::]:4443', '10.0.0.5:4443'],
+            'devbox.example.com',
+            allow_remote_hosts=True,
+        ),
+        ['devbox.example.com:4443', '10.0.0.5:4443'],
+    )
+    # Raw IPv6 SSH hostname is bracketed cleanly.
+    self.assertEqual(
+        wprs._rewrite_quic_direct_addrs(['[::]:4443'], '2001:db8::42'),
+        ['[2001:db8::42]:4443'],
+    )
+
+    # Remote relay_url is stripped by default and included only with allow_remote_relay=True.
+    uri_no_relay = wprs._build_quic_endpoint_uri(
+        {
+            'endpoint_id': server_id.upper(),
+            'direct_addrs': ['0.0.0.0:4443'],
+            'relay_url': 'https://relay.example.com',
+            'mdns': True,
+        },
+        'devbox.example.com',
+    )
+    self.assertEqual(
+        uri_no_relay,
+        f'quic://{server_id}@devbox.example.com:4443?mdns=true',
+    )
+    uri = wprs._build_quic_endpoint_uri(
+        {
+            'endpoint_id': server_id.upper(),
+            'direct_addrs': ['0.0.0.0:4443'],
+            'relay_url': 'https://relay.example.com',
+            'mdns': True,
+        },
+        'devbox.example.com',
+        allow_remote_relay=True,
+    )
+    self.assertEqual(
+        uri,
+        f'quic://{server_id}@devbox.example.com:4443'
+        '?relay=https://relay.example.com&mdns=true',
+    )
+
+    # Bare ID with mDNS only is valid; empty addrs + no relay/mDNS raises.
+    self.assertEqual(
+        wprs._build_quic_endpoint_uri(
+            {
+                'endpoint_id': server_id,
+                'direct_addrs': [],
+                'relay_url': None,
+                'mdns': True,
+            },
+            'devbox.example.com',
+        ),
+        f'quic://{server_id}?mdns=true',
+    )
+    with self.assertRaises(ValueError):
+      wprs._build_quic_endpoint_uri(
+          {
+              'endpoint_id': server_id,
+              'direct_addrs': [],
+              'relay_url': None,
+              'mdns': False,
+          },
+          'devbox.example.com',
+      )
+
+    # Parser handles both `QUIC_BOOTSTRAP=` and `QUIC_BOOTSTRAP_ERR=`.
+    rdir, host, payload, err = wprs._parse_remote_attach_quic_output(
+        'DIR=/run/user/1000\nHOST=devbox\n'
+        + f'QUIC_BOOTSTRAP={json.dumps({"endpoint_id": server_id})}\n',
+        expect_host=True,
+    )
+    self.assertEqual((rdir, host, payload, err), ('/run/user/1000', 'devbox', {'endpoint_id': server_id}, None))
+
+    rdir2, host2, payload2, err2 = wprs._parse_remote_attach_quic_output(
+        'DIR=/run/user/1000\nQUIC_BOOTSTRAP_ERR=QUIC disabled\n',
+        expect_host=False,
+    )
+    self.assertEqual((rdir2, host2, payload2, err2), ('/run/user/1000', None, None, 'QUIC disabled'))
+
+  def test_attach_quic_bootstrap_with_fallback_and_strict_modes(self) -> None:
+    client_id = '11' * 32
+    server_id = '22' * 32
+    ssh_cfg = wprs._ResolvedSshConfig(
+        destination_hash='quichash123456',
+        keepalive_args=(),
+        hostname='10.20.30.40',
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, '_resolve_ssh_config', autospec=True, return_value=ssh_cfg
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_wprsc_quic_id',
+            autospec=True,
+            return_value=(client_id, None),
+        )
+    )
+    mock_bootstrap = self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_prepare_remote_attach_with_quic_bootstrap',
+            autospec=True,
+            return_value=(
+                '/run/user/1000',
+                {
+                    'endpoint_id': server_id,
+                    'direct_addrs': ['0.0.0.0:4443'],
+                    'relay_url': None,
+                    'mdns': False,
+                    'expires_in_s': 300,
+                },
+                None,
+            ),
+        )
+    )
+    mock_forward = self.enter_context(
+        mock.patch.object(wprs, 'forward_sockets', autospec=True)
+    )
+    mock_maybe_start = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'maybe_start_wprsc',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=True, xwayland_display=100),
+        )
+    )
+
+    # 1. Default `--quic` (`--quic-fallback=true`): forwards fallback SSH socket
+    #    and passes both `--socket=quic://...` and `--fallback-socket=...`.
+    args_fb = self.parse_args(['--quic', 'myhost', 'attach'])
+    caps = wprs.attach(args_fb)
+    self.assertEqual(
+        caps, wprs.Capabilities(xwayland=True, xwayland_display=100)
+    )
+    expected_uri = f'quic://{server_id}@10.20.30.40:4443'
+    self.assertEqual(
+        mock_bootstrap.mock_calls, [mock.call(args_fb, client_id)]
+    )
+    self.assertEqual(mock_forward.mock_calls, [mock.call(args_fb)])
+    self.assertEqual(
+        mock_maybe_start.mock_calls,
+        [
+            mock.call(
+                args_fb,
+                socket_override=expected_uri,
+                fallback_socket=wprs.get_wprs_socket_path(args_fb),
+                transport_override='quic',
+            )
+        ],
+    )
+
+    # 2. `--quic --quic-fallback=false --pulseaudio-forwarding=false`:
+    #    skips SSH socket forwarding completely and omits `--fallback-socket`.
+    mock_bootstrap.reset_mock()
+    mock_forward.reset_mock()
+    mock_maybe_start.reset_mock()
+    args_strict = self.parse_args([
+        '--quic',
+        '--quic-fallback=false',
+        '--pulseaudio-forwarding=false',
+        'myhost',
+        'attach',
+    ])
+    wprs.attach(args_strict)
+    self.assertEqual(mock_forward.mock_calls, [])
+    self.assertEqual(
+        mock_maybe_start.mock_calls,
+        [
+            mock.call(
+                args_strict,
+                socket_override=expected_uri,
+                transport_override='quic',
+            )
+        ],
+    )
+
+    # 3. `--quic --quic-fallback=false` with PulseAudio forwards ONLY PulseAudio.
+    mock_forward.reset_mock()
+    mock_maybe_start.reset_mock()
+    args_pulse = self.parse_args([
+        '--quic',
+        '--quic-fallback=false',
+        '--pulseaudio-forwarding=true',
+        'myhost',
+        'attach',
+    ])
+    wprs.attach(args_pulse)
+    self.assertEqual(
+        mock_forward.mock_calls,
+        [mock.call(args_pulse, forward_wprs_socket=False)],
+    )
+
+  def test_attach_quic_falls_back_or_errors_on_local_or_remote_failure(
+      self,
+  ) -> None:
+    ssh_cfg = wprs._ResolvedSshConfig(
+        destination_hash='quicfbhash1234',
+        keepalive_args=(),
+        hostname='10.20.30.40',
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, '_resolve_ssh_config', autospec=True, return_value=ssh_cfg
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    mock_prepare_ssh = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    mock_forward = self.enter_context(
+        mock.patch.object(wprs, 'forward_sockets', autospec=True)
+    )
+    mock_maybe_start = self.enter_context(
+        mock.patch.object(
+            wprs, 'maybe_start_wprsc', autospec=True, return_value=None
+        )
+    )
+
+    mock_probe = self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_wprsc_quic_id',
+            autospec=True,
+            return_value=(None, 'Local wprsc built without quic feature.'),
+        )
+    )
+    mock_bootstrap = self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_prepare_remote_attach_with_quic_bootstrap',
+            autospec=True,
+            return_value=('/run/user/1000', None, 'QUIC not listening'),
+        )
+    )
+
+    # 1. Local wprsc missing `quic` feature: `--transport=auto` falls back to SSH,
+    #    while `--quic --quic-fallback=false` raises loudly.
+    err_buf = io.StringIO()
+    args_auto = self.parse_args(['--transport=auto', 'myhost', 'attach'])
+    with contextlib.redirect_stderr(err_buf):
+      wprs.attach(args_auto)
+
+    self.assertIn('falling back to SSH', err_buf.getvalue())
+    self.assertEqual(mock_prepare_ssh.mock_calls, [mock.call(args_auto)])
+    self.assertEqual(mock_forward.mock_calls, [mock.call(args_auto)])
+    self.assertEqual(mock_maybe_start.mock_calls, [mock.call(args_auto)])
+    self.assertEqual(mock_bootstrap.mock_calls, [])
+
+    args_strict = self.parse_args([
+        '--quic',
+        '--quic-fallback=false',
+        'myhost',
+        'attach',
+    ])
+    with self.assertRaisesRegex(RuntimeError, 'local wprsc QUIC probe failed'):
+      wprs.attach(args_strict)
+
+    # 2. Remote `quic_bootstrap` failure: `--quic` (default fallback=true) falls
+    #    back to SSH without re-running `prepare_remote_attach`; strict fails.
+    mock_prepare_ssh.reset_mock()
+    mock_forward.reset_mock()
+    mock_maybe_start.reset_mock()
+    mock_probe.return_value = ('33' * 32, None)
+
+    err_buf2 = io.StringIO()
+    args_fb = self.parse_args(['--quic', 'myhost', 'attach'])
+    with contextlib.redirect_stderr(err_buf2):
+      wprs.attach(args_fb)
+
+    self.assertIn('QUIC not listening', err_buf2.getvalue())
+    self.assertEqual(mock_prepare_ssh.mock_calls, [])
+    self.assertEqual(mock_forward.mock_calls, [mock.call(args_fb)])
+    self.assertEqual(mock_maybe_start.mock_calls, [mock.call(args_fb)])
+
+    args_strict2 = self.parse_args([
+        '--quic',
+        '--quic-fallback=false',
+        'myhost',
+        'attach',
+    ])
+    with self.assertRaisesRegex(RuntimeError, 'QUIC not listening'):
+      wprs.attach(args_strict2)
+
+  def test_detach_all_cleans_up_quic_session_and_fallback_socket(self) -> None:
+    dest_hash = 'quicdetach123456'
+    fallback_sock = os.path.join(wprs.socket_dir(), f'wprs_{dest_hash}.sock')
+    ctrl_sock = os.path.join(wprs.socket_dir(), f'wprsc-ctrl_{dest_hash}.sock')
+    for path in (fallback_sock, ctrl_sock):
+      with open(path, 'w', encoding='utf-8') as f:
+        f.write('')
+
+    record = wprs.SessionRecord(
+        version=1,
+        destination='myhost',
+        destination_hash=dest_hash,
+        supervisor='detached',
+        unit_name=None,
+        pid=4321,
+        log_file=None,
+        socket_path=f'quic://{"44" * 32}@10.0.0.5:4443',
+        control_socket_path=ctrl_sock,
+        wprsc_cmd=['wprsc', f'--fallback-socket={fallback_sock}'],
+        wprsc_env={},
+        ssh_tunnel_args=['-p', '2222'],
+        started_at='2026-01-01T00:00:00Z',
+        transport='quic',
+    )
+    session_path = wprs.save_session_record(record)
+    mock_stop_wprsc = self.enter_context(
+        mock.patch.object(wprs, 'stop_session_wprsc', autospec=True)
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess([], 0),
+        )
+    )
+
+    rc = wprs.detach_all()
+    self.assertEqual(rc, 0)
+    self.assertEqual(mock_stop_wprsc.mock_calls, [mock.call(record)])
+    self.assertEqual(len(mock_run.mock_calls), 1)
+    ssh_exit_cmd = mock_run.call_args.args[0]
+    self.assertIn('-O', ssh_exit_cmd)
+    self.assertIn('exit', ssh_exit_cmd)
+    self.assertFalse(os.path.exists(fallback_sock))
+    self.assertFalse(os.path.exists(ctrl_sock))
+    self.assertFalse(os.path.exists(session_path))
+
+  def test_quic_bootstrap_ssrf_injection_and_port_validation(self) -> None:
+    server_id = 'cd' * 32
+    # Empty bracketed IPv6, invalid ports, and Unicode superscript digits fail (L20).
+    for bad_addr in ('[]:4433', '1.2.3.4:0', '1.2.3.4:99999', '1.2.3.4:²', '::1:4443'):
+      with self.assertRaises(ValueError):
+        wprs._rewrite_quic_direct_addrs([bad_addr], 'myhost.example')
+
+    # Query delimiter injection / whitespace / control chars are rejected even when
+    # allow_remote_relay=False (I16).
+    for injected in (
+        'https://relay.example.com&mdns=true',
+        'https://relay.example.com?foo=1',
+        'https://relay.example.com/a b',
+        'https://relay.example.com/a\nb',
+    ):
+      with self.assertRaises(ValueError):
+        wprs._build_quic_endpoint_uri(
+            {
+                'endpoint_id': server_id,
+                'direct_addrs': ['0.0.0.0:4443'],
+                'relay_url': injected,
+                'mdns': False,
+            },
+            'myhost.example',
+        )
+
+    # Relay-only bootstrap fails loudly unless --quic-allow-remote-relay is enabled.
+    with self.assertRaisesRegex(
+        ValueError, re.escape('--quic-allow-remote-relay')
+    ):
+      wprs._build_quic_endpoint_uri(
+          {
+              'endpoint_id': server_id,
+              'direct_addrs': [],
+              'relay_url': 'https://relay.example.com',
+              'mdns': False,
+          },
+          'myhost.example',
+      )
+
+    # Even with allow_remote_relay=True, reject non-https, loopback, link-local,
+    # and private IP relay URLs.
+    for unsafe_relay in (
+        'http://relay.example.com',
+        'https://127.0.0.1:443',
+        'https://[::1]:443',
+        'https://localhost/relay',
+        'https://169.254.169.254/latest',
+        'https://10.0.0.1/relay',
+        'https://192.168.1.1/relay',
+        'https://user:pass@relay.example.com',
+        'https://relay.example.com#frag',
+    ):
+      with self.assertRaises(ValueError):
+        wprs._build_quic_endpoint_uri(
+            {
+                'endpoint_id': server_id,
+                'direct_addrs': [],
+                'relay_url': unsafe_relay,
+                'mdns': False,
+            },
+            'myhost.example',
+            allow_remote_relay=True,
+        )
+
+    # Relay-only public https:// succeeds when opted in.
+    self.assertEqual(
+        wprs._build_quic_endpoint_uri(
+            {
+                'endpoint_id': server_id,
+                'direct_addrs': [],
+                'relay_url': 'https://relay.example.com',
+                'mdns': False,
+            },
+            'myhost.example',
+            allow_remote_relay=True,
+        ),
+        f'quic://{server_id}?relay=https://relay.example.com',
+    )
+
+  def test_parse_remote_attach_quic_output_handles_multiline_error_and_noise(
+      self,
+  ) -> None:
+    server_id = 'ef' * 32
+    # Raw multi-line error (L16) returns (dir, None, None, err) instead of raising.
+    out = 'banner noise\nDIR=/run/user/1000\nQUIC_BOOTSTRAP_ERR=Failed:\nCaused by: in use\n'
+    remote_dir, host, payload, err = wprs._parse_remote_attach_quic_output(
+        out, expect_host=False
+    )
+    self.assertEqual(remote_dir, '/run/user/1000')
+    self.assertIsNone(host)
+    self.assertIsNone(payload)
+    self.assertIn('Failed:', err or '')
+    self.assertIn('Caused by: in use', err or '')
+
+    # JSON-encoded multi-line error from updated remote snippet is decoded cleanly.
+    encoded_err = json.dumps('Line one\nLine two')
+    out_json = f'DIR=/run/user/1000\nHOST=devbox\nQUIC_BOOTSTRAP_ERR={encoded_err}\n'
+    remote_dir2, host2, payload2, err2 = wprs._parse_remote_attach_quic_output(
+        out_json, expect_host=True
+    )
+    self.assertEqual(remote_dir2, '/run/user/1000')
+    self.assertEqual(host2, 'devbox')
+    self.assertIsNone(payload2)
+    self.assertEqual(err2, 'Line one Line two')
+
+    # Stray stdout lines before DIR= do not break valid QUIC_BOOTSTRAP=.
+    out_ok = (
+        'welcome motd\nDIR=/run/user/1000\n'
+        f'QUIC_BOOTSTRAP={json.dumps({"endpoint_id": server_id})}\n'
+    )
+    self.assertEqual(
+        wprs._parse_remote_attach_quic_output(out_ok, expect_host=False),
+        ('/run/user/1000', None, {'endpoint_id': server_id}, None),
+    )
+
+  def test_strict_quic_bootstrap_uses_oneshot_ssh_without_control_persist(
+      self,
+  ) -> None:
+    client_id = '55' * 32
+    server_id = '66' * 32
+    ssh_cfg = wprs._ResolvedSshConfig(
+        destination_hash='quiconeshot1234',
+        keepalive_args=('-o', 'ServerAliveInterval=15'),
+        hostname='198.51.100.10',
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, '_resolve_ssh_config', autospec=True, return_value=ssh_cfg
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=False
+        )
+    )
+    mock_start_tunnel = self.enter_context(
+        mock.patch.object(wprs, 'start_ssh_tunnel', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_wprsc_quic_id',
+            autospec=True,
+            return_value=(client_id, None),
+        )
+    )
+    bootstrap_json = json.dumps({
+        'endpoint_id': server_id,
+        'direct_addrs': ['0.0.0.0:4443'],
+        'relay_url': None,
+        'mdns': False,
+        'expires_in_s': 300,
+    })
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(
+                [], 0, stdout=f'DIR=/run/user/1000\nQUIC_BOOTSTRAP={bootstrap_json}\n'
+            ),
+        )
+    )
+    mock_maybe_start = self.enter_context(
+        mock.patch.object(
+            wprs, 'maybe_start_wprsc', autospec=True, return_value=None
+        )
+    )
+
+    args = self.parse_args([
+        '--transport=quic',
+        '--quic-fallback=false',
+        '--pulseaudio-forwarding=false',
+        'myhost',
+        'attach',
+    ])
+    wprs.attach(args)
+    self.assertEqual(mock_start_tunnel.mock_calls, [])
+    self.assertEqual(len(mock_run.mock_calls), 1)
+    ssh_cmd = mock_run.call_args.args[0]
+    self.assertIn('ControlMaster=no', ssh_cmd)
+    self.assertIn('ControlPersist=no', ssh_cmd)
+    self.assertNotIn('ControlPersist=yes', ssh_cmd)
+    dd_idx = ssh_cmd.index('--')
+    self.assertEqual(ssh_cmd[dd_idx + 1], 'myhost')
+    self.assertEqual(len(mock_maybe_start.mock_calls), 1)
+
+  def test_response_from_json_and_info_snapshot_quic_transport(self) -> None:
+    # L21: ignore unknown keys, raise ValueError (not TypeError) on invalid inputs.
+    resp = wprs.Response.from_json('{"status":"Ok","payload":"hi","extra":1}')
+    self.assertEqual(resp, wprs.Response(status='Ok', payload='hi'))
+    for bad in ('[]', 'null', '{"status":1,"payload":"x"}', '{"status":"Ok"}'):
+      with self.assertRaises(ValueError):
+        wprs.Response.from_json(bad)
+
+    dest = 'quichost'
+    dest_hash = 'c' * 64
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_resolve_ssh_config',
+            autospec=True,
+            return_value=wprs._ResolvedSshConfig(
+                destination_hash=dest_hash,
+                keepalive_args=(),
+                hostname='198.51.100.10',
+            ),
+        )
+    )
+    args = self.parse_args([dest, 'info'])
+    wprs.save_session_record(
+        wprs.SessionRecord(
+            version=1,
+            destination=dest,
+            destination_hash=dest_hash,
+            supervisor='detached',
+            unit_name=None,
+            pid=os.getpid(),
+            log_file='/tmp/w.log',
+            socket_path=f'quic://{"0" * 64}@198.51.100.10:4443',
+            control_socket_path=os.path.join(
+                wprs.socket_dir(), f'wprsc-ctrl_{dest_hash}.sock'
+            ),
+            wprsc_cmd=['wprsc'],
+            wprsc_env={},
+            ssh_tunnel_args=[],
+            started_at='2026-01-01T00:00:00Z',
+            transport='quic',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            return_value={
+                'path': '/usr/bin/wprsc',
+                'build_info': None,
+                'error': None,
+            },
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_check_ssh_control_master_silent',
+            autospec=True,
+            return_value=False,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_remote_doctor',
+            autospec=True,
+            return_value=None,
+        )
+    )
+    snapshot, _ = wprs.collect_info_snapshot(args, allow_remote_probe=False)
+    self.assertEqual(snapshot['transport'], 'quic')
 
 
 if __name__ == '__main__':

@@ -93,6 +93,7 @@ use crate::control_server::ServerTileCacheSummary;
 use crate::control_server::ShadowBufferSummary;
 use crate::control_server::WprsdControlRequest;
 use crate::control_server::WprsdInfo;
+use crate::control_server::WprsdQuicBootstrapResponse;
 use crate::control_server::control_reply_channel;
 use crate::file_dnd::FileDropStoreHost;
 use crate::file_dnd::ManagedDropStagingStore;
@@ -109,6 +110,8 @@ use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::pipe_pump::WAN_DATA_TRANSFER_CHUNK_BYTES;
 use crate::prelude::*;
+#[cfg(feature = "quic")]
+use crate::quic::QuicBootstrapHandle;
 use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
@@ -145,6 +148,8 @@ use crate::sharding_compression::default_worker_count;
 use crate::state_dir;
 use crate::systemd::SystemdNotifier;
 use crate::time::BootTime;
+#[cfg(not(feature = "quic"))]
+use crate::transport::QUIC_FEATURE_REQUIRED_MSG;
 use crate::url_open;
 use crate::utils::InputTimestampRebaser;
 use crate::utils::LogReloader;
@@ -1153,6 +1158,11 @@ pub enum ServerControlCommand {
         filter: String,
         reply_tx: ControlReplySender<LogLevels>,
     },
+    QuicBootstrap {
+        client_id: String,
+        ttl_s: Option<u64>,
+        reply_tx: ControlReplySender<WprsdQuicBootstrapResponse>,
+    },
 }
 
 /// Parses a single JSON line from `wprsd`'s control socket, forwards the typed
@@ -1207,6 +1217,19 @@ pub fn handle_wprsd_control_line(
                 .map_err(|_| anyhow!("wprsd is shutting down."))?;
             let levels = reply_rx.recv_timeout(timeout)?;
             serde_json::to_string(&levels).context(loc!(), "Failed to serialize log levels.")
+        },
+        WprsdControlRequest::QuicBootstrap { client_id, ttl_s } => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ServerControlCommand::QuicBootstrap {
+                    client_id,
+                    ttl_s,
+                    reply_tx,
+                })
+                .map_err(|_| anyhow!("wprsd is shutting down."))?;
+            let response = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&response)
+                .context(loc!(), "Failed to serialize QUIC bootstrap response.")
         },
     }
 }
@@ -2229,6 +2252,10 @@ pub struct WprsServerState {
     /// Handle for querying and dynamically reloading `wprsd`'s `tracing`
     /// filters.
     log_reloader: LogReloader,
+    /// Optional handle to the active QUIC listener's identity and ephemeral
+    /// `authorized_clients` allowlist for one-shot `quic_bootstrap` requests.
+    #[cfg(feature = "quic")]
+    quic_bootstrap: Option<QuicBootstrapHandle>,
 }
 
 impl FileDropStoreHost for WprsServerState {
@@ -2507,6 +2534,8 @@ impl WprsServerState {
             session: None,
             systemd_notifier: None,
             log_reloader: LogReloader::global(),
+            #[cfg(feature = "quic")]
+            quic_bootstrap: None,
         })
     }
 
@@ -2699,6 +2728,13 @@ impl WprsServerState {
     /// when a `wprsc` client attaches or detaches.
     pub fn set_systemd_notifier(&mut self, notifier: SystemdNotifier) {
         self.systemd_notifier = notifier.is_enabled().then_some(notifier);
+    }
+
+    /// Installs a [`QuicBootstrapHandle`] for live QUIC telemetry and one-shot
+    /// control-socket `quic_bootstrap` authorizations.
+    #[cfg(feature = "quic")]
+    pub fn set_quic_bootstrap(&mut self, handle: QuicBootstrapHandle) {
+        self.quic_bootstrap = Some(handle);
     }
 
     /// Binds a custom [`LogReloader`] to this server instance instead of the
@@ -3209,6 +3245,14 @@ impl WprsServerState {
             ),
         };
 
+        #[cfg(feature = "quic")]
+        let (quic_endpoint_id, quic_listen_addrs) = match &self.quic_bootstrap {
+            Some(handle) => (Some(handle.endpoint_id_hex()), handle.direct_addr_strings()),
+            None => (None, Vec::new()),
+        };
+        #[cfg(not(feature = "quic"))]
+        let (quic_endpoint_id, quic_listen_addrs) = (None, Vec::new());
+
         WprsdInfo {
             build: BuildInfo::current(),
             pid: process::id(),
@@ -3239,6 +3283,8 @@ impl WprsServerState {
             local_shm: self.local_shm_stats(),
             local_dmabuf: self.local_dmabuf_stats(),
             log_levels: self.current_log_levels(),
+            quic_endpoint_id,
+            quic_listen_addrs,
         }
     }
 
@@ -3276,6 +3322,25 @@ impl WprsServerState {
                 if let Ok(levels) = &res {
                     info!(?target, ?levels, "Control socket updated wprsd log filter.");
                 }
+                reply_tx.send(res);
+            },
+            ServerControlCommand::QuicBootstrap {
+                client_id,
+                ttl_s,
+                reply_tx,
+            } => {
+                #[cfg(feature = "quic")]
+                let res = match &self.quic_bootstrap {
+                    Some(handle) => handle.authorize_bootstrap(&client_id, ttl_s),
+                    None => Err(anyhow!(
+                        "QUIC transport is not listening on this wprsd instance (start wprsd with --quic-listen quic://0.0.0.0:4443 or --socket quic://0.0.0.0:4443)."
+                    )),
+                };
+                #[cfg(not(feature = "quic"))]
+                let res = {
+                    let _ = (client_id, ttl_s);
+                    Err(anyhow!("{QUIC_FEATURE_REQUIRED_MSG}"))
+                };
                 reply_tx.send(res);
             },
         }

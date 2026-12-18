@@ -46,5 +46,8 @@ pub mod wire_trace;
 pub mod xdg_session_protocol;
 pub mod xwayland_xdg_shell;
 
+#[cfg(feature = "quic")]
+pub mod quic;
+
 #[cfg(feature = "tracy-allocator")]
 pub mod tracy_allocator;

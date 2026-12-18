@@ -1572,14 +1572,19 @@ impl LinkEstimator {
     }
 
     /// Feeds transport-layer link metrics (such as Linux `TCP_INFO` from a
-    /// direct non-loopback TCP stream) into `min_rtt`, `estimated_bps`, and
-    /// kernel send-queue accounting.
+    /// direct non-loopback TCP stream or QUIC `PathStats` from the selected
+    /// path) into `min_rtt`, `estimated_bps`, and send-queue accounting.
     ///
     /// `delivery_rate_bps` must already exclude application-limited samples;
-    /// when present it is smoothed directly into `estimated_bps`. When
-    /// `notsent_bytes` is present it reduces [`Self::in_flight_wire_byte_budget`]
-    /// and disengages [`LinkSpeedTier::FastLink`] if the queued bytes alone
-    /// imply queuing delay `>= FAST_LINK_MAX_QUEUE_DELAY`.
+    /// when present it is smoothed directly into `estimated_bps`.
+    /// `bandwidth_ceiling_bps` (e.g. QUIC `PathStats::bandwidth_estimate`) is
+    /// strictly a ceiling hint: it never seeds or raises `estimated_bps`, only
+    /// clamping an existing higher estimate down. `congestion_signal` disengages
+    /// `FastLink` and applies `OVERUSE_BACKOFF_FACTOR` subject to
+    /// `OVERUSE_BACKOFF_COOLDOWN`. When `notsent_bytes` is present it reduces
+    /// [`Self::in_flight_wire_byte_budget`] and disengages
+    /// [`LinkSpeedTier::FastLink`] if the queued bytes alone imply queuing
+    /// delay `>= FAST_LINK_MAX_QUEUE_DELAY`.
     pub fn record_transport_stats(&mut self, stats: TransportLinkStats, now: Instant) {
         let now_ms = self.server_time_us(now) as f64 / 1_000.0;
         let overusing = self.owd_tracker.downlink_trendline.state_at(now_ms)
@@ -1596,6 +1601,28 @@ impl LinkEstimator {
                 Some(prev) => Self::smooth_bps(prev, clamped),
                 None => clamped,
             });
+        }
+        if let Some(ceiling_bps) = stats.bandwidth_ceiling_bps.filter(|&bps| bps > 0)
+            && let Some(prev) = self.estimated_bps
+        {
+            let ceiling = ceiling_bps.clamp(MIN_ESTIMATED_BPS, MAX_ESTIMATED_BPS);
+            if prev > ceiling {
+                self.estimated_bps = Some(ceiling);
+            }
+        }
+        if stats.congestion_signal {
+            self.fast_link_active = false;
+            self.fast_link_streak = 0;
+            self.clean_hold_since = None;
+            if let Some(prev) = self.estimated_bps
+                && self
+                    .last_overuse_backoff_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= OVERUSE_BACKOFF_COOLDOWN)
+            {
+                let reduced = ((prev as f64) * OVERUSE_BACKOFF_FACTOR).round() as u64;
+                self.estimated_bps = Some(reduced.clamp(MIN_ESTIMATED_BPS, MAX_ESTIMATED_BPS));
+                self.last_overuse_backoff_at = Some(now);
+            }
         }
         if let Some(notsent) = stats.notsent_bytes {
             self.last_notsent_bytes = Some(notsent);
