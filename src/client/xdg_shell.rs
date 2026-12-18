@@ -18,6 +18,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use smithay_client_toolkit::output::OutputState;
+use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
@@ -989,15 +990,17 @@ impl RemoteXdgPopup {
             ),
         );
         new_positioner.set_offset(positioner.offset.x, positioner.offset.y);
-        if positioner.reactive {
-            new_positioner.set_reactive();
+        if new_positioner.version() >= xdg_positioner::REQ_SET_REACTIVE_SINCE {
+            if positioner.reactive {
+                new_positioner.set_reactive();
+            }
+            if let Some(parent_size) = &positioner.parent_size {
+                new_positioner.set_parent_size(parent_size.w, parent_size.h);
+            }
+            if let Some(parent_configure) = positioner.parent_configure {
+                new_positioner.set_parent_configure(parent_configure);
+            }
         }
-        if let Some(parent_size) = &positioner.parent_size {
-            new_positioner.set_parent_size(parent_size.w, parent_size.h);
-        };
-        if let Some(parent_configure) = positioner.parent_configure {
-            new_positioner.set_parent_configure(parent_configure);
-        };
         Ok(new_positioner)
     }
 

@@ -5423,3 +5423,93 @@ fn test_pointer_leave_enter_timestamps_motion_serial_and_kbd_v10_repeat_wire() {
     drop((s1, s2, s9, reg10, reg9, conn10, conn9, eq10, eq9, c10, c9));
     let _ = display.dispatch_clients(&mut state);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_retired_global_grace_queue_and_duplicate_disconnect_guard() {
+    use smithay::output::Mode as SmithayMode;
+    use smithay::output::Output;
+    use smithay::output::PhysicalProperties;
+    use smithay::output::Subpixel as SmithaySubpixel;
+    use smithay::reexports::calloop::ping::make_ping;
+    use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::backend::DisconnectReason;
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        Serializer::new_test_server(),
+        false,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+
+    // S1: retiring an output disables it immediately, retains the global until
+    // `RETIRED_GLOBAL_GRACE` elapses, then destroys it via `flush_expired_retired_globals`.
+    let output = Output::new(
+        "DP-1".to_owned(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: SmithaySubpixel::Unknown,
+            make: "Test".to_owned(),
+            model: "Test".to_owned(),
+            serial_number: String::new(),
+        },
+    );
+    output.change_current_state(
+        Some(SmithayMode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        }),
+        None,
+        None,
+        None,
+    );
+    let global_id = output.create_global::<WprsServerState>(&state.dh);
+    let now = Instant::now();
+    state.retire_output_global(output, global_id);
+    assert_eq!(state.retired_globals.len(), 1);
+    assert_eq!(state.flush_expired_retired_globals(now), 0);
+    assert_eq!(state.retired_globals.len(), 1);
+    assert_eq!(
+        state.flush_expired_retired_globals(now + RETIRED_GLOBAL_GRACE + Duration::from_secs(1)),
+        1
+    );
+    assert!(state.retired_globals.is_empty());
+
+    // S7: `ClientState::disconnected` emits `ClientDisconnected` and queues the
+    // backend `ClientId` only once even if invoked repeatedly.
+    let dead_queue = Arc::new(Mutex::new(Vec::new()));
+    let (ping, _ping_source) = make_ping().unwrap();
+    let client_state = Arc::new(ClientState::new_with_dead_client_queue(
+        state.serializer.writer(),
+        dead_queue.clone(),
+        ping,
+    ));
+    let expected_id = client_state.id();
+    let (srv, cli) = UnixStream::pair().unwrap();
+    let client = display
+        .handle()
+        .insert_client(srv, client_state.clone())
+        .unwrap();
+    let backend_id = client.id();
+    client_state.disconnected(backend_id.clone(), DisconnectReason::ConnectionClosed);
+    client_state.disconnected(backend_id, DisconnectReason::ConnectionClosed);
+    drop(cli);
+    let _ = display.dispatch_clients(&mut state);
+
+    let disconnected: Vec<ClientId> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|msg| match msg {
+            SendType::Object(crate::serialization::Request::ClientDisconnected(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(disconnected, vec![expected_id]);
+    assert_eq!(dead_queue.lock().unwrap().len(), 1);
+}

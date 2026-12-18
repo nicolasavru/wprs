@@ -2783,6 +2783,7 @@ dependencies = [
  "turbojpeg-sys",
  "wayland-protocols-experimental",
  "wayland-scanner",
+ "wayland-server",
  "whoami",
  "x11rb",
  "yuv",

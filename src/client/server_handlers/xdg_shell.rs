@@ -153,7 +153,9 @@ impl WprsClientState {
 
         let primary_seat = matches!(
             request.payload,
-            ToplevelRequestPayload::ShowWindowMenu { .. }
+            ToplevelRequestPayload::Move(_)
+                | ToplevelRequestPayload::Resize(_)
+                | ToplevelRequestPayload::ShowWindowMenu { .. }
         )
         .then(|| self.primary_seat())
         .flatten();
@@ -195,14 +197,13 @@ impl WprsClientState {
                     toplevel.local_window.set_minimized();
                 },
                 ToplevelRequestPayload::Move(xdg_shell::Move { serial }) => {
-                    toplevel.local_window.xdg_toplevel()._move(
-                        &self.globals.seat_state.seats().next().location(loc!())?,
-                        serial,
-                    );
+                    let seat = primary_seat.location(loc!())?;
+                    toplevel.local_window.xdg_toplevel()._move(&seat, serial);
                 },
                 ToplevelRequestPayload::Resize(xdg_shell::Resize { serial, edge }) => {
+                    let seat = primary_seat.location(loc!())?;
                     toplevel.local_window.xdg_toplevel().resize(
-                        &self.globals.seat_state.seats().next().location(loc!())?,
+                        &seat,
                         serial,
                         // The error type is (). :(
                         edge.try_into()

@@ -14,10 +14,10 @@
 
 //! `xdg_toplevel_icon_v1` global, manager, and icon request handlers for `wprsd`.
 
-// TODO(smithay): Migrate to an upstream Smithay `xdg_toplevel_icon_v1` module
-// once available; `wprsd` currently implements raw `wayland_protocols` dispatch
-// directly because Smithay does not provide an `xdg_toplevel_icon_v1` helper
-// and `wprsd` needs host preferred-size forwarding and `wl_shm` snapshotting.
+// `wprsd` implements raw `wayland_protocols` dispatch for `xdg_toplevel_icon_v1`
+// directly (rather than delegating to Smithay's `xdg_toplevel_icon` helper) so
+// it can snapshot `wl_shm` icon pixels, enforce icon bounds, and forward live
+// host preferred-size updates across reconnects.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;

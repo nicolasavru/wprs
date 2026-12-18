@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::env;
-use std::ffi::OsString;
 use std::process;
 use std::sync::Arc;
 
@@ -28,7 +27,6 @@ use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_server::Display;
-use smithay::wayland::socket::ListeningSocketSource;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use wprs::args;
@@ -87,14 +85,10 @@ wprs::define_bin_config! {
 }
 
 fn init_wayland_listener(
-    wayland_display: &str,
     mut display: Display<WprsState>,
     event_loop: &EventLoop<WprsState>,
     registration_tokens: &mut Vec<RegistrationToken>,
-) -> Result<OsString> {
-    let listening_socket = ListeningSocketSource::with_name(wayland_display).location(loc!())?;
-    let socket_name = listening_socket.socket_name().to_os_string();
-
+) -> Result<()> {
     let token = event_loop
         .handle()
         .insert_source(
@@ -104,7 +98,9 @@ fn init_wayland_listener(
                 Mode::Level,
             ),
             move |_, _, state| {
-                display.dispatch_clients(state).unwrap();
+                if let Err(err) = utils::retry_eintr(|| display.dispatch_clients(state)) {
+                    error!(?err, "Failed to dispatch inner Wayland clients.");
+                }
                 Ok(PostAction::Continue)
             },
         )
@@ -112,7 +108,7 @@ fn init_wayland_listener(
 
     registration_tokens.push(token);
 
-    Ok(socket_name)
+    Ok(())
 }
 
 #[allow(clippy::missing_panics_doc)]
@@ -180,6 +176,9 @@ pub fn main() -> Result<()> {
 
     let mut event_loop = EventLoop::try_new().location(loc!())?;
     let display: Display<WprsState> = Display::new().location(loc!())?;
+    display
+        .handle()
+        .set_default_max_buffer_size(wprs::server::DEFAULT_CLIENT_MAX_BUFFER_SIZE);
 
     let xwayland_options = XwaylandOptions {
         env: vec![(
@@ -202,13 +201,8 @@ pub fn main() -> Result<()> {
     .location(loc!())?;
     state.set_systemd_notifier(notifier.clone());
 
-    init_wayland_listener(
-        &config.wayland_display,
-        display,
-        &event_loop,
-        state.registration_tokens.as_mut(),
-    )
-    .location(loc!())?;
+    init_wayland_listener(display, &event_loop, state.registration_tokens.as_mut())
+        .location(loc!())?;
 
     let stop_signal = event_loop.get_signal();
     let stop_notifier = notifier.clone();
@@ -262,7 +256,9 @@ pub fn main() -> Result<()> {
 
     event_loop
         .run(None, &mut state, move |state| {
-            state.dh.flush_clients().unwrap();
+            if let Err(err) = utils::retry_eintr(|| state.dh.flush_clients()) {
+                error!(?err, "Failed to flush inner Wayland clients.");
+            }
         })
         .context(loc!(), "Error starting event loop.")?;
 

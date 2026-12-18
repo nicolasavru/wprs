@@ -39,6 +39,11 @@ pub(crate) mod xdg_foreign;
 mod xdg_shell;
 pub(crate) mod xdg_toplevel_drag;
 
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
 pub use cursor_shape::WprsCursorShapeManagerState;
 pub use idle_inhibit::IdleInhibitManagerState;
 pub use idle_notify::IdleNotifyManagerState;
@@ -47,6 +52,7 @@ pub use pointer_constraints::PointerConstraintsManagerState;
 pub use session_management::SessionManagementState;
 use smithay::backend::allocator::Buffer;
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::reexports::calloop::ping::Ping;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
@@ -106,6 +112,8 @@ pub struct ClientState {
     id: serialization::ClientId,
     compositor_state: CompositorClientState,
     pub writer: SerializerWriter<Request>,
+    disconnected: AtomicBool,
+    dead_clients: Option<(Arc<Mutex<Vec<BackendClientId>>>, Ping)>,
 }
 
 impl ClientState {
@@ -114,6 +122,19 @@ impl ClientState {
             id: serialization::ClientId::next(),
             compositor_state: CompositorClientState::default(),
             writer,
+            disconnected: AtomicBool::new(false),
+            dead_clients: None,
+        }
+    }
+
+    pub fn new_with_dead_client_queue(
+        writer: SerializerWriter<Request>,
+        queue: Arc<Mutex<Vec<BackendClientId>>>,
+        ping: Ping,
+    ) -> Self {
+        Self {
+            dead_clients: Some((queue, ping)),
+            ..Self::new(writer)
         }
     }
 
@@ -128,8 +149,15 @@ impl ClientData for ClientState {
 
     #[instrument(skip(self), fields(id = self.id.0), level = "debug")]
     fn disconnected(&self, client_id: BackendClientId, reason: DisconnectReason) {
+        if self.disconnected.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.writer
             .send(SendType::Object(Request::ClientDisconnected(self.id)));
+        if let Some((queue, ping)) = &self.dead_clients {
+            queue.lock().unwrap().push(client_id);
+            ping.ping();
+        }
     }
 }
 

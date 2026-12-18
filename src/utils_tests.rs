@@ -306,3 +306,22 @@ fn test_input_timestamp_rebaser_preserves_deltas_and_wraparound() {
     assert_eq!(rebaser.rebase(0, 99_999), 1_011);
     assert_eq!(rebaser.rebase(25, 100_000), 1_036);
 }
+
+#[test]
+fn test_retry_eintr_retries_interrupted_and_propagates_other_errors() {
+    let mut attempts = 0usize;
+    let value = retry_eintr(|| {
+        attempts += 1;
+        if attempts < 3 {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "signal"))
+        } else {
+            Ok(42usize)
+        }
+    })
+    .unwrap();
+    assert_eq!((attempts, value), (3, 42));
+
+    let err =
+        retry_eintr::<()>(|| Err(io::Error::new(io::ErrorKind::BrokenPipe, "eof"))).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
