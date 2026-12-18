@@ -669,6 +669,21 @@ fn test_single_pixel_buffer_to_bgra8_and_wire_roundtrip() {
             },
             frame_seq: 42,
         }),
+        BufferAssignment::LocalDmabuf(LocalDmabufCommit {
+            local_buf_id: 9,
+            width: 1920,
+            height: 1080,
+            frame_seq: 43,
+            commit_seq: 12,
+            acquire_sync: Some(LocalDmabufSyncPoint {
+                timeline_id: 3,
+                point: 100,
+            }),
+            release_sync: Some(LocalDmabufSyncPoint {
+                timeline_id: 4,
+                point: 101,
+            }),
+        }),
         BufferAssignment::SinglePixel(SinglePixelBuffer {
             r: 0x1111_1111,
             g: 0x2222_2222,
@@ -679,8 +694,9 @@ fn test_single_pixel_buffer_to_bgra8_and_wire_roundtrip() {
     ];
     assert!(assignments[0].is_pixel_buffer());
     assert!(assignments[1].is_pixel_buffer());
-    assert!(!assignments[2].is_pixel_buffer());
+    assert!(assignments[2].is_pixel_buffer());
     assert!(!assignments[3].is_pixel_buffer());
+    assert!(!assignments[4].is_pixel_buffer());
     for assignment in assignments {
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&assignment).unwrap();
         let decoded = rkyv::from_bytes::<BufferAssignment, rkyv::rancor::Error>(&bytes).unwrap();
