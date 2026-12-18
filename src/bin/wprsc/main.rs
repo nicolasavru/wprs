@@ -107,6 +107,7 @@ wprs::define_bin_config! {
         pub allow_file_dnd: bool = false => args::allow_file_dnd(),
         pub debug_overlay: bool = false => args::debug_overlay(),
         pub record_wire: Option<PathBuf> = None => args::record_wire(),
+        pub av_sync_shm: Option<PathBuf> = None => args::av_sync_shm(),
     }
 }
 
@@ -175,6 +176,7 @@ fn main() -> Result<()> {
         validate_app_id(app_id)?;
     }
     validate_optional_path("quic_key", config.quic_key.as_deref()).location(loc!())?;
+    validate_optional_path("av_sync_shm", config.av_sync_shm.as_deref()).location(loc!())?;
     if config.print_quic_id {
         let id = resolve_client_quic_id(config.quic_key.as_deref()).location(loc!())?;
         println!("{id}");
@@ -234,6 +236,9 @@ fn main() -> Result<()> {
 
     if let Some(unix_path) = config.socket.unix_path() {
         state_dir::ensure_socket_parent_dir(unix_path, &default_runtime_dir).location(loc!())?;
+    }
+    if let Some(shm_path) = config.av_sync_shm.as_deref() {
+        state_dir::ensure_socket_parent_dir(shm_path, &default_runtime_dir).location(loc!())?;
     }
     let connect_options = ClientConnectOptions {
         force: config.force,
@@ -314,6 +319,7 @@ fn main() -> Result<()> {
         allow_file_dnd: config.allow_file_dnd,
         debug_overlay: config.debug_overlay,
         record_wire: config.record_wire,
+        av_sync_shm: config.av_sync_shm,
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),

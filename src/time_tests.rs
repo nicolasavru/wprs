@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use super::BootTime;
+use super::monotonic_now_us;
 
 #[test]
 fn test_boot_time_arithmetic_ordering_and_suspend_jump() {
@@ -45,4 +46,8 @@ fn test_boot_time_now_is_monotonic() {
     let b = BootTime::now();
     assert!(b >= a);
     assert!(a.elapsed() >= b.saturating_duration_since(a));
+    let m0 = monotonic_now_us();
+    let m1 = monotonic_now_us();
+    assert!(m0 > 0);
+    assert!(m1 >= m0);
 }

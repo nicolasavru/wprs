@@ -104,3 +104,42 @@ fn test_playout_pacer_smooths_wan_video_and_ignores_keyframe_spike() {
     );
     assert_eq!(kf.jitter_ms(), 0.0);
 }
+
+#[test]
+fn test_playout_pacer_applies_av_sync_delay_only_to_video_and_clamps_150ms() {
+    let t0 = Instant::now();
+    for ct in [ContentType::None, ContentType::Photo, ContentType::Game] {
+        let mut pacer = VideoPlayoutPacer::default();
+        pacer.set_av_sync_delay_ms(120);
+        assert_eq!(
+            pacer.schedule(ct, 1_000_000, false, t0),
+            PlayoutDecision::Immediate,
+        );
+        assert_eq!(pacer.av_sync_delay_ms(), 0);
+    }
+
+    let mut video = VideoPlayoutPacer::default();
+    video.set_av_sync_delay_ms(999);
+    assert_eq!(video.av_sync_delay_ms(), 150);
+    match video.schedule(ContentType::Video, 1_000_000, false, t0) {
+        PlayoutDecision::DelayUntil { deadline, .. } => {
+            assert_eq!(
+                deadline.saturating_duration_since(t0),
+                Duration::from_millis(150)
+            );
+        },
+        PlayoutDecision::Immediate => panic!("expected passive video frame to be delayed"),
+    }
+
+    video.set_av_sync_delay_ms(40);
+    assert_eq!(
+        video.schedule(
+            ContentType::Game,
+            1_033_333,
+            false,
+            t0 + Duration::from_millis(33)
+        ),
+        PlayoutDecision::Immediate,
+    );
+    assert_eq!(video.av_sync_delay_ms(), 0);
+}

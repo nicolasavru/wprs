@@ -119,6 +119,34 @@ impl Sub<Duration> for BootTime {
     }
 }
 
+/// Returns the current host `CLOCK_MONOTONIC` timestamp in microseconds.
+///
+/// Used for shared-host AV lip-sync (`VideoFrame::capture_ts_us` and
+/// `AvSyncShm`) so `wprsd`/`audiofwdd` and `wprsc`/`audiofwd` share the exact
+/// same kernel `CLOCK_MONOTONIC` epoch.
+#[cfg(all(target_os = "linux", not(miri)))]
+pub fn monotonic_now_us() -> u64 {
+    let ts = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
+        .expect("clock_gettime(CLOCK_MONOTONIC) failed");
+    assert!(
+        ts.tv_sec() >= 0 && (0..1_000_000_000).contains(&ts.tv_nsec()),
+        "clock_gettime(CLOCK_MONOTONIC) returned out-of-range timespec: ({}, {})",
+        ts.tv_sec(),
+        ts.tv_nsec(),
+    );
+    (ts.tv_sec() as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add((ts.tv_nsec() as u64) / 1_000)
+        .max(1)
+}
+
+/// Returns a monotonic microsecond timestamp using a process-local epoch on
+/// non-Linux targets and under Miri.
+#[cfg(not(all(target_os = "linux", not(miri))))]
+pub fn monotonic_now_us() -> u64 {
+    (BootTime::now().as_duration().as_micros() as u64).max(1)
+}
+
 #[cfg(test)]
 #[path = "time_tests.rs"]
 mod tests;

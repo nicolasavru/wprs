@@ -977,6 +977,7 @@ impl WprsClientState {
         );
         self.last_disconnect_reason = Some(initial_reason.clone());
         self.transport_closed = true;
+        self.av_sync.reset();
         self.transport_driver = Some(ClientTransportDriver::new(config, stop_loop_signal));
         self.schedule_reconnect_backoff(now, &initial_reason);
     }
@@ -1105,6 +1106,7 @@ impl WprsClientState {
         self.serializer
             .disconnect_with_reason(DisconnectReason::LocalClose);
         self.loopback_forwarder.clear_all();
+        self.av_sync.reset();
         self.last_disconnect_reason = Some(DisconnectReason::LocalClose);
         self.transport_closed = true;
         self.stop_transport_driver();

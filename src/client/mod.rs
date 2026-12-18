@@ -235,6 +235,7 @@ use crate::vec4u8::Vec4u8;
 use crate::wire_trace;
 
 mod alpha_modifier;
+pub(crate) mod av_sync;
 mod background_effect;
 mod data_control;
 mod debug_overlay;
@@ -278,6 +279,7 @@ use alpha_modifier::HostAlphaModifierManager;
 use alpha_modifier::HostAlphaModifierSurface;
 use alpha_modifier::dimmed_reconnecting_alpha_multiplier;
 use alpha_modifier::plan_alpha_modifier_update;
+use av_sync::ClientAvSync;
 use background_effect::BackgroundEffectAction;
 use background_effect::BlurCapabilityTransition;
 use background_effect::HostBackgroundEffectManager;
@@ -452,6 +454,7 @@ pub struct ClientOptions {
     pub allow_file_dnd: bool,
     pub debug_overlay: bool,
     pub record_wire: Option<PathBuf>,
+    pub av_sync_shm: Option<PathBuf>,
 }
 
 impl Default for ClientOptions {
@@ -472,6 +475,7 @@ impl Default for ClientOptions {
             allow_file_dnd: false,
             debug_overlay: false,
             record_wire: None,
+            av_sync_shm: None,
         }
     }
 }
@@ -2402,6 +2406,7 @@ pub struct WprsClientState {
     log_reloader: LogReloader,
     debug_overlay: bool,
     pub(crate) pending_debug_overlay_refresh: bool,
+    pub(crate) av_sync: ClientAvSync,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
     // the final `Connection::flush` run strictly after every child proxy,
@@ -2467,6 +2472,7 @@ impl WprsClientState {
         let local_fd_channel = serializer.take_local_fd_channel().map(LocalFdChannel::new);
         let local_shm = LocalShmClientState::new();
         let local_dmabuf = LocalDmabufClientState::new();
+        let av_sync = ClientAvSync::open(options.av_sync_shm.as_deref()).location(loc!())?;
         let initially_connected = serializer.other_end_connected();
         let desktop_env = normalize_desktop_env(&options.desktop_env);
         let host_session_store = HostSessionStore::load_from_dir(options.state_dir.as_deref());
@@ -2569,6 +2575,7 @@ impl WprsClientState {
             log_reloader: LogReloader::global(),
             debug_overlay: options.debug_overlay,
             pending_debug_overlay_refresh: false,
+            av_sync,
             _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
@@ -3669,6 +3676,7 @@ impl WprsClientState {
         self.outbound_file_drops.cancel_all();
         self.file_drop_store.clear_all();
         self.loopback_forwarder.clear_all();
+        self.av_sync.reset();
     }
 
     pub fn is_transport_closed(&self) -> bool {
@@ -6701,6 +6709,7 @@ impl WprsClientState {
         );
         self.fail_all_pending_log_level("Disconnected from wprsd before log-level reply arrived.");
         self.heartbeat.reset(BootTime::now());
+        self.av_sync.reset();
 
         let preserve_instance_id = self
             .current_server_instance_id
@@ -6836,6 +6845,7 @@ impl WprsClientState {
         self.uplink_congested = false;
         self.clear_pending_pointer_events();
         self.heartbeat.reset(BootTime::now());
+        self.av_sync.reset();
         self.send_initial_session_state();
     }
 }

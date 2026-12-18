@@ -800,3 +800,33 @@ fn test_wprsc_config_quic_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_av_sync_shm_ron_and_cli() {
+    let default_cfg = WprscConfig::default();
+    assert_eq!(default_cfg.av_sync_shm, None);
+
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let ron_cfg: OptionalWprscConfig = opts
+        .from_str(r#"(av_sync_shm: "/run/user/1000/wprs-av-sync_ron.shm")"#)
+        .unwrap();
+    let mut cfg = WprscConfig::default();
+    ron_cfg.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.av_sync_shm,
+        Some(PathBuf::from("/run/user/1000/wprs-av-sync_ron.shm"))
+    );
+
+    let cli = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--av-sync-shm=/run/user/1000/wprs-av-sync_cli.shm"][..])
+        .unwrap();
+    cli.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.av_sync_shm,
+        Some(PathBuf::from("/run/user/1000/wprs-av-sync_cli.shm"))
+    );
+
+    assert!(validate_optional_path("av_sync_shm", Some(Path::new(""))).is_err());
+}
