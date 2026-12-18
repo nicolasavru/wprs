@@ -10,3 +10,4 @@ wprsd.service usr/lib/systemd/user
 wprsd.socket usr/lib/systemd/user
 xwayland-xdg-shell.service usr/lib/systemd/user
 debian/50-wprsd.preset usr/lib/systemd/user-preset
+fidofwd/udev/71-fidofwd.rules usr/lib/udev/rules.d

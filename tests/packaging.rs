@@ -31,6 +31,7 @@ struct InstalledArtifacts {
     bins: BTreeSet<String>,
     user_units: BTreeSet<String>,
     user_presets: BTreeSet<String>,
+    udev_rules: BTreeSet<String>,
 }
 
 fn parse_debian_install(content: &str) -> InstalledArtifacts {
@@ -58,6 +59,9 @@ fn parse_debian_install(content: &str) -> InstalledArtifacts {
             "usr/lib/systemd/user-preset" => {
                 artifacts.user_presets.insert(name);
             },
+            "usr/lib/udev/rules.d" => {
+                artifacts.udev_rules.insert(name);
+            },
             other => panic!("Unexpected debian/install destination directory: {other}"),
         }
     }
@@ -82,6 +86,8 @@ fn parse_pkgbuild_install(content: &str) -> InstalledArtifacts {
             artifacts.user_units.insert(name.to_owned());
         } else if let Some(name) = dest.strip_prefix("$pkgdir/usr/lib/systemd/user-preset/") {
             artifacts.user_presets.insert(name.to_owned());
+        } else if let Some(name) = dest.strip_prefix("$pkgdir/usr/lib/udev/rules.d/") {
+            artifacts.udev_rules.insert(name.to_owned());
         } else {
             panic!("Unexpected PKGBUILD install destination: {dest}");
         }
@@ -126,6 +132,14 @@ mod tests {
         assert!(
             deb.user_presets.contains("50-wprsd.preset"),
             "Both packages must install 50-wprsd.preset.",
+        );
+        assert_eq!(
+            deb.udev_rules, arch.udev_rules,
+            "debian/install and PKGBUILD must install the same udev rules.",
+        );
+        assert!(
+            deb.udev_rules.contains("71-fidofwd.rules"),
+            "Both packages must install fidofwd/udev/71-fidofwd.rules.",
         );
     }
 

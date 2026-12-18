@@ -81,4 +81,5 @@ package() {
 	install -Dm644 wprsd.socket "$pkgdir/usr/lib/systemd/user/wprsd.socket"
 	install -Dm644 xwayland-xdg-shell.service "$pkgdir/usr/lib/systemd/user/xwayland-xdg-shell.service"
 	install -Dm644 debian/50-wprsd.preset "$pkgdir/usr/lib/systemd/user-preset/50-wprsd.preset"
+	install -Dm644 fidofwd/udev/71-fidofwd.rules "$pkgdir/usr/lib/udev/rules.d/71-fidofwd.rules"
 }
