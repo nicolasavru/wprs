@@ -1339,6 +1339,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
         state.handle_event(
             c1,
             RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+                time: 0,
                 serial,
                 raw_code: 14,
                 state: key_state,
@@ -1382,6 +1383,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     state.handle_event(
         c1,
         RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            time: 0,
             serial: 10,
             raw_code: 59, // KEY_F1
             state: KeyState::Pressed,
@@ -1424,6 +1426,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     state.handle_event(
         c1,
         RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            time: 0,
             serial: 12,
             raw_code: 59,
             state: KeyState::Pressed,
@@ -1432,6 +1435,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     state.handle_event(
         c1,
         RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            time: 0,
             serial: 13,
             raw_code: 42,
             state: KeyState::Pressed,
@@ -1461,6 +1465,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
                 surface_id: wid_b,
                 position: (10.0, 20.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 0,
                     button: 0x110,
                     serial: 16,
                 },
@@ -1527,6 +1532,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
         state.handle_event(
             c2,
             RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+                time: 0,
                 serial,
                 raw_code: code,
                 state: key_state,
@@ -3354,6 +3360,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     state.handle_event(
         c1,
         RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            time: 0,
             serial: 2,
             raw_code: 30,
             state: KeyState::Pressed,
@@ -3371,6 +3378,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
                 surface_id: wid,
                 position: (5.0, 5.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 0,
                     button: 0x110,
                     serial: 4,
                 },
@@ -4439,6 +4447,7 @@ fn test_r4_session_lock_releases_held_keys_buttons_clears_focus_and_guards_input
     state.handle_event(
         conn1,
         RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            time: 0,
             serial: 2,
             raw_code: 30,
             state: KeyState::Pressed,
@@ -4456,6 +4465,7 @@ fn test_r4_session_lock_releases_held_keys_buttons_clears_focus_and_guards_input
                 surface_id: sid,
                 position: (10.0, 12.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 0,
                     button: 0x110,
                     serial: 4,
                 },
@@ -4502,6 +4512,7 @@ fn test_r4_session_lock_releases_held_keys_buttons_clears_focus_and_guards_input
     state.handle_event(
         conn1,
         RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            time: 0,
             serial: 11,
             raw_code: 30,
             state: KeyState::Pressed,
@@ -5030,5 +5041,385 @@ fn test_wl_compositor_v6_preferred_buffer_scale_and_transform_wire() {
     assert_eq!(app.preferred_scales, vec![2]);
     assert_eq!(app.preferred_transforms, vec![ClientTransform::_90]);
     drop((surface, reg, app, qh, queue, conn));
+    let _ = display.dispatch_clients(&mut state);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pointer_leave_enter_timestamps_motion_serial_and_kbd_v10_repeat_wire() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use smithay_client_toolkit::reexports::client::Dispatch;
+    use smithay_client_toolkit::reexports::client::Proxy;
+    use smithay_client_toolkit::reexports::client::QueueHandle;
+    use smithay_client_toolkit::reexports::client::WEnum;
+    use smithay_client_toolkit::reexports::client::delegate_noop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
+    use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+
+    struct InputClient {
+        seat_ver: u32,
+        comp: Option<wl_compositor::WlCompositor>,
+        seat: Option<wl_seat::WlSeat>,
+        ptr: Option<wl_pointer::WlPointer>,
+        kbd: Option<wl_keyboard::WlKeyboard>,
+        enter_serials: Vec<u32>,
+        motion_times: Vec<u32>,
+        buttons: Vec<(u32, u32, bool)>,
+        keys: Vec<(u32, u32, u32)>,
+        repeat_infos: Vec<(i32, i32)>,
+    }
+
+    impl InputClient {
+        fn new(seat_ver: u32) -> Self {
+            Self {
+                seat_ver,
+                comp: None,
+                seat: None,
+                ptr: None,
+                kbd: None,
+                enter_serials: Vec::new(),
+                motion_times: Vec::new(),
+                buttons: Vec::new(),
+                keys: Vec::new(),
+                repeat_infos: Vec::new(),
+            }
+        }
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for InputClient {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => state.comp = Some(reg.bind(name, version.min(6), qh, ())),
+                    "wl_seat" => {
+                        let seat: wl_seat::WlSeat =
+                            reg.bind(name, version.min(state.seat_ver), qh, ());
+                        state.ptr = Some(seat.get_pointer(qh, ()));
+                        state.kbd = Some(seat.get_keyboard(qh, ()));
+                        state.seat = Some(seat);
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for InputClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_callback::WlCallback,
+            ev: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(ev, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<wl_pointer::WlPointer, ()> for InputClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_pointer::WlPointer,
+            ev: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match ev {
+                wl_pointer::Event::Enter { serial, .. } => state.enter_serials.push(serial),
+                wl_pointer::Event::Motion { time, .. } => state.motion_times.push(time),
+                wl_pointer::Event::Button {
+                    time,
+                    button,
+                    state: WEnum::Value(st),
+                    ..
+                } => state
+                    .buttons
+                    .push((time, button, st == wl_pointer::ButtonState::Pressed)),
+                _ => {},
+            }
+        }
+    }
+
+    impl Dispatch<wl_keyboard::WlKeyboard, ()> for InputClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_keyboard::WlKeyboard,
+            ev: wl_keyboard::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match ev {
+                wl_keyboard::Event::Key {
+                    time,
+                    key,
+                    state: st,
+                    ..
+                } => {
+                    let code = match st {
+                        WEnum::Value(wl_keyboard::KeyState::Released) => 0,
+                        WEnum::Value(wl_keyboard::KeyState::Pressed) => 1,
+                        WEnum::Value(wl_keyboard::KeyState::Repeated) => 2,
+                        WEnum::Unknown(v) => v,
+                        _ => 99,
+                    };
+                    state.keys.push((time, key, code));
+                },
+                wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                    state.repeat_infos.push((rate, delay));
+                },
+                _ => {},
+            }
+        }
+    }
+
+    delegate_noop!(InputClient: ignore wl_compositor::WlCompositor);
+    delegate_noop!(InputClient: ignore wl_surface::WlSurface);
+    delegate_noop!(InputClient: ignore wl_seat::WlSeat);
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        Serializer::new_test_server(),
+        false,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    let (conn_id, _rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
+
+    let sync = |display: &mut Display<WprsServerState>,
+                state: &mut WprsServerState,
+                conn: &Connection,
+                eq: &mut EventQueue<InputClient>,
+                cd: &mut InputClient| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), done.clone());
+        for _ in 0..16 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(state);
+            let _ = display.flush_clients();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+            if done.load(Ordering::Acquire) {
+                return;
+            }
+        }
+        panic!("roundtrip did not complete");
+    };
+
+    let (srv10, cli10) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(srv10, Arc::new(ClientState::new(state.serializer.writer())))
+        .unwrap();
+    let conn10 = Connection::from_socket(cli10).unwrap();
+    let mut eq10: EventQueue<InputClient> = conn10.new_event_queue();
+    let qh10 = eq10.handle();
+    let reg10 = conn10.display().get_registry(&qh10, ());
+    let mut c10 = InputClient::new(10);
+    sync(&mut display, &mut state, &conn10, &mut eq10, &mut c10);
+    sync(&mut display, &mut state, &conn10, &mut eq10, &mut c10);
+
+    let (srv9, cli9) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(srv9, Arc::new(ClientState::new(state.serializer.writer())))
+        .unwrap();
+    let conn9 = Connection::from_socket(cli9).unwrap();
+    let mut eq9: EventQueue<InputClient> = conn9.new_event_queue();
+    let qh9 = eq9.handle();
+    let reg9 = conn9.display().get_registry(&qh9, ());
+    let mut c9 = InputClient::new(9);
+    sync(&mut display, &mut state, &conn9, &mut eq9, &mut c9);
+    sync(&mut display, &mut state, &conn9, &mut eq9, &mut c9);
+
+    let s1 = c10.comp.as_ref().unwrap().create_surface(&qh10, ());
+    let s2 = c10.comp.as_ref().unwrap().create_surface(&qh10, ());
+    s1.commit();
+    s2.commit();
+    sync(&mut display, &mut state, &conn10, &mut eq10, &mut c10);
+    let sid_of = |state: &WprsServerState, s: &wl_surface::WlSurface| {
+        let pid = s.id().protocol_id();
+        state
+            .object_map
+            .iter()
+            .find_map(|(&sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+            .unwrap()
+    };
+    let sid1 = sid_of(&state, &s1);
+    let sid2 = sid_of(&state, &s2);
+    let s9 = c9.comp.as_ref().unwrap().create_surface(&qh9, ());
+    s9.commit();
+    sync(&mut display, &mut state, &conn9, &mut eq9, &mut c9);
+    let sid9 = *state
+        .object_map
+        .keys()
+        .find(|&&sid| sid != sid1 && sid != sid2)
+        .unwrap();
+
+    // S10: `Motion` onto an unfocused surface allocates a non-zero enter serial.
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: sid1,
+            position: (1.0, 2.0).into(),
+            kind: PointerEventKind::Motion { time: 1_000 },
+        }])),
+    );
+    sync(&mut display, &mut state, &conn10, &mut eq10, &mut c10);
+    assert_eq!(c10.enter_serials.len(), 1);
+    assert_ne!(c10.enter_serials[0], 0);
+
+    // F10 + F9: press at host t=1050, same-frame Leave(s1)+Enter(s2) keeps button
+    // pressed (no synthetic release), motion at t=1120 preserves exact deltas.
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: sid1,
+                position: (1.0, 2.0).into(),
+                kind: PointerEventKind::Press {
+                    time: 1_050,
+                    button: 0x110,
+                    serial: 1,
+                },
+            },
+            PointerEvent {
+                surface_id: sid1,
+                position: (1.0, 2.0).into(),
+                kind: PointerEventKind::Leave { serial: 2 },
+            },
+            PointerEvent {
+                surface_id: sid2,
+                position: (3.0, 4.0).into(),
+                kind: PointerEventKind::Enter { serial: 3 },
+            },
+            PointerEvent {
+                surface_id: sid2,
+                position: (5.0, 6.0).into(),
+                kind: PointerEventKind::Motion { time: 1_120 },
+            },
+        ])),
+    );
+    sync(&mut display, &mut state, &conn10, &mut eq10, &mut c10);
+    assert_eq!(c10.buttons.len(), 1);
+    assert!(c10.buttons[0].2);
+    let t_press = c10.buttons[0].0;
+    let t_motion = *c10.motion_times.last().unwrap();
+    assert_eq!(t_motion.wrapping_sub(t_press), 70);
+
+    // S18: `RepeatInfo::CompositorSide` sends native `Repeated` (2) to v10 client
+    // and synthesized `Released` (0) + `Pressed` (1) to v9 client.
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::RepeatInfo(
+            RepeatInfo::CompositorSide,
+        ))),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
+            serial: 10,
+            surface_id: sid1,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        })),
+    );
+    for (serial, time, kst) in [
+        (11, 2_000, KeyState::Pressed),
+        (12, 2_040, KeyState::Repeated),
+        (13, 2_090, KeyState::Released),
+    ] {
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+                serial,
+                time,
+                raw_code: 30,
+                state: kst,
+            }))),
+        );
+    }
+    sync(&mut display, &mut state, &conn10, &mut eq10, &mut c10);
+    let states10: Vec<u32> = c10.keys.iter().map(|k| k.2).collect();
+    assert_eq!(states10, vec![1, 2, 0]);
+    assert_eq!(c10.keys[1].0.wrapping_sub(c10.keys[0].0), 40);
+    assert_eq!(c10.keys[2].0.wrapping_sub(c10.keys[1].0), 50);
+
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
+            serial: 20,
+            surface_id: sid9,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        })),
+    );
+    for (serial, time, kst) in [
+        (21, 3_000, KeyState::Pressed),
+        (22, 3_040, KeyState::Repeated),
+        (23, 3_090, KeyState::Released),
+    ] {
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+                serial,
+                time,
+                raw_code: 30,
+                state: kst,
+            }))),
+        );
+    }
+    sync(&mut display, &mut state, &conn9, &mut eq9, &mut c9);
+    let states9: Vec<u32> = c9.keys.iter().map(|k| k.2).collect();
+    assert_eq!(states9, vec![1, 0, 1, 0]);
+
+    // Disconnect clears compositor-side repeat flag.
+    state.end_session();
+    assert!(
+        !state
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .is_compositor_side_repeat_on()
+    );
+
+    drop((s1, s2, s9, reg10, reg9, conn10, conn9, eq10, eq9, c10, c9));
     let _ = display.dispatch_clients(&mut state);
 }

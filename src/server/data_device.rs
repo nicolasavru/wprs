@@ -136,6 +136,7 @@ use crate::utils::SerialKind;
 struct DataSourceInner {
     mime_types: Vec<String>,
     dnd_actions: DndAction,
+    actions_set: bool,
     used_for_selection: bool,
     used_for_drag: bool,
     toplevel_drag_manager: Option<Weak<XdgToplevelDragManagerV1>>,
@@ -153,6 +154,7 @@ impl DataSourceUserData {
             inner: Mutex::new(DataSourceInner {
                 mime_types: Vec::new(),
                 dnd_actions: DndAction::None,
+                actions_set: false,
                 used_for_selection: false,
                 used_for_drag: false,
                 toplevel_drag_manager: None,
@@ -270,24 +272,40 @@ pub(crate) fn claim_data_source_for_toplevel_drag(
     true
 }
 
+enum SelectionSourceClaimError {
+    ToplevelDrag(Option<XdgToplevelDragManagerV1>),
+    InvalidSource,
+}
+
 fn mark_data_source_used_for_selection(
     source: &WlDataSource,
-) -> std::result::Result<(), Option<XdgToplevelDragManagerV1>> {
+) -> std::result::Result<(), SelectionSourceClaimError> {
     let Some(data) = source.data::<DataSourceUserData>() else {
         return Ok(());
     };
     let mut guard = data.inner.lock().unwrap();
     if let Some(manager) = &guard.toplevel_drag_manager {
-        return Err(manager.upgrade().ok().filter(Resource::is_alive));
+        return Err(SelectionSourceClaimError::ToplevelDrag(
+            manager.upgrade().ok().filter(Resource::is_alive),
+        ));
+    }
+    if guard.actions_set || guard.used_for_drag {
+        return Err(SelectionSourceClaimError::InvalidSource);
     }
     guard.used_for_selection = true;
     Ok(())
 }
 
-fn mark_data_source_used_for_drag(source: &WlDataSource) {
-    if let Some(data) = source.data::<DataSourceUserData>() {
-        data.inner.lock().unwrap().used_for_drag = true;
+fn mark_data_source_used_for_drag(source: &WlDataSource) -> bool {
+    let Some(data) = source.data::<DataSourceUserData>() else {
+        return true;
+    };
+    let mut guard = data.inner.lock().unwrap();
+    if guard.used_for_drag || guard.used_for_selection {
+        return false;
     }
+    guard.used_for_drag = true;
+    true
 }
 
 fn primary_source_is_alive(source: &ZwpPrimarySelectionSourceV1) -> bool {
@@ -952,198 +970,6 @@ impl PointerGrab<WprsServerState> for ProxyDndGrab {
     }
 }
 
-/// Local pointer grab for internal same-client drags (`start_drag(NULL, ...)`),
-/// which are restricted to surfaces of the originating client and emit
-/// `wl_data_device.drop` + `leave` upon release.
-struct InternalDndGrab {
-    start_data: GrabStartData<WprsServerState>,
-    origin: WlSurface,
-    current_focus: Option<WlSurface>,
-}
-
-impl InternalDndGrab {
-    fn new(start_data: GrabStartData<WprsServerState>, origin: WlSurface) -> Self {
-        Self {
-            start_data,
-            origin,
-            current_focus: None,
-        }
-    }
-}
-
-impl PointerGrab<WprsServerState> for InternalDndGrab {
-    fn start_data(&self) -> &GrabStartData<WprsServerState> {
-        &self.start_data
-    }
-
-    fn motion(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        focus: Option<(
-            <WprsServerState as SeatHandler>::PointerFocus,
-            Point<f64, Logical>,
-        )>,
-        event: &MotionEvent,
-    ) {
-        handle.motion(data, None, event);
-
-        let new_surface = focus.as_ref().map(|(s, _)| s);
-        if new_surface != self.current_focus.as_ref()
-            && let Some(old) = self.current_focus.take()
-        {
-            data.data_device_state
-                .for_client_devices(&old.id(), WlDataDevice::leave);
-        }
-
-        if let Some((surface, surface_loc)) = focus
-            && self.origin.id().same_client_as(&surface.id())
-        {
-            let (x, y) = (event.location - surface_loc).into();
-            if self.current_focus.is_none() {
-                data.data_device_state
-                    .for_client_devices(&surface.id(), |device| {
-                        device.enter(event.serial.into(), &surface, x, y, None);
-                    });
-                self.current_focus = Some(surface);
-            } else {
-                data.data_device_state
-                    .for_client_devices(&surface.id(), |device| {
-                        device.motion(event.time.millis(), x, y);
-                    });
-            }
-        }
-    }
-
-    fn relative_motion(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        focus: Option<(
-            <WprsServerState as SeatHandler>::PointerFocus,
-            Point<f64, Logical>,
-        )>,
-        event: &RelativeMotionEvent,
-    ) {
-        handle.relative_motion(data, focus, event);
-    }
-
-    fn button(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        event: &ButtonEvent,
-    ) {
-        if handle.current_pressed().is_empty() {
-            if let Some(surface) = self.current_focus.take() {
-                data.data_device_state
-                    .for_client_devices(&surface.id(), |device| {
-                        device.drop();
-                        device.leave();
-                    });
-            }
-            handle.unset_grab(self, data, event.serial, event.time, true);
-            handle.frame(data);
-        }
-    }
-
-    fn axis(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        details: AxisFrame,
-    ) {
-        handle.axis(data, details);
-    }
-
-    fn frame(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-    ) {
-        handle.frame(data);
-    }
-
-    fn gesture_swipe_begin(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        event: &GestureSwipeBeginEvent,
-    ) {
-        handle.gesture_swipe_begin(data, event);
-    }
-
-    fn gesture_swipe_update(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        event: &GestureSwipeUpdateEvent,
-    ) {
-        handle.gesture_swipe_update(data, event);
-    }
-
-    fn gesture_swipe_end(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        event: &GestureSwipeEndEvent,
-    ) {
-        handle.gesture_swipe_end(data, event);
-    }
-
-    fn gesture_pinch_begin(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        event: &GesturePinchBeginEvent,
-    ) {
-        handle.gesture_pinch_begin(data, event);
-    }
-
-    fn gesture_pinch_update(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        event: &GesturePinchUpdateEvent,
-    ) {
-        handle.gesture_pinch_update(data, event);
-    }
-
-    fn gesture_pinch_end(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        event: &GesturePinchEndEvent,
-    ) {
-        handle.gesture_pinch_end(data, event);
-    }
-
-    fn gesture_hold_begin(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        event: &GestureHoldBeginEvent,
-    ) {
-        handle.gesture_hold_begin(data, event);
-    }
-
-    fn gesture_hold_end(
-        &mut self,
-        data: &mut WprsServerState,
-        handle: &mut PointerInnerHandle<'_, WprsServerState>,
-        event: &GestureHoldEndEvent,
-    ) {
-        handle.gesture_hold_end(data, event);
-    }
-
-    fn unset(&mut self, data: &mut WprsServerState) {
-        if let Some(surface) = self.current_focus.take() {
-            data.data_device_state
-                .for_client_devices(&surface.id(), WlDataDevice::leave);
-        }
-    }
-}
-
 pub struct WprsDataDeviceState {
     _manager_global: GlobalId,
     _primary_manager_global: GlobalId,
@@ -1158,6 +984,8 @@ pub struct WprsDataDeviceState {
     next_source_id: u64,
     active_dnd_source: Option<ActiveDndSource>,
     active_incoming_dnd: Option<ActiveIncomingDnd>,
+    active_internal_dnd_client: Option<Client>,
+    active_internal_dnd_surface: Option<WlSurface>,
     dropped_dnd_offers: HashMap<u64, DroppedDndOffer>,
     proxy_dnd_grab_active: bool,
 }
@@ -1185,6 +1013,8 @@ impl WprsDataDeviceState {
             next_source_id: 1,
             active_dnd_source: None,
             active_incoming_dnd: None,
+            active_internal_dnd_client: None,
+            active_internal_dnd_surface: None,
             dropped_dnd_offers: HashMap::new(),
             proxy_dnd_grab_active: false,
         }
@@ -1192,6 +1022,10 @@ impl WprsDataDeviceState {
 
     pub fn is_proxy_dnd_grab_active(&self) -> bool {
         self.proxy_dnd_grab_active
+    }
+
+    pub(crate) fn has_untargeted_internal_dnd(&self) -> bool {
+        self.active_internal_dnd_client.is_some() && self.active_internal_dnd_surface.is_none()
     }
 
     fn allocate_source_id(&mut self) -> u64 {
@@ -1590,6 +1424,81 @@ impl WprsServerState {
             self.data_device_state
                 .for_client_devices(&active.surface.id(), WlDataDevice::leave);
         }
+        if let Some(surface) = self.data_device_state.active_internal_dnd_surface.take() {
+            self.data_device_state
+                .for_client_devices(&surface.id(), WlDataDevice::leave);
+        }
+    }
+
+    pub(crate) fn finish_internal_dnd(&mut self) {
+        self.data_device_state.active_internal_dnd_client = None;
+        if let Some(surface) = self.data_device_state.active_internal_dnd_surface.take() {
+            self.data_device_state
+                .for_client_devices(&surface.id(), WlDataDevice::leave);
+        }
+        if self.data_device_state.active_dnd_source.is_none()
+            && self.data_device_state.active_incoming_dnd.is_none()
+        {
+            self.release_pressed_buttons_and_unset_dnd_grab();
+        }
+    }
+
+    pub(crate) fn handle_internal_dnd_enter(&mut self, surface: WlSurface, x: f64, y: f64) {
+        if self.is_session_locked() {
+            return;
+        }
+        self.leave_active_incoming_dnd();
+        let Some(client) = surface.client() else {
+            return;
+        };
+        if self.data_device_state.active_internal_dnd_client.as_ref() != Some(&client) {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        self.data_device_state
+            .for_client_devices(&surface.id(), |device| {
+                device.enter(serial.into(), &surface, x, y, None);
+            });
+        self.data_device_state.active_internal_dnd_surface = Some(surface);
+    }
+
+    pub(crate) fn handle_internal_dnd_motion(&mut self, x: f64, y: f64) {
+        let Some(surface_id) = self
+            .data_device_state
+            .active_internal_dnd_surface
+            .as_ref()
+            .map(Resource::id)
+        else {
+            return;
+        };
+        let time = self.start_time.elapsed().as_millis() as u32;
+        self.data_device_state
+            .for_client_devices(&surface_id, |device| device.motion(time, x, y));
+    }
+
+    pub(crate) fn handle_internal_dnd_drop(&mut self) {
+        if let Some(surface) = self.data_device_state.active_internal_dnd_surface.take() {
+            self.data_device_state
+                .for_client_devices(&surface.id(), |device| {
+                    device.drop();
+                    device.leave();
+                });
+        }
+        self.finish_internal_dnd();
+    }
+
+    pub(crate) fn handle_internal_dnd_leave(&mut self) {
+        if let Some(surface) = self.data_device_state.active_internal_dnd_surface.take() {
+            self.data_device_state
+                .for_client_devices(&surface.id(), WlDataDevice::leave);
+        }
+    }
+
+    fn is_foreign_or_non_activation_serial(&self, client: &Client, serial: Serial) -> bool {
+        let client_id = WireClientId::from_client(client);
+        self.active_session()
+            .and_then(|session| session.serial_map.get_entry(serial))
+            .is_some_and(|entry| entry.client != client_id || !entry.kind.is_activation_input())
     }
 
     pub(crate) fn on_dnd_surface_destroyed(&mut self, surface: &WlSurface) {
@@ -1605,10 +1514,19 @@ impl WprsServerState {
                 .data_device_state
                 .active_dnd_source
                 .as_ref()
-                .is_some_and(|src| !src.dropped);
+                .is_some_and(|src| !src.dropped)
+                || self.data_device_state.active_internal_dnd_client.is_some();
             if !remote_drag_grab_ongoing {
                 self.release_pressed_buttons_and_unset_dnd_grab();
             }
+        }
+        if self
+            .data_device_state
+            .active_internal_dnd_surface
+            .as_ref()
+            .is_some_and(|active| *active == *surface)
+        {
+            self.data_device_state.active_internal_dnd_surface = None;
         }
     }
 
@@ -1799,8 +1717,14 @@ impl WprsServerState {
         icon: Option<WlSurface>,
         serial: Serial,
     ) {
-        if let Some(source) = &source {
-            mark_data_source_used_for_drag(source);
+        if let Some(source) = &source
+            && !mark_data_source_used_for_drag(source)
+        {
+            device.post_error(
+                wl_data_device::Error::UsedSource,
+                "Given wl_data_source has already been used.",
+            );
+            return;
         }
 
         let pointer = self.seat.get_pointer();
@@ -1842,35 +1766,27 @@ impl WprsServerState {
             return;
         }
 
-        let Some(source) = source else {
-            if let (Some(pointer), Some(start_data)) = (pointer, pointer_grab_start) {
-                pointer.set_grab(
-                    self,
-                    InternalDndGrab::new(start_data, origin),
-                    serial,
-                    Focus::Clear,
-                );
+        let cancel_source = |state: &mut Self, source: Option<WlDataSource>| {
+            if let Some(source) = source {
+                state.on_xdg_toplevel_drag_ended(&source);
+                source.cancelled();
             }
-            return;
         };
 
         let Some(session) = self.active_session() else {
             debug!("denying drag while disconnected from wprsc");
-            self.on_xdg_toplevel_drag_ended(&source);
-            source.cancelled();
+            cancel_source(self, source);
             return;
         };
 
         if session.session_locked {
             debug!("denying drag while session is locked");
-            self.on_xdg_toplevel_drag_ended(&source);
-            source.cancelled();
+            cancel_source(self, source);
             return;
         }
 
         let Some(origin_client) = origin.client() else {
-            self.on_xdg_toplevel_drag_ended(&source);
-            source.cancelled();
+            cancel_source(self, source);
             return;
         };
         let Some(host_serial) = session
@@ -1880,14 +1796,12 @@ impl WprsServerState {
             .map(|entry| entry.host_serial)
         else {
             warn!("denying drag with unknown serial {serial:?}");
-            self.on_xdg_toplevel_drag_ended(&source);
-            source.cancelled();
+            cancel_source(self, source);
             return;
         };
 
         let Ok(origin_surface) = ClientSurface::from_surface(&origin).log(loc!()) else {
-            self.on_xdg_toplevel_drag_ended(&source);
-            source.cancelled();
+            cancel_source(self, source);
             return;
         };
 
@@ -1897,6 +1811,31 @@ impl WprsServerState {
             self.sync_surface_if_unsynced(surface);
             Some(client_surface)
         });
+
+        let Some(source) = source else {
+            if pointer.is_some() || touch_grab_loc.is_some() {
+                self.leave_active_incoming_dnd();
+                self.data_device_state.active_internal_dnd_client = Some(origin_client);
+                let start_data = pointer_grab_start.unwrap_or_else(|| GrabStartData {
+                    focus: Some((origin.clone(), (0.0, 0.0).into())),
+                    button: 0,
+                    location: touch_grab_loc
+                        .expect("either pointer or touch grab must exist")
+                        .into(),
+                });
+                self.install_proxy_dnd_grab(start_data, serial);
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
+                        DataSourceRequest::StartInternalDrag {
+                            origin: origin_surface,
+                            icon: icon_surface,
+                            serial: host_serial,
+                        },
+                    ))));
+            }
+            return;
+        };
 
         let metadata = source_metadata(&source);
         if let Some(old) = self.data_device_state.active_dnd_source.take() {
@@ -2073,13 +2012,14 @@ impl WprsServerState {
             return;
         }
         self.leave_active_incoming_dnd();
-        // Only release the pointer grab if no remote-initiated source drag is
-        // still in flight (e.g., dragging off a remote window onto a host app).
+        // Only release the pointer grab if no remote-initiated source or
+        // internal drag is still in flight (e.g., dragging off a remote window).
         let remote_drag_grab_ongoing = self
             .data_device_state
             .active_dnd_source
             .as_ref()
-            .is_some_and(|src| !src.dropped);
+            .is_some_and(|src| !src.dropped)
+            || self.data_device_state.active_internal_dnd_client.is_some();
         if !remote_drag_grab_ongoing {
             self.release_pressed_buttons_and_unset_dnd_grab();
         }
@@ -2245,6 +2185,7 @@ impl WprsServerState {
             }
             self.on_xdg_toplevel_drag_ended_by_source_id(active.id);
         }
+        self.data_device_state.active_internal_dnd_client = None;
         self.leave_active_incoming_dnd();
         self.release_pressed_buttons_and_unset_dnd_grab();
     }
@@ -2256,6 +2197,7 @@ impl WprsServerState {
             }
             self.on_xdg_toplevel_drag_ended_by_source_id(active.id);
         }
+        self.data_device_state.active_internal_dnd_client = None;
         self.leave_active_incoming_dnd();
         for (_, dropped) in self.data_device_state.dropped_dnd_offers.drain() {
             dropped.offer_state.lock().unwrap().active = false;
@@ -2343,10 +2285,23 @@ impl Dispatch<WlDataSource, DataSourceUserData> for WprsServerState {
             },
             wl_data_source::Request::SetActions { dnd_actions } => match dnd_actions {
                 WEnum::Value(dnd_actions) => {
-                    data.inner.lock().unwrap().dnd_actions = dnd_actions;
+                    let mut guard = data.inner.lock().unwrap();
+                    if guard.used_for_selection || guard.used_for_drag || guard.actions_set {
+                        resource.post_error(
+                            wl_data_source::Error::InvalidSource,
+                            "wl_data_source.set_actions may only be called once before starting a drag.",
+                        );
+                        return;
+                    }
+                    guard.dnd_actions = dnd_actions;
+                    guard.actions_set = true;
                 },
                 WEnum::Unknown(action) => {
                     error!("Unknown dnd_action: {action:?}");
+                    resource.post_error(
+                        wl_data_source::Error::InvalidActionMask,
+                        "Action mask contains invalid values.",
+                    );
                 },
             },
             wl_data_source::Request::Destroy => {
@@ -2379,6 +2334,17 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for WprsServerState {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         if Seat::<Self>::from_resource(&data.wl_seat).is_none_or(|s| s != state.seat) {
+            match request {
+                wl_data_device::Request::SetSelection {
+                    source: Some(source),
+                    ..
+                }
+                | wl_data_device::Request::StartDrag {
+                    source: Some(source),
+                    ..
+                } => source.cancelled(),
+                _ => {},
+            }
             return;
         }
 
@@ -2393,34 +2359,51 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for WprsServerState {
             },
             wl_data_device::Request::SetSelection { source, serial } => {
                 if let Some(data_source) = &source
-                    && let Err(manager) = mark_data_source_used_for_selection(data_source)
+                    && let Err(err) = mark_data_source_used_for_selection(data_source)
                 {
-                    if let Some(manager) = manager {
-                        manager.post_error(
-                            xdg_toplevel_drag_manager_v1::Error::InvalidSource,
-                            "Cannot use a wl_data_source associated with an xdg_toplevel_drag_v1 for selection.",
-                        );
-                    } else {
-                        warn!(
-                            ?client,
-                            "Rejecting wl_data_device.set_selection for a wl_data_source bound to xdg_toplevel_drag_v1.",
-                        );
+                    match err {
+                        SelectionSourceClaimError::ToplevelDrag(Some(manager)) => {
+                            manager.post_error(
+                                xdg_toplevel_drag_manager_v1::Error::InvalidSource,
+                                "Cannot use a wl_data_source associated with an xdg_toplevel_drag_v1 for selection.",
+                            );
+                        },
+                        SelectionSourceClaimError::ToplevelDrag(None) => {
+                            warn!(
+                                ?client,
+                                "Rejecting wl_data_device.set_selection for a wl_data_source bound to xdg_toplevel_drag_v1.",
+                            );
+                            data_source.cancelled();
+                        },
+                        SelectionSourceClaimError::InvalidSource => {
+                            data_source.post_error(
+                                wl_data_source::Error::InvalidSource,
+                                "Cannot use a drag-and-drop wl_data_source for selection.",
+                            );
+                        },
                     }
                     return;
                 }
+                let serial = Serial::from(serial);
                 let has_focus = state
                     .seat
                     .get_keyboard()
                     .is_some_and(|kbd| kbd.client_of_object_has_focus(&resource.id()));
-                if !has_focus {
-                    debug!(?client, "denying setting selection by a non-focused client");
+                if !has_focus || state.is_foreign_or_non_activation_serial(client, serial) {
+                    debug!(
+                        ?client,
+                        "Denying setting selection by an unfocused client or invalid serial."
+                    );
+                    if let Some(source) = source {
+                        source.cancelled();
+                    }
                     return;
                 }
                 state.set_client_selection(
                     SelectionKind::Clipboard,
                     source.map(ClientSelectionSource::Clipboard),
                     Some(client),
-                    Some(Serial::from(serial)),
+                    Some(serial),
                 );
             },
             wl_data_device::Request::Release => {
@@ -2563,27 +2546,41 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for WprsServer
         _data_init: &mut DataInit<'_, Self>,
     ) {
         if Seat::<Self>::from_resource(&data.wl_seat).is_none_or(|s| s != state.seat) {
+            if let zwp_primary_selection_device_v1::Request::SetSelection {
+                source: Some(source),
+                ..
+            } = request
+            {
+                source.cancelled();
+            }
             return;
         }
 
         match request {
             zwp_primary_selection_device_v1::Request::SetSelection { source, serial } => {
-                let has_focus = state
-                    .seat
-                    .get_keyboard()
-                    .is_some_and(|kbd| kbd.client_of_object_has_focus(&resource.id()));
-                if !has_focus {
+                let serial = Serial::from(serial);
+                let has_focus = state.client_has_keyboard_focus(client)
+                    || state.client_has_pointer_focus(client)
+                    || state.active_session().is_some_and(|session| {
+                        session
+                            .touch
+                            .client_has_active_slot(client, Resource::is_alive)
+                    });
+                if !has_focus || state.is_foreign_or_non_activation_serial(client, serial) {
                     debug!(
                         ?client,
-                        "denying setting primary selection by a non-focused client"
+                        "Denying setting primary selection by an unfocused client or invalid serial."
                     );
+                    if let Some(source) = source {
+                        source.cancelled();
+                    }
                     return;
                 }
                 state.set_client_selection(
                     SelectionKind::Primary,
                     source.map(ClientSelectionSource::Primary),
                     Some(client),
-                    Some(Serial::from(serial)),
+                    Some(serial),
                 );
             },
             zwp_primary_selection_device_v1::Request::Destroy => {

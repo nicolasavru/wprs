@@ -108,10 +108,9 @@ pub(crate) struct PointerCoalescer {
 
 fn single_surface_motion(events: &[PointerEvent]) -> Option<PointerEvent> {
     let first = events.first()?;
-    if events
-        .iter()
-        .all(|ev| ev.surface_id == first.surface_id && matches!(ev.kind, PointerEventKind::Motion))
-    {
+    if events.iter().all(|ev| {
+        ev.surface_id == first.surface_id && matches!(ev.kind, PointerEventKind::Motion { .. })
+    }) {
         events.last().copied()
     } else {
         None
@@ -123,6 +122,7 @@ fn single_continuous_axis(
 ) -> Option<(
     WlSurfaceId,
     Point<f64>,
+    u32,
     AxisScroll,
     AxisScroll,
     Option<AxisSource>,
@@ -133,6 +133,7 @@ fn single_continuous_axis(
             position,
             kind:
                 PointerEventKind::Axis {
+                    time,
                     horizontal,
                     vertical,
                     source,
@@ -145,7 +146,7 @@ fn single_continuous_axis(
     if horizontal.stop || vertical.stop {
         return None;
     }
-    Some((surface_id, position, horizontal, vertical, source))
+    Some((surface_id, position, time, horizontal, vertical, source))
 }
 
 impl PointerCoalescer {
@@ -222,7 +223,7 @@ impl PointerCoalescer {
                 };
             }
 
-            if let Some((surface_id, position, horizontal, vertical, source)) =
+            if let Some((surface_id, position, time, horizontal, vertical, source)) =
                 single_continuous_axis(&events)
             {
                 let interval = ctx.axis_interval();
@@ -233,6 +234,7 @@ impl PointerCoalescer {
                             horizontal: ph,
                             vertical: pv,
                             source: psrc,
+                            ..
                         },
                     ) = (pending.kind, pending.event.kind)
                         && pending.surface_id == surface_id
@@ -244,6 +246,7 @@ impl PointerCoalescer {
                             surface_id,
                             position,
                             kind: PointerEventKind::Axis {
+                                time,
                                 horizontal: mh,
                                 vertical: mv,
                                 source,
@@ -276,6 +279,7 @@ impl PointerCoalescer {
                     surface_id,
                     position,
                     kind: PointerEventKind::Axis {
+                        time,
                         horizontal,
                         vertical,
                         source,

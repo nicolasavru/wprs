@@ -1071,6 +1071,7 @@ fn test_remote_to_remote_dnd_full_lifecycle_and_concurrent_transfer() {
             surface_id: src_surface_id,
             position: (10.0, 20.0).into(),
             kind: PointerEventKind::Press {
+                time: 0,
                 button: 0x110,
                 serial: 101,
             },
@@ -1324,6 +1325,7 @@ fn test_remote_to_remote_dnd_full_lifecycle_and_concurrent_transfer() {
             surface_id: dst_surface_id,
             position: (5.0, 6.0).into(),
             kind: PointerEventKind::Press {
+                time: 0,
                 button: 0x110,
                 serial: 301,
             },
@@ -1332,6 +1334,7 @@ fn test_remote_to_remote_dnd_full_lifecycle_and_concurrent_transfer() {
             surface_id: dst_surface_id,
             position: (5.0, 6.0).into(),
             kind: PointerEventKind::Release {
+                time: 0,
                 button: 0x110,
                 serial: 302,
             },
@@ -1679,7 +1682,7 @@ fn test_host_to_remote_hover_and_leave_releases_grab() {
         PointerEvent {
             surface_id: dst_surface_id,
             position: (16.0, 26.0).into(),
-            kind: PointerEventKind::Motion,
+            kind: PointerEventKind::Motion { time: 0 },
         },
     ]));
     h.roundtrip(&mut dst_client);
@@ -1735,6 +1738,7 @@ fn test_start_drag_rejection_source_destroy_and_reconnect_cleanup() {
             surface_id,
             position: (5.0, 5.0).into(),
             kind: PointerEventKind::Press {
+                time: 0,
                 button: 0x110,
                 serial: 11,
             },
@@ -1819,6 +1823,7 @@ fn test_start_drag_rejection_source_destroy_and_reconnect_cleanup() {
             surface_id,
             position: (5.0, 5.0).into(),
             kind: PointerEventKind::Press {
+                time: 0,
                 button: 0x110,
                 serial: 21,
             },
@@ -1899,6 +1904,7 @@ fn test_internal_drag_without_source_delivers_drop_and_restores_pointer() {
             surface_id,
             position: (10.0, 10.0).into(),
             kind: PointerEventKind::Press {
+                time: 0,
                 button: 0x110,
                 serial: 2,
             },
@@ -1921,47 +1927,77 @@ fn test_internal_drag_without_source_delivers_drop_and_restores_pointer() {
     client.data.events.clear();
     h.drain_requests();
 
+    let mut other_client = h.add_client();
+    let other_surface_id = other_client.surface_id;
+    let icon = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&client.qh, ());
+    h.drain_requests();
+
     client
         .data_device
-        .start_drag(None, &client.surface, None, press_serial);
+        .start_drag(None, &client.surface, Some(&icon), press_serial);
     h.roundtrip(&mut client);
+    let reqs = h.drain_requests();
     assert!(
-        !h.drain_requests()
-            .iter()
-            .any(|r| matches!(r, Request::Data(_))),
-        "internal drag without source must not proxy DataRequest to host"
+        reqs.iter().any(|r| matches!(
+            r,
+            Request::Data(DataRequest::SourceRequest(
+                DataSourceRequest::StartInternalDrag {
+                    origin,
+                    icon: Some(_),
+                    serial: 2,
+                }
+            )) if origin.surface == surface_id
+        )),
+        "internal drag without source must forward StartInternalDrag with icon and mapped serial: {reqs:?}"
     );
 
-    h.send_event(Event::PointerFrame(vec![
-        PointerEvent {
-            surface_id,
-            position: (20.0, 30.0).into(),
-            kind: PointerEventKind::Motion,
+    // Foreign client's surface is rejected during an internal drag.
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::InternalDnDEnter {
+            surface: other_surface_id,
+            loc: (5.0, 6.0).into(),
         },
-        PointerEvent {
-            surface_id,
-            position: (25.0, 35.0).into(),
-            kind: PointerEventKind::Motion,
+    )));
+    h.roundtrip(&mut other_client);
+    assert!(
+        !other_client
+            .data
+            .events
+            .iter()
+            .any(|e| matches!(e, RecordedEvent::DeviceEnter { .. }))
+    );
+
+    // Originating client's surface receives a non-zero enter serial, motion, drop, and leave.
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::InternalDnDEnter {
+            surface: surface_id,
+            loc: (20.0, 30.0).into(),
         },
-        PointerEvent {
-            surface_id,
-            position: (25.0, 35.0).into(),
-            kind: PointerEventKind::Release {
-                button: 0x110,
-                serial: 3,
-            },
+    )));
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::InternalDnDMotion {
+            loc: (25.0, 35.0).into(),
         },
-    ]));
+    )));
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::InternalDnDDrop,
+    )));
     h.roundtrip(&mut client);
 
     assert!(client.data.events.iter().any(|e| matches!(
         e,
         RecordedEvent::DeviceEnter {
+            serial,
             has_offer: false,
             x,
             y,
             ..
-        } if (*x, *y) == (20.0, 30.0)
+        } if *serial != 0 && (*x, *y) == (20.0, 30.0)
     )));
     assert!(
         client
@@ -1971,6 +2007,56 @@ fn test_internal_drag_without_source_delivers_drop_and_restores_pointer() {
     );
     assert!(client.data.events.contains(&RecordedEvent::DeviceDrop));
     assert!(client.data.events.contains(&RecordedEvent::DeviceLeave));
+
+    // Disconnect mid-internal-drag cancels with `leave()` and NO spurious `drop()`.
+    client.data.events.clear();
+    h.send_event(Event::PointerFrame(vec![
+        PointerEvent {
+            surface_id,
+            position: (10.0, 10.0).into(),
+            kind: PointerEventKind::Enter { serial: 10 },
+        },
+        PointerEvent {
+            surface_id,
+            position: (10.0, 10.0).into(),
+            kind: PointerEventKind::Press {
+                time: 100,
+                button: 0x110,
+                serial: 11,
+            },
+        },
+    ]));
+    h.roundtrip(&mut client);
+    let press2 = client
+        .data
+        .events
+        .iter()
+        .find_map(|e| match *e {
+            RecordedEvent::PointerButton {
+                serial,
+                pressed: true,
+                ..
+            } => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    client.data.events.clear();
+    client
+        .data_device
+        .start_drag(None, &client.surface, None, press2);
+    h.roundtrip(&mut client);
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::InternalDnDEnter {
+            surface: surface_id,
+            loc: (12.0, 14.0).into(),
+        },
+    )));
+    h.roundtrip(&mut client);
+    client.data.events.clear();
+    h.state.end_session();
+    h.roundtrip(&mut client);
+    assert!(client.data.events.contains(&RecordedEvent::DeviceLeave));
+    assert!(!client.data.events.contains(&RecordedEvent::DeviceDrop));
 }
 
 #[test]
@@ -2000,6 +2086,7 @@ fn test_clipboard_selection_and_concurrent_receive() {
             surface_id,
             position: (5.0, 5.0).into(),
             kind: PointerEventKind::Press {
+                time: 0,
                 button: 0x110,
                 serial: 41,
             },
@@ -2166,6 +2253,7 @@ fn test_wprsd_primary_selection_bidirectional_and_mapped_serial() {
             surface_id,
             position: (12.0, 14.0).into(),
             kind: PointerEventKind::Press {
+                time: 0,
                 button: 0x110,
                 serial: 71,
             },
@@ -3606,5 +3694,192 @@ fn test_wprsd_selection_focus_loss_clears_offer_rejects_stale_read_and_caps_mime
     for mimes in offers {
         assert_eq!(mimes.len(), selection::MAX_MIME_TYPES);
         assert!(mimes.iter().all(|m| selection::is_valid_mime_type(m)));
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_selection_rejection_cancels_source_primary_focus_and_v3_errors() {
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction as ClientDndAction;
+
+    let mut h = DndHarness::new(true);
+    let mut c1 = h.add_client();
+    let mut c2 = h.add_client();
+
+    // 1. Unfocused clipboard & primary `set_selection` both send `cancelled`.
+    let clip_src = c1
+        .data
+        .data_device_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&c1.qh, ());
+    c1.data_device.set_selection(Some(&clip_src), 1);
+    let prim_src = c1
+        .data
+        .primary_manager
+        .as_ref()
+        .unwrap()
+        .create_source(&c1.qh, ());
+    c1.primary_device.set_selection(Some(&prim_src), 1);
+    h.roundtrip(&mut c1);
+    assert!(c1.data.events.contains(&RecordedEvent::SourceCancelled));
+    assert!(
+        c1.data
+            .events
+            .contains(&RecordedEvent::PrimarySourceCancelled)
+    );
+    c1.data.events.clear();
+
+    // 2. Primary selection succeeds with pointer focus alone (no keyboard focus).
+    h.send_event(Event::PointerFrame(vec![PointerEvent {
+        surface_id: c1.surface_id,
+        position: (5.0, 5.0).into(),
+        kind: PointerEventKind::Enter { serial: 20 },
+    }]));
+    h.roundtrip(&mut c1);
+    let prim_ok = c1
+        .data
+        .primary_manager
+        .as_ref()
+        .unwrap()
+        .create_source(&c1.qh, ());
+    prim_ok.offer("text/plain".to_owned());
+    h.drain_requests();
+    c1.primary_device.set_selection(Some(&prim_ok), 0xBEEF);
+    h.roundtrip(&mut c1);
+    assert!(
+        !c1.data
+            .events
+            .contains(&RecordedEvent::PrimarySourceCancelled)
+    );
+    assert!(h.drain_requests().iter().any(|r| matches!(
+        r,
+        Request::Selection(SelectionMessage::Offer {
+            kind: SelectionKind::Primary,
+            ..
+        })
+    )));
+
+    // 3. Foreign serial on focused clipboard client is rejected and cancelled.
+    h.send_event(Event::PointerFrame(vec![
+        PointerEvent {
+            surface_id: c2.surface_id,
+            position: (1.0, 1.0).into(),
+            kind: PointerEventKind::Enter { serial: 29 },
+        },
+        PointerEvent {
+            surface_id: c2.surface_id,
+            position: (1.0, 1.0).into(),
+            kind: PointerEventKind::Press {
+                time: 10,
+                button: 0x110,
+                serial: 30,
+            },
+        },
+    ]));
+    h.roundtrip(&mut c2);
+    let foreign_serial = c2
+        .data
+        .events
+        .iter()
+        .find_map(|e| match *e {
+            RecordedEvent::PointerButton { serial, .. } => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+        serial: 31,
+        surface_id: c1.surface_id,
+        keycodes: Vec::new(),
+        keysyms: Vec::new(),
+    }));
+    h.roundtrip(&mut c1);
+    c1.data.events.clear();
+    let clip_foreign = c1
+        .data
+        .data_device_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&c1.qh, ());
+    c1.data_device
+        .set_selection(Some(&clip_foreign), foreign_serial);
+    h.roundtrip(&mut c1);
+    assert!(c1.data.events.contains(&RecordedEvent::SourceCancelled));
+
+    // 4. `wl_data_source` v3 protocol errors: duplicate `set_actions`, `set_actions`
+    //    then `set_selection`, and reused source in `start_drag`.
+    {
+        let mut bad = h.add_client();
+        let src = bad
+            .data
+            .data_device_manager
+            .as_ref()
+            .unwrap()
+            .create_data_source(&bad.qh, ());
+        src.set_actions(ClientDndAction::Copy);
+        src.set_actions(ClientDndAction::Move);
+        bad.conn.flush().unwrap();
+        h.display.dispatch_clients(&mut h.state).unwrap();
+        h.display.flush_clients().unwrap();
+        let err = format!(
+            "{:?}",
+            bad.event_queue
+                .blocking_dispatch(&mut bad.data)
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("InvalidSource") || err.contains("code: 1"),
+            "{err}"
+        );
+    }
+    {
+        let mut bad = h.add_client();
+        let src = bad
+            .data
+            .data_device_manager
+            .as_ref()
+            .unwrap()
+            .create_data_source(&bad.qh, ());
+        src.set_actions(ClientDndAction::Copy);
+        bad.data_device.set_selection(Some(&src), 1);
+        bad.conn.flush().unwrap();
+        h.display.dispatch_clients(&mut h.state).unwrap();
+        h.display.flush_clients().unwrap();
+        let err = format!(
+            "{:?}",
+            bad.event_queue
+                .blocking_dispatch(&mut bad.data)
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("InvalidSource") || err.contains("code: 1"),
+            "{err}"
+        );
+    }
+    {
+        let mut bad = h.add_client();
+        let src = bad
+            .data
+            .data_device_manager
+            .as_ref()
+            .unwrap()
+            .create_data_source(&bad.qh, ());
+        bad.data_device
+            .start_drag(Some(&src), &bad.surface, None, 1);
+        bad.data_device
+            .start_drag(Some(&src), &bad.surface, None, 2);
+        bad.conn.flush().unwrap();
+        h.display.dispatch_clients(&mut h.state).unwrap();
+        h.display.flush_clients().unwrap();
+        let err = format!(
+            "{:?}",
+            bad.event_queue
+                .blocking_dispatch(&mut bad.data)
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("UsedSource") || err.contains("code: 1"),
+            "{err}"
+        );
     }
 }

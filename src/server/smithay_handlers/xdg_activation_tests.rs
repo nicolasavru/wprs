@@ -515,6 +515,7 @@ fn test_xdg_activation_serial_mapping_host_token_activate_and_disconnect_wire() 
                 surface_id: sid_a,
                 position: (10.0, 10.0).into(),
                 kind: PointerEventKind::Press {
+                    time: 0,
                     button: 0x110,
                     serial: 4242,
                 },

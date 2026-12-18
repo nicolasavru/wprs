@@ -583,7 +583,7 @@ impl Serializable for Request {
 fn single_surface_motion_only(events: &[wayland::PointerEvent]) -> Option<wayland::WlSurfaceId> {
     let first = events.first()?;
     if events.iter().all(|event| {
-        matches!(event.kind, wayland::PointerEventKind::Motion)
+        matches!(event.kind, wayland::PointerEventKind::Motion { .. })
             && event.surface_id == first.surface_id
     }) {
         Some(first.surface_id)
@@ -655,6 +655,7 @@ impl Serializable for Event {
                             position: o_pos,
                             kind:
                                 wayland::PointerEventKind::Axis {
+                                    time: o_time,
                                     horizontal: o_h,
                                     vertical: o_v,
                                     source: o_src,
@@ -667,6 +668,7 @@ impl Serializable for Event {
                             position: n_pos,
                             kind:
                                 wayland::PointerEventKind::Axis {
+                                    time: n_time,
                                     horizontal: n_h,
                                     vertical: n_v,
                                     source: n_src,
@@ -679,6 +681,7 @@ impl Serializable for Event {
                     && let (Some(h), Some(v)) = (o_h.try_merge(*n_h), o_v.try_merge(*n_v))
                 {
                     *o_pos = *n_pos;
+                    *o_time = *n_time;
                     *o_h = h;
                     *o_v = v;
                     return Ok(());

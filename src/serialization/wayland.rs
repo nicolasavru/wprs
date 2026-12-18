@@ -517,14 +517,21 @@ pub enum KeyState {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum RepeatInfo {
-    Repeat { rate: NonZeroU32, delay: u32 },
+    Repeat {
+        rate: NonZeroU32,
+        delay: u32,
+    },
     Disable,
+    /// Host advertised `wl_keyboard` v10+ with `rate == 0`, meaning the outer
+    /// compositor emits `wl_keyboard::KeyState::Repeated` directly.
+    CompositorSide,
 }
 
 // Make this a separate struct so we can override debug just for this variant instead of the entire enum.
 #[derive(Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct KeyInner {
     pub serial: u32,
+    pub time: u32,
     pub raw_code: u32,
     pub state: KeyState,
 }
@@ -533,6 +540,7 @@ impl fmt::Debug for KeyInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Key")
             .field("serial", &self.serial)
+            .field("time", &self.time)
             .field(
                 "raw_code",
                 if args::get_log_priv_data() {
@@ -646,16 +654,21 @@ pub enum PointerEventKind {
     Leave {
         serial: u32,
     },
-    Motion,
+    Motion {
+        time: u32,
+    },
     Press {
+        time: u32,
         button: u32,
         serial: u32,
     },
     Release {
+        time: u32,
         button: u32,
         serial: u32,
     },
     Axis {
+        time: u32,
         horizontal: AxisScroll,
         vertical: AxisScroll,
         source: Option<AxisSource>,
@@ -1973,6 +1986,12 @@ impl fmt::Debug for DataToTransfer {
 pub enum DataSourceRequest {
     // wl_data_device drag-and-drop requests
     StartDrag(StartDrag),
+    /// Same-client internal drag (`wl_data_device.start_drag(NULL, ...)`).
+    StartInternalDrag {
+        origin: ClientSurface,
+        icon: Option<ClientSurface>,
+        serial: u32,
+    },
     CancelDrag(u64),
     // xdg_toplevel_drag_v1 requests
     ToplevelDragAttach {
@@ -2036,14 +2055,37 @@ pub enum DataDestinationRequest {
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataDestinationEvent {
     // wl_data_offer drag-and-drop events
-    DnDSourceActions { offer_id: u64, actions: u32 },
-    DnDActionSelected { offer_id: u64, action: u32 },
+    DnDSourceActions {
+        offer_id: u64,
+        actions: u32,
+    },
+    DnDActionSelected {
+        offer_id: u64,
+        action: u32,
+    },
 
     // wl_data_device drag-and-drop events
     DnDEnter(DragEnter),
-    DnDLeave { offer_id: u64 },
-    DnDMotion { offer_id: u64, loc: Point<f64> },
-    DnDDrop { offer_id: u64 },
+    DnDLeave {
+        offer_id: u64,
+    },
+    DnDMotion {
+        offer_id: u64,
+        loc: Point<f64>,
+    },
+    DnDDrop {
+        offer_id: u64,
+    },
+    // Same-client internal drag-and-drop events (offer-less `wl_data_device.enter`)
+    InternalDnDEnter {
+        surface: WlSurfaceId,
+        loc: Point<f64>,
+    },
+    InternalDnDMotion {
+        loc: Point<f64>,
+    },
+    InternalDnDDrop,
+    InternalDnDLeave,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]

@@ -29,6 +29,7 @@ use smithay::backend::input::ButtonState;
 use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
 use smithay::input::keyboard::FilterResult;
+use smithay::input::keyboard::KeyboardHandle;
 use smithay::input::keyboard::KeysymHandle;
 use smithay::input::keyboard::ModifiersState;
 use smithay::input::keyboard::keysyms;
@@ -58,6 +59,7 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::reexports::wayland_server::protocol::wl_keyboard::WlKeyboard;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
@@ -191,6 +193,41 @@ use crate::systemd;
 use crate::time::BootTime;
 #[cfg(feature = "av1")]
 use crate::video::tracker::PendingVideoRefresh;
+
+/// Returns whether `keyboard`'s currently focused client holds at least one
+/// `wl_keyboard` object and every one of them is bound at version 10 or newer.
+fn focused_client_all_keyboards_v10(
+    dh: &DisplayHandle,
+    keyboard: &KeyboardHandle<WprsServerState>,
+) -> bool {
+    let Some(client) = keyboard
+        .current_focus()
+        .and_then(|surface| surface.client())
+    else {
+        return false;
+    };
+    let backend = dh.backend_handle();
+    let mut object_ids = Vec::new();
+    if backend
+        .with_all_objects_for(client.id(), |id| object_ids.push(id))
+        .is_err()
+    {
+        return false;
+    }
+    let mut saw_keyboard = false;
+    for id in object_ids {
+        let Ok(info) = backend.object_info(id) else {
+            continue;
+        };
+        if info.interface.name == WlKeyboard::interface().name {
+            saw_keyboard = true;
+            if info.version < 10 {
+                return false;
+            }
+        }
+    }
+    saw_keyboard
+}
 
 /// Orders toplevel indices so every parent toplevel appears before its children
 /// (including cross-client `xdg_foreign` parents), preserving input order among
@@ -467,6 +504,15 @@ impl WprsServerState {
         object_client_surface_from_map(&self.dh, &self.object_map, surface_id)
     }
 
+    fn local_now_ms(&self) -> u32 {
+        self.start_time.elapsed().as_millis() as u32
+    }
+
+    fn rebase_input_time(&mut self, host_ms: u32) -> InputTime {
+        let now_ms = self.local_now_ms();
+        InputTime::from_millis(self.session_mut().input_timestamps.rebase(host_ms, now_ms))
+    }
+
     #[instrument(skip_all, level = "debug")]
     fn handle_pointer_frame(&mut self, events: Vec<PointerEvent>) -> Result<()> {
         if self.session_ref().session_locked {
@@ -474,7 +520,7 @@ impl WprsServerState {
         }
         let pointer = self.seat.get_pointer().location(loc!())?;
 
-        for event in events {
+        for (idx, &event) in events.iter().enumerate() {
             let res = self
                 .object_client_surface_from_id(&event.surface_id)
                 .map_err(|err| match err {
@@ -499,10 +545,12 @@ impl WprsServerState {
             };
             let client_id = ClientId::from_client(&client);
 
-            let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
-
             match event.kind {
                 PointerEventKind::Enter { serial } => {
+                    if self.data_device_state.has_untargeted_internal_dnd() {
+                        self.finish_internal_dnd();
+                    }
+                    let time = InputTime::from_millis(self.local_now_ms());
                     debug!("pointer entered at {:?}", event.position);
                     self.deactivate_pointer_constraints_other_than(event.surface_id);
                     if self
@@ -533,16 +581,22 @@ impl WprsServerState {
                     );
                 },
                 PointerEventKind::Leave { serial } => {
+                    let time = InputTime::from_millis(self.local_now_ms());
                     debug!("pointer left");
                     self.cancel_active_pointer_gesture();
                     self.deactivate_pointer_constraint_for_surface(event.surface_id);
                     self.session_mut().last_pointer_pos = None;
 
-                    // During a proxied drag/drop, the host compositor sends
-                    // `wl_pointer.leave` and drives the session via
-                    // `wl_data_device` events instead, so keep pressed buttons
-                    // until the drag grab ends.
-                    let pressed_buttons = if !self.data_device_state.is_proxy_dnd_grab_active() {
+                    let has_same_frame_enter = events[idx + 1..].iter().any(|next| {
+                        matches!(next.kind, PointerEventKind::Enter { .. })
+                            && self.object_client_surface_from_id(&next.surface_id).is_ok()
+                    });
+                    // During a proxied drag/drop or a same-frame `Leave` + `Enter`
+                    // surface transition (e.g. moving between a toplevel and a
+                    // subsurface while dragging), keep held mouse buttons intact.
+                    let pressed_buttons = if !self.data_device_state.is_proxy_dnd_grab_active()
+                        && !has_same_frame_enter
+                    {
                         let session = self.session_mut();
                         session.last_pointer_enter_serial = None;
                         mem::take(&mut session.pressed_buttons)
@@ -577,7 +631,8 @@ impl WprsServerState {
                         },
                     );
                 },
-                PointerEventKind::Motion => {
+                PointerEventKind::Motion { time } => {
+                    let time = self.rebase_input_time(time);
                     debug!("pointer moved to {:?}", event.position);
                     if self
                         .session_ref()
@@ -602,17 +657,27 @@ impl WprsServerState {
                         session.last_pointer_pos = Some((event.surface_id, cur));
                         session.last_pointer_input_at = Some(Instant::now());
                     }
+                    let serial = if pointer.current_focus().as_ref() != Some(&surface) {
+                        SERIAL_COUNTER.next_serial()
+                    } else {
+                        0.into()
+                    };
                     pointer.motion(
                         self,
                         Some((surface, (0 as f64, 0 as f64).into())),
                         &MotionEvent {
                             location: event.position.into_smithay(),
-                            serial: 0.into(), // unused
+                            serial,
                             time,
                         },
                     );
                 },
-                PointerEventKind::Press { serial, button } => {
+                PointerEventKind::Press {
+                    time,
+                    serial,
+                    button,
+                } => {
+                    let time = self.rebase_input_time(time);
                     debug!("button {:x} pressed at {:?}", button, event.position);
                     let serial = {
                         let session = self.session_mut();
@@ -634,7 +699,12 @@ impl WprsServerState {
                     );
                     self.session_mut().pressed_buttons.insert(button);
                 },
-                PointerEventKind::Release { serial, button } => {
+                PointerEventKind::Release {
+                    time,
+                    serial,
+                    button,
+                } => {
+                    let time = self.rebase_input_time(time);
                     debug!("button {:x} released at {:?}", button, event.position);
                     let serial = self.session_mut().serial_map.insert(
                         client_id,
@@ -651,12 +721,19 @@ impl WprsServerState {
                         },
                     );
                     self.session_mut().pressed_buttons.remove(&button);
+                    if self.session_ref().pressed_buttons.is_empty()
+                        && self.data_device_state.has_untargeted_internal_dnd()
+                    {
+                        self.finish_internal_dnd();
+                    }
                 },
                 PointerEventKind::Axis {
+                    time,
                     horizontal,
                     vertical,
                     source,
                 } => {
+                    let time = self.rebase_input_time(time);
                     debug!(
                         "axis event: horizontal {horizontal:?}, vertical {vertical:?}, source {source:?}"
                     );
@@ -998,7 +1075,13 @@ impl WprsServerState {
         fields(keycode = "<redacted>", state = "<redacted>"),
         level = "debug"
     )]
-    fn set_key_state(&mut self, keycode: u32, state: KeyState, serial: Serial) -> Result<()> {
+    fn set_key_state(
+        &mut self,
+        keycode: u32,
+        state: KeyState,
+        serial: Serial,
+        time: InputTime,
+    ) -> Result<()> {
         let keyboard = self.seat.get_keyboard().location(loc!())?;
 
         if args::get_log_priv_data() {
@@ -1050,7 +1133,6 @@ impl WprsServerState {
             .checked_add(8)
             .context(loc!(), "keycode overflow")?
             .into();
-        let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
         match state {
             KeyState::Pressed => {
                 if !self.session_mut().pressed_keys.insert(keycode) {
@@ -1079,40 +1161,36 @@ impl WprsServerState {
                 );
             },
             KeyState::Repeated => {
-                // TODO(smithay): Forward `wl_keyboard::KeyState::Repeated`
-                // directly to `wl_keyboard` v10+ clients once Smithay supports
-                // per-binding fallback for `wl_keyboard` < 10 and atomic
-                // `repeat_info` + `compositor_side_repeat` updates. Smithay
-                // advertises `wl_seat` v10 and offers
-                // `KeyboardHandle::input_repeat`, but `WlSurface::key_repeat`
-                // silently skips `wl_keyboard` < 10 and `RepeatInfo::Disable`
-                // (rate 0) neither carries a fallback rate nor distinguishes
-                // compositor-side repeat from disabled repeat, so
-                // `change_repeat_info(0, 0)` + `input_repeat` would drop
-                // repeats for v4..9 (and mixed-version) clients. Also,
-                // `input_repeat` is a no-op unless `set_compositor_side_repeat`
-                // is enabled, and toggling it alongside `change_repeat_info`
-                // emits duplicate `repeat_info` events. Synthesize `Released` +
-                // `Pressed` so both v4..9 and v10+ clients receive repeats.
-                if self.session_mut().pressed_keys.contains(&keycode) {
+                // TODO(smithay): Drop the `Released` + `Pressed` fallback once
+                // Smithay supports per-binding fallback for `wl_keyboard` < 10
+                // inside `WlSurface::key_repeat` (which currently skips
+                // bindings with version < 10).
+                if keyboard.is_compositor_side_repeat_on()
+                    && self.session_ref().pressed_keys.contains(&keycode)
+                    && focused_client_all_keyboards_v10(&self.dh, &keyboard)
+                {
+                    keyboard.input_repeat::<(), _>(self, x11_keycode, serial, time, filter);
+                } else {
+                    if self.session_mut().pressed_keys.contains(&keycode) {
+                        keyboard.input::<(), _>(
+                            self,
+                            x11_keycode,
+                            SmithayKeyState::Released,
+                            serial,
+                            time,
+                            filter,
+                        );
+                    }
                     keyboard.input::<(), _>(
                         self,
                         x11_keycode,
-                        SmithayKeyState::Released,
+                        SmithayKeyState::Pressed,
                         serial,
                         time,
                         filter,
                     );
+                    self.session_mut().pressed_keys.insert(keycode);
                 }
-                keyboard.input::<(), _>(
-                    self,
-                    x11_keycode,
-                    SmithayKeyState::Pressed,
-                    serial,
-                    time,
-                    filter,
-                );
-                self.session_mut().pressed_keys.insert(keycode);
             },
         }
 
@@ -1121,9 +1199,15 @@ impl WprsServerState {
 
     fn release_all_pressed_keys(&mut self) -> Result<()> {
         let pressed: Vec<u32> = self.session_mut().pressed_keys.iter().copied().collect();
+        let time = InputTime::from_millis(self.local_now_ms());
         for keycode in pressed {
-            self.set_key_state(keycode, KeyState::Released, SERIAL_COUNTER.next_serial())
-                .location(loc!())?;
+            self.set_key_state(
+                keycode,
+                KeyState::Released,
+                SERIAL_COUNTER.next_serial(),
+                time,
+            )
+            .location(loc!())?;
         }
         Ok(())
     }
@@ -1283,12 +1367,14 @@ impl WprsServerState {
                 // We simulate keycodes before focusing since that is what a normal wayland application would see.
                 // Process modifier keys first so that they apply to other held keys.
                 let mut delayed_keycodes = Vec::new();
+                let enter_time = InputTime::from_millis(self.local_now_ms());
                 for keycode in keycodes {
                     if compositor_utils::is_modifier_keycode(keycode) {
                         self.set_key_state(
                             keycode,
                             KeyState::Pressed,
                             SERIAL_COUNTER.next_serial(),
+                            enter_time,
                         )
                         .location(loc!())?;
                     } else {
@@ -1296,8 +1382,13 @@ impl WprsServerState {
                     }
                 }
                 for keycode in delayed_keycodes {
-                    self.set_key_state(keycode, KeyState::Pressed, SERIAL_COUNTER.next_serial())
-                        .location(loc!())?;
+                    self.set_key_state(
+                        keycode,
+                        KeyState::Pressed,
+                        SERIAL_COUNTER.next_serial(),
+                        enter_time,
+                    )
+                    .location(loc!())?;
                 }
 
                 let serial = {
@@ -1336,6 +1427,7 @@ impl WprsServerState {
             },
             KeyboardEvent::Key(KeyInner {
                 serial,
+                time,
                 raw_code,
                 state: istate,
             }) => {
@@ -1355,19 +1447,33 @@ impl WprsServerState {
                         None => SERIAL_COUNTER.next_serial(),
                     }
                 };
+                let time = self.rebase_input_time(time);
 
-                self.set_key_state(raw_code, istate, serial)
+                self.set_key_state(raw_code, istate, serial, time)
                     .location(loc!())?;
             },
             KeyboardEvent::RepeatInfo(info) => match info {
                 RepeatInfo::Repeat { rate, delay } => {
+                    // TODO(smithay): Combine into one atomic update once
+                    // Smithay exposes it. Disabling `compositor_side_repeat`
+                    // first emits an extra idempotent `(0, 0)` when leaving
+                    // `CompositorSide`, avoiding a transient `(0, delay)` to
+                    // v10 clients before the new rate takes effect.
+                    keyboard.set_compositor_side_repeat(false);
                     keyboard.change_repeat_info(
                         i32::try_from(u32::from(rate)).location(loc!())?,
                         i32::try_from(delay).location(loc!())?,
                     );
                 },
                 RepeatInfo::Disable => {
+                    keyboard.set_compositor_side_repeat(false);
                     keyboard.change_repeat_info(0, 0);
+                },
+                RepeatInfo::CompositorSide => {
+                    // Send `rate = 0` to v4..v9 clients too so they do not
+                    // double-repeat alongside synthesized `Released`+`Pressed`.
+                    keyboard.change_repeat_info(0, 0);
+                    keyboard.set_compositor_side_repeat(true);
                 },
             },
             KeyboardEvent::Keymap(keymap) => keyboard
@@ -2167,6 +2273,9 @@ impl WprsServerState {
             session.active_pointer_gesture.take(),
             mem::take(&mut session.touch),
         );
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_compositor_side_repeat(false);
+        }
         self.seat.remove_touch();
         self.for_each_mapped_surface(|_, _, tracked| {
             tracked.pending_buffer_delta = None;
@@ -4402,6 +4511,25 @@ impl WprsServerState {
             DataEvent::DestinationEvent(DataDestinationEvent::DnDDrop { offer_id }) => {
                 debug!("drag dropped for offer {offer_id}");
                 self.handle_dnd_drop(offer_id);
+            },
+            DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDEnter {
+                surface,
+                loc,
+            }) => {
+                if let Ok((_, _, wl_surface)) = self.object_client_surface_from_id(&surface) {
+                    self.handle_internal_dnd_enter(wl_surface, loc.x, loc.y);
+                } else {
+                    warn!("Ignoring InternalDnDEnter event for unknown surface {surface:?}.");
+                }
+            },
+            DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDMotion { loc }) => {
+                self.handle_internal_dnd_motion(loc.x, loc.y);
+            },
+            DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDDrop) => {
+                self.handle_internal_dnd_drop();
+            },
+            DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDLeave) => {
+                self.handle_internal_dnd_leave();
             },
             DataEvent::TransferData(transfer_id, data) => {
                 if self.session_ref().session_locked {

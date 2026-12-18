@@ -541,7 +541,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
                 Event::PointerFrame(frames)
                     if frames
                         .iter()
-                        .any(|p| matches!(p.kind, PointerEventKind::Motion)) =>
+                        .any(|p| matches!(p.kind, PointerEventKind::Motion { .. })) =>
                 {
                     saw_pointer_motion = true;
                 },

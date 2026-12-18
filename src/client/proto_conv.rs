@@ -189,23 +189,32 @@ impl FromSctk<SctkPointerEventKind> for PointerEventKind {
         match event {
             SctkPointerEventKind::Enter { serial } => Self::Enter { serial },
             SctkPointerEventKind::Leave { serial } => Self::Leave { serial },
-            SctkPointerEventKind::Motion { time: _ } => Self::Motion,
+            SctkPointerEventKind::Motion { time } => Self::Motion { time },
             SctkPointerEventKind::Press {
-                time: _,
+                time,
                 button,
                 serial,
-            } => Self::Press { button, serial },
+            } => Self::Press {
+                time,
+                button,
+                serial,
+            },
             SctkPointerEventKind::Release {
-                time: _,
+                time,
                 button,
                 serial,
-            } => Self::Release { button, serial },
+            } => Self::Release {
+                time,
+                button,
+                serial,
+            },
             SctkPointerEventKind::Axis {
-                time: _,
+                time,
                 horizontal,
                 vertical,
                 source,
             } => Self::Axis {
+                time,
                 horizontal: AxisScroll::from_sctk(horizontal),
                 vertical: AxisScroll::from_sctk(vertical),
                 source: source.map(AxisSource::from_sctk),
