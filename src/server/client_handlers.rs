@@ -522,6 +522,10 @@ impl WprsServerState {
         let pointer = self.seat.get_pointer().location(loc!())?;
 
         for (idx, &event) in events.iter().enumerate() {
+            if !event.has_finite_floats() {
+                warn!("Ignoring pointer event with non-finite coordinates.");
+                continue;
+            }
             let res = self
                 .object_client_surface_from_id(&event.surface_id)
                 .map_err(|err| match err {
@@ -1835,9 +1839,18 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     fn handle_output(&mut self, output_event: OutputEvent) -> Result<()> {
+        const MAX_CLIENT_OUTPUTS: usize = 32;
         match output_event {
             OutputEvent::New(output) => {
+                if !output.has_valid_wire_strings() {
+                    warn!(
+                        output_id = output.id,
+                        "Ignoring OutputEvent::New with invalid wire strings."
+                    );
+                    return Ok(());
+                }
                 let output_id = output.id;
+                let output_count = self.outputs.len();
                 let local_output = match self.outputs.entry(output_id) {
                     Entry::Occupied(mut entry) => {
                         let local_output = &mut entry.get_mut().0;
@@ -1845,6 +1858,14 @@ impl WprsServerState {
                         local_output.clone()
                     },
                     Entry::Vacant(entry) => {
+                        if output_count >= MAX_CLIENT_OUTPUTS {
+                            warn!(
+                                output_id,
+                                max = MAX_CLIENT_OUTPUTS,
+                                "Ignoring OutputEvent::New: client output limit reached."
+                            );
+                            return Ok(());
+                        }
                         let mut new_output = Output::new(
                             format!("{}_{}", output_id, output.name.as_deref().unwrap_or("None")),
                             PhysicalProperties {
@@ -1866,6 +1887,13 @@ impl WprsServerState {
                 self.enter_surfaces_on_output(output_id, &local_output);
             },
             OutputEvent::Update(output) => {
+                if !output.has_valid_wire_strings() {
+                    warn!(
+                        output_id = output.id,
+                        "Ignoring OutputEvent::Update with invalid wire strings."
+                    );
+                    return Ok(());
+                }
                 let output_id = output.id;
                 let (local_output, _) = match self.outputs.entry(output_id) {
                     Entry::Occupied(entry) => entry.into_mut(),
@@ -4521,17 +4549,18 @@ impl WprsServerState {
             return;
         }
         let transfer_id = self.data_device_state.selection.allocate_transfer_id();
-        self.pipe_pump.start_write(transfer_id, fd);
-        self.serializer
-            .writer()
-            .send(SendType::Object(Request::Selection(
-                SelectionMessage::Read {
-                    kind,
-                    selection_id,
-                    transfer_id,
-                    mime_type,
-                },
-            )));
+        if self.pipe_pump.start_write(transfer_id, fd) {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Selection(
+                    SelectionMessage::Read {
+                        kind,
+                        selection_id,
+                        transfer_id,
+                        mime_type,
+                    },
+                )));
+        }
     }
 
     pub(crate) fn request_host_dnd_transfer(
@@ -4544,16 +4573,19 @@ impl WprsServerState {
             return;
         }
         let transfer_id = self.data_device_state.selection.allocate_transfer_id();
-        self.pipe_pump.start_write(transfer_id, fd);
-        self.serializer
-            .writer()
-            .send(SendType::Object(Request::Data(
-                DataRequest::DestinationRequest(DataDestinationRequest::DnDRequestDataTransfer {
-                    offer_id,
-                    mime_type,
-                    transfer_id,
-                }),
-            )));
+        if self.pipe_pump.start_write(transfer_id, fd) {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Data(
+                    DataRequest::DestinationRequest(
+                        DataDestinationRequest::DnDRequestDataTransfer {
+                            offer_id,
+                            mime_type,
+                            transfer_id,
+                        },
+                    ),
+                )));
+        }
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -4732,6 +4764,10 @@ impl WprsServerState {
                     .location(loc!())?;
             },
             DataEvent::DestinationEvent(DataDestinationEvent::DnDEnter(drag_enter)) => {
+                if !drag_enter.loc.x.is_finite() || !drag_enter.loc.y.is_finite() {
+                    warn!("Ignoring DnDEnter event with non-finite location.");
+                    return Ok(());
+                }
                 let (_, _, surface) = self
                     .object_client_surface_from_id(&drag_enter.surface)
                     .map_err(|err| match err {
@@ -4754,6 +4790,10 @@ impl WprsServerState {
                 self.handle_dnd_leave(offer_id);
             },
             DataEvent::DestinationEvent(DataDestinationEvent::DnDMotion { offer_id, loc }) => {
+                if !loc.x.is_finite() || !loc.y.is_finite() {
+                    warn!("Ignoring DnDMotion event with non-finite location.");
+                    return Ok(());
+                }
                 debug!("drag moved to {loc:?} for offer {offer_id}");
                 self.handle_dnd_motion(offer_id, loc.x, loc.y);
             },
@@ -4765,6 +4805,10 @@ impl WprsServerState {
                 surface,
                 loc,
             }) => {
+                if !loc.x.is_finite() || !loc.y.is_finite() {
+                    warn!("Ignoring InternalDnDEnter event with non-finite location.");
+                    return Ok(());
+                }
                 if let Ok((_, _, wl_surface)) = self.object_client_surface_from_id(&surface) {
                     self.handle_internal_dnd_enter(wl_surface, loc.x, loc.y);
                 } else {
@@ -4772,6 +4816,10 @@ impl WprsServerState {
                 }
             },
             DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDMotion { loc }) => {
+                if !loc.x.is_finite() || !loc.y.is_finite() {
+                    warn!("Ignoring InternalDnDMotion event with non-finite location.");
+                    return Ok(());
+                }
                 self.handle_internal_dnd_motion(loc.x, loc.y);
             },
             DataEvent::DestinationEvent(DataDestinationEvent::InternalDnDDrop) => {

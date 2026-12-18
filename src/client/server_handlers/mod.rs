@@ -1052,8 +1052,14 @@ impl WprsClientState {
                 .log_and_ignore(loc!());
             return;
         }
-        let Some(request) = self.decode_pipeline.enqueue_if_in_flight(request) else {
-            return;
+        let request = match self.decode_pipeline.enqueue_if_in_flight(request) {
+            crate::client::decode_worker::EnqueueOutcome::DispatchNow(request) => request,
+            crate::client::decode_worker::EnqueueOutcome::Queued => return,
+            crate::client::decode_worker::EnqueueOutcome::Overflow(reason) => {
+                warn!("Disconnecting transport after ordered decode queue overflow: {reason}");
+                self.disconnect_transport_with_error(reason);
+                return;
+            },
         };
         self.dispatch_ordered_request(request)
             .log_and_ignore(loc!());

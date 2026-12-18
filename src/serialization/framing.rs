@@ -1094,7 +1094,7 @@ fn read_exact_vec<R: Read>(stream: &mut R, len: usize) -> Result<Vec<u8>> {
 }
 
 /// Reads an exact known `len` bytes from `stream`, capping initial capacity so
-/// truncated streams with unbounded length headers cannot trigger oversized
+/// truncated streams with large length headers cannot trigger oversized
 /// pre-allocations.
 fn read_exact_vec_capped<R: Read>(stream: &mut R, len: usize) -> Result<Vec<u8>> {
     read_exact_vec_with_cap(stream, len, len.min(TILE_PIXELS))
@@ -1181,8 +1181,37 @@ impl Framed for usize {
     }
 }
 
+/// Hard upper bound on uncompressed framed object and byte-vector payload size
+/// (12 MiB; covers the largest valid `MessageType::Object`, an 8 MiB
+/// `ToplevelIcon`, while preventing 64 MiB zstd/rkyv heap amplification).
+pub const MAX_OBJECT_UNCOMPRESSED_BYTES: usize = 12 * 1024 * 1024;
+
+/// Hard upper bound on compressed zstd object payload size (12.25 MiB; strictly
+/// greater than `zstd_safe::compress_bound(MAX_OBJECT_UNCOMPRESSED_BYTES)`).
+pub const MAX_OBJECT_COMPRESSED_BYTES: usize = MAX_OBJECT_UNCOMPRESSED_BYTES + 256 * 1024;
+
+/// High-water capacity cap for reusable object serialization, compression, and
+/// decompression scratch buffers (`256 KiB` retains `<= 64 KiB` clipboard
+/// chunks without reallocating while releasing oversized buffers so idle RSS
+/// does not stay inflated after large objects like `ToplevelIcon`).
+pub(crate) const MAX_RETAINED_OBJECT_BUF_BYTES: usize = 256 * 1024;
+
+/// Initial capacity restored when shrinking an oversized [`ObjectDecompressor`]
+/// aligned output buffer.
+const INITIAL_OBJECT_OUTPUT_BUF_BYTES: usize = 64 * 1024;
+
+const_assert!(MAX_OBJECT_UNCOMPRESSED_BYTES <= u32::MAX as usize);
+const_assert!(MAX_OBJECT_COMPRESSED_BYTES <= u32::MAX as usize);
+const_assert!(INITIAL_OBJECT_OUTPUT_BUF_BYTES <= MAX_RETAINED_OBJECT_BUF_BYTES);
+
 impl Framed for Vec<u8> {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        if self.len() > MAX_OBJECT_UNCOMPRESSED_BYTES {
+            bail!(
+                "Framed byte vector length {} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES}).",
+                self.len()
+            );
+        }
         self.len().framed_write(stream).location(loc!())?;
         stream.write_all(self).location(loc!())?;
         Ok(())
@@ -1190,6 +1219,11 @@ impl Framed for Vec<u8> {
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
         let len = u32::framed_read(stream).location(loc!())? as usize;
+        if len > MAX_OBJECT_UNCOMPRESSED_BYTES {
+            bail!(
+                "Framed byte vector length {len} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES})."
+            );
+        }
         read_exact_vec_capped(stream, len)
     }
 }
@@ -1222,6 +1256,14 @@ enum CompressionTag {
 /// (wire-format contract; ~1 Gbps breakeven for serial level-1 object framing).
 const MAX_RAW_OBJECT_BYTES: usize = 4096;
 
+const_assert!(MAX_RAW_OBJECT_BYTES <= MAX_OBJECT_UNCOMPRESSED_BYTES);
+
+fn trim_scratch_vec(buf: &mut Vec<u8>) {
+    if buf.capacity() > MAX_RETAINED_OBJECT_BUF_BYTES {
+        drop(mem::take(buf));
+    }
+}
+
 pub struct ObjectCompressor {
     compressor: Compressor<'static>,
     zstd_scratch: Vec<u8>,
@@ -1236,28 +1278,41 @@ impl ObjectCompressor {
     }
 
     pub fn write_framed<W: Write>(&mut self, data: &[u8], stream: &mut W) -> Result<usize> {
-        let uncompressed_len =
-            u32::try_from(data.len()).context(loc!(), "framed object exceeds u32::MAX")?;
+        if data.len() > MAX_OBJECT_UNCOMPRESSED_BYTES {
+            bail!(
+                "Framed object length {} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES}).",
+                data.len()
+            );
+        }
+        let uncompressed_len = data.len() as u32;
         if data.len() > MAX_RAW_OBJECT_BYTES {
             let bound = zstd_safe::compress_bound(data.len());
             self.zstd_scratch.clear();
             self.zstd_scratch.reserve(bound);
-            let compressed_len = self
-                .compressor
-                .compress_to_buffer(data, &mut self.zstd_scratch)
+            let res = (|| -> Result<usize> {
+                let compressed_len = self
+                    .compressor
+                    .compress_to_buffer(data, &mut self.zstd_scratch)
+                    .location(loc!())?;
+                if compressed_len > MAX_OBJECT_COMPRESSED_BYTES {
+                    bail!(
+                        "Compressed object length {compressed_len} exceeds MAX_OBJECT_COMPRESSED_BYTES ({MAX_OBJECT_COMPRESSED_BYTES})."
+                    );
+                }
+                let compressed_u32 = compressed_len as u32;
+                write_fixed::<9, _>(stream, |cur| {
+                    cur.put_u32(uncompressed_len);
+                    cur.put_u8(CompressionTag::Zstd.into());
+                    cur.put_u32(compressed_u32);
+                })
                 .location(loc!())?;
-            let compressed_u32 = u32::try_from(compressed_len)
-                .context(loc!(), "compressed object exceeds u32::MAX")?;
-            write_fixed::<9, _>(stream, |cur| {
-                cur.put_u32(uncompressed_len);
-                cur.put_u8(CompressionTag::Zstd.into());
-                cur.put_u32(compressed_u32);
-            })
-            .location(loc!())?;
-            stream
-                .write_all(&self.zstd_scratch[..compressed_len])
-                .location(loc!())?;
-            Ok(compressed_len)
+                stream
+                    .write_all(&self.zstd_scratch[..compressed_len])
+                    .location(loc!())?;
+                Ok(compressed_len)
+            })();
+            trim_scratch_vec(&mut self.zstd_scratch);
+            res
         } else {
             write_fixed::<5, _>(stream, |cur| {
                 cur.put_u32(uncompressed_len);
@@ -1281,6 +1336,12 @@ fn grow_output(buf: &mut AlignedVec, len: usize) -> &mut [u8] {
     &mut buf[..len]
 }
 
+fn trim_aligned_output(buf: &mut AlignedVec) {
+    if buf.capacity() > MAX_RETAINED_OBJECT_BUF_BYTES {
+        *buf = AlignedVec::with_capacity(INITIAL_OBJECT_OUTPUT_BUF_BYTES);
+    }
+}
+
 pub struct ObjectDecompressor {
     decompressor: Decompressor<'static>,
     compressed_scratch: Vec<u8>,
@@ -1292,7 +1353,7 @@ impl ObjectDecompressor {
         Ok(Self {
             decompressor: Decompressor::new().location(loc!())?,
             compressed_scratch: Vec::new(),
-            output_buf: AlignedVec::with_capacity(64 * 1024),
+            output_buf: AlignedVec::with_capacity(INITIAL_OBJECT_OUTPUT_BUF_BYTES),
         })
     }
 
@@ -1309,47 +1370,63 @@ impl ObjectDecompressor {
         })
         .location(loc!())?;
 
-        let output_slice: &[u8] = match tag {
-            CompressionTag::Zstd => {
-                let compressed_len = usize::framed_read(stream).location(loc!())?;
-                self.compressed_scratch.clear();
-                let read = stream
-                    .take(compressed_len as u64)
-                    .read_to_end(&mut self.compressed_scratch)
-                    .location(loc!())?;
-                if read != compressed_len {
-                    bail!(
-                        "unexpected EOF reading compressed object: expected {compressed_len} bytes, got {read}"
-                    );
-                }
-                let frame_size = zstd_safe::get_frame_content_size(&self.compressed_scratch)
-                    .ok()
-                    .flatten();
-                if frame_size != Some(uncompressed_size as u64) {
-                    bail!(
-                        "zstd frame content size {frame_size:?} does not match header uncompressed_size {uncompressed_size}"
-                    );
-                }
-                let out = grow_output(&mut self.output_buf, uncompressed_size);
-                // zstd enforces decoded length == `frameContentSize` (validated above).
-                self.decompressor
-                    .decompress_to_buffer(&self.compressed_scratch, out)
-                    .location(loc!())?;
-                out
-            },
-            CompressionTag::Uncompressed => {
-                if uncompressed_size > MAX_RAW_OBJECT_BYTES {
-                    bail!(
-                        "uncompressed object length {uncompressed_size} exceeds MAX_RAW_OBJECT_BYTES ({MAX_RAW_OBJECT_BYTES})"
-                    );
-                }
-                let out = grow_output(&mut self.output_buf, uncompressed_size);
-                stream.read_exact(out).location(loc!())?;
-                out
-            },
-        };
+        let res = (|| -> Result<T> {
+            let output_slice: &[u8] = match tag {
+                CompressionTag::Zstd => {
+                    if uncompressed_size > MAX_OBJECT_UNCOMPRESSED_BYTES {
+                        bail!(
+                            "Compressed object uncompressed length {uncompressed_size} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES})."
+                        );
+                    }
+                    let compressed_len = usize::framed_read(stream).location(loc!())?;
+                    if compressed_len > MAX_OBJECT_COMPRESSED_BYTES {
+                        bail!(
+                            "Compressed object length {compressed_len} exceeds MAX_OBJECT_COMPRESSED_BYTES ({MAX_OBJECT_COMPRESSED_BYTES})."
+                        );
+                    }
+                    self.compressed_scratch.clear();
+                    let read = stream
+                        .take(compressed_len as u64)
+                        .read_to_end(&mut self.compressed_scratch)
+                        .location(loc!())?;
+                    if read != compressed_len {
+                        bail!(
+                            "unexpected EOF reading compressed object: expected {compressed_len} bytes, got {read}"
+                        );
+                    }
+                    let frame_size = zstd_safe::get_frame_content_size(&self.compressed_scratch)
+                        .ok()
+                        .flatten();
+                    if frame_size != Some(uncompressed_size as u64) {
+                        bail!(
+                            "zstd frame content size {frame_size:?} does not match header uncompressed_size {uncompressed_size}"
+                        );
+                    }
+                    let out = grow_output(&mut self.output_buf, uncompressed_size);
+                    // zstd enforces decoded length == `frameContentSize` (validated above).
+                    self.decompressor
+                        .decompress_to_buffer(&self.compressed_scratch, out)
+                        .location(loc!())?;
+                    out
+                },
+                CompressionTag::Uncompressed => {
+                    if uncompressed_size > MAX_RAW_OBJECT_BYTES {
+                        bail!(
+                            "uncompressed object length {uncompressed_size} exceeds MAX_RAW_OBJECT_BYTES ({MAX_RAW_OBJECT_BYTES})"
+                        );
+                    }
+                    let out = grow_output(&mut self.output_buf, uncompressed_size);
+                    stream.read_exact(out).location(loc!())?;
+                    out
+                },
+            };
 
-        f(output_slice)
+            f(output_slice)
+        })();
+
+        trim_scratch_vec(&mut self.compressed_scratch);
+        trim_aligned_output(&mut self.output_buf);
+        res
     }
 }
 
@@ -3694,6 +3771,34 @@ impl StreamingCompressedTiles {
     }
 }
 
+/// Hard upper bound on cumulative compressed tile payload bytes accepted for a
+/// single `RawBuffer` frame (`192 MiB`, well above 8K uncompressed RGBA).
+pub const MAX_FRAME_WIRE_BYTES: usize = 192 * 1024 * 1024;
+
+/// Bounded tile channel capacity between the wire stream reader and the decode
+/// worker for a single `RawBuffer` frame.
+pub const TILE_STREAM_CHANNEL_CAPACITY: usize = 512;
+
+/// Maximum number of interleaved `MessageType::Object` messages allowed inside
+/// a single `RawBuffer` tile stream (enforced on both sender and receiver).
+pub const MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER: usize = 512;
+
+/// Computes the cumulative compressed tile payload byte budget for a
+/// `RawBuffer` frame of dimensions `width x height`.
+pub fn max_frame_wire_bytes(width: i32, height: i32) -> usize {
+    const FRAME_WIRE_OVERHEAD_BYTES: u64 = 4 * 1024 * 1024;
+    let pixels = u64::try_from(width)
+        .unwrap_or(0)
+        .saturating_mul(u64::try_from(height).unwrap_or(0));
+    let raw_bytes = pixels.saturating_mul(4);
+    let budget = raw_bytes
+        .saturating_mul(2)
+        .saturating_add(FRAME_WIRE_OVERHEAD_BYTES);
+    usize::try_from(budget)
+        .unwrap_or(usize::MAX)
+        .min(MAX_FRAME_WIRE_BYTES)
+}
+
 pub struct CompressedTileStream {
     pub header: RawBufferHeader,
     pub tiles: Receiver<Result<CompressedTile>>,
@@ -3727,6 +3832,7 @@ impl CompressedTileStream {
     {
         Self::read_from_stream_with_interleave_and_complete(
             stream,
+            None,
             on_stream,
             on_interleaved_object,
             || {},
@@ -3737,8 +3843,13 @@ impl CompressedTileStream {
     /// reading the final tile (right before forwarding it on `tiles_tx`, or
     /// right before `on_stream` for zero-tile frames) so receive-completion
     /// timestamps exclude decode time.
+    ///
+    /// When `tile_channel_capacity` is `Some(cap)`, the internal tile channel
+    /// is bounded to `cap` entries so a streaming producer thread backpressures
+    /// against its consumer instead of buffering arbitrary tile counts in RAM.
     pub(crate) fn read_from_stream_with_interleave_and_complete<R: Read, F, G, C>(
         stream: &mut R,
+        tile_channel_capacity: Option<usize>,
         on_stream: F,
         mut on_interleaved_object: G,
         on_complete: C,
@@ -3750,9 +3861,13 @@ impl CompressedTileStream {
     {
         let header = RawBufferHeader::framed_read(stream).location(loc!())?;
         let has_alpha = header.metadata.format == BufferFormat::Argb8888;
+        let frame_wire_budget = max_frame_wire_bytes(header.metadata.width, header.metadata.height);
         let tile_rects = header.tile_rects.clone();
         let n_tiles = tile_rects.len();
-        let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+        let (tiles_tx, tiles_rx) = match tile_channel_capacity {
+            Some(cap) => crossbeam_channel::bounded(cap),
+            None => crossbeam_channel::unbounded(),
+        };
         let mut on_complete = Some(on_complete);
         if n_tiles == 0
             && let Some(cb) = on_complete.take()
@@ -3766,9 +3881,12 @@ impl CompressedTileStream {
         .location(loc!())?;
 
         let forward_err = |err: anyhow::Error| {
-            _ = tiles_tx.send(Err(anyhow!("{err:#}")));
+            _ = tiles_tx.try_send(Err(anyhow!("{err:#}")));
             err
         };
+
+        let mut total_tile_wire_bytes = 0usize;
+        let mut interleaved_objects = 0usize;
 
         for tile_idx in 0..n_tiles {
             let tile = loop {
@@ -3777,11 +3895,27 @@ impl CompressedTileStream {
                     .location(loc!())?
                 {
                     TileStreamMarker::Tile => {
-                        break CompressedTile::read_framed(&tile_rects, has_alpha, stream)
+                        let tile = CompressedTile::read_framed(&tile_rects, has_alpha, stream)
                             .map_err(forward_err)
                             .location(loc!())?;
+                        total_tile_wire_bytes =
+                            total_tile_wire_bytes.saturating_add(tile.compressed_len());
+                        if total_tile_wire_bytes > frame_wire_budget {
+                            return Err(forward_err(anyhow!(
+                                "RawBuffer cumulative tile wire payload {total_tile_wire_bytes} exceeds frame budget {frame_wire_budget}."
+                            )))
+                            .location(loc!());
+                        }
+                        break tile;
                     },
                     TileStreamMarker::InterleavedObject => {
+                        interleaved_objects += 1;
+                        if interleaved_objects > MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER {
+                            return Err(forward_err(anyhow!(
+                                "RawBuffer interleaved object count {interleaved_objects} exceeds MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER ({MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER})."
+                            )))
+                            .location(loc!());
+                        }
                         on_interleaved_object(stream)
                             .map_err(forward_err)
                             .location(loc!())?;
@@ -3797,10 +3931,9 @@ impl CompressedTileStream {
             {
                 cb();
             }
-            // Drain all `n_tiles` off `stream` even if the consumer dropped
-            // `tiles_rx` early (e.g. when `handle_buffer` fails to decode) so
-            // unread tile bytes cannot desynchronize the next `MessageType` on
-            // the socket.
+            // Drain remaining bounded `n_tiles` off `stream` even if the
+            // consumer dropped `tiles_rx` early so unread tile bytes cannot
+            // desynchronize the next `MessageType` on the socket.
             _ = tiles_tx.send(Ok(tile));
         }
         Ok(TileStreamReadOutcome::Completed)
@@ -4062,7 +4195,7 @@ impl Framed for VideoFrame {
             ))
         })
         .location(loc!())?;
-        frame.payload = read_exact_vec(stream, payload_len).location(loc!())?;
+        frame.payload = read_exact_vec_capped(stream, payload_len).location(loc!())?;
         Ok(frame)
     }
 }

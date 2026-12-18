@@ -447,6 +447,16 @@ impl WprsClientState {
                 offer_id,
                 mime_type,
             }) => {
+                if mime_type
+                    .as_deref()
+                    .is_some_and(|m| !selection::is_valid_mime_type(m))
+                {
+                    warn!(
+                        offer_id,
+                        "Ignoring DnDAcceptMimeType with invalid MIME type."
+                    );
+                    return Ok(());
+                }
                 if let Some(dnd_offer) = self.selection.dnd_offer_by_id(offer_id) {
                     // Use the host enter serial and call the raw `wl_data_offer`
                     // directly so post-drop `DndAction::Ask` accepts also go
@@ -463,11 +473,12 @@ impl WprsClientState {
                 let Some(conn_id) = writer.active_conn_id() else {
                     return Ok(());
                 };
-                let read_fd = (!self.is_session_locked())
-                    .then(|| self.selection.dnd_offer_by_id(offer_id))
-                    .flatten()
-                    .and_then(|offer| data_offer::receive(offer.inner(), mime_type.clone()).ok())
-                    .map(OwnedFd::from);
+                let read_fd = (!self.is_session_locked()
+                    && selection::is_valid_mime_type(&mime_type))
+                .then(|| self.selection.dnd_offer_by_id(offer_id))
+                .flatten()
+                .and_then(|offer| data_offer::receive(offer.inner(), mime_type.clone()).ok())
+                .map(OwnedFd::from);
                 if let Some(read_fd) = read_fd {
                     debug!(
                         offer_id,

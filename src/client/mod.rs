@@ -2855,13 +2855,14 @@ impl WprsClientState {
             matches_source,
         ) {
             let transfer_id = self.selection.coordinator.allocate_transfer_id();
-            self.pipe_pump.start_write(transfer_id, fd);
-            self.send_selection_message(SelectionMessage::Read {
-                kind,
-                selection_id,
-                transfer_id,
-                mime_type,
-            });
+            if self.pipe_pump.start_write(transfer_id, fd) {
+                self.send_selection_message(SelectionMessage::Read {
+                    kind,
+                    selection_id,
+                    transfer_id,
+                    mime_type,
+                });
+            }
         }
         true
     }
@@ -7224,6 +7225,10 @@ impl RemoteSurface {
 
         // None still has to clear a viewport we set earlier.
         let desired = viewport_state.unwrap_or_default();
+        if !desired.has_valid_bounds() {
+            warn!("Ignoring invalid wp_viewport state: {desired:?}");
+            return;
+        }
 
         let src_changed = self.current_viewport_state.src != desired.src;
         let dst_changed = self.current_viewport_state.dst != desired.dst;

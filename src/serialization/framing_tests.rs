@@ -2509,13 +2509,23 @@ fn test_read_exact_bounded_capacity_and_untrusted_cap() {
         assert!(CompressedTile::read_framed(&[rect], *has_alpha, &mut short_reader).is_err());
     }
 
-    // Unbounded `Vec::<u8>::framed_read` keeps `TILE_PIXELS` initial-cap
-    // protection against huge forged lengths on truncated streams.
-    for forged_len in [0x4000_0000u32, u32::MAX] {
+    // `Vec::<u8>::framed_read` rejects lengths above `MAX_OBJECT_UNCOMPRESSED_BYTES`
+    // immediately and keeps `TILE_PIXELS` initial-cap protection for valid-but-large
+    // truncated streams.
+    for forged_len in [
+        MAX_OBJECT_UNCOMPRESSED_BYTES as u32,
+        (MAX_OBJECT_UNCOMPRESSED_BYTES as u32) + 1,
+        0x4000_0000u32,
+        u32::MAX,
+    ] {
         let mut forged = Vec::new();
         forged_len.framed_write(&mut forged).unwrap();
         forged.extend_from_slice(&[1, 2, 3, 4]);
-        assert!(Vec::<u8>::framed_read(&mut forged.as_slice()).is_err());
+        let mut rdr = forged.as_slice();
+        assert!(Vec::<u8>::framed_read(&mut rdr).is_err());
+        if forged_len as usize > MAX_OBJECT_UNCOMPRESSED_BYTES {
+            assert_eq!(rdr.len(), 4);
+        }
     }
 
     // Valid > TILE_PIXELS payloads still round-trip through `Vec::<u8>::framed_read`.
@@ -2899,4 +2909,385 @@ fn test_band_dict_payload_and_compact_subtile_rect_rejections() {
     2u8.framed_write(&mut bad_rel).unwrap();
     bad_rel.extend_from_slice(&[200, 0, 15, 15]);
     assert!(CompressedTile::read_framed(&[parent], false, &mut bad_rel.as_slice()).is_err());
+}
+
+#[test]
+fn test_vec_u8_and_object_bound_invariants() {
+    assert!(
+        zstd_compress_bound(MAX_OBJECT_UNCOMPRESSED_BYTES) <= MAX_OBJECT_COMPRESSED_BYTES,
+        "MAX_OBJECT_COMPRESSED_BYTES ({MAX_OBJECT_COMPRESSED_BYTES}) must cover zstd compress_bound({MAX_OBJECT_UNCOMPRESSED_BYTES}) ({})",
+        zstd_compress_bound(MAX_OBJECT_UNCOMPRESSED_BYTES)
+    );
+
+    // `Vec::<u8>::framed_read` rejects `MAX_OBJECT_UNCOMPRESSED_BYTES + 1`
+    // immediately without draining trailing stream bytes.
+    let mut oversized_vec = Vec::new();
+    (MAX_OBJECT_UNCOMPRESSED_BYTES + 1)
+        .framed_write(&mut oversized_vec)
+        .unwrap();
+    oversized_vec.extend_from_slice(&[0x5Au8; 16]);
+    let mut rdr = oversized_vec.as_slice();
+    assert!(Vec::<u8>::framed_read(&mut rdr).is_err());
+    assert_eq!(rdr.len(), 16);
+
+    // Truncated `VideoFrame` claiming `MAX_VIDEO_FRAME_PAYLOAD_BYTES` fails
+    // cleanly without preallocating the full 16 MiB payload buffer.
+    let mut truncated_video = [0u8; VIDEO_FRAME_HEADER_LEN];
+    truncated_video[24..28].copy_from_slice(&640i32.to_be_bytes());
+    truncated_video[28..32].copy_from_slice(&360i32.to_be_bytes());
+    truncated_video[32..36].copy_from_slice(&(640i32 * 4).to_be_bytes());
+    truncated_video[36] = u8::from(BufferFormat::Xrgb8888);
+    truncated_video[37] = u8::from(VideoCodec::Av1);
+    truncated_video[38] = u8::from(VideoColorSpace::Bt709Full);
+    truncated_video[40..44].copy_from_slice(&640u32.to_be_bytes());
+    truncated_video[44..48].copy_from_slice(&360u32.to_be_bytes());
+    truncated_video[48..52].copy_from_slice(&(MAX_VIDEO_FRAME_PAYLOAD_BYTES as u32).to_be_bytes());
+    let mut video_wire = truncated_video.to_vec();
+    video_wire.extend_from_slice(&[0xAB; 4]);
+    assert!(VideoFrame::framed_read(&mut video_wire.as_slice()).is_err());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_object_compressor_and_decompressor_size_bounds() {
+    assert!(
+        zstd_safe::compress_bound(MAX_OBJECT_UNCOMPRESSED_BYTES) <= MAX_OBJECT_COMPRESSED_BYTES
+    );
+
+    let mut comp = ObjectCompressor::new(1).unwrap();
+    let mut decomp = ObjectDecompressor::new().unwrap();
+
+    // Real tiny valid zstd decompression bomb expanding to
+    // `MAX_OBJECT_UNCOMPRESSED_BYTES + 1` bytes.
+    let bomb_raw = vec![0u8; MAX_OBJECT_UNCOMPRESSED_BYTES + 1];
+
+    // Write-side bounds reject oversized inputs before writing any bytes.
+    let mut comp_out = Vec::new();
+    assert!(comp.write_framed(&bomb_raw, &mut comp_out).is_err());
+    assert!(comp_out.is_empty());
+
+    let mut vec_out = Vec::new();
+    assert!(bomb_raw.framed_write(&mut vec_out).is_err());
+    assert!(vec_out.is_empty());
+
+    let mut raw_zstd = Compressor::new(1).unwrap();
+    let bomb_zstd = raw_zstd.compress(&bomb_raw).unwrap();
+    assert!(
+        bomb_zstd.len() < 64 * 1024,
+        "expected tiny compressed bomb frame, got {} bytes",
+        bomb_zstd.len()
+    );
+    drop(bomb_raw);
+
+    // 1. `uncompressed_size = MAX_OBJECT_UNCOMPRESSED_BYTES + 1` with a real
+    // zstd bomb payload must be rejected immediately before reading compressed
+    // bytes or growing `output_buf` / `compressed_scratch`.
+    let mut bomb_wire = Vec::new();
+    (MAX_OBJECT_UNCOMPRESSED_BYTES + 1)
+        .framed_write(&mut bomb_wire)
+        .unwrap();
+    u8::from(CompressionTag::Zstd)
+        .framed_write(&mut bomb_wire)
+        .unwrap();
+    bomb_zstd.len().framed_write(&mut bomb_wire).unwrap();
+    bomb_wire.extend_from_slice(&bomb_zstd);
+    let mut bomb_rdr = bomb_wire.as_slice();
+    assert!(decomp.read_framed_with(&mut bomb_rdr, |_| Ok(())).is_err());
+    assert_eq!(bomb_rdr.len(), 4 + bomb_zstd.len());
+    assert!(decomp.output_buf.is_empty());
+    assert!(decomp.compressed_scratch.is_empty());
+
+    // 2. Crafted `uncompressed_size = u32::MAX` also fails immediately.
+    let mut huge_uncomp_wire = Vec::new();
+    u32::MAX.framed_write(&mut huge_uncomp_wire).unwrap();
+    u8::from(CompressionTag::Zstd)
+        .framed_write(&mut huge_uncomp_wire)
+        .unwrap();
+    huge_uncomp_wire.extend_from_slice(&[0xCC; 12]);
+    let mut huge_uncomp_rdr = huge_uncomp_wire.as_slice();
+    assert!(
+        decomp
+            .read_framed_with(&mut huge_uncomp_rdr, |_| Ok(()))
+            .is_err()
+    );
+    assert_eq!(huge_uncomp_rdr.len(), 12);
+    assert!(decomp.output_buf.is_empty());
+    assert!(decomp.compressed_scratch.is_empty());
+
+    // 3. `compressed_len = MAX_OBJECT_COMPRESSED_BYTES + 1` (and `u32::MAX`)
+    // must be rejected immediately before reading payload bytes or allocating
+    // `compressed_scratch`.
+    for bad_compressed_len in [MAX_OBJECT_COMPRESSED_BYTES + 1, u32::MAX as usize] {
+        let mut oversized_comp_wire = Vec::new();
+        (MAX_RAW_OBJECT_BYTES + 128)
+            .framed_write(&mut oversized_comp_wire)
+            .unwrap();
+        u8::from(CompressionTag::Zstd)
+            .framed_write(&mut oversized_comp_wire)
+            .unwrap();
+        bad_compressed_len
+            .framed_write(&mut oversized_comp_wire)
+            .unwrap();
+        oversized_comp_wire.extend_from_slice(&[0xDD; 16]);
+        let mut comp_rdr = oversized_comp_wire.as_slice();
+        assert!(decomp.read_framed_with(&mut comp_rdr, |_| Ok(())).is_err());
+        assert_eq!(comp_rdr.len(), 16);
+        assert!(decomp.compressed_scratch.is_empty());
+        assert!(decomp.output_buf.is_empty());
+    }
+
+    // 4. Normal payload still round-trips and reuses high-water `output_buf`.
+    let normal: Vec<u8> = (0..16_384).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+    let mut normal_wire = Vec::new();
+    comp.write_framed(&normal, &mut normal_wire).unwrap();
+    let decoded = decomp
+        .read_framed_with(&mut normal_wire.as_slice(), |s| Ok(s.to_vec()))
+        .unwrap();
+    assert_eq!(decoded, normal);
+    assert_eq!(decomp.output_buf.len(), normal.len());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_object_compressor_and_decompressor_shrink_oversized_scratch() {
+    let mut comp = ObjectCompressor::new(1).unwrap();
+    let mut decomp = ObjectDecompressor::new().unwrap();
+
+    // 4 MiB payload (> MAX_RETAINED_OBJECT_BUF_BYTES) grows scratch buffers
+    // transiently, then shrinks all three buffers back to <= 256 KiB.
+    let large: Vec<u8> = (0usize..(4 * 1024 * 1024))
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 9)) & 0xFF) as u8)
+        .collect();
+    let mut wire = Vec::new();
+    comp.write_framed(&large, &mut wire).unwrap();
+    assert!(
+        comp.zstd_scratch.capacity() <= MAX_RETAINED_OBJECT_BUF_BYTES,
+        "zstd_scratch retained {} > {MAX_RETAINED_OBJECT_BUF_BYTES}",
+        comp.zstd_scratch.capacity()
+    );
+
+    let decoded = decomp
+        .read_framed_with(&mut wire.as_slice(), |s| Ok(s.to_vec()))
+        .unwrap();
+    assert_eq!(decoded, large);
+    assert!(
+        decomp.compressed_scratch.capacity() <= MAX_RETAINED_OBJECT_BUF_BYTES,
+        "compressed_scratch retained {} > {MAX_RETAINED_OBJECT_BUF_BYTES}",
+        decomp.compressed_scratch.capacity()
+    );
+    assert!(
+        decomp.output_buf.capacity() <= MAX_RETAINED_OBJECT_BUF_BYTES,
+        "output_buf retained {} > {MAX_RETAINED_OBJECT_BUF_BYTES}",
+        decomp.output_buf.capacity()
+    );
+
+    // Follow-up small object still works cleanly with bounded buffers.
+    let small = vec![0x7Au8; 8192];
+    let mut small_wire = Vec::new();
+    comp.write_framed(&small, &mut small_wire).unwrap();
+    let decoded_small = decomp
+        .read_framed_with(&mut small_wire.as_slice(), |s| Ok(s.to_vec()))
+        .unwrap();
+    assert_eq!(decoded_small, small);
+    assert!(comp.zstd_scratch.capacity() <= MAX_RETAINED_OBJECT_BUF_BYTES);
+    assert!(decomp.compressed_scratch.capacity() <= MAX_RETAINED_OBJECT_BUF_BYTES);
+    assert!(decomp.output_buf.capacity() <= MAX_RETAINED_OBJECT_BUF_BYTES);
+}
+
+#[test]
+fn test_raw_buffer_wire_byte_budget_and_receiver_interleave_cap() {
+    assert_eq!(max_frame_wire_bytes(0, 0), 4 * 1024 * 1024);
+    assert_eq!(
+        max_frame_wire_bytes(1920, 1080),
+        2 * 1920 * 1080 * 4 + 4 * 1024 * 1024
+    );
+    assert_eq!(max_frame_wire_bytes(16_384, 16_384), MAX_FRAME_WIRE_BYTES);
+
+    // Receiver enforces `MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER` even if a
+    // malicious sender emits unlimited `InterleavedObject` markers before tile 0.
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let header = RawBufferHeader {
+        frame_seq: 1,
+        client: ClientId(1),
+        surface: WlSurfaceId(1),
+        metadata: BufferMetadata {
+            width: 8,
+            height: 8,
+            stride: 32,
+            format: BufferFormat::Xrgb8888,
+        },
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        dict_ops: Vec::new(),
+        cache_seq: 0,
+        tile_rects: vec![rect],
+    };
+    let mut wire = Vec::new();
+    header.framed_write(&mut wire).unwrap();
+    for i in 0..=(MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER as u32) {
+        TileStreamMarker::InterleavedObject
+            .framed_write(&mut wire)
+            .unwrap();
+        i.framed_write(&mut wire).unwrap();
+    }
+    let mut seen = 0usize;
+    let mut rx_opt = None;
+    let res = CompressedTileStream::read_from_stream_with_interleave(
+        &mut wire.as_slice(),
+        |stream| {
+            rx_opt = Some(stream.tiles);
+            Ok(())
+        },
+        |stream| {
+            let _ = u32::framed_read(stream)?;
+            seen += 1;
+            Ok(())
+        },
+    );
+    assert!(res.is_err());
+    assert_eq!(seen, MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER);
+    let items: Vec<Result<CompressedTile>> = rx_opt.unwrap().into_iter().collect();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].is_err());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_raw_buffer_wire_byte_budget_rejects_oversized_tile_stream() {
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 256,
+        h: 256,
+    };
+    let budget = max_frame_wire_bytes(256, 256);
+    assert_eq!(budget, 2 * 256 * 256 * 4 + 4 * 1024 * 1024);
+    let per_tile_bytes = 384 * 1024;
+    let n_tiles = budget / per_tile_bytes + 2;
+    let header = RawBufferHeader {
+        frame_seq: 7,
+        client: ClientId(1),
+        surface: WlSurfaceId(1),
+        metadata: BufferMetadata {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: BufferFormat::Xrgb8888,
+        },
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        dict_ops: Vec::new(),
+        cache_seq: 0,
+        tile_rects: vec![rect; n_tiles],
+    };
+    let mut wire = Vec::new();
+    header.framed_write(&mut wire).unwrap();
+    for idx in 0..n_tiles {
+        TileStreamMarker::Tile.framed_write(&mut wire).unwrap();
+        let tile = CompressedTile {
+            tile_idx: idx as u32,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                quality: DEFAULT_JPEG_QUALITY,
+                data: vec![0xD8; per_tile_bytes],
+                alpha: AlphaChannel::Omitted,
+            }),
+        };
+        tile.write_framed(rect, false, &mut wire).unwrap();
+    }
+    let mut rx_opt = None;
+    let res = CompressedTileStream::read_from_stream(&mut wire.as_slice(), |stream| {
+        rx_opt = Some(stream.tiles);
+        Ok(())
+    });
+    assert!(res.is_err());
+    let items: Vec<Result<CompressedTile>> = rx_opt.unwrap().into_iter().collect();
+    assert!(items.last().is_some_and(Result::is_err));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_raw_buffer_bounded_tile_channel_backpressure() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::time::Duration;
+
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let n_tiles = 12usize;
+    let header = RawBufferHeader {
+        frame_seq: 11,
+        client: ClientId(1),
+        surface: WlSurfaceId(1),
+        metadata: BufferMetadata {
+            width: 8,
+            height: 8,
+            stride: 32,
+            format: BufferFormat::Xrgb8888,
+        },
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        dict_ops: Vec::new(),
+        cache_seq: 0,
+        tile_rects: vec![rect; n_tiles],
+    };
+    let mut wire = Vec::new();
+    header.framed_write(&mut wire).unwrap();
+    for idx in 0..n_tiles {
+        TileStreamMarker::Tile.framed_write(&mut wire).unwrap();
+        let tile = CompressedTile {
+            tile_idx: idx as u32,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Solid([idx as u8, 1, 2, 0xFF])),
+        };
+        tile.write_framed(rect, false, &mut wire).unwrap();
+    }
+
+    let (stream_tx, stream_rx) = crossbeam_channel::bounded(1);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let producer = thread::spawn(move || {
+        let outcome = CompressedTileStream::read_from_stream_with_interleave_and_complete(
+            &mut wire.as_slice(),
+            Some(4),
+            |stream| {
+                stream_tx.send(stream).unwrap();
+                Ok(())
+            },
+            |_| bail!("unexpected interleaved object"),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(outcome, TileStreamReadOutcome::Completed);
+        done_bg.store(true, Ordering::Release);
+    });
+
+    let stream = stream_rx.recv().unwrap();
+    // Bounded channel capacity is 4, so the 12-tile producer must block until we
+    // begin draining tiles.
+    thread::sleep(Duration::from_millis(30));
+    assert!(!done.load(Ordering::Acquire));
+
+    let received: Vec<CompressedTile> = stream
+        .tiles
+        .into_iter()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(received.len(), n_tiles);
+    producer.join().unwrap();
+    assert!(done.load(Ordering::Acquire));
 }
