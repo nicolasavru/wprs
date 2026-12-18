@@ -2354,6 +2354,7 @@ impl WprsServerState {
             self.teardown_local_dmabuf_session_globals();
             return;
         };
+        session.link_estimator.set_force_fast_link(false);
         if notify_detached {
             self.notify_systemd_status(systemd::STATUS_DETACHED);
         }
@@ -3821,6 +3822,7 @@ impl WprsServerState {
         if acked_cache_seq != 0 {
             self.verify_and_prune_tile_cache_ack(acked_cache_seq, cache_state_digest);
         }
+        _ = self.maybe_poll_transport_link_stats(now);
         self.sync_link_limits();
         self.flush_deferred_surfaces();
         self.maybe_schedule_or_run_idle_refresh(now);
@@ -3829,11 +3831,18 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     fn handle_heartbeat(&mut self, seq: u64, last_rtt_us: Option<u32>) -> Result<()> {
+        let now = Instant::now();
+        let mut link_updated = false;
         if let Some(rtt_us) = last_rtt_us {
-            let now = Instant::now();
             self.session_mut()
                 .link_estimator
                 .record_heartbeat_rtt(Duration::from_micros(u64::from(rtt_us)), now);
+            link_updated = true;
+        }
+        if self.maybe_poll_transport_link_stats(now) {
+            link_updated = true;
+        }
+        if link_updated {
             self.sync_link_limits();
         }
         let uplink_congested = self.session_ref().link_estimator.is_uplink_congested();
@@ -4381,6 +4390,9 @@ impl WprsServerState {
             peer_supports_av1,
             attach_info.local_fd_channel,
         ));
+        self.session_mut()
+            .link_estimator
+            .set_force_fast_link(attach_info.is_vsock);
         self.notify_systemd_status(systemd::STATUS_ATTACHED);
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.discard_shadow = true;

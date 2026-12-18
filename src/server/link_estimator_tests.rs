@@ -36,6 +36,7 @@ use crate::server::link_estimator::LinkEstimator;
 use crate::server::link_estimator::LinkSpeedTier;
 use crate::server::link_estimator::MIN_RTT_WINDOW;
 use crate::server::link_estimator::STRIP_RANS_MAX_BPS;
+use crate::transport::TransportLinkStats;
 
 #[test]
 fn test_inactive_for_lossless_and_disabled_config() {
@@ -1506,4 +1507,48 @@ fn test_allows_immediate_idle_frame_wake_gates_on_in_flight_and_congestion() {
     now += Duration::from_millis(300);
     est.on_backpressure_saturation(now, Duration::from_millis(60));
     assert!(!est.allows_immediate_idle_frame_wake(0));
+}
+
+#[test]
+fn test_record_transport_stats_delivery_rate_and_notsent_bytes() {
+    let t0 = Instant::now();
+    let mut est = LinkEstimator::new(
+        AdaptiveHybridConfig::default(),
+        CompressionMode::hybrid_default(),
+        4,
+        60,
+        3,
+    );
+    est.set_force_fast_link(true);
+    assert!(est.should_use_fast_link());
+
+    // Initial direct TCP_INFO seeds `min_rtt` and `estimated_bps` when un-app-limited.
+    est.record_transport_stats(
+        TransportLinkStats {
+            rtt: Some(Duration::from_millis(24)),
+            min_rtt: Some(Duration::from_millis(20)),
+            delivery_rate_bps: Some(80_000_000),
+            notsent_bytes: Some(0),
+        },
+        t0,
+    );
+    let snap = est.status(0, 0);
+    assert_eq!(snap.min_rtt, Some(Duration::from_millis(20)));
+    assert_eq!(snap.estimated_bps, Some(80_000_000));
+    let budget_empty_queue = est.in_flight_wire_byte_budget().unwrap();
+
+    // App-limited sample (`delivery_rate_bps == None`) leaves `estimated_bps` untouched,
+    // while `notsent_bytes` trims the in-flight budget and drops FastLink once >= 5 ms queued.
+    est.record_transport_stats(
+        TransportLinkStats {
+            rtt: Some(Duration::from_millis(30)),
+            min_rtt: None,
+            delivery_rate_bps: None,
+            notsent_bytes: Some(100_000), // 100 KB @ 80 Mbps = 10 ms >= 5 ms
+        },
+        t0 + Duration::from_millis(100),
+    );
+    assert_eq!(est.status(0, 0).estimated_bps, Some(80_000_000));
+    assert!(est.in_flight_wire_byte_budget().unwrap() < budget_empty_queue);
+    assert!(!est.should_use_fast_link());
 }

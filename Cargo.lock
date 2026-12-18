@@ -581,18 +581,6 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "enum-as-inner"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1e6a265c649f3f5979b601d26f1d05ada116434c87741c9493cb56218f76cbc"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "enum-as-inner"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0359ee92f81184d7985519e474bda2a5738476334edd3746c9b1265c067afe70"
@@ -1165,6 +1153,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -2074,20 +2063,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sysctl"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cca424247104946a59dacd27eaad296223b7feec3d168a6dd04585183091eb0b"
-dependencies = [
- "bitflags",
- "byteorder",
- "enum-as-inner 0.6.1",
- "libc",
- "thiserror 2.0.21",
- "walkdir",
-]
-
-[[package]]
 name = "target-tuple"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2471,6 +2446,16 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vsock"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b7d4dba01e366e2ffbdf0700b1876f747c548db72dced534de41c54945c0148"
+dependencies = [
+ "libc",
+ "nix 0.31.4",
+]
 
 [[package]]
 name = "wait-timeout"
@@ -2948,7 +2933,7 @@ dependencies = [
  "cmake",
  "criterion",
  "crossbeam-channel",
- "enum-as-inner 0.7.0",
+ "enum-as-inner",
  "futures-core",
  "getrandom",
  "glycin-ng-rav1d",
@@ -2970,9 +2955,9 @@ dependencies = [
  "serde_json",
  "smithay",
  "smithay-client-toolkit",
+ "socket2",
  "static_assertions",
  "syn 2.0.119",
- "sysctl",
  "tracing",
  "tracing-subscriber",
  "tracing-tracy",
@@ -2981,6 +2966,7 @@ dependencies = [
  "turbojpeg",
  "turbojpeg-sys",
  "url",
+ "vsock",
  "wayland-protocols-experimental",
  "wayland-scanner",
  "wayland-server",

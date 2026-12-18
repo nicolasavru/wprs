@@ -31,6 +31,7 @@ use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::TILE_H;
 use crate::serialization::framing::TILE_W;
 use crate::serialization::framing::TileRect;
+use crate::transport::TransportLinkStats;
 use crate::video::tracker::LinkSnapshot;
 
 /// Two-window baseline `min_rtt` refresh interval so upward route shifts
@@ -831,6 +832,7 @@ pub struct LinkEstimator {
     owd_tracker: OwdTracker,
     last_bandwidth_usage: BandwidthUsage,
     estimated_bps: Option<u64>,
+    last_notsent_bytes: Option<u32>,
     last_overuse_backoff_at: Option<Instant>,
     clean_hold_since: Option<Instant>,
     last_bw_probe_at: Option<Instant>,
@@ -882,6 +884,7 @@ impl LinkEstimator {
             owd_tracker: OwdTracker::default(),
             last_bandwidth_usage: BandwidthUsage::Normal,
             estimated_bps: None,
+            last_notsent_bytes: None,
             last_overuse_backoff_at: None,
             clean_hold_since: None,
             last_bw_probe_at: None,
@@ -1218,8 +1221,11 @@ impl LinkEstimator {
         const MAX_IN_FLIGHT_WIRE_BYTES: u64 = 40_000_000;
         let bps = self.estimated_bps?;
         let min_rtt_us = self.min_rtt.min_rtt().map_or(0, |d| d.as_micros());
-        let bytes =
+        let mut bytes =
             (u128::from(bps).saturating_mul(min_rtt_us + TARGET_IN_FLIGHT_QUEUE_US)) / 8_000_000;
+        if let Some(notsent) = self.last_notsent_bytes {
+            bytes = bytes.saturating_sub(u128::from(notsent));
+        }
         Some(
             (bytes.min(u128::from(MAX_IN_FLIGHT_WIRE_BYTES)) as u64)
                 .clamp(MIN_IN_FLIGHT_WIRE_BYTES, MAX_IN_FLIGHT_WIRE_BYTES),
@@ -1563,6 +1569,50 @@ impl LinkEstimator {
             self.target_framerate_hz = next;
             self.last_fps_change_at = Some(now);
         }
+    }
+
+    /// Feeds transport-layer link metrics (such as Linux `TCP_INFO` from a
+    /// direct non-loopback TCP stream) into `min_rtt`, `estimated_bps`, and
+    /// kernel send-queue accounting.
+    ///
+    /// `delivery_rate_bps` must already exclude application-limited samples;
+    /// when present it is smoothed directly into `estimated_bps`. When
+    /// `notsent_bytes` is present it reduces [`Self::in_flight_wire_byte_budget`]
+    /// and disengages [`LinkSpeedTier::FastLink`] if the queued bytes alone
+    /// imply queuing delay `>= FAST_LINK_MAX_QUEUE_DELAY`.
+    pub fn record_transport_stats(&mut self, stats: TransportLinkStats, now: Instant) {
+        let now_ms = self.server_time_us(now) as f64 / 1_000.0;
+        let overusing = self.owd_tracker.downlink_trendline.state_at(now_ms)
+            == BandwidthUsage::Overusing
+            || self.rtt_trendline.state_at(now_ms) == BandwidthUsage::Overusing;
+        if let Some(min_rtt) = stats.min_rtt.filter(|d| !d.is_zero()) {
+            self.min_rtt.update(min_rtt, now, !overusing);
+        } else if let Some(rtt) = stats.rtt.filter(|d| !d.is_zero()) {
+            self.min_rtt.update(rtt, now, !overusing);
+        }
+        if let Some(delivery_bps) = stats.delivery_rate_bps.filter(|&bps| bps > 0) {
+            let clamped = delivery_bps.clamp(MIN_ESTIMATED_BPS, MAX_ESTIMATED_BPS);
+            self.estimated_bps = Some(match self.estimated_bps {
+                Some(prev) => Self::smooth_bps(prev, clamped),
+                None => clamped,
+            });
+        }
+        if let Some(notsent) = stats.notsent_bytes {
+            self.last_notsent_bytes = Some(notsent);
+            if notsent > 0
+                && let Some(bps) = self.estimated_bps
+            {
+                let queued_ns = u128::from(notsent)
+                    .saturating_mul(8_000_000_000)
+                    .checked_div(u128::from(bps.max(1)))
+                    .unwrap_or(0);
+                if queued_ns >= FAST_LINK_MAX_QUEUE_DELAY.as_nanos() {
+                    self.fast_link_active = false;
+                    self.fast_link_streak = 0;
+                }
+            }
+        }
+        self.reconcile_optimize_coding_config();
     }
 
     /// Feeds a client-measured `Event::Heartbeat` round-trip probe into the

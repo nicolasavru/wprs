@@ -853,6 +853,56 @@ fn test_force_and_allow_force_disconnect_cli_parsing() {
             .run_inner(&["--auto-reconnect", "--no-auto-reconnect"][..])
             .is_err()
     );
+
+    let tcp_opts = allow_insecure_tcp().to_options();
+    assert_eq!(tcp_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        tcp_opts.run_inner(&["--allow-insecure-tcp"][..]).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        tcp_opts
+            .run_inner(&["--no-allow-insecure-tcp"][..])
+            .unwrap(),
+        Some(false)
+    );
+    assert!(
+        tcp_opts
+            .run_inner(&["--allow-insecure-tcp", "--no-allow-insecure-tcp"][..])
+            .is_err()
+    );
+
+    let sock_opts = socket().to_options();
+    assert_eq!(sock_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        sock_opts
+            .run_inner(&["--socket", "/tmp/custom.sock"][..])
+            .unwrap(),
+        Some(TransportEndpoint::Unix(PathBuf::from("/tmp/custom.sock")))
+    );
+    assert_eq!(
+        sock_opts
+            .run_inner(&["--socket", "tcp://127.0.0.1:4444"][..])
+            .unwrap(),
+        Some(TransportEndpoint::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 4444,
+        })
+    );
+    assert_eq!(
+        sock_opts
+            .run_inner(&["--socket", "vsock://host:5000"][..])
+            .unwrap(),
+        Some(TransportEndpoint::Vsock {
+            cid: vsock::VMADDR_CID_HOST,
+            port: 5000,
+        })
+    );
+    assert!(
+        sock_opts
+            .run_inner(&["--socket", "http://127.0.0.1:80"][..])
+            .is_err()
+    );
 }
 
 #[test]
@@ -872,6 +922,40 @@ fn test_wayland_fd_cli_parsing() {
         assert!(
             fd_opts.run_inner(&["--wayland-fd", bad][..]).is_err(),
             "expected error for --wayland-fd {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn test_tcp_bbr_and_vsock_allowed_cids_cli_parsing() {
+    let empty: &[&str] = &[];
+    let bbr_opts = tcp_bbr().to_options();
+    assert_eq!(bbr_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(bbr_opts.run_inner(&["--tcp-bbr"][..]).unwrap(), Some(true));
+    assert_eq!(
+        bbr_opts.run_inner(&["--no-tcp-bbr"][..]).unwrap(),
+        Some(false)
+    );
+    assert!(
+        bbr_opts
+            .run_inner(&["--tcp-bbr", "--no-tcp-bbr"][..])
+            .is_err()
+    );
+
+    let cid_opts = vsock_allowed_cids().to_options();
+    assert_eq!(cid_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        cid_opts
+            .run_inner(&["--vsock-allowed-cid", "host", "--vsock-allowed-cid", "7"][..])
+            .unwrap(),
+        Some(vec![vsock::VMADDR_CID_HOST, 7])
+    );
+    for bad in ["any", "4294967295", "not-a-cid", ""] {
+        assert!(
+            cid_opts
+                .run_inner(&["--vsock-allowed-cid", bad][..])
+                .is_err(),
+            "expected error for --vsock-allowed-cid {bad:?}"
         );
     }
 }

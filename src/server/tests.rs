@@ -6328,3 +6328,54 @@ fn test_wprsd_set_log_level_control_and_wire_events() {
     let reply_levels: LogLevels = serde_json::from_str(&reply_json).unwrap();
     assert_eq!(reply_levels.stderr, "warn");
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_vsock_connect_enables_force_fast_link_and_non_vsock_or_disconnect_clears_it() {
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let serializer = Serializer::new_test_server();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        Some(100),
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let (c_vsock, _rx1) = state.serializer.connect_test_client();
+    state.handle_event(
+        c_vsock,
+        RecvType::Connected(ClientAttachInfo {
+            is_vsock: true,
+            ..ClientAttachInfo::default()
+        }),
+    );
+    assert!(
+        state
+            .session
+            .as_ref()
+            .unwrap()
+            .link_estimator
+            .should_use_fast_link()
+    );
+
+    // Disconnecting drops the forced fast-link session cleanly.
+    state.handle_event(c_vsock, RecvType::Disconnected);
+    assert!(state.session.is_none());
+
+    // Subsequent non-vsock connection starts with `force_fast_link == false`.
+    let (c_tcp, _rx2) = state.serializer.connect_test_client();
+    state.handle_event(c_tcp, RecvType::Connected(ClientAttachInfo::default()));
+    assert!(
+        !state
+            .session
+            .as_ref()
+            .unwrap()
+            .link_estimator
+            .should_use_fast_link()
+    );
+}
