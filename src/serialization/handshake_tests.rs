@@ -547,7 +547,7 @@ fn test_deadline_reader_enforces_cumulative_timeout() {
     }
 
     impl ReadTimeout for TrickleMock {
-        fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
             self.timeouts.borrow_mut().push(dur);
             Ok(())
         }

@@ -34,6 +34,7 @@ use num_enum::TryFromPrimitive;
 use crate::prelude::*;
 use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::wayland::VideoCodec;
+use crate::transport::StreamReadHalf;
 use crate::transport::TransportStream;
 
 pub(crate) const HANDSHAKE_MAGIC: [u8; 4] = *b"WPRS";
@@ -79,23 +80,29 @@ pub(crate) const MAX_CONCURRENT_HANDSHAKES: usize = 16;
 
 /// Minimal timeout-configuration surface required by [`DeadlineReader`].
 pub(crate) trait ReadTimeout {
-    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
+    fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()>;
 }
 
 impl ReadTimeout for UnixStream {
-    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+    fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
         Self::set_read_timeout(self, dur)
     }
 }
 
 impl ReadTimeout for TransportStream {
-    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+    fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
         Self::set_read_timeout(self, dur)
     }
 }
 
+impl ReadTimeout for Box<dyn StreamReadHalf> {
+    fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
+        (**self).set_read_timeout(dur)
+    }
+}
+
 impl<T: ReadTimeout + ?Sized> ReadTimeout for &mut T {
-    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+    fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
         (**self).set_read_timeout(dur)
     }
 }

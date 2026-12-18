@@ -72,6 +72,12 @@ use wprs::state_dir;
 use wprs::systemd;
 use wprs::systemd::InheritedSocketSource;
 use wprs::systemd::TerminationSignalSource;
+#[cfg(feature = "quic")]
+use wprs::transport::MultiStreamListener;
+#[cfg(not(feature = "quic"))]
+use wprs::transport::QUIC_FEATURE_REQUIRED_MSG;
+use wprs::transport::QuicEndpoint;
+use wprs::transport::ServerTransportListener;
 use wprs::transport::TransportBindOptions;
 use wprs::transport::TransportEndpoint;
 use wprs::transport::TransportListener;
@@ -123,6 +129,11 @@ wprs::define_bin_config! {
         #[serde(skip_serializing)]
         wayland_fd: Option<RawFd> = None => args::wayland_fd(),
         socket: TransportEndpoint = args::default_socket_endpoint() => args::socket(),
+        #[serde(skip_serializing)]
+        print_quic_id: bool = false => args::print_quic_id(),
+        quic_listen: Option<QuicEndpoint> = None => args::quic_listen(),
+        quic_key: Option<PathBuf> = None => args::quic_key(),
+        quic_authorized_clients: Option<PathBuf> = None => args::quic_authorized_clients(),
         allow_insecure_tcp: bool = false => args::allow_insecure_tcp(),
         tcp_bbr: bool = false => args::tcp_bbr(),
         vsock_allowed_cids: Vec<u32> = Vec::new() => args::vsock_allowed_cids(),
@@ -414,6 +425,32 @@ fn start_xwayland(
     Ok(Some(monitor))
 }
 
+#[cfg(feature = "quic")]
+fn resolve_server_quic_id(key_path: Option<&Path>) -> Result<String> {
+    let resolved = match key_path {
+        Some(path) => path.to_path_buf(),
+        None => wprs::quic::default_server_key_path().location(loc!())?,
+    };
+    wprs::quic::load_or_create_endpoint_id(&resolved).location(loc!())
+}
+
+#[cfg(not(feature = "quic"))]
+fn resolve_server_quic_id(_key_path: Option<&Path>) -> Result<String> {
+    bail!("{QUIC_FEATURE_REQUIRED_MSG}");
+}
+
+fn validate_optional_path(name: &str, path: Option<&Path>) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || path.to_str().is_some_and(|s| s.trim().is_empty())
+    {
+        bail!("Invalid {name}: expected a non-empty file path without NUL bytes.");
+    }
+    Ok(())
+}
+
 #[allow(clippy::missing_panics_doc)]
 pub fn main() -> Result<()> {
     let (mut config, overrides) =
@@ -423,6 +460,26 @@ pub fn main() -> Result<()> {
         let mut merged = config.content_type_rules.clone();
         merged.append(&mut config.video_mode.content_type_rules);
         config.video_mode.content_type_rules = merged;
+    }
+    validate_optional_path("quic_key", config.quic_key.as_deref()).location(loc!())?;
+    validate_optional_path(
+        "quic_authorized_clients",
+        config.quic_authorized_clients.as_deref(),
+    )
+    .location(loc!())?;
+    if config.print_quic_id {
+        let id = resolve_server_quic_id(config.quic_key.as_deref()).location(loc!())?;
+        println!("{id}");
+        return Ok(());
+    }
+    if config.socket.is_quic() && config.quic_listen.is_some() {
+        bail!(
+            "Cannot set both --socket quic://... and --quic-listen quic://...; use --socket for QUIC-only mode or --quic-listen alongside a Unix/TCP/vsock --socket."
+        );
+    }
+    #[cfg(not(feature = "quic"))]
+    if config.socket.is_quic() || config.quic_listen.is_some() {
+        bail!("{QUIC_FEATURE_REQUIRED_MSG}");
     }
     config.adaptive_hybrid.validate().location(loc!())?;
     config.video_mode.validate().location(loc!())?;
@@ -481,41 +538,115 @@ pub fn main() -> Result<()> {
         allow_force_disconnect: config.allow_force_disconnect,
         ..ServerOptions::default()
     };
-    let (mut serializer, transport_socket_guard) = match activation.transport_listener {
+    let mut listeners: Vec<ServerTransportListener> = Vec::new();
+    #[cfg(feature = "quic")]
+    let mut quic_bootstrap: Option<wprs::quic::QuicBootstrapHandle> = None;
+    let transport_socket_guard = match activation.transport_listener {
         Some(transport) => {
             info!(
                 path = ?transport.bound_path,
                 "Adopted socket-activated wprsd transport listener.",
             );
-            let serializer =
-                Serializer::new_server_from_listener(transport.listener, server_options)
-                    .location(loc!())?;
-            (serializer, None)
+            listeners.push(ServerTransportListener::ByteStream(
+                TransportListener::from_unix_listener(transport.listener),
+            ));
+            None
         },
-        None => {
-            if let Some(unix_path) = config.socket.unix_path() {
-                state_dir::ensure_socket_parent_dir(unix_path, &runtime_dir).location(loc!())?;
-            }
-            let bind_options = TransportBindOptions {
-                allow_insecure_tcp: config.allow_insecure_tcp,
-                tcp_bbr: config.tcp_bbr,
-                vsock_allowed_cids: config.vsock_allowed_cids.clone(),
-            };
-            let (listener, socket_guard) =
-                TransportListener::bind(&config.socket, &bind_options).location(loc!())?;
-            let bound_endpoint = listener
-                .local_endpoint()
-                .unwrap_or_else(|_| config.socket.clone());
-            info!(
-                endpoint = %bound_endpoint,
-                "Listening for wprsc transport connections.",
-            );
-            let serializer =
-                Serializer::new_server_from_transport_listener(listener, server_options)
+        None => match &config.socket {
+            TransportEndpoint::Quic(quic_ep) => {
+                #[cfg(feature = "quic")]
+                {
+                    let quic_cfg = wprs::quic::QuicServerConfig::load(
+                        config.quic_key.as_deref(),
+                        config.quic_authorized_clients.as_deref(),
+                    )
                     .location(loc!())?;
-            (serializer, socket_guard)
+                    let quic_listener =
+                        wprs::quic::QuicListener::bind(quic_ep, quic_cfg).location(loc!())?;
+                    let bound_endpoint = quic_listener
+                        .local_endpoint()
+                        .unwrap_or_else(|_| config.socket.clone());
+                    info!(
+                        endpoint = %bound_endpoint,
+                        endpoint_id = %quic_listener.endpoint_id(),
+                        "Listening for wprsc QUIC transport connections.",
+                    );
+                    quic_bootstrap = Some(quic_listener.bootstrap_handle());
+                    listeners.push(ServerTransportListener::MultiStream(Box::new(
+                        quic_listener,
+                    )));
+                    None
+                }
+                #[cfg(not(feature = "quic"))]
+                {
+                    let _ = quic_ep;
+                    bail!("{QUIC_FEATURE_REQUIRED_MSG}");
+                }
+            },
+            _ => {
+                if let Some(unix_path) = config.socket.unix_path() {
+                    state_dir::ensure_socket_parent_dir(unix_path, &runtime_dir)
+                        .location(loc!())?;
+                }
+                let bind_options = TransportBindOptions {
+                    allow_insecure_tcp: config.allow_insecure_tcp,
+                    tcp_bbr: config.tcp_bbr,
+                    vsock_allowed_cids: config.vsock_allowed_cids.clone(),
+                };
+                let (listener, socket_guard) =
+                    TransportListener::bind(&config.socket, &bind_options).location(loc!())?;
+                let bound_endpoint = listener
+                    .local_endpoint()
+                    .unwrap_or_else(|_| config.socket.clone());
+                info!(
+                    endpoint = %bound_endpoint,
+                    "Listening for wprsc transport connections.",
+                );
+                listeners.push(ServerTransportListener::ByteStream(listener));
+                socket_guard
+            },
         },
     };
+    if let Some(quic_ep) = &config.quic_listen {
+        #[cfg(feature = "quic")]
+        {
+            let quic_cfg = wprs::quic::QuicServerConfig::load(
+                config.quic_key.as_deref(),
+                config.quic_authorized_clients.as_deref(),
+            )
+            .location(loc!())?;
+            let quic_listener =
+                wprs::quic::QuicListener::bind(quic_ep, quic_cfg).location(loc!())?;
+            let bound_endpoint = quic_listener
+                .local_endpoint()
+                .unwrap_or_else(|_| TransportEndpoint::Quic(quic_ep.clone()));
+            info!(
+                endpoint = %bound_endpoint,
+                endpoint_id = %quic_listener.endpoint_id(),
+                "Listening for wprsc secondary QUIC transport connections.",
+            );
+            quic_bootstrap = Some(quic_listener.bootstrap_handle());
+            listeners.push(ServerTransportListener::MultiStream(Box::new(
+                quic_listener,
+            )));
+        }
+        #[cfg(not(feature = "quic"))]
+        {
+            let _ = quic_ep;
+            bail!("{QUIC_FEATURE_REQUIRED_MSG}");
+        }
+    }
+    let mut listeners = listeners.into_iter();
+    let primary_listener = listeners
+        .next()
+        .expect("wprsd always binds at least one transport listener");
+    let extra_listeners: Vec<ServerTransportListener> = listeners.collect();
+    let mut serializer = Serializer::new_server_from_server_listeners(
+        primary_listener,
+        extra_listeners,
+        server_options,
+    )
+    .location(loc!())?;
     let reader = serializer.reader().location(loc!())?;
 
     let inherited_wayland_listener = match activation.wayland_listener {
@@ -561,6 +692,10 @@ pub fn main() -> Result<()> {
     state.set_wayland_display(config.wayland_display.clone());
     state.set_xwayland_backend(config.xwayland);
     state.set_systemd_notifier(activation.notifier.clone());
+    #[cfg(feature = "quic")]
+    if let Some(handle) = quic_bootstrap {
+        state.set_quic_bootstrap(handle);
+    }
     state.set_framerate_setting(config.framerate);
     state
         .set_adaptive_hybrid_config(config.adaptive_hybrid.clone())

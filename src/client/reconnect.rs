@@ -38,6 +38,7 @@ use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::Serializer;
 use crate::time::BootTime;
+use crate::transport::MultiStreamDialer;
 use crate::transport::TransportConnectOptions;
 use crate::transport::TransportEndpoint;
 
@@ -201,12 +202,53 @@ impl ReconnectBackoff {
     }
 }
 
+/// Connects `wprsc` to `endpoint`, automatically falling back to
+/// `fallback_endpoint` on an initial QUIC transport error (for example when
+/// UDP is blocked by a firewall).
+///
+/// Handshake rejections (`AlreadyConnected`, `VersionMismatch`, `Displaced`)
+/// are never masked by fallback. Returns the connected [`Serializer`] together
+/// with the active [`TransportEndpoint`] that succeeded.
+pub fn connect_client_with_fallback(
+    endpoint: &TransportEndpoint,
+    fallback_endpoint: Option<&TransportEndpoint>,
+    transport_options: TransportConnectOptions,
+    quic_dialer: Option<&Arc<dyn MultiStreamDialer>>,
+    connect_options: ClientConnectOptions,
+) -> std::result::Result<(Serializer<Event, Request>, TransportEndpoint), DisconnectReason> {
+    match Serializer::new_client_at_endpoint_with_dialer(
+        endpoint,
+        transport_options,
+        quic_dialer,
+        connect_options.clone(),
+    ) {
+        Ok(serializer) => Ok((serializer, endpoint.clone())),
+        Err(reason @ DisconnectReason::TransportError(_)) if endpoint.is_quic() => {
+            let Some(fallback) = fallback_endpoint else {
+                return Err(reason);
+            };
+            warn!(
+                quic_endpoint = %endpoint,
+                fallback_endpoint = %fallback,
+                %reason,
+                "Initial QUIC connection failed; falling back to secondary transport.",
+            );
+            let serializer =
+                Serializer::new_client_at_endpoint(fallback, transport_options, connect_options)?;
+            Ok((serializer, fallback.clone()))
+        },
+        Err(reason) => Err(reason),
+    }
+}
+
 /// Configuration for `wprsc`'s `calloop` transport and auto-reconnect driver.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ReconnectConfig {
     pub endpoint: TransportEndpoint,
+    pub fallback_endpoint: Option<TransportEndpoint>,
     pub allow_insecure_tcp: bool,
     pub tcp_bbr: bool,
+    pub quic_dialer: Option<Arc<dyn MultiStreamDialer>>,
     pub connect_options: ClientConnectOptions,
     pub auto_reconnect: bool,
     pub initial_backoff: Duration,
@@ -223,8 +265,10 @@ impl ReconnectConfig {
     ) -> Self {
         Self {
             endpoint: endpoint.into(),
+            fallback_endpoint: None,
             allow_insecure_tcp: false,
             tcp_bbr: false,
+            quic_dialer: None,
             connect_options,
             auto_reconnect,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
@@ -241,6 +285,16 @@ impl ReconnectConfig {
 
     pub const fn with_tcp_bbr(mut self, tcp_bbr: bool) -> Self {
         self.tcp_bbr = tcp_bbr;
+        self
+    }
+
+    pub fn with_fallback_endpoint(mut self, fallback_endpoint: Option<TransportEndpoint>) -> Self {
+        self.fallback_endpoint = fallback_endpoint;
+        self
+    }
+
+    pub fn with_quic_dialer(mut self, quic_dialer: Option<Arc<dyn MultiStreamDialer>>) -> Self {
+        self.quic_dialer = quic_dialer;
         self
     }
 }
@@ -507,7 +561,9 @@ impl WprsClientState {
         &mut self,
         attempt_id: u64,
         endpoint: TransportEndpoint,
+        fallback_endpoint: Option<TransportEndpoint>,
         transport_options: TransportConnectOptions,
+        quic_dialer: Option<Arc<dyn MultiStreamDialer>>,
         mut connect_options: ClientConnectOptions,
     ) {
         connect_options.tile_cache_l2 = self.tile_cache_l2.clamped();
@@ -520,19 +576,21 @@ impl WprsClientState {
         if let Err(err) = thread::Builder::new()
             .name("wprsc-reconnect".to_string())
             .spawn(move || {
-                let outcome = Serializer::new_client_at_endpoint(
+                let outcome = connect_client_with_fallback(
                     &endpoint,
+                    fallback_endpoint.as_ref(),
                     transport_options,
+                    quic_dialer.as_ref(),
                     connect_options,
                 );
                 if worker_cancelled.load(Ordering::Acquire) {
-                    if let Ok(serializer) = outcome {
+                    if let Ok((serializer, _)) = outcome {
                         serializer.disconnect_active_connection();
                     }
                     return;
                 }
                 if let Err(send_err) = result_tx.send(outcome)
-                    && let Ok(serializer) = send_err.0
+                    && let Ok((serializer, _)) = send_err.0
                 {
                     serializer.disconnect_active_connection();
                 }
@@ -578,37 +636,57 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn on_backoff_timer_fired(&mut self, expected_backoff_id: u64) {
-        let Some((attempt_id, endpoint, transport_options, connect_options)) =
-            self.transport_driver.as_mut().and_then(|driver| {
-                if !matches!(
-                    driver.phase,
-                    TransportPhase::WaitingBackoff { backoff_id, .. }
-                        if backoff_id == expected_backoff_id
-                ) {
-                    return None;
-                }
-                // Timer callback returns `TimeoutAction::Drop`, so calloop
-                // removes `timer_token` itself.
-                driver.phase = TransportPhase::Stopped;
-                driver.reconnect_attempts = driver
-                    .reconnect_attempts
-                    .checked_add(1)
-                    .expect("reconnect_attempts counter overflowed u64");
-                let attempt_id = driver.next_generation();
-                Some((
-                    attempt_id,
-                    driver.config.endpoint.clone(),
-                    TransportConnectOptions {
-                        allow_insecure_tcp: driver.config.allow_insecure_tcp,
-                        tcp_bbr: driver.config.tcp_bbr,
-                    },
-                    driver.config.connect_options.clone(),
-                ))
-            })
+        let Some((
+            attempt_id,
+            endpoint,
+            fallback_endpoint,
+            transport_options,
+            quic_dialer,
+            connect_options,
+        )) = self.transport_driver.as_mut().and_then(|driver| {
+            if !matches!(
+                driver.phase,
+                TransportPhase::WaitingBackoff { backoff_id, .. }
+                    if backoff_id == expected_backoff_id
+            ) {
+                return None;
+            }
+            // Timer callback returns `TimeoutAction::Drop`, so calloop
+            // removes `timer_token` itself.
+            driver.phase = TransportPhase::Stopped;
+            driver.reconnect_attempts = driver
+                .reconnect_attempts
+                .checked_add(1)
+                .expect("reconnect_attempts counter overflowed u64");
+            let attempt_id = driver.next_generation();
+            let fallback_endpoint = if driver.connected_sessions == 0 {
+                driver.config.fallback_endpoint.clone()
+            } else {
+                None
+            };
+            Some((
+                attempt_id,
+                driver.config.endpoint.clone(),
+                fallback_endpoint,
+                TransportConnectOptions {
+                    allow_insecure_tcp: driver.config.allow_insecure_tcp,
+                    tcp_bbr: driver.config.tcp_bbr,
+                },
+                driver.config.quic_dialer.clone(),
+                driver.config.connect_options.clone(),
+            ))
+        })
         else {
             return;
         };
-        self.spawn_reconnect_dial(attempt_id, endpoint, transport_options, connect_options);
+        self.spawn_reconnect_dial(
+            attempt_id,
+            endpoint,
+            fallback_endpoint,
+            transport_options,
+            quic_dialer,
+            connect_options,
+        );
     }
 
     /// Cancels and restarts any in-flight reconnect dial whose connect options
@@ -621,7 +699,9 @@ impl WprsClientState {
             cancelled,
             attempt_id,
             endpoint,
+            fallback_endpoint,
             transport_options,
+            quic_dialer,
             connect_options,
         )) = self.transport_driver.as_mut().and_then(|driver| {
             if !matches!(
@@ -646,15 +726,22 @@ impl WprsClientState {
                 .checked_add(1)
                 .expect("reconnect_attempts counter overflowed u64");
             let attempt_id = driver.next_generation();
+            let fallback_endpoint = if driver.connected_sessions == 0 {
+                driver.config.fallback_endpoint.clone()
+            } else {
+                None
+            };
             Some((
                 result_token,
                 cancelled,
                 attempt_id,
                 driver.config.endpoint.clone(),
+                fallback_endpoint,
                 TransportConnectOptions {
                     allow_insecure_tcp: driver.config.allow_insecure_tcp,
                     tcp_bbr: driver.config.tcp_bbr,
                 },
+                driver.config.quic_dialer.clone(),
                 driver.config.connect_options.clone(),
             ))
         })
@@ -664,7 +751,14 @@ impl WprsClientState {
         cancelled.store(true, Ordering::Release);
         self.lh.remove(result_token);
         info!("Canceling in-flight warm tile-cache reconnect dial and retrying cold.");
-        self.spawn_reconnect_dial(attempt_id, endpoint, transport_options, connect_options);
+        self.spawn_reconnect_dial(
+            attempt_id,
+            endpoint,
+            fallback_endpoint,
+            transport_options,
+            quic_dialer,
+            connect_options,
+        );
         true
     }
 
@@ -672,7 +766,10 @@ impl WprsClientState {
     fn on_connect_outcome(
         &mut self,
         expected_attempt_id: u64,
-        outcome: std::result::Result<Serializer<Event, Request>, DisconnectReason>,
+        outcome: std::result::Result<
+            (Serializer<Event, Request>, TransportEndpoint),
+            DisconnectReason,
+        >,
         now: BootTime,
     ) {
         let Some((result_token, auto_reconnect)) =
@@ -692,7 +789,7 @@ impl WprsClientState {
                 Some((result_token, driver.config.auto_reconnect))
             })
         else {
-            if let Ok(serializer) = outcome {
+            if let Ok((serializer, _)) = outcome {
                 serializer.disconnect_active_connection();
             }
             return;
@@ -700,7 +797,10 @@ impl WprsClientState {
         self.lh.remove(result_token);
 
         match outcome {
-            Ok(serializer) => {
+            Ok((serializer, active_endpoint)) => {
+                if let Some(driver) = self.transport_driver.as_mut() {
+                    driver.config.endpoint = active_endpoint;
+                }
                 self.on_transport_reconnected(serializer);
                 if let Err(err) = self.attach_connected_driver_sources(now, true) {
                     error!("Failed to register reconnected transport sources: {err:#}");
@@ -946,27 +1046,41 @@ impl WprsClientState {
             Noop,
         }
 
-        let action = match self.transport_driver.as_mut() {
-            Some(driver) => match driver.phase {
-                TransportPhase::Connected { .. } => ResumeAction::ProbeConnected,
-                TransportPhase::WaitingBackoff {
-                    backoff_id,
-                    timer_token,
-                } => {
-                    driver.backoff.reset();
-                    ResumeAction::DialNow {
+        let (action, quic_dialer) = match self.transport_driver.as_mut() {
+            Some(driver) => {
+                let dialer = driver
+                    .config
+                    .endpoint
+                    .is_quic()
+                    .then(|| driver.config.quic_dialer.clone())
+                    .flatten();
+                let action = match driver.phase {
+                    TransportPhase::Connected { .. } => ResumeAction::ProbeConnected,
+                    TransportPhase::WaitingBackoff {
                         backoff_id,
                         timer_token,
-                    }
-                },
-                TransportPhase::Connecting { .. } | TransportPhase::Stopped => ResumeAction::Noop,
+                    } => {
+                        driver.backoff.reset();
+                        ResumeAction::DialNow {
+                            backoff_id,
+                            timer_token,
+                        }
+                    },
+                    TransportPhase::Connecting { .. } | TransportPhase::Stopped => {
+                        ResumeAction::Noop
+                    },
+                };
+                (action, dialer)
             },
-            None => ResumeAction::Noop,
+            None => (ResumeAction::Noop, None),
         };
 
         match action {
             ResumeAction::ProbeConnected => {
                 info!("Host resumed from suspend; probing active transport liveness.");
+                if let Some(dialer) = quic_dialer {
+                    dialer.network_change();
+                }
                 _ = self.drive_heartbeat_tick(now);
             },
             ResumeAction::DialNow {
@@ -974,6 +1088,9 @@ impl WprsClientState {
                 timer_token,
             } => {
                 info!("Host resumed from suspend; cancelling reconnect backoff to dial now.");
+                if let Some(dialer) = quic_dialer {
+                    dialer.network_change();
+                }
                 self.lh.remove(timer_token);
                 self.on_backoff_timer_fired(backoff_id);
             },
