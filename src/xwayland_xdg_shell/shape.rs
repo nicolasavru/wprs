@@ -165,6 +165,26 @@ fn x11_rect_eq(a: X11Rectangle, b: X11Rectangle) -> bool {
     a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
 }
 
+/// Returns `true` when `rects` covers zero pixels (empty or all degenerate
+/// rectangles).
+pub(crate) fn is_empty_shape(rects: &[X11Rectangle]) -> bool {
+    rects.iter().all(|r| r.width == 0 || r.height == 0)
+}
+
+/// Returns `true` when `rects` is a single rectangle covering the full
+/// `(0, 0)..(width, height)` buffer bounds (including over-covering boxes).
+pub(crate) fn is_trivial_full_rect_shape(rects: &[X11Rectangle], width: i32, height: i32) -> bool {
+    width > 0
+        && height > 0
+        && matches!(
+            rects,
+            [r] if i32::from(r.x) <= 0
+                && i32::from(r.y) <= 0
+                && i32::from(r.x) + i32::from(r.width) >= width
+                && i32::from(r.y) + i32::from(r.height) >= height
+        )
+}
+
 /// Returns `true` when `input_rects` (from `shape::get_rectangles(..., SK::INPUT)`)
 /// represents an explicit non-default input shape that must be mirrored onto
 /// the reparented frame window.

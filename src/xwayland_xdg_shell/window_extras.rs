@@ -1191,10 +1191,7 @@ impl WprsState {
         if !xws.has_client_surface() {
             return;
         }
-        let desired = xws
-            .x11_surface
-            .as_ref()
-            .and_then(smithay::xwayland::X11Surface::opacity);
+        let desired = xws.desired_alpha_multiplier();
         let wl_surface = xws.wl_surface().clone();
         let changed = sync_surface_alpha_modifier(
             &mut xws.alpha_modifier,

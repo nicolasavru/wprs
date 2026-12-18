@@ -129,6 +129,9 @@ use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::classify_x11_surface_role;
 use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::client::XWaylandBuffer;
+use crate::xwayland_xdg_shell::dmabuf::ProxiedDmabufBufferData;
+use crate::xwayland_xdg_shell::dmabuf::StagedDmabuf;
+use crate::xwayland_xdg_shell::dmabuf::SyncobjCommitLatch;
 use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
 use crate::xwayland_xdg_shell::input_proxies::DynamicInnerGlobal;
 use crate::xwayland_xdg_shell::is_hidden_dummy_x11_window;
@@ -568,6 +571,8 @@ pub struct WprsCompositorState {
     pub(crate) pointer_warp_global: DynamicInnerGlobal,
     pub(crate) tablet_global: DynamicInnerGlobal,
     pub(crate) viewporter_global: DynamicInnerGlobal,
+    pub(crate) dmabuf_global: DynamicInnerGlobal,
+    pub(crate) syncobj_global: DynamicInnerGlobal,
     pub(crate) xwayland_client: Option<Client>,
     pub(crate) xwayland_client_scale: f64,
     pub(crate) output_fractional_scales: HashMap<u32, f64>,
@@ -639,6 +644,8 @@ impl WprsCompositorState {
             pointer_warp_global: DynamicInnerGlobal::default(),
             tablet_global: DynamicInnerGlobal::default(),
             viewporter_global: DynamicInnerGlobal::default(),
+            dmabuf_global: DynamicInnerGlobal::default(),
+            syncobj_global: DynamicInnerGlobal::default(),
             xwayland_client: None,
             xwayland_client_scale: 1.0,
             output_fractional_scales: HashMap::new(),
@@ -1031,6 +1038,7 @@ impl CompositorHandler for WprsState {
             state.on_compositor_surface_destroyed_keyboard_grabs(&surface.id());
             state.on_compositor_surface_destroyed_pointer_constraints(&surface.id());
             state.on_compositor_surface_destroyed_viewport(&surface.id());
+            state.on_compositor_surface_destroyed_dmabuf(&surface.id());
             state.on_surface_removed_tablet(&surface.id());
             state.remove_surface(&surface.id());
         });
@@ -1046,12 +1054,13 @@ impl CompositorHandler for WprsState {
 
 #[instrument(skip(state), level = "debug")]
 pub fn commit(surface: &WlSurface, state: &mut WprsState) -> Result<()> {
-    compositor::with_states(surface, |surface_data| -> Result<()> {
-        commit_inner(surface, surface_data, state).location(loc!())?;
-        Ok(())
+    let is_dmabuf = compositor::with_states(surface, |surface_data| -> Result<bool> {
+        commit_inner_impl(surface, surface_data, state).location(loc!())
     })
     .location(loc!())?;
-    on_commit_buffer_handler::<WprsState>(surface);
+    if !is_dmabuf {
+        on_commit_buffer_handler::<WprsState>(surface);
+    }
     Ok(())
 }
 
@@ -1689,6 +1698,13 @@ fn associate_x11_surface_inner(
             }
         }
 
+        if xwayland_surface.has_dmabuf() {
+            let _ = xwayland_surface.sync_dmabuf_shape_alpha(
+                bounding_rects,
+                client_state.alpha_modifier_manager.as_ref(),
+                &client_state.qh,
+            );
+        }
         let _ = xwayland_surface.sync_outer_viewport(
             client_scale,
             client_state.viewporter.as_ref(),
@@ -1698,6 +1714,7 @@ fn associate_x11_surface_inner(
     };
 
     state.attach_outer_fractional_scale_for_surface(&surface.id());
+    state.materialize_dmabuf_feedback_for_surface(&surface.id());
     state.materialize_keyboard_shortcuts_inhibitor_for_surface(&surface.id());
     state.materialize_pointer_constraint_for_surface(&surface.id());
     state.sync_toplevel_icon(&surface.id());
@@ -1731,20 +1748,26 @@ fn associate_x11_surface_inner(
     // Flush any queued buffer if this surface is already configured and ready;
     // newly created toplevels and popups flush their queued buffer once the
     // host sends their initial configure in response to `set_role`'s commit.
-    let committed_initial = state
-        .surfaces
-        .get_mut(&surface.id())
-        .is_some_and(|xwayland_surface| {
-            if xwayland_surface.ready()
-                && !xwayland_surface.buffer_attached
-                && xwayland_surface.buffer.is_some()
-                && let Some(outer) = state.outer.as_ref()
-            {
-                xwayland_surface.commit_buffer(&outer.client_state.qh)
-            } else {
-                false
-            }
-        });
+    let (committed_initial, initial_dmabuf_id) =
+        state
+            .surfaces
+            .get_mut(&surface.id())
+            .map_or((false, None), |xwayland_surface| {
+                if xwayland_surface.ready()
+                    && xwayland_surface.has_pending_buffer()
+                    && let Some(outer) = state.outer.as_ref()
+                {
+                    xwayland_surface.commit_buffer(
+                        outer.client_state.syncobj_manager.as_ref(),
+                        &outer.client_state.qh,
+                    )
+                } else {
+                    (false, None)
+                }
+            });
+    if let Some(id) = initial_dmabuf_id {
+        state.dmabuf_bridge.mark_in_use(id);
+    }
     if committed_initial {
         state.on_compositor_surface_committed_pointer_constraints(&surface.id());
     }
@@ -1758,12 +1781,38 @@ pub fn commit_inner(
     surface_data: &SurfaceData,
     state: &mut WprsState,
 ) -> Result<()> {
+    commit_inner_impl(surface, surface_data, state).map(|_| ())
+}
+
+fn commit_inner_impl(
+    surface: &WlSurface,
+    surface_data: &SurfaceData,
+    state: &mut WprsState,
+) -> Result<bool> {
     let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
     let surface_attributes = guard.current();
     compositor_utils::cap_surface_damage(&mut surface_attributes.damage);
 
+    let dmabuf_info = match &surface_attributes.buffer {
+        Some(BufferAssignment::NewBuffer(buffer)) => {
+            buffer.data::<ProxiedDmabufBufferData>().copied()
+        },
+        _ => None,
+    };
+    let has_new_buffer = matches!(
+        surface_attributes.buffer,
+        Some(BufferAssignment::NewBuffer(_))
+    );
+    let is_dmabuf = dmabuf_info.is_some();
+
     let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
     if xwayland_surface.hidden_dummy {
+        if is_dmabuf
+            && let Some(BufferAssignment::NewBuffer(buf)) = surface_attributes.buffer.take()
+            && buf.is_alive()
+        {
+            buf.release();
+        }
         surface_attributes.damage.clear();
         compositor_utils::send_frames(
             surface,
@@ -1773,8 +1822,18 @@ pub fn commit_inner(
             Duration::ZERO,
         )
         .location(loc!())?;
-        return Ok(());
+        return Ok(is_dmabuf);
     }
+    let sync_latch = state
+        .syncobj_bridge
+        .latch_commit(&surface.id(), has_new_buffer, is_dmabuf);
+    if matches!(sync_latch, SyncobjCommitLatch::ProtocolError) {
+        if is_dmabuf {
+            let _ = surface_attributes.buffer.take();
+        }
+        return Ok(is_dmabuf);
+    }
+    let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
     let (bounding_rects, input_rects) = xwayland_surface
         .x11_surface
         .as_ref()
@@ -1822,21 +1881,26 @@ pub fn commit_inner(
 
     if !committed_vp.is_empty() {
         let dims_to_check = match &surface_attributes.buffer {
-            Some(BufferAssignment::NewBuffer(buffer)) => {
-                compositor_utils::with_buffer_contents(buffer, |_, spec| (spec.width, spec.height))
-                    .ok()
-            },
-            Some(BufferAssignment::Removed) => None,
-            None => xwayland_surface
-                .buffer
-                .as_ref()
-                .map(|b| (b.metadata.width, b.metadata.height))
+            Some(BufferAssignment::NewBuffer(buffer)) => dmabuf_info
+                .filter(|d| d.id != 0)
+                .map(|d| (d.width, d.height))
                 .or_else(|| {
-                    xwayland_surface
-                        .retained_buffer
-                        .as_ref()
-                        .map(|b| (b.metadata.width, b.metadata.height))
+                    (!is_dmabuf)
+                        .then(|| {
+                            compositor_utils::with_buffer_contents(buffer, |_, spec| {
+                                (spec.width, spec.height)
+                            })
+                            .ok()
+                        })
+                        .flatten()
                 }),
+            Some(BufferAssignment::Removed) => None,
+            None => xwayland_surface.active_buffer_dims().or_else(|| {
+                xwayland_surface
+                    .retained_buffer
+                    .as_ref()
+                    .map(|b| (b.metadata.width, b.metadata.height))
+            }),
         };
         if let Some((bw, bh)) = dims_to_check
             && !state.validate_inner_viewport_commit(
@@ -1848,54 +1912,72 @@ pub fn commit_inner(
                 client_transform,
             )
         {
-            return Ok(());
+            if is_dmabuf {
+                let _ = surface_attributes.buffer.take();
+            }
+            return Ok(is_dmabuf);
         }
     }
     let has_outer_viewporter = state
         .outer
         .as_ref()
         .is_some_and(|o| o.client_state.viewporter.is_some());
+    let looked_up_outer_dmabuf =
+        dmabuf_info.and_then(|info| state.dmabuf_bridge.lookup_outer_buffer(info.id));
     let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
 
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
 
     let Some(outer) = state.outer.as_mut() else {
-        match &surface_attributes.buffer {
-            Some(BufferAssignment::NewBuffer(buffer)) => {
-                compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<()> {
-                    let damage = compositor_utils::damage_to_buffer_rects(
-                        &surface_attributes.damage,
-                        surface_attributes.buffer_scale,
-                        surface_attributes.buffer_transform.into(),
-                        None,
-                        Some((spec.width, spec.height)),
-                    );
-                    if let Some(bounding_rects) = bounding_rects {
-                        xwayland_surface
-                            .update_unmasked_buffer(&spec, data, &damage)
-                            .location(loc!())?;
-                        if let Some(unmasked) = &xwayland_surface.unmasked_buffer {
-                            xwayland_surface.retained_buffer =
-                                masked_retained_buffer(unmasked, bounding_rects);
+        if is_dmabuf {
+            surface_attributes.damage.clear();
+            xwayland_surface.retained_buffer = None;
+            xwayland_surface.unmasked_buffer = None;
+            xwayland_surface.discard_pending_dmabuf();
+            xwayland_surface.current_dmabuf = None;
+            if let Some(BufferAssignment::NewBuffer(buf)) = surface_attributes.buffer.take()
+                && buf.is_alive()
+            {
+                buf.release();
+            }
+        } else {
+            match &surface_attributes.buffer {
+                Some(BufferAssignment::NewBuffer(buffer)) => {
+                    compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<()> {
+                        let damage = compositor_utils::damage_to_buffer_rects(
+                            &surface_attributes.damage,
+                            surface_attributes.buffer_scale,
+                            surface_attributes.buffer_transform.into(),
+                            None,
+                            Some((spec.width, spec.height)),
+                        );
+                        if let Some(bounding_rects) = bounding_rects {
+                            xwayland_surface
+                                .update_unmasked_buffer(&spec, data, &damage)
+                                .location(loc!())?;
+                            if let Some(unmasked) = &xwayland_surface.unmasked_buffer {
+                                xwayland_surface.retained_buffer =
+                                    masked_retained_buffer(unmasked, bounding_rects);
+                            }
+                        } else {
+                            xwayland_surface.unmasked_buffer = None;
+                            xwayland_surface
+                                .update_retained_buffer(&spec, data, &damage)
+                                .location(loc!())?;
                         }
-                    } else {
-                        xwayland_surface.unmasked_buffer = None;
-                        xwayland_surface
-                            .update_retained_buffer(&spec, data, &damage)
-                            .location(loc!())?;
-                    }
-                    Ok(())
-                })
-                .location(loc!())?
-                .location(loc!())?;
-                surface_attributes.damage.clear();
-            },
-            Some(BufferAssignment::Removed) => {
-                surface_attributes.damage.clear();
-                xwayland_surface.retained_buffer = None;
-                xwayland_surface.unmasked_buffer = None;
-            },
-            None => {},
+                        Ok(())
+                    })
+                    .location(loc!())?
+                    .location(loc!())?;
+                    surface_attributes.damage.clear();
+                },
+                Some(BufferAssignment::Removed) => {
+                    surface_attributes.damage.clear();
+                    xwayland_surface.retained_buffer = None;
+                    xwayland_surface.unmasked_buffer = None;
+                },
+                None => {},
+            }
         }
 
         // Fire frame callbacks immediately while detached so X11 applications
@@ -1908,99 +1990,175 @@ pub fn commit_inner(
             Duration::ZERO,
         )
         .location(loc!())?;
-        return Ok(());
+        return Ok(is_dmabuf);
     };
 
-    match &surface_attributes.buffer {
-        Some(BufferAssignment::NewBuffer(buffer)) => {
-            let is_cursor = matches!(xwayland_surface.role, Some(Role::Cursor));
-            let is_ready = xwayland_surface.ready();
-            let damage =
-                compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<_> {
-                    let (eff_vp, _) = compute_effective_outer_viewport(
-                        &committed_vp,
-                        Some((spec.width, spec.height)),
-                        buffer_scale,
-                        client_transform,
-                        client_scale,
-                        has_outer_viewporter,
-                    );
-                    let dmg_vp = effective_viewport_for_damage(eff_vp.as_ref());
-                    let dmg_scale = if dmg_vp.is_some() { 1 } else { buffer_scale };
-                    let damage = compositor_utils::damage_to_buffer_rects(
-                        &surface_attributes.damage,
-                        dmg_scale,
-                        surface_attributes.buffer_transform.into(),
-                        dmg_vp.as_ref(),
-                        Some((spec.width, spec.height)),
-                    );
-                    let pool = outer.client_state.pool.as_mut().location(loc!())?;
-                    let defer_to_retained = is_ready
-                        && !is_cursor
-                        && (xwayland_surface.frame_callback_pending
-                            || xwayland_surface
-                                .buffer
-                                .as_ref()
-                                .is_some_and(|b| !b.has_free_slot(pool)));
-                    if defer_to_retained {
-                        if bounding_rects.is_some() {
+    if let Some(info) = dmabuf_info {
+        let Some(BufferAssignment::NewBuffer(inner_buf)) = surface_attributes.buffer.take() else {
+            unreachable!("Verified NewBuffer above.");
+        };
+        xwayland_surface.buffer = None;
+        xwayland_surface.retained_buffer = None;
+        xwayland_surface.unmasked_buffer = None;
+        xwayland_surface.pending_frame_commit = false;
+        let sync_points = match sync_latch {
+            SyncobjCommitLatch::None => Some(None),
+            SyncobjCommitLatch::Ready(points) if outer.client_state.syncobj_manager.is_some() => {
+                Some(Some(points))
+            },
+            SyncobjCommitLatch::Ready(_)
+            | SyncobjCommitLatch::StaleOuter
+            | SyncobjCommitLatch::ProtocolError => None,
+        };
+        if let (Some(outer_buf), Some(sync)) = (looked_up_outer_dmabuf, sync_points) {
+            let (eff_vp, _) = compute_effective_outer_viewport(
+                &committed_vp,
+                Some((info.width, info.height)),
+                buffer_scale,
+                client_transform,
+                client_scale,
+                has_outer_viewporter,
+            );
+            let dmg_vp = effective_viewport_for_damage(eff_vp.as_ref());
+            let dmg_scale = if dmg_vp.is_some() { 1 } else { buffer_scale };
+            let damage = compositor_utils::damage_to_buffer_rects(
+                &surface_attributes.damage,
+                dmg_scale,
+                surface_attributes.buffer_transform.into(),
+                dmg_vp.as_ref(),
+                Some((info.width, info.height)),
+            );
+            surface_attributes.damage.clear();
+            xwayland_surface.damage.merge_commit(Some(damage), true);
+            xwayland_surface.discard_pending_dmabuf();
+            xwayland_surface.pending_dmabuf = Some(StagedDmabuf {
+                id: info.id,
+                width: info.width,
+                height: info.height,
+                outer: outer_buf,
+                inner: inner_buf,
+                sync,
+            });
+            xwayland_surface.buffer_attached = false;
+            let _ = xwayland_surface.sync_dmabuf_shape_alpha(
+                bounding_rects,
+                outer.client_state.alpha_modifier_manager.as_ref(),
+                &outer.client_state.qh,
+            );
+        } else {
+            surface_attributes.damage.clear();
+            xwayland_surface.discard_pending_dmabuf();
+            if inner_buf.is_alive() {
+                inner_buf.release();
+            }
+        }
+    } else {
+        match &surface_attributes.buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => {
+                xwayland_surface.discard_pending_dmabuf();
+                xwayland_surface.current_dmabuf = None;
+                xwayland_surface.outer_syncobj_surface = None;
+                let _ = xwayland_surface.sync_dmabuf_shape_alpha(
+                    None,
+                    outer.client_state.alpha_modifier_manager.as_ref(),
+                    &outer.client_state.qh,
+                );
+                let is_cursor = matches!(xwayland_surface.role, Some(Role::Cursor));
+                let is_ready = xwayland_surface.ready();
+                let damage =
+                    compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<_> {
+                        let (eff_vp, _) = compute_effective_outer_viewport(
+                            &committed_vp,
+                            Some((spec.width, spec.height)),
+                            buffer_scale,
+                            client_transform,
+                            client_scale,
+                            has_outer_viewporter,
+                        );
+                        let dmg_vp = effective_viewport_for_damage(eff_vp.as_ref());
+                        let dmg_scale = if dmg_vp.is_some() { 1 } else { buffer_scale };
+                        let damage = compositor_utils::damage_to_buffer_rects(
+                            &surface_attributes.damage,
+                            dmg_scale,
+                            surface_attributes.buffer_transform.into(),
+                            dmg_vp.as_ref(),
+                            Some((spec.width, spec.height)),
+                        );
+                        let pool = outer.client_state.pool.as_mut().location(loc!())?;
+                        let defer_to_retained = is_ready
+                            && !is_cursor
+                            && (xwayland_surface.frame_callback_pending
+                                || xwayland_surface
+                                    .buffer
+                                    .as_ref()
+                                    .is_some_and(|b| !b.has_free_slot(pool)));
+                        if defer_to_retained {
+                            if bounding_rects.is_some() {
+                                xwayland_surface
+                                    .update_unmasked_buffer(&spec, data, &damage)
+                                    .location(loc!())?;
+                                xwayland_surface.retained_buffer = None;
+                            } else {
+                                xwayland_surface.unmasked_buffer = None;
+                                xwayland_surface
+                                    .update_retained_buffer(&spec, data, &damage)
+                                    .location(loc!())?;
+                            }
+                            xwayland_surface.pending_frame_commit = true;
+                        } else if let Some(bounding_rects) = bounding_rects {
                             xwayland_surface
                                 .update_unmasked_buffer(&spec, data, &damage)
                                 .location(loc!())?;
-                            xwayland_surface.retained_buffer = None;
+                            if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
+                                let res = xwayland_surface.update_shaped_buffer(
+                                    &unmasked,
+                                    bounding_rects,
+                                    pool,
+                                );
+                                xwayland_surface.unmasked_buffer = Some(unmasked);
+                                res?;
+                            }
+                            xwayland_surface.pending_frame_commit = false;
                         } else {
                             xwayland_surface.unmasked_buffer = None;
-                            xwayland_surface
-                                .update_retained_buffer(&spec, data, &damage)
-                                .location(loc!())?;
+                            xwayland_surface.update_buffer(&spec, data, &damage, pool)?;
+                            xwayland_surface.pending_frame_commit = false;
                         }
-                        xwayland_surface.pending_frame_commit = true;
-                    } else if let Some(bounding_rects) = bounding_rects {
-                        xwayland_surface
-                            .update_unmasked_buffer(&spec, data, &damage)
-                            .location(loc!())?;
-                        if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
-                            let res = xwayland_surface.update_shaped_buffer(
-                                &unmasked,
-                                bounding_rects,
-                                pool,
-                            );
-                            xwayland_surface.unmasked_buffer = Some(unmasked);
-                            res?;
-                        }
-                        xwayland_surface.pending_frame_commit = false;
-                    } else {
-                        xwayland_surface.unmasked_buffer = None;
-                        xwayland_surface.update_buffer(&spec, data, &damage, pool)?;
-                        xwayland_surface.pending_frame_commit = false;
-                    }
-                    Ok(damage)
-                })
-                .location(loc!())?
-                .location(loc!())?;
+                        Ok(damage)
+                    })
+                    .location(loc!())?
+                    .location(loc!())?;
 
-            // Clear `surface_attributes.damage` only after the fallible buffer
-            // update succeeds so a failed commit leaves its damage queued.
-            surface_attributes.damage.clear();
-            xwayland_surface.damage.merge_commit(Some(damage), true);
-            xwayland_surface.buffer_attached = false;
-        },
-        Some(BufferAssignment::Removed) => {
-            surface_attributes.damage.clear();
-            xwayland_surface.buffer = None;
-            xwayland_surface.retained_buffer = None;
-            xwayland_surface.unmasked_buffer = None;
-            xwayland_surface.buffer_attached = false;
-            xwayland_surface.frame_callback_pending = false;
-            xwayland_surface.pending_frame_commit = false;
-            xwayland_surface.damage = FrameDamage::Empty;
-            if xwayland_surface.has_client_surface() {
-                xwayland_surface.wl_surface().attach(None, 0, 0);
-            }
-        },
-        // Retain `surface_attributes.damage` across bufferless commits (bounded
-        // by `cap_surface_damage`) until the next `NewBuffer` or `Removed` commit.
-        None => {},
+                // Clear `surface_attributes.damage` only after the fallible buffer
+                // update succeeds so a failed commit leaves its damage queued.
+                surface_attributes.damage.clear();
+                xwayland_surface.damage.merge_commit(Some(damage), true);
+                xwayland_surface.buffer_attached = false;
+            },
+            Some(BufferAssignment::Removed) => {
+                surface_attributes.damage.clear();
+                xwayland_surface.buffer = None;
+                xwayland_surface.retained_buffer = None;
+                xwayland_surface.unmasked_buffer = None;
+                xwayland_surface.discard_pending_dmabuf();
+                xwayland_surface.current_dmabuf = None;
+                let _ = xwayland_surface.sync_dmabuf_shape_alpha(
+                    None,
+                    outer.client_state.alpha_modifier_manager.as_ref(),
+                    &outer.client_state.qh,
+                );
+                xwayland_surface.buffer_attached = false;
+                xwayland_surface.frame_callback_pending = false;
+                xwayland_surface.pending_frame_commit = false;
+                xwayland_surface.damage = FrameDamage::Empty;
+                if xwayland_surface.has_client_surface() {
+                    xwayland_surface.wl_surface().attach(None, 0, 0);
+                }
+            },
+            // Retain `surface_attributes.damage` across bufferless commits (bounded
+            // by `cap_surface_damage`) until the next `NewBuffer` or `Removed` commit.
+            None => {},
+        }
     }
 
     if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role
@@ -2014,6 +2172,7 @@ pub fn commit_inner(
     }
 
     let mut outer_committed = false;
+    let mut attached_dmabuf_id = None;
     if xwayland_surface.ready() {
         if xwayland_surface.pending_frame_commit {
             if !xwayland_surface.frame_callback_pending {
@@ -2030,14 +2189,21 @@ pub fn commit_inner(
             if !matches!(xwayland_surface.role, Some(Role::Cursor)) {
                 xwayland_surface.request_frame(&outer.client_state.qh);
             }
-            xwayland_surface.try_draw_buffer();
+            attached_dmabuf_id = xwayland_surface.try_draw_buffer(
+                outer.client_state.syncobj_manager.as_ref(),
+                &outer.client_state.qh,
+            );
             xwayland_surface.commit();
             outer_committed = true;
         }
     }
 
-    if xwayland_surface.x11_surface.is_none() || matches!(xwayland_surface.role, Some(Role::Cursor))
-    {
+    let send_immediate_frames = xwayland_surface.x11_surface.is_none()
+        || matches!(xwayland_surface.role, Some(Role::Cursor));
+    if let Some(id) = attached_dmabuf_id {
+        state.dmabuf_bridge.mark_in_use(id);
+    }
+    if send_immediate_frames {
         compositor_utils::send_frames(
             surface,
             &surface_data.data_map,
@@ -2050,7 +2216,7 @@ pub fn commit_inner(
     if outer_committed {
         state.on_compositor_surface_committed_pointer_constraints(&surface.id());
     }
-    Ok(())
+    Ok(is_dmabuf)
 }
 
 impl ShmHandler for WprsState {
@@ -2118,11 +2284,18 @@ impl WprsState {
             client_state.viewporter.as_ref(),
             &client_state.qh,
         );
-        if !xwayland_surface.buffer_attached && xwayland_surface.buffer.is_some() {
-            xwayland_surface.try_draw_buffer();
+        let mut attached_dmabuf_id = None;
+        if xwayland_surface.has_pending_buffer() {
+            attached_dmabuf_id = xwayland_surface
+                .try_draw_buffer(client_state.syncobj_manager.as_ref(), &client_state.qh);
             xwayland_surface.commit();
         }
-        Some(xwayland_surface.wl_surface().clone())
+        let outer_wl_surface = xwayland_surface.wl_surface().clone();
+        if let Some(id) = attached_dmabuf_id {
+            self.dmabuf_bridge.mark_in_use(id);
+        }
+        self.materialize_dmabuf_feedback_for_surface(&surface.id());
+        Some(outer_wl_surface)
     }
 }
 
