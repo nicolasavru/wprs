@@ -3844,6 +3844,9 @@ pub(crate) fn commit_impl(
         );
     tracked.has_committed = true;
     tracked.last_commit_unmapped_xdg = unmapped_xdg_surface;
+    if unmapped_xdg_surface {
+        tracked.grabbed_popup = false;
+    }
 
     let Some(prev_without_buffer) = prev_without_buffer else {
         if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {

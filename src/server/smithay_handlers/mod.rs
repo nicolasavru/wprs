@@ -14,6 +14,7 @@
 
 //! Handlers for events from Smithay.
 
+mod cursor_shape;
 #[cfg(test)]
 mod fixes_tests;
 pub(crate) mod idle_inhibit;
@@ -38,6 +39,7 @@ pub(crate) mod xdg_foreign;
 mod xdg_shell;
 pub(crate) mod xdg_toplevel_drag;
 
+pub use cursor_shape::WprsCursorShapeManagerState;
 pub use idle_inhibit::IdleInhibitManagerState;
 pub use idle_notify::IdleNotifyManagerState;
 pub use keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitManagerState;

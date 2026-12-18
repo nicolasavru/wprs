@@ -578,3 +578,57 @@ fn test_tablet_client_conversions() {
         Some(TabletPadSource::Finger)
     );
 }
+
+#[test]
+fn test_output_info_mode_fallback_and_window_state_truncation() {
+    assert!(select_output_mode(&[]).is_none());
+
+    let first_only = SctkMode {
+        dimensions: (800, 600),
+        refresh_rate: 60_000,
+        current: false,
+        preferred: false,
+    };
+    let preferred = SctkMode {
+        dimensions: (1920, 1080),
+        refresh_rate: 60_000,
+        current: false,
+        preferred: true,
+    };
+    let current = SctkMode {
+        dimensions: (1280, 720),
+        refresh_rate: 120_000,
+        current: true,
+        preferred: false,
+    };
+    assert_eq!(
+        select_output_mode(&[first_only.clone(), preferred.clone()])
+            .unwrap()
+            .dimensions,
+        (1920, 1080)
+    );
+    assert_eq!(
+        select_output_mode(std::slice::from_ref(&first_only))
+            .unwrap()
+            .dimensions,
+        (800, 600)
+    );
+    assert_eq!(
+        select_output_mode(&[first_only, preferred, current])
+            .unwrap()
+            .dimensions,
+        (1280, 720)
+    );
+
+    let unknown = CsdWindowState::from_bits_retain(CsdWindowState::ACTIVATED.bits() | 0x8000);
+    assert_eq!(WindowState::from_sctk(unknown), WindowState::ACTIVATED);
+
+    let mut cfg = WindowConfigure::default();
+    cfg.capabilities = WindowManagerCapabilities::MAXIMIZE | WindowManagerCapabilities::WINDOW_MENU;
+    let wire = ToplevelConfigure::from_sctk_configure(&WlSurfaceId(9), cfg, 321);
+    assert_eq!(wire.serial, 321);
+    assert_eq!(
+        wire.capabilities,
+        WmCapabilities::MAXIMIZE | WmCapabilities::WINDOW_MENU
+    );
+}

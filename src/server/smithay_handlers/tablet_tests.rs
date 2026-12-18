@@ -853,6 +853,12 @@ struct TabletWireClientData {
     seat: Option<smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat>,
     extra_seats: Vec<smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat>,
     tablet_manager_global: Option<(u32, u32)>,
+    cursor_shape_manager_v1: Option<
+        smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+    >,
+    cursor_shape_manager_v2: Option<
+        smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+    >,
     tablet_manager: Option<
         smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2,
     >,
@@ -932,6 +938,14 @@ impl
                         (),
                     ));
                 },
+                "wp_cursor_shape_manager_v1" => {
+                    use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+                    state.cursor_shape_manager_v1 =
+                        Some(registry.bind::<WpCursorShapeManagerV1, _, _>(name, 1, qh, ()));
+                    state.cursor_shape_manager_v2 = Some(
+                        registry.bind::<WpCursorShapeManagerV1, _, _>(name, version.min(2), qh, ()),
+                    );
+                },
                 _ => {},
             }
         }
@@ -963,6 +977,12 @@ impl
 
 smithay_client_toolkit::reexports::client::delegate_noop!(
     TabletWireClientData: ignore smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor
+);
+smithay_client_toolkit::reexports::client::delegate_noop!(
+    TabletWireClientData: ignore smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1
+);
+smithay_client_toolkit::reexports::client::delegate_noop!(
+    TabletWireClientData: ignore smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1
 );
 smithay_client_toolkit::reexports::client::delegate_noop!(
     TabletWireClientData: ignore smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface
@@ -2535,4 +2555,111 @@ fn test_zwp_tablet_v2_surface_destroy_disconnect_and_role_error_wire() {
         .try_roundtrip()
         .expect("Expected zwp_tablet_tool_v2::Error::Role protocol error");
     assert_eq!(err.code, 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_cursor_shape_v1_tablet_tool_and_invalid_shape_wire() {
+    use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
+
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::wayland::CursorShape;
+
+    let mut h = TabletWireHarness::new(true);
+    let qh = h.qh.clone();
+    let seat = h.client_data.seat.clone().unwrap();
+    let _tablet_seat = h
+        .client_data
+        .tablet_manager
+        .as_ref()
+        .unwrap()
+        .get_tablet_seat(&seat, &qh, ());
+    let surf = h
+        .client_data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let xdg_surf = h
+        .client_data
+        .xdg_wm_base
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&surf, &qh, ());
+    let _toplevel = xdg_surf.get_toplevel(&qh, ());
+    surf.commit();
+    h.roundtrip();
+    let sid = last_committed_tablet_surface_id(&h.drain_requests());
+
+    let tablet_id = TabletId(1);
+    let tool_id = TabletToolId(2);
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::TabletAdded {
+            id: tablet_id,
+            descriptor: TabletDescriptor::default(),
+        })),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolAdded {
+            id: tool_id,
+            descriptor: TabletToolDescriptor::default(),
+        })),
+    );
+    h.roundtrip();
+    h.client_data.tablet_events.clear();
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolProximityIn {
+            tool: tool_id,
+            tablet: tablet_id,
+            surface_id: sid,
+            serial: 555,
+        })),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolFrame {
+            tool: tool_id,
+            time: 100,
+        })),
+    );
+    h.roundtrip();
+    let prox_serial = h
+        .client_data
+        .tablet_events
+        .iter()
+        .find_map(|e| match *e {
+            WireTabletEvent::ToolProximityIn { serial, .. } => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let tool = h.client_data.tool_proxies[0].clone();
+    let mgr_v2 = h.client_data.cursor_shape_manager_v2.clone().unwrap();
+    let dev_v2 = mgr_v2.get_tablet_tool_v2(&tool, &qh, ());
+    let _ = h.drain_requests();
+
+    // Stale serial is ignored; matching proximity serial forwards `SetCursorShape`.
+    dev_v2.set_shape(prox_serial.wrapping_add(1), Shape::Wait);
+    dev_v2.set_shape(prox_serial, Shape::Crosshair);
+    h.roundtrip();
+    assert_eq!(
+        h.drain_requests(),
+        vec![Request::Tablet(TabletRequest::SetCursorShape {
+            tool: tool_id,
+            serial: 555,
+            shape: CursorShape::Crosshair,
+        })]
+    );
+
+    // Requesting a v2-only shape on a v1 device posts `InvalidShape` (1).
+    let mgr_v1 = h.client_data.cursor_shape_manager_v1.clone().unwrap();
+    let dev_v1 = mgr_v1.get_tablet_tool_v2(&tool, &qh, ());
+    dev_v1.set_shape(prox_serial, Shape::DndAsk);
+    let err = h
+        .try_roundtrip()
+        .expect("Expected wp_cursor_shape_device_v1::Error::InvalidShape");
+    assert_eq!(err.code, 1);
 }

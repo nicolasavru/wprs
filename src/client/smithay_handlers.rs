@@ -168,6 +168,7 @@ use crate::client::SinglePixelBufferData;
 use crate::client::WprsClientState;
 use crate::client::pointer_coalescer::PointerCoalesceContext;
 use crate::client::proto_conv::FromSctk;
+use crate::client::proto_conv::OutputInfoExt;
 use crate::client::proto_conv::PointerEventExt;
 use crate::client::proto_conv::PopupConfigureExt;
 use crate::client::proto_conv::ToplevelConfigureExt;
@@ -437,31 +438,51 @@ impl OutputHandler for WprsClientState {
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
-        let output_info = self.output_state().info(&output).unwrap();
+        let Some(output_info) = self
+            .output_state()
+            .info(&output)
+            .and_then(OutputInfo::try_from_sctk)
+        else {
+            warn!("Ignoring new_output with missing SCTK OutputInfo or modes.");
+            return;
+        };
         self.serializer
             .writer()
             .send(SendType::Object(Event::Output(OutputEvent::New(
-                OutputInfo::from_sctk(output_info),
+                output_info,
             ))));
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
-        let output_info = self.output_state().info(&output).unwrap();
+        let Some(output_info) = self
+            .output_state()
+            .info(&output)
+            .and_then(OutputInfo::try_from_sctk)
+        else {
+            warn!("Ignoring update_output with missing SCTK OutputInfo or modes.");
+            return;
+        };
         self.serializer
             .writer()
             .send(SendType::Object(Event::Output(OutputEvent::Update(
-                OutputInfo::from_sctk(output_info),
+                output_info,
             ))));
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
-        let output_info = self.output_state().info(&output).unwrap();
+        let Some(output_info) = self
+            .output_state()
+            .info(&output)
+            .and_then(OutputInfo::try_from_sctk)
+        else {
+            return;
+        };
         self.serializer
             .writer()
             .send(SendType::Object(Event::Output(OutputEvent::Destroy(
-                OutputInfo::from_sctk(output_info),
+                output_info,
             ))));
     }
 }
@@ -504,7 +525,7 @@ impl WindowHandler for WprsClientState {
         qh: &QueueHandle<Self>,
         window: &Window,
         configure: WindowConfigure,
-        _serial: u32,
+        serial: u32,
     ) {
         let Some(&ClientSurface {
             client: client_id,
@@ -523,7 +544,8 @@ impl WindowHandler for WprsClientState {
         };
         let is_suspended = configure.state.contains(CsdWindowState::SUSPENDED);
         let is_resizing = configure.is_resizing();
-        let mut wire_configure = ToplevelConfigure::from_sctk_configure(&surface_id, configure);
+        let mut wire_configure =
+            ToplevelConfigure::from_sctk_configure(&surface_id, configure, serial);
         let Some(toplevel) = surface.role.as_mut().and_then(Role::as_xdg_toplevel_mut) else {
             return;
         };

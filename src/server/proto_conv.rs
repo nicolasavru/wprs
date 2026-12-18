@@ -31,6 +31,7 @@ use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ContentPurpose as SmithayTextInputContentPurpose;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgToplevelState;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities as XdgWmCapabilities;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
 use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Resource;
@@ -47,6 +48,7 @@ use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::shell::xdg::PopupSurface;
 use smithay::wayland::shell::xdg::PositionerState;
 use smithay::wayland::shell::xdg::ToplevelStateSet;
+use smithay::wayland::shell::xdg::WmCapabilitySet;
 use smithay::wayland::shm::BufferData as SmithayBufferData;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferUserData as SmithaySinglePixelBuffer;
 use smithay::wayland::viewporter::ViewportCachedState;
@@ -83,6 +85,7 @@ use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::WindowState;
+use crate::serialization::xdg_shell::WmCapabilities;
 use crate::serialization::xdg_shell::XdgPopupState;
 use crate::serialization::xdg_shell::XdgPositioner;
 use crate::server::smithay_handlers::ClientState;
@@ -288,8 +291,14 @@ impl TryFromSmithay<KdeDecorationMode> for DecorationMode {
 impl IntoSmithay<ToplevelStateSet> for WindowState {
     fn into_smithay(self) -> ToplevelStateSet {
         let mut states = ToplevelStateSet::default();
-        let window_states =
-            Self::from_bits(self.bits()).expect("WindowState contains unknown window-state bits");
+        let bits = self.bits();
+        let window_states = Self::from_bits_truncate(bits);
+        if bits != window_states.bits() {
+            warn!(
+                unknown_bits = bits & !window_states.bits(),
+                "Dropping unknown wire WindowState bits in toplevel configure."
+            );
+        }
         if window_states.contains(Self::MAXIMIZED) {
             states.set(XdgToplevelState::Maximized);
         }
@@ -318,6 +327,33 @@ impl IntoSmithay<ToplevelStateSet> for WindowState {
             states.set(XdgToplevelState::Suspended);
         }
         states
+    }
+}
+
+impl IntoSmithay<WmCapabilitySet> for WmCapabilities {
+    fn into_smithay(self) -> WmCapabilitySet {
+        let mut capabilities = WmCapabilitySet::default();
+        let bits = self.bits();
+        let known = Self::from_bits_truncate(bits);
+        if bits != known.bits() {
+            warn!(
+                unknown_bits = bits & !known.bits(),
+                "Dropping unknown wire WmCapabilities bits in toplevel configure."
+            );
+        }
+        if known.contains(Self::WINDOW_MENU) {
+            capabilities.set(XdgWmCapabilities::WindowMenu);
+        }
+        if known.contains(Self::MAXIMIZE) {
+            capabilities.set(XdgWmCapabilities::Maximize);
+        }
+        if known.contains(Self::FULLSCREEN) {
+            capabilities.set(XdgWmCapabilities::Fullscreen);
+        }
+        if known.contains(Self::MINIMIZE) {
+            capabilities.set(XdgWmCapabilities::Minimize);
+        }
+        capabilities
     }
 }
 

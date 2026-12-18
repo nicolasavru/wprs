@@ -21,6 +21,7 @@ use rkyv::Serialize;
 
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::CursorShape;
 use crate::serialization::wayland::WlSurfaceId;
 
 /// Maximum number of pad groups accepted in a single [`TabletPadDescriptor`].
@@ -407,6 +408,11 @@ pub enum TabletRequest {
         serial: u32,
         cursor: Option<TabletCursorSurface>,
     },
+    SetCursorShape {
+        tool: TabletToolId,
+        serial: u32,
+        shape: CursorShape,
+    },
     SetFeedback {
         pad: TabletPadId,
         target: TabletFeedbackTarget,
@@ -418,7 +424,7 @@ pub enum TabletRequest {
 impl TabletRequest {
     pub fn is_valid(&self) -> bool {
         match self {
-            Self::SetCursor { .. } => true,
+            Self::SetCursor { .. } | Self::SetCursorShape { .. } => true,
             Self::SetFeedback { description, .. } => is_valid_wayland_string(description),
         }
     }

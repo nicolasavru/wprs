@@ -274,3 +274,24 @@ fn test_bind_user_socket_mode_and_error_preserves_dir_exec() {
         .mode();
     assert_eq!(sibling_mode & 0o700, 0o700);
 }
+
+#[test]
+fn test_serial_map_insert_mapped_configure_serial() {
+    let mut map = SerialMap::new();
+    let c1 = ClientId(10);
+    let c2 = ClientId(20);
+    let server_serial = Serial::from(512);
+    map.insert_mapped(server_serial, c1, SerialKind::Configure, 9001);
+
+    assert_eq!(
+        map.get_for_client(server_serial, c1),
+        Some(SerialEntry {
+            host_serial: 9001,
+            client: c1,
+            kind: SerialKind::Configure,
+        })
+    );
+    assert_eq!(map.get_for_client(server_serial, c2), None);
+    assert!(!SerialKind::Configure.is_interactive_grab());
+    assert!(!SerialKind::Configure.is_popup_or_menu_grab());
+}

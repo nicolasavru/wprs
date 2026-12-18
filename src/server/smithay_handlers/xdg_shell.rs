@@ -20,6 +20,7 @@ use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_to
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration;
+use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::WEnum;
 use smithay::reexports::wayland_server::protocol::wl_output;
@@ -395,6 +396,7 @@ impl WprsServerState {
                 .unwrap();
             tracked.state.role = None;
             tracked.has_committed = false;
+            tracked.grabbed_popup = false;
             tracked.dirty = true;
             tracked.pending_buffer_delta = None;
             tracked.pending_damage = PendingDamage::None;
@@ -402,6 +404,25 @@ impl WprsServerState {
             tracked.toplevel_icon = None;
         });
         removed
+    }
+    fn translate_positioner_parent_configure(
+        &self,
+        client: Option<&Client>,
+        positioner: &mut XdgPositioner,
+    ) {
+        let Some(server_serial) = positioner.parent_configure else {
+            return;
+        };
+        positioner.parent_configure = client
+            .zip(self.active_session())
+            .and_then(|(client, session)| {
+                session.serial_map.get_for_client(
+                    Serial::from(server_serial),
+                    serialization::ClientId::from_client(client),
+                )
+            })
+            .filter(|entry| entry.kind == SerialKind::Configure)
+            .map(|entry| entry.host_serial);
     }
 }
 
@@ -514,7 +535,9 @@ impl XdgShellHandler for WprsServerState {
             .or_insert_with(|| popup.clone());
 
         // Uses with_states internally and with_states is not reentrant.
-        let popup_state = log_and_return!(XdgPopupState::from_popup(&popup, &positioner));
+        let mut popup_state = log_and_return!(XdgPopupState::from_popup(&popup, &positioner));
+        let client = popup.wl_surface().client();
+        self.translate_positioner_parent_configure(client.as_ref(), &mut popup_state.positioner);
         compositor::with_states(popup.wl_surface(), |surface_data| {
             let tracked = &mut surface_data
                 .data_map
@@ -525,6 +548,7 @@ impl XdgShellHandler for WprsServerState {
                 .unwrap();
             tracked.state.role = Some(Role::XdgPopup(popup_state));
             tracked.has_committed = false;
+            tracked.grabbed_popup = false;
             tracked.dirty = true;
         });
     }
@@ -593,14 +617,7 @@ impl XdgShellHandler for WprsServerState {
         let Some(client) = surface.wl_surface().client() else {
             return;
         };
-        let Some(session) = self.active_session() else {
-            return;
-        };
         let surface_id = WlSurfaceId::from_surface(surface.wl_surface());
-        if session.is_surface_committed(surface_id) {
-            warn!("Ignoring popup grab request for already-committed surface {surface_id:?}.");
-            return;
-        }
         let Some(host_serial) = self.resolve_client_input_serial(
             &client,
             serial,
@@ -612,19 +629,55 @@ impl XdgShellHandler for WprsServerState {
             );
             return;
         };
-
+        let is_committed = self
+            .active_session()
+            .is_some_and(|session| session.is_surface_committed(surface_id));
+        let mut send_immediate_grab = false;
         compositor::with_states(surface.wl_surface(), |surface_data| {
             let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                 return;
             };
             let mut tracked = locked_state.0.lock().unwrap();
+            if tracked.state.buffer.is_some() {
+                warn!("Ignoring popup grab request for already-mapped surface {surface_id:?}.");
+                return;
+            }
+            let mut is_popup = false;
             if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
-                popup_state.grab_serial = Some(host_serial);
-                tracked.dirty = true;
+                is_popup = true;
+                if is_committed {
+                    popup_state.grab_serial = None;
+                } else {
+                    popup_state.grab_serial = Some(host_serial);
+                }
+            }
+            if is_popup {
+                tracked.grabbed_popup = true;
+                if is_committed {
+                    send_immediate_grab = true;
+                } else {
+                    tracked.dirty = true;
+                }
             }
         });
+        if send_immediate_grab && self.is_connected() {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Popup(PopupRequest {
+                    surface: ClientSurface {
+                        client: serialization::ClientId::from_client(&client),
+                        surface: surface_id,
+                    },
+                    payload: PopupRequestPayload::Grab {
+                        serial: host_serial,
+                    },
+                })));
+        }
     }
 
+    // TODO(smithay-client-toolkit): Forward `ack_configure` end-to-end once
+    // `sctk` stops calling `xdg_surface.ack_configure` unconditionally before
+    // `WindowHandler::configure` / `PopupHandler::configure`.
     fn ack_configure(&mut self, _surface: wl_surface::WlSurface, _configure: Configure) {}
 
     #[instrument(skip(self), level = "debug")]
@@ -746,11 +799,13 @@ impl XdgShellHandler for WprsServerState {
 
         let surface = popup.wl_surface();
         let surface_id = WlSurfaceId::from_surface(surface);
+        let client = surface.client();
         let is_committed = self
             .active_session()
             .is_some_and(|session| session.is_surface_committed(surface_id));
-        let xdg_positioner = XdgPositioner::from_smithay(&positioner);
-        let surface_order = is_committed.then(|| get_surface_z_order(surface));
+        let mut xdg_positioner = XdgPositioner::from_smithay(&positioner);
+        self.translate_positioner_parent_configure(client.as_ref(), &mut xdg_positioner);
+        let mut is_popup = false;
         compositor::with_states(surface, |surface_data| {
             let locked_state = surface_data
                 .data_map
@@ -761,36 +816,39 @@ impl XdgShellHandler for WprsServerState {
             if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
                 popup_state.positioner = xdg_positioner;
                 popup_state.reposition_token = Some(token);
-            } else {
-                error!("reposition called on surface that wasn't a popup");
-                return;
-            }
-
-            if let Some(surface_order) = surface_order {
-                tracked.state.z_ordered_children = surface_order;
-                let surface_state_to_send = tracked.state.clone_without_buffer();
-                let surface = surface_state_to_send.client_surface();
-                self.serializer
-                    .writer()
-                    .send(SendType::Object(Request::Surface(SurfaceRequest {
-                        surface,
-                        payload: SurfaceRequestPayload::Commit(surface_state_to_send),
-                    })));
-                if tracked.state.buffer.is_some()
-                    && !self.active_session().is_some_and(|session| {
-                        session.frame_backpressure.is_deferred(surface_id)
-                            || session.is_surface_paused(surface_id)
-                    })
-                {
-                    tracked.dirty = false;
+                is_popup = true;
+                if !is_committed {
+                    tracked.dirty = true;
                 }
             } else {
-                tracked.dirty = true;
+                error!("reposition called on surface that wasn't a popup");
             }
         });
 
-        if !is_committed {
-            popup.send_repositioned(token);
+        if !is_popup {
+            return;
+        }
+        if is_committed {
+            if let Some(client) = client
+                && self.is_connected()
+            {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Popup(PopupRequest {
+                        surface: ClientSurface {
+                            client: serialization::ClientId::from_client(&client),
+                            surface: surface_id,
+                        },
+                        payload: PopupRequestPayload::Reposition {
+                            positioner: xdg_positioner,
+                            token,
+                        },
+                    })));
+            }
+        } else {
+            // Smithay's `send_repositioned` emits `repositioned`,
+            // `xdg_popup.configure`, and `xdg_surface.configure` together.
+            let _ = popup.send_repositioned(token);
         }
     }
 

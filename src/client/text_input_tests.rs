@@ -420,3 +420,47 @@ fn test_tracker_session_lock_unlock_and_proxy_removal() {
     );
     assert_eq!(tracker.on_proxy_removed(), None);
 }
+
+#[test]
+fn test_tracker_retains_preserved_surface_across_disconnect_and_replays_enter() {
+    let mut tracker = HostTextInputTracker::new();
+    let s1 = cs(1, 10);
+    let s2 = cs(2, 20);
+    let ti1 = TextInputId(1);
+
+    assert_eq!(
+        tracker.on_host_enter(Some((s1, 100u32)), false),
+        vec![TextInputEvent::Enter { surface: s1 }]
+    );
+    assert!(
+        tracker
+            .on_remote_commit(
+                ti1,
+                s1,
+                1,
+                TextInputCommitAction::Enable(TextInputStateUpdate::default()),
+                false,
+            )
+            .is_some()
+    );
+    let serial_before = tracker.host_commit_serial();
+
+    // Disconnecting while preserving `s1` disables host input and clears
+    // `forwarded_enter`, while retaining `host_entered_surface` for replay.
+    assert!(tracker.reset_for_disconnect_retaining(|surface| surface == s1));
+    assert!(!tracker.is_host_enabled());
+    assert_eq!(tracker.forwarded_surface(), None);
+    assert_eq!(tracker.host_commit_serial(), serial_before + 1);
+
+    assert_eq!(tracker.replay_enter_for_target(s2, false), None);
+    assert_eq!(tracker.replay_enter_for_target(s1, true), None);
+    assert_eq!(
+        tracker.replay_enter_for_target(s1, false),
+        Some(TextInputEvent::Enter { surface: s1 })
+    );
+    assert_eq!(tracker.replay_enter_for_target(s1, false), None);
+
+    // A disconnect that drops `s1` clears retained host focus.
+    assert!(!tracker.reset_for_disconnect_retaining(|_| false));
+    assert_eq!(tracker.replay_enter_for_target(s1, false), None);
+}

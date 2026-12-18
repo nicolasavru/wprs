@@ -1428,15 +1428,27 @@ impl WprsServerState {
             } else {
                 None
             };
+            let capabilities = configure.capabilities.into_smithay();
             surface.with_pending_state(|ref mut state| {
                 state.size = size;
                 state.bounds = bounds;
                 state.states = states;
+                state.capabilities = capabilities;
                 state.fullscreen_output = fullscreen_output;
                 state.decoration_mode = Some(configure.decoration_mode.into_smithay());
             });
             self.emit_toplevel_restored_if_pending(surface_id, configure.session_restored);
-            surface.send_configure();
+            let server_serial = surface.send_configure();
+            if let (Some(session), Some(client)) =
+                (self.session.as_mut(), surface.wl_surface().client())
+            {
+                session.serial_map.insert_mapped(
+                    server_serial,
+                    ClientId::from_client(&client),
+                    SerialKind::Configure,
+                    configure.serial,
+                );
+            }
             debug!("sent configure to surface {surface:?}");
         }
 
@@ -1459,7 +1471,7 @@ impl WprsServerState {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn handle_popup_configure(&self, configure: &PopupConfigure) -> Result<()> {
+    fn handle_popup_configure(&mut self, configure: &PopupConfigure) -> Result<()> {
         let surface = self
             .find_popup_surface(configure.surface_id)
             .location(loc!())?;
@@ -1474,7 +1486,17 @@ impl WprsServerState {
                 surface.with_pending_state(|state| {
                     state.geometry = geometry;
                 });
-                surface.send_repositioned(token);
+                let server_serial = surface.send_repositioned(token);
+                if let (Some(session), Some(client)) =
+                    (self.session.as_mut(), surface.wl_surface().client())
+                {
+                    session.serial_map.insert_mapped(
+                        server_serial,
+                        ClientId::from_client(&client),
+                        SerialKind::Configure,
+                        configure.serial,
+                    );
+                }
             },
             PopupConfigureKind::Initial | PopupConfigureKind::Reactive => {
                 let can_configure = compositor::with_states(surface.wl_surface(), |states| {
@@ -1509,7 +1531,17 @@ impl WprsServerState {
                 surface.with_pending_state(|state| {
                     state.geometry = geometry;
                 });
-                surface.send_configure().log_and_ignore(loc!());
+                if let Ok(server_serial) = surface.send_configure().log(loc!())
+                    && let (Some(session), Some(client)) =
+                        (self.session.as_mut(), surface.wl_surface().client())
+                {
+                    session.serial_map.insert_mapped(
+                        server_serial,
+                        ClientId::from_client(&client),
+                        SerialKind::Configure,
+                        configure.serial,
+                    );
+                }
             },
         }
 
@@ -1524,6 +1556,15 @@ impl WprsServerState {
             },
             PopupEvent::Done(surface_id) => {
                 if let Some(surface) = self.find_popup_surface(*surface_id) {
+                    compositor::with_states(surface.wl_surface(), |data| {
+                        if let Some(locked) = data.data_map.get::<LockedSurfaceState>() {
+                            let mut tracked = locked.0.lock().unwrap();
+                            tracked.grabbed_popup = false;
+                            if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+                                popup_state.grab_serial = None;
+                            }
+                        }
+                    });
                     surface.send_popup_done();
                 }
             },
@@ -2167,18 +2208,31 @@ impl WprsServerState {
             }
             let popups: Vec<PopupSurface> = self.popup_surfaces.values().cloned().collect();
             for popup in &popups {
-                if popup.is_initial_configure_sent() {
+                let (was_grabbed, committed_awaiting) =
+                    compositor::with_states(popup.wl_surface(), |data| {
+                        data.data_map
+                            .get::<LockedSurfaceState>()
+                            .map_or((false, false), |locked| {
+                                let mut tracked = locked.0.lock().unwrap();
+                                let grabbed = mem::take(&mut tracked.grabbed_popup);
+                                if grabbed
+                                    && let Some(Role::XdgPopup(popup_state)) =
+                                        &mut tracked.state.role
+                                {
+                                    popup_state.grab_serial = None;
+                                }
+                                (
+                                    grabbed,
+                                    tracked.has_committed && !tracked.last_commit_unmapped_xdg,
+                                )
+                            })
+                    });
+                if was_grabbed {
+                    popup.send_popup_done();
+                    sent_fallback_configure = true;
                     continue;
                 }
-                let committed_awaiting = compositor::with_states(popup.wl_surface(), |data| {
-                    data.data_map
-                        .get::<LockedSurfaceState>()
-                        .is_some_and(|locked| {
-                            let tracked = locked.0.lock().unwrap();
-                            tracked.has_committed && !tracked.last_commit_unmapped_xdg
-                        })
-                });
-                if committed_awaiting {
+                if !popup.is_initial_configure_sent() && committed_awaiting {
                     popup.send_configure().log_and_ignore(loc!());
                     sent_fallback_configure = true;
                 }
@@ -3832,11 +3886,25 @@ impl WprsServerState {
             .iter()
             .map(|surface| surface.wl_surface().clone())
             .collect();
+        let popup_nodes: Vec<(WlSurfaceId, Option<WlSurfaceId>)> = self
+            .xdg_shell_state
+            .popup_surfaces()
+            .iter()
+            .map(|popup| {
+                let id = WlSurfaceId::from_surface(popup.wl_surface());
+                let parent_id = popup
+                    .get_parent_surface()
+                    .filter(Resource::is_alive)
+                    .map(|parent| WlSurfaceId::from_surface(&parent));
+                (id, parent_id)
+            })
+            .collect();
+        let popup_order = order_toplevels_parents_first(&popup_nodes);
         for idx in toplevel_order {
             self.sync_surface_tree(&toplevel_surfaces[idx]);
         }
-        for root in &popup_surfaces {
-            self.sync_surface_tree(root);
+        for idx in popup_order {
+            self.sync_surface_tree(&popup_surfaces[idx]);
         }
 
         if !self.session_ref().session_locked {
@@ -3871,6 +3939,7 @@ impl WprsServerState {
                 local_output.leave(surface);
             }
             surface_state.output_ids.clear();
+            tracked.grabbed_popup = false;
             if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
                 popup_state.grab_serial = None;
             }

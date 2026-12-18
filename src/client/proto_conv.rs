@@ -24,6 +24,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisRelativeDirection as SctkAxisRelativeDirection;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisSource as SctkAxisSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
+use smithay_client_toolkit::reexports::csd_frame::WindowManagerCapabilities;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as SctkContentType;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as SctkCursorShape;
@@ -48,6 +49,7 @@ use smithay_client_toolkit::shell::xdg::window::DecorationMode as SctkDecoration
 use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 
 use crate::prelude::*;
+use crate::serialization::geometry::Size;
 use crate::serialization::tablet::TabletBusType;
 use crate::serialization::tablet::TabletButtonState;
 use crate::serialization::tablet::TabletPadSource;
@@ -80,6 +82,7 @@ use crate::serialization::xdg_shell::PopupConfigure;
 use crate::serialization::xdg_shell::PopupConfigureKind;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::WindowState;
+use crate::serialization::xdg_shell::WmCapabilities;
 
 /// Infallible conversion from a `smithay-client-toolkit` / `wayland-client`
 /// value into a wire protocol value.
@@ -506,29 +509,63 @@ impl FromSctk<&SctkMode> for Mode {
     }
 }
 
+pub(super) fn select_output_mode(modes: &[SctkMode]) -> Option<&SctkMode> {
+    modes
+        .iter()
+        .rfind(|mode| mode.current)
+        .or_else(|| modes.iter().find(|mode| mode.preferred))
+        .or_else(|| modes.first())
+}
+
+fn output_info_from_sctk_with_mode(output: SctkOutputInfo, mode: Mode) -> OutputInfo {
+    OutputInfo {
+        id: output.id,
+        model: output.model,
+        make: output.make,
+        location: output.location.into(),
+        physical_size: output.physical_size.into(),
+        subpixel: Subpixel::from_sctk(output.subpixel),
+        transform: Transform::from_sctk(output.transform),
+        scale_factor: output.scale_factor,
+        mode,
+        logical_position: output.logical_position.map(Into::into),
+        logical_size: output.logical_size.map(Into::into),
+        name: output.name,
+        description: output.description,
+    }
+}
+
+/// Fallible client-side [`OutputInfo`] construction that returns `None` when
+/// an SCTK `OutputInfo` advertises no modes yet.
+pub trait OutputInfoExt {
+    fn try_from_sctk(output: SctkOutputInfo) -> Option<OutputInfo>;
+}
+
+impl OutputInfoExt for OutputInfo {
+    fn try_from_sctk(output: SctkOutputInfo) -> Option<Self> {
+        let mode = Mode::from_sctk(select_output_mode(&output.modes)?);
+        Some(output_info_from_sctk_with_mode(output, mode))
+    }
+}
+
 impl FromSctk<SctkOutputInfo> for OutputInfo {
     fn from_sctk(output: SctkOutputInfo) -> Self {
-        Self {
-            id: output.id,
-            model: output.model.clone(),
-            make: output.make.clone(),
-            location: output.location.into(),
-            physical_size: output.physical_size.into(),
-            subpixel: Subpixel::from_sctk(output.subpixel),
-            transform: Transform::from_sctk(output.transform),
-            scale_factor: output.scale_factor,
-            mode: Mode::from_sctk(
-                output
-                    .modes
-                    .iter()
-                    .rfind(|mode| mode.current)
-                    .expect("SCTK OutputInfo missing current mode"),
-            ),
-            logical_position: output.logical_position.map(Into::into),
-            logical_size: output.logical_size.map(Into::into),
-            name: output.name.clone(),
-            description: output.description.clone(),
-        }
+        let mode = match select_output_mode(&output.modes) {
+            Some(mode) => Mode::from_sctk(mode),
+            None => {
+                warn!(
+                    output_id = output.id,
+                    "SCTK OutputInfo has no modes; falling back to zero mode."
+                );
+                Mode {
+                    dimensions: Size { w: 0, h: 0 },
+                    refresh_rate: 0,
+                    current: false,
+                    preferred: false,
+                }
+            },
+        };
+        output_info_from_sctk_with_mode(output, mode)
     }
 }
 
@@ -572,9 +609,39 @@ impl RegionExt for Region {
     }
 }
 
+// TODO(smithay-client-toolkit): Forward xdg-shell v6 `ConstrainedLeft`/
+// `ConstrainedRight`/`ConstrainedTop`/`ConstrainedBottom` once `sctk` and
+// `wayland-csd-frame` expose them in `WindowState`.
 impl FromSctk<CsdWindowState> for WindowState {
     fn from_sctk(state: CsdWindowState) -> Self {
-        Self::from_bits(state.bits()).expect("CsdWindowState contains unknown window-state bits")
+        let bits = state.bits();
+        let truncated = Self::from_bits_truncate(bits);
+        if bits != truncated.bits() {
+            warn!(
+                unknown_bits = bits & !truncated.bits(),
+                "Dropping unknown CsdWindowState bits from host configure."
+            );
+        }
+        truncated
+    }
+}
+
+impl FromSctk<WindowManagerCapabilities> for WmCapabilities {
+    fn from_sctk(capabilities: WindowManagerCapabilities) -> Self {
+        let mut out = Self::EMPTY;
+        if capabilities.contains(WindowManagerCapabilities::WINDOW_MENU) {
+            out = out.union(Self::WINDOW_MENU);
+        }
+        if capabilities.contains(WindowManagerCapabilities::MAXIMIZE) {
+            out = out.union(Self::MAXIMIZE);
+        }
+        if capabilities.contains(WindowManagerCapabilities::FULLSCREEN) {
+            out = out.union(Self::FULLSCREEN);
+        }
+        if capabilities.contains(WindowManagerCapabilities::MINIMIZE) {
+            out = out.union(Self::MINIMIZE);
+        }
+        out
     }
 }
 
@@ -583,17 +650,24 @@ pub trait ToplevelConfigureExt {
     fn from_sctk_configure(
         surface_id: &WlSurfaceId,
         configure: WindowConfigure,
+        serial: u32,
     ) -> ToplevelConfigure;
 }
 
 impl ToplevelConfigureExt for ToplevelConfigure {
-    fn from_sctk_configure(surface_id: &WlSurfaceId, configure: WindowConfigure) -> Self {
+    fn from_sctk_configure(
+        surface_id: &WlSurfaceId,
+        configure: WindowConfigure,
+        serial: u32,
+    ) -> Self {
         Self {
             surface_id: *surface_id,
+            serial,
             new_size: configure.new_size.into(),
             suggested_bounds: configure.suggested_bounds.map(Into::into),
             decoration_mode: DecorationMode::from_sctk(configure.decoration_mode),
             state: WindowState::from_sctk(configure.state),
+            capabilities: WmCapabilities::from_sctk(configure.capabilities),
             session_restored: false,
         }
     }
@@ -622,6 +696,7 @@ impl PopupConfigureExt for PopupConfigure {
     fn from_sctk_configure(surface_id: &WlSurfaceId, configure: SctkPopupConfigure) -> Self {
         Self {
             surface_id: *surface_id,
+            serial: configure.serial,
             position: configure.position.into(),
             width: configure.width,
             height: configure.height,
