@@ -68,6 +68,10 @@ impl<S, T> HostDndDragSlot<S, T> {
         self.active.is_some()
     }
 
+    pub(crate) fn active_source_id(&self) -> Option<u64> {
+        self.active.as_ref().map(|drag| drag.source_id)
+    }
+
     pub(crate) fn set(
         &mut self,
         source_id: u64,

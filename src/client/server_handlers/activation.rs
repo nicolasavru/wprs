@@ -23,6 +23,7 @@ use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::wayland::ActivationRequest;
 use crate::serialization::wayland::MAX_ACTIVATION_TOKEN_LEN;
+use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::sanitize_activation_app_id;
 use crate::serialization::wayland::sanitize_activation_token;
 
@@ -96,11 +97,18 @@ impl WprsClientState {
                     .map(WaylandSurface::wl_surface)
                     .filter(|s| s.is_alive())
                 else {
-                    debug!(
-                        client = surface.client.0,
-                        surface = surface.surface.0,
-                        "Ignoring ActivationRequest::Activate for unknown or dead surface.",
-                    );
+                    if self.pending_activations.contains_key(&surface)
+                        || self.pending_activations.len() < MAX_PENDING_ACTIVATION_TOKENS
+                    {
+                        self.pending_activations.insert(surface, token);
+                    } else {
+                        debug!(
+                            client = surface.client.0,
+                            surface = surface.surface.0,
+                            limit = MAX_PENDING_ACTIVATION_TOKENS,
+                            "Pending pre-commit activation limit reached; dropping Activate.",
+                        );
+                    }
                     return Ok(());
                 };
                 activation.activate(token, host_surface);

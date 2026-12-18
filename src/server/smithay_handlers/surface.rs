@@ -368,6 +368,7 @@ impl CompositorHandler for WprsServerState {
         self.on_seat_surface_destroyed(surface);
         if let Some(surface_id) = destroyed_surface_id {
             self.active_subsurfaces.remove(&surface_id);
+            self.on_activation_surface_destroyed(surface_id);
         }
         if self.seat.get_keyboard().is_some_and(|kbd| {
             kbd.current_focus()
@@ -854,6 +855,13 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     if outcome.unmapped_xdg_surface {
         state.on_xdg_foreign_child_unmapped(surface_id);
         state.on_xdg_toplevel_drag_surface_unmapped(surface_id);
+        compositor::with_states(surface, |states| {
+            if let Some(locked) = states.data_map.get::<LockedSurfaceState>() {
+                locked.0.lock().unwrap().deferred_reactive_popup_configure = None;
+            }
+        });
+    } else if let Some(popup) = state.popup_surfaces.get(&surface.id()).cloned() {
+        state.flush_deferred_reactive_popup_configure(&popup);
     }
     if was_deferred_before
         && !state
@@ -1803,7 +1811,6 @@ impl WprsServerState {
         }
     }
 
-    #[cfg(feature = "dmabuf")]
     fn try_encode_and_send_local_shm_cpu(
         &mut self,
         data: BufferPointer<'_, u8>,
@@ -2432,7 +2439,6 @@ impl WprsServerState {
         }
     }
 
-    #[cfg(feature = "dmabuf")]
     pub(crate) fn encode_and_send_cpu_buffer(
         &mut self,
         data: BufferPointer<'_, u8>,
@@ -2837,11 +2843,8 @@ impl WprsServerState {
                                     surface: client_surface,
                                     payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                                 })));
-                            {
-                                let session = self.session_mut();
-                                session.mark_surface_committed(surface_id);
-                                session.clear_toplevel_icon_dirty(surface_id);
-                            }
+                            self.mark_surface_committed_and_flush_activations(surface_id);
+                            self.session_mut().clear_toplevel_icon_dirty(surface_id);
                             if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
                                 popup_state.grab_serial = None;
                             }
@@ -2979,11 +2982,8 @@ impl WprsServerState {
                     surface: client_surface,
                     payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                 })));
-            {
-                let session = self.session_mut();
-                session.mark_surface_committed(surface_id);
-                session.clear_toplevel_icon_dirty(surface_id);
-            }
+            self.mark_surface_committed_and_flush_activations(surface_id);
+            self.session_mut().clear_toplevel_icon_dirty(surface_id);
             if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
                 popup_state.grab_serial = None;
             }
@@ -3413,7 +3413,9 @@ pub(crate) fn commit_impl(
         if bad_size {
             release_rejected_buffer(
                 incoming_buffer,
-                tracked.committed_wl_buffer.as_ref(),
+                (!tracked.committed_wl_buffer_released)
+                    .then_some(tracked.committed_wl_buffer.as_ref())
+                    .flatten(),
                 incoming_release_point,
             );
             return Ok(CommitOutcome {
@@ -3437,7 +3439,9 @@ pub(crate) fn commit_impl(
             let _ = viewporter::ensure_viewport_valid(surface_data, logical_floor);
             release_rejected_buffer(
                 incoming_buffer,
-                tracked.committed_wl_buffer.as_ref(),
+                (!tracked.committed_wl_buffer_released)
+                    .then_some(tracked.committed_wl_buffer.as_ref())
+                    .flatten(),
                 incoming_release_point,
             );
             return Ok(CommitOutcome {
@@ -3465,7 +3469,9 @@ pub(crate) fn commit_impl(
             );
             release_rejected_buffer(
                 incoming_buffer,
-                tracked.committed_wl_buffer.as_ref(),
+                (!tracked.committed_wl_buffer_released)
+                    .then_some(tracked.committed_wl_buffer.as_ref())
+                    .flatten(),
                 incoming_release_point,
             );
             return Ok(CommitOutcome {
@@ -3563,13 +3569,17 @@ pub(crate) fn commit_impl(
                             has_new_buffer = true;
                         },
                         Ok(Err(err)) => {
-                            if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                            if tracked.committed_wl_buffer.as_ref() != Some(&buffer)
+                                || tracked.committed_wl_buffer_released
+                            {
                                 buffer.release();
                             }
                             return Err(err).location(loc!());
                         },
                         Err(err) => {
-                            if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                            if tracked.committed_wl_buffer.as_ref() != Some(&buffer)
+                                || tracked.committed_wl_buffer_released
+                            {
                                 buffer.release();
                             }
                             return Err(err).location(loc!());
@@ -3603,7 +3613,9 @@ pub(crate) fn commit_impl(
                     let metadata = match res {
                         Ok(metadata) => metadata,
                         Err(err) => {
-                            if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                            if tracked.committed_wl_buffer.as_ref() != Some(&buffer)
+                                || tracked.committed_wl_buffer_released
+                            {
                                 buffer.release();
                             }
                             state.schedule_or_fire_frame_callbacks(
@@ -3668,7 +3680,7 @@ pub(crate) fn commit_impl(
                             damage,
                         } => {
                             surface_attributes.damage.clear();
-                            tracked.set_committed_wl_buffer(Some(buffer));
+                            tracked.set_committed_wl_buffer_released(buffer);
                             tracked.dmabuf.clear();
                             has_new_buffer = true;
                             raw_buffer_sent = true;
@@ -3676,7 +3688,7 @@ pub(crate) fn commit_impl(
                         },
                         EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
                             surface_attributes.damage.clear();
-                            tracked.set_committed_wl_buffer(Some(buffer));
+                            tracked.set_committed_wl_buffer_released(buffer);
                             tracked.dmabuf.clear();
                             has_new_buffer = true;
                             raw_buffer_sent = true;
@@ -3685,12 +3697,14 @@ pub(crate) fn commit_impl(
                         },
                         EncodeBufferOutcome::Unchanged => {
                             surface_attributes.damage.clear();
-                            tracked.set_committed_wl_buffer(Some(buffer));
+                            tracked.set_committed_wl_buffer_released(buffer);
                             tracked.dmabuf.clear();
                             encoded_damage = Some(None);
                         },
                         EncodeBufferOutcome::Failed(err) => {
-                            if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                            if tracked.committed_wl_buffer.as_ref() != Some(&buffer)
+                                || tracked.committed_wl_buffer_released
+                            {
                                 buffer.release();
                             }
                             return Err(err).location(loc!());
@@ -3786,7 +3800,10 @@ pub(crate) fn commit_impl(
                 }
                 if connected
                     && !surface_attributes.damage.is_empty()
-                    && let Some(wl_buffer) = tracked.committed_wl_buffer.clone()
+                    && let Some(wl_buffer) = tracked
+                        .committed_wl_buffer
+                        .clone()
+                        .filter(Resource::is_alive)
                 {
                     let effective_priority = if matches!(tracked.state.role, Some(Role::Cursor(_)))
                     {
@@ -4021,9 +4038,11 @@ pub(crate) fn commit_impl(
             surface,
             payload: SurfaceRequestPayload::Commit(surface_state_to_send),
         })));
-    if let Some(session) = state.active_session_mut() {
-        session.mark_surface_committed(surface_id);
-        session.clear_toplevel_icon_dirty(surface_id);
+    if state.is_connected() {
+        state.mark_surface_committed_and_flush_activations(surface_id);
+        if let Some(session) = state.active_session_mut() {
+            session.clear_toplevel_icon_dirty(surface_id);
+        }
     }
     if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
         popup_state.grab_serial = None;

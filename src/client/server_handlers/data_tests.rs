@@ -5709,6 +5709,7 @@ fn test_wprsc_start_drag_origin_subsurface_leave_and_silent_host_reject() {
         h.host.reqs,
         vec![
             HostRecordedReq::SourceOffer("text/plain".to_string()),
+            HostRecordedReq::SourceOffer("_wprs_dnd_5".to_string()),
             HostRecordedReq::SourceSetActions(ServerDndAction::Copy | ServerDndAction::Move),
             HostRecordedReq::StartDrag {
                 origin_id: surf_a.id().protocol_id(),
@@ -17242,4 +17243,241 @@ fn test_wprsc_staged_attributes_sync_child_frame_and_resize_pacer_wire() {
         )),
         "Detaching a paused subsurface must emit Paused(false): {detach_events:?}",
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_pre_commit_activation_dnd_echo_marker_and_cross_client_cursor_scoping_wire() {
+    use crate::selection::MAX_MIME_TYPES;
+    use crate::serialization::Event;
+    use crate::serialization::wayland::ActivationRequest;
+    use crate::serialization::wayland::CursorImage;
+    use crate::serialization::wayland::CursorImageStatus;
+    use crate::serialization::wayland::CursorShape;
+    use crate::serialization::wayland::DataDestinationEvent;
+    use crate::serialization::wayland::DataEvent;
+    use crate::serialization::wayland::DataRequest;
+    use crate::serialization::wayland::DataSourceRequest;
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::SourceMetadata;
+    use crate::serialization::wayland::StartDrag;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::wayland::SurfaceState;
+    use crate::serialization::xdg_shell::XdgToplevelState;
+
+    // 1. FF10: Pre-commit `ActivationRequest::Activate` on `wprsc` is stashed
+    //    and flushed strictly before the new toplevel's initial host commit.
+    let mut h_act = ClientDndHarness::new_with_xdg_activation(true);
+    let cs_new = ClientSurface {
+        client: ClientId(7),
+        surface: WlSurfaceId(701),
+    };
+    h_act
+        .client
+        .handle_request(RecvType::Object(Request::Activation(
+            ActivationRequest::Activate {
+                token: "ff10-tok-1".to_string(),
+                surface: cs_new,
+            },
+        )));
+    h_act.sync();
+    assert!(h_act.host.activation_activates.is_empty());
+
+    let mut init_tl = SurfaceState::new(ClientId(7), WlSurfaceId(701), None);
+    init_tl.role = Some(Role::XdgToplevel(XdgToplevelState::default()));
+    h_act
+        .client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_new,
+            payload: SurfaceRequestPayload::Commit(init_tl),
+        })));
+    h_act.sync();
+    let proto_new = h_act
+        .client
+        .remote_display
+        .client(&ClientId(7))
+        .surface(&WlSurfaceId(701))
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h_act.host.activation_activates,
+        vec![("ff10-tok-1".to_string(), proto_new)],
+    );
+
+    // 2. FF8: `StartDrag` appends `_wprs_dnd_<id>`; host `DnDEnter` with full
+    //    `MAX_MIME_TYPES` + `_wprs_dnd_<id>` strips the marker, preserves all
+    //    64 user MIME types, and populates `local_source_id: Some(id)`, while
+    //    a spoofed `_wprs_dnd_999` yields `local_source_id: None`.
+    let mut h = ClientDndHarness::new();
+    let surf_c1 = h.create_remote_surface(1, 801);
+    let surf_c2 = h.create_remote_surface(2, 802);
+    let ptr = h.host.pointer.clone().unwrap();
+    ptr.enter(10, &surf_c1, 5.0, 5.0);
+    ptr.button(11, 1, 0x110, server_pointer::ButtonState::Pressed);
+    ptr.frame();
+    h.sync();
+    h.drain_events();
+
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::StartDrag(StartDrag {
+                source_id: 42,
+                source: SourceMetadata {
+                    mime_types: vec!["application/x-moz-tabbrowser-tab".to_string()],
+                    dnd_actions: ServerDndAction::Move.into(),
+                },
+                origin: ClientSurface {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(801),
+                },
+                icon: None,
+                serial: 11,
+                toplevel_drag: None,
+            }),
+        ))));
+    h.sync();
+    assert!(
+        h.host
+            .reqs
+            .contains(&HostRecordedReq::SourceOffer("_wprs_dnd_42".to_string())),
+        "StartDrag must append per-drag echo marker _wprs_dnd_42: {:?}",
+        h.host.reqs,
+    );
+
+    let offer = h.create_host_offer();
+    for i in 0..MAX_MIME_TYPES {
+        offer.offer(format!("application/x-mime-{i}"));
+    }
+    offer.offer("_wprs_dnd_42".to_string());
+    offer.source_actions(ServerDndAction::Move);
+    offer.action(ServerDndAction::Move);
+    h.host
+        .data_device
+        .as_ref()
+        .unwrap()
+        .enter(12, &surf_c2, 10.0, 20.0, Some(&offer));
+    h.sync();
+    let enter = h
+        .drain_events()
+        .into_iter()
+        .find_map(|ev| match ev {
+            Event::Data(DataEvent::DestinationEvent(DataDestinationEvent::DnDEnter(e))) => Some(e),
+            _ => None,
+        })
+        .expect("wprsc must emit DnDEnter");
+    assert_eq!(enter.local_source_id, Some(42));
+    assert_eq!(enter.mime_types.len(), MAX_MIME_TYPES);
+    assert!(!enter.mime_types.iter().any(|m| m.starts_with("_wprs_dnd_")));
+
+    // Spoofed marker with non-matching source ID must strip marker AND set
+    // `local_source_id: None`.
+    let offer_spoof = h.create_host_offer();
+    offer_spoof.offer("text/plain".to_string());
+    offer_spoof.offer("_wprs_dnd_999".to_string());
+    h.host
+        .data_device
+        .as_ref()
+        .unwrap()
+        .enter(13, &surf_c2, 15.0, 25.0, Some(&offer_spoof));
+    h.sync();
+    let enter_spoof = h
+        .drain_events()
+        .into_iter()
+        .find_map(|ev| match ev {
+            Event::Data(DataEvent::DestinationEvent(DataDestinationEvent::DnDEnter(e))) => Some(e),
+            _ => None,
+        })
+        .expect("wprsc must emit DnDEnter for spoofed offer");
+    assert_eq!(enter_spoof.local_source_id, None);
+    assert_eq!(enter_spoof.mime_types, vec!["text/plain".to_string()]);
+
+    // 3. G7: Cross-client cursor scoping: Client 1 sets `CursorShape::Text`,
+    //    then pointer enters Client 2's surface -> `wprsc` resets cursor to
+    //    `CursorShape::Default` instead of replaying Client 1's `Text` cursor.
+    ptr.enter(20, &surf_c1, 8.0, 8.0);
+    ptr.frame();
+    h.sync();
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+            serial: Some(20),
+            seq: 1,
+            status: CursorImageStatus::Named(CursorShape::Text),
+        })));
+    h.sync();
+    assert_eq!(
+        h.client.input.current_cursor_image.map(|c| c.status),
+        Some(CursorImageStatus::Named(CursorShape::Text)),
+    );
+
+    ptr.leave(21, &surf_c1);
+    ptr.enter(22, &surf_c2, 12.0, 12.0);
+    ptr.frame();
+    h.sync();
+    assert_eq!(
+        h.client.input.current_cursor_image.map(|c| c.status),
+        Some(CursorImageStatus::Named(CursorShape::Default)),
+        "Entering a different client's surface must reset stale cursor to Default.",
+    );
+
+    // 4. D18: Mixed-DPI `ThemedPointer` cursor scale refresh when host omits
+    //    `wp_cursor_shape_v1` and sends `preferred_buffer_scale(2)` on the
+    //    themed cursor surface.
+    let (mut h_dpi, _) = ClientDndHarness::new_with_compositor_version(6);
+    let dpi_surf = h_dpi.create_remote_surface(1, 901);
+    let dpi_ptr = h_dpi.host.pointer.clone().unwrap();
+    dpi_ptr.enter(30, &dpi_surf, 5.0, 5.0);
+    dpi_ptr.frame();
+    h_dpi.sync();
+    h_dpi
+        .client
+        .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+            serial: Some(30),
+            seq: 1,
+            status: CursorImageStatus::Named(CursorShape::Default),
+        })));
+    h_dpi.sync();
+    let cursor_proto_id = h_dpi
+        .client
+        .input
+        .seat_objects
+        .iter()
+        .find_map(|s| s.pointer.as_ref()?.themed_cursor_surface())
+        .expect("ThemedPointer must own a host cursor surface")
+        .id()
+        .protocol_id();
+    let cursor_host_surf = h_dpi
+        .host
+        .surfaces
+        .iter()
+        .find(|s| s.id().protocol_id() == cursor_proto_id)
+        .expect("host must track ThemedPointer cursor surface")
+        .clone();
+    let scale1_committed = h_dpi.host.commit_state_reqs.iter().any(|r| {
+        matches!(
+            r,
+            HostCommitStateReq::SetBufferScale {
+                surface_id,
+                scale: 1,
+            } if *surface_id == cursor_proto_id
+        )
+    });
+    h_dpi.host.commit_state_reqs.clear();
+    cursor_host_surf.preferred_buffer_scale(2);
+    h_dpi.sync();
+    if scale1_committed {
+        assert!(
+            h_dpi.host.commit_state_reqs.iter().any(|r| matches!(
+                r,
+                HostCommitStateReq::SetBufferScale {
+                    surface_id,
+                    scale: 2,
+                } if *surface_id == cursor_proto_id
+            )),
+            "scale_factor_changed(2) on ThemedPointer cursor surface must reload cursor at scale 2: {:?}",
+            h_dpi.host.commit_state_reqs,
+        );
+    }
 }

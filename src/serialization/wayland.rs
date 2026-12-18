@@ -1935,6 +1935,11 @@ pub struct DragEnter {
     pub source_actions: u32,
     pub selected_action: u32,
     pub mime_types: Vec<String>,
+    /// Set by `wprsc` when the host DnD offer carries the echo marker matching
+    /// `wprsc`'s currently active remote `StartDrag.source_id`, allowing
+    /// `wprsd` to short-circuit `wl_data_offer.receive` directly to the local
+    /// `WlDataSource` without crossing the network.
+    pub local_source_id: Option<u64>,
 }
 
 /// Maximum payload bytes per `DataToTransfer` chunk so large clipboard and DnD

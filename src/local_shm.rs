@@ -2048,6 +2048,35 @@ impl LocalShmSlotPlanner {
         self.surface_history.contains_key(&surface)
     }
 
+    pub(crate) fn latest_surface_slot(
+        &self,
+        surface: WlSurfaceId,
+    ) -> Option<(LocalShmSlotKey, usize, usize)> {
+        let history = self.surface_history.get(&surface)?;
+        let (offset, alloc_len) = self.slots.values().find_map(|state| match *state {
+            SlotState::Busy {
+                surface: s,
+                key,
+                frame_gen,
+                offset,
+                alloc_len,
+                ..
+            }
+            | SlotState::FreeCached {
+                surface: s,
+                key,
+                frame_gen,
+                offset,
+                alloc_len,
+                ..
+            } if s == surface && key == history.key && frame_gen == history.latest_gen => {
+                Some((offset, alloc_len))
+            },
+            _ => None,
+        })?;
+        Some((history.key, offset, alloc_len))
+    }
+
     #[inline]
     pub(crate) fn record_speshka_fallback(&mut self, surface: WlSurfaceId) {
         self.invalidate_surface(surface);
@@ -2588,6 +2617,48 @@ impl LocalShmServerPool {
     #[inline]
     pub(crate) fn has_synced_surface(&self, surface: WlSurfaceId) -> bool {
         self.planner.has_synced_surface(surface)
+    }
+
+    /// Reads the latest committed pixel frame for `surface` from the shared
+    /// `memfd` via `pread(2)` so disconnect can retain a CPU reconnect snapshot
+    /// after the client's `wl_shm` `WlBuffer` was released early.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn snapshot_surface(
+        &self,
+        surface: WlSurfaceId,
+    ) -> Option<(BufferMetadata, Vec<u8>)> {
+        let (key, offset, alloc_len) = self.planner.latest_surface_slot(surface)?;
+        let (stride, byte_len) = slot_layout_for_dims(key.width, key.height)?;
+        if byte_len > alloc_len {
+            return None;
+        }
+        let map = self.map.as_ref()?;
+        let mut pixels = vec![0u8; byte_len];
+        let mut done = 0usize;
+        while done < byte_len {
+            let file_off = i64::try_from(offset.checked_add(done)?).ok()?;
+            match nix::sys::uio::pread(map.fd(), &mut pixels[done..], file_off) {
+                Ok(0) => return None,
+                Ok(n) => done += n,
+                Err(Errno::EINTR) => continue,
+                Err(_) => return None,
+            }
+        }
+        let metadata = BufferMetadata {
+            width: key.width,
+            height: key.height,
+            stride: i32::try_from(stride).ok()?,
+            format: key.format,
+        };
+        Some((metadata, pixels))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn snapshot_surface(
+        &self,
+        _surface: WlSurfaceId,
+    ) -> Option<(BufferMetadata, Vec<u8>)> {
+        None
     }
 
     #[inline]

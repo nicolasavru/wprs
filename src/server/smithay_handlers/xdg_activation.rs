@@ -52,6 +52,7 @@ use crate::serialization::wayland::MAX_ACTIVATION_TOKEN_LEN;
 use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::sanitize_activation_app_id;
 use crate::serialization::wayland::sanitize_activation_token;
+use crate::server::PendingActivationCreateToken;
 use crate::server::WprsServerState;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::utils::SerialKind;
@@ -272,21 +273,28 @@ impl Dispatch<XdgActivationV1, ()> for WprsServerState {
                 let Ok(client_surface) = ClientSurface::from_surface(&surface) else {
                     return;
                 };
-                if !state.object_map.contains_key(&client_surface.surface) {
+                let Some(session) = state.session.as_mut() else {
                     debug!(
                         surface = client_surface.surface.0,
-                        "Ignoring xdg_activation_v1.activate for unknown surface.",
+                        "Suppressing xdg_activation_v1.activate while detached.",
+                    );
+                    return;
+                };
+                if session.session_locked {
+                    debug!(
+                        surface = client_surface.surface.0,
+                        "Suppressing xdg_activation_v1.activate while session-locked.",
                     );
                     return;
                 }
-                if state
-                    .active_session()
-                    .is_none_or(|session| session.session_locked)
-                {
-                    debug!(
-                        surface = client_surface.surface.0,
-                        "Suppressing xdg_activation_v1.activate while detached or session-locked.",
-                    );
+                if !session.is_surface_committed(client_surface.surface) {
+                    if !session.stash_pending_activation(client_surface, token) {
+                        warn!(
+                            surface = client_surface.surface.0,
+                            limit = MAX_PENDING_ACTIVATION_TOKENS,
+                            "Pending pre-commit activation limit reached; dropping xdg_activation_v1.activate.",
+                        );
+                    }
                     return;
                 }
                 state
@@ -400,8 +408,7 @@ impl Dispatch<XdgActivationTokenV1, XdgActivationTokenData> for WprsServerState 
                     if !wl_surface.is_alive() {
                         return None;
                     }
-                    let cs = ClientSurface::from_surface(&wl_surface).ok()?;
-                    state.object_map.contains_key(&cs.surface).then_some(cs)
+                    ClientSurface::from_surface(&wl_surface).ok()
                 });
 
                 match state
@@ -410,6 +417,18 @@ impl Dispatch<XdgActivationTokenV1, XdgActivationTokenData> for WprsServerState 
                 {
                     Ok(request_id) => {
                         data.inner.lock().unwrap().pending_request_id = Some(request_id);
+                        if let Some(cs) = client_surface
+                            && let Some(session) = state.session.as_mut()
+                            && !session.is_surface_committed(cs.surface)
+                        {
+                            session.stash_pending_create_token(PendingActivationCreateToken {
+                                request_id,
+                                serial: host_serial,
+                                surface: cs,
+                                app_id,
+                            });
+                            return;
+                        }
                         state
                             .serializer
                             .writer()
@@ -448,6 +467,9 @@ impl Dispatch<XdgActivationTokenV1, XdgActivationTokenData> for WprsServerState 
         let pending_id = data.inner.lock().unwrap().pending_request_id.take();
         if let Some(request_id) = pending_id {
             state.activation_manager_state.remove_pending(request_id);
+            if let Some(session) = state.session.as_mut() {
+                session.remove_pending_create_token_by_request_id(request_id);
+            }
         }
     }
 }

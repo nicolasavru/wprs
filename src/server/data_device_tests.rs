@@ -1174,6 +1174,7 @@ fn test_remote_to_remote_dnd_full_lifecycle_and_concurrent_transfer() {
             source_actions: (DndAction::Copy | DndAction::Move).into(),
             selected_action: DndAction::None.into(),
             mime_types: vec!["text/plain".to_string(), "text/uri-list".to_string()],
+            local_source_id: None,
         }),
     )));
     h.roundtrip(&mut dst_client);
@@ -1492,6 +1493,7 @@ fn test_dnd_ask_action_post_drop_accept_cancel_and_invalid_finish() {
             source_actions: (DndAction::Copy | DndAction::Move | DndAction::Ask).into(),
             selected_action: DndAction::Ask.into(),
             mime_types: vec!["text/uri-list".to_string()],
+            local_source_id: None,
         }),
     )));
     h.roundtrip(&mut dst_client);
@@ -1565,6 +1567,7 @@ fn test_dnd_ask_action_post_drop_accept_cancel_and_invalid_finish() {
             source_actions: (DndAction::Copy | DndAction::Move | DndAction::Ask).into(),
             selected_action: DndAction::Ask.into(),
             mime_types: vec!["text/uri-list".to_string()],
+            local_source_id: None,
         }),
     )));
     h.roundtrip(&mut dst_client);
@@ -1598,6 +1601,7 @@ fn test_dnd_ask_action_post_drop_accept_cancel_and_invalid_finish() {
             source_actions: (DndAction::Copy | DndAction::Move).into(),
             selected_action: DndAction::Copy.into(),
             mime_types: vec!["text/plain".to_string()],
+            local_source_id: None,
         }),
     )));
     h.roundtrip(&mut bad_client);
@@ -1651,6 +1655,7 @@ fn test_host_to_remote_hover_and_leave_releases_grab() {
             source_actions: DndAction::Copy.into(),
             selected_action: DndAction::Copy.into(),
             mime_types: vec!["text/plain".to_string()],
+            local_source_id: None,
         }),
     )));
     h.send_event(Event::Data(DataEvent::DestinationEvent(
@@ -1866,6 +1871,7 @@ fn test_start_drag_rejection_source_destroy_and_reconnect_cleanup() {
             source_actions: DndAction::Copy.into(),
             selected_action: DndAction::Copy.into(),
             mime_types: vec!["text/plain".to_string()],
+            local_source_id: None,
         }),
     )));
     h.roundtrip(&mut client);
@@ -3882,4 +3888,159 @@ fn test_selection_rejection_cancels_source_primary_focus_and_v3_errors() {
             "{err}"
         );
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_same_host_dnd_short_circuits_receive_locally_wire() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use nix::fcntl::OFlag;
+    use nix::unistd;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction as ClientDndAction;
+
+    let mut h = DndHarness::new(true);
+    let mut src_client = h.add_client();
+    let mut dst_client = h.add_client();
+
+    // Deliver pointer enter + press on `src_client` so `start_drag` serial validates.
+    h.send_event(Event::PointerFrame(vec![
+        PointerEvent {
+            surface_id: src_client.surface_id,
+            position: (5.0, 5.0).into(),
+            kind: PointerEventKind::Enter { serial: 300 },
+        },
+        PointerEvent {
+            surface_id: src_client.surface_id,
+            position: (5.0, 5.0).into(),
+            kind: PointerEventKind::Press {
+                time: 10,
+                button: 0x110,
+                serial: 301,
+            },
+        },
+    ]));
+    h.roundtrip(&mut src_client);
+    let press_serial = src_client
+        .data
+        .events
+        .iter()
+        .rev()
+        .find_map(|ev| match *ev {
+            RecordedEvent::PointerButton {
+                serial,
+                pressed: true,
+                ..
+            } => Some(serial),
+            _ => None,
+        })
+        .expect("src_client must observe button press serial");
+
+    let source = src_client
+        .data
+        .data_device_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&src_client.qh, ());
+    source.offer("application/x-moz-tabbrowser-tab".to_string());
+    source.set_actions(ClientDndAction::Move | ClientDndAction::Copy);
+    src_client
+        .data_device
+        .start_drag(Some(&source), &src_client.surface, None, press_serial);
+    h.roundtrip(&mut src_client);
+
+    let source_id = h
+        .drain_requests()
+        .into_iter()
+        .find_map(|req| match req {
+            Request::Data(DataRequest::SourceRequest(DataSourceRequest::StartDrag(sd))) => {
+                Some(sd.source_id)
+            },
+            _ => None,
+        })
+        .expect("wprsd must emit StartDrag");
+
+    // 1. Matching `local_source_id: Some(source_id)` short-circuits `offer.receive`
+    //    directly into `source.send` without emitting `DnDRequestDataTransfer`.
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::DnDEnter(DragEnter {
+            offer_id: 90,
+            serial: 302,
+            surface: dst_client.surface_id,
+            loc: (20.0, 30.0).into(),
+            source_actions: (DndAction::Move | DndAction::Copy).into(),
+            selected_action: DndAction::Move.into(),
+            mime_types: vec!["application/x-moz-tabbrowser-tab".to_string()],
+            local_source_id: Some(source_id),
+        }),
+    )));
+    h.roundtrip(&mut dst_client);
+
+    let offer = dst_client
+        .data
+        .last_offer
+        .clone()
+        .expect("dst_client must receive DnD offer");
+    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    offer.receive("application/x-moz-tabbrowser-tab".to_string(), w_fd.as_fd());
+    drop(w_fd);
+    h.roundtrip(&mut dst_client);
+    h.roundtrip(&mut src_client);
+
+    let wire_reqs = h.drain_requests();
+    assert!(
+        !wire_reqs.iter().any(|r| matches!(
+            r,
+            Request::Data(DataRequest::DestinationRequest(
+                DataDestinationRequest::DnDRequestDataTransfer { .. }
+            ))
+        )),
+        "Same-host DnD receive must not emit DnDRequestDataTransfer: {wire_reqs:?}",
+    );
+    let (sent_mime, send_fd) = src_client
+        .data
+        .send_fds
+        .pop()
+        .expect("Local DnD source must receive direct send(mime, fd)");
+    assert_eq!(sent_mime, "application/x-moz-tabbrowser-tab");
+    let mut writer_file = std::fs::File::from(send_fd);
+    writer_file.write_all(b"tab-payload-42").unwrap();
+    drop(writer_file);
+    let payload = std::io::read_to_string(std::fs::File::from(r_fd)).unwrap();
+    assert_eq!(payload, "tab-payload-42");
+
+    // 2. Non-matching `local_source_id: Some(999)` falls back to normal host
+    //    `DnDRequestDataTransfer`.
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::DnDEnter(DragEnter {
+            offer_id: 91,
+            serial: 303,
+            surface: dst_client.surface_id,
+            loc: (22.0, 32.0).into(),
+            source_actions: DndAction::Copy.into(),
+            selected_action: DndAction::Copy.into(),
+            mime_types: vec!["application/x-moz-tabbrowser-tab".to_string()],
+            local_source_id: Some(source_id + 999),
+        }),
+    )));
+    h.roundtrip(&mut dst_client);
+    let offer2 = dst_client.data.last_offer.clone().unwrap();
+    let (_r_fd2, w_fd2) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    offer2.receive(
+        "application/x-moz-tabbrowser-tab".to_string(),
+        w_fd2.as_fd(),
+    );
+    drop(w_fd2);
+    h.roundtrip(&mut dst_client);
+    let fallback_reqs = h.drain_requests();
+    assert!(
+        fallback_reqs.iter().any(|r| matches!(
+            r,
+            Request::Data(DataRequest::DestinationRequest(
+                DataDestinationRequest::DnDRequestDataTransfer { offer_id: 91, .. }
+            ))
+        )),
+        "Mismatched local_source_id must fall back to host DnDRequestDataTransfer: {fallback_reqs:?}",
+    );
 }
