@@ -65,6 +65,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_surface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
 use tracing::Span;
+use x11rb::protocol::xproto::Rectangle as X11Rectangle;
 
 use crate::args;
 use crate::client::proto_conv::RegionExt;
@@ -86,6 +87,7 @@ use crate::systemd::SystemdNotifier;
 pub mod client;
 pub mod compositor;
 pub mod decoration;
+pub(crate) mod dmabuf;
 pub mod dnd;
 #[cfg(test)]
 #[path = "fixes_tests.rs"]
@@ -118,6 +120,14 @@ use compositor::XauthorityFile;
 use compositor::XwaylandOptions;
 use decoration::effective_mwm_decorations;
 use decoration::effective_mwm_functions;
+use dmabuf::CurrentDmabuf;
+use dmabuf::DmabufBridge;
+use dmabuf::DmabufShapeAction;
+use dmabuf::OuterSyncobjManager;
+use dmabuf::OuterSyncobjSurface;
+use dmabuf::StagedDmabuf;
+use dmabuf::SyncobjBridge;
+use dmabuf::classify_dmabuf_shape;
 use input_proxies::PointerConstraintsBridge;
 use input_proxies::RelativePointerBridge;
 use keyboard_grab::OuterKeyboardShortcutsInhibitor;
@@ -579,6 +589,11 @@ pub struct XWaylandSurface {
     pub(crate) applied_alpha_multiplier: Option<u32>,
     pub(crate) outer_viewport: Option<OuterViewport>,
     pub(crate) outer_fractional_scale: Option<OuterFractionalScale>,
+    pub(crate) outer_syncobj_surface: Option<OuterSyncobjSurface>,
+    pub(crate) pending_dmabuf: Option<StagedDmabuf>,
+    pub(crate) current_dmabuf: Option<CurrentDmabuf>,
+    pub(crate) dmabuf_force_zero_alpha: bool,
+    pub(crate) logged_nontrivial_dmabuf_shape: bool,
     pub(crate) pending_viewport: InnerViewportState,
     pub(crate) committed_viewport: InnerViewportState,
     pub(crate) preferred_fractional_scale: Option<f64>,
@@ -617,6 +632,11 @@ impl Default for XWaylandSurface {
             applied_alpha_multiplier: None,
             outer_viewport: None,
             outer_fractional_scale: None,
+            outer_syncobj_surface: None,
+            pending_dmabuf: None,
+            current_dmabuf: None,
+            dmabuf_force_zero_alpha: false,
+            logged_nontrivial_dmabuf_shape: false,
             pending_viewport: InnerViewportState::default(),
             committed_viewport: InnerViewportState::default(),
             preferred_fractional_scale: None,
@@ -661,11 +681,91 @@ impl XWaylandSurface {
             || matches!(self.role, Some(Role::XdgToplevel(_) | Role::XdgPopup(_)))
     }
 
-    pub(crate) fn logical_buffer_dims(&self) -> Option<(i32, i32)> {
-        let buf_dims = self
-            .buffer
+    pub(crate) fn has_dmabuf(&self) -> bool {
+        self.pending_dmabuf.is_some() || self.current_dmabuf.is_some()
+    }
+
+    pub(crate) fn has_pending_buffer(&self) -> bool {
+        !self.buffer_attached && (self.pending_dmabuf.is_some() || self.buffer.is_some())
+    }
+
+    pub(crate) fn discard_pending_dmabuf(&mut self) {
+        if let Some(pending) = self.pending_dmabuf.take()
+            && pending.inner.is_alive()
+        {
+            pending.inner.release();
+        }
+    }
+
+    pub(crate) fn active_buffer_dims(&self) -> Option<(i32, i32)> {
+        self.pending_dmabuf
             .as_ref()
-            .map(|b| (b.metadata.width, b.metadata.height));
+            .map(|b| (b.width, b.height))
+            .or_else(|| self.current_dmabuf.map(|b| (b.width, b.height)))
+            .or_else(|| {
+                self.buffer
+                    .as_ref()
+                    .map(|b| (b.metadata.width, b.metadata.height))
+            })
+    }
+
+    pub(crate) fn desired_alpha_multiplier(&self) -> Option<u32> {
+        if self.dmabuf_force_zero_alpha {
+            Some(0)
+        } else {
+            self.x11_surface.as_ref().and_then(X11Surface::opacity)
+        }
+    }
+
+    pub(crate) fn sync_dmabuf_shape_alpha(
+        &mut self,
+        bounding_rects: Option<&[X11Rectangle]>,
+        alpha_manager: Option<&window_extras::OuterAlphaModifierManager>,
+        qh: &QueueHandle<WprsState>,
+    ) -> bool {
+        let dmabuf_dims = self
+            .pending_dmabuf
+            .as_ref()
+            .map(|b| (b.width, b.height))
+            .or_else(|| self.current_dmabuf.map(|b| (b.width, b.height)));
+        let force_zero = if let Some((w, h)) = dmabuf_dims {
+            match classify_dmabuf_shape(bounding_rects, w, h) {
+                DmabufShapeAction::Direct => false,
+                DmabufShapeAction::ZeroAlpha => true,
+                DmabufShapeAction::DirectLogOnce => {
+                    if !self.logged_nontrivial_dmabuf_shape {
+                        self.logged_nontrivial_dmabuf_shape = true;
+                        debug!(
+                            width = w,
+                            height = h,
+                            "Presenting DMA-BUF directly under non-trivial X11 SHAPE bounding mask without CPU mmap."
+                        );
+                    }
+                    false
+                },
+            }
+        } else {
+            false
+        };
+        let flag_changed = self.dmabuf_force_zero_alpha != force_zero;
+        self.dmabuf_force_zero_alpha = force_zero;
+        if !self.has_client_surface() {
+            return flag_changed;
+        }
+        let desired = self.desired_alpha_multiplier();
+        let wl_surface = self.wl_surface().clone();
+        sync_surface_alpha_modifier(
+            &mut self.alpha_modifier,
+            &mut self.applied_alpha_multiplier,
+            desired,
+            &wl_surface,
+            alpha_manager,
+            qh,
+        )
+    }
+
+    pub(crate) fn logical_buffer_dims(&self) -> Option<(i32, i32)> {
+        let buf_dims = self.active_buffer_dims();
         let has_vp = self.outer_viewport.is_some()
             || !is_identity_scale(self.client_scale)
             || !self.committed_viewport.is_empty();
@@ -737,10 +837,7 @@ impl XWaylandSurface {
         } else {
             1.0
         });
-        let buf_dims = self
-            .buffer
-            .as_ref()
-            .map(|b| (b.metadata.width, b.metadata.height));
+        let buf_dims = self.active_buffer_dims();
         let (effective, _) = compute_effective_outer_viewport(
             &self.committed_viewport,
             buf_dims,
@@ -914,10 +1011,41 @@ impl XWaylandSurface {
         }
     }
 
-    fn try_draw_buffer(&mut self) {
-        if !self.buffer_attached
-            && let Some(buffer) = &self.buffer
-        {
+    fn try_draw_buffer(
+        &mut self,
+        syncobj_manager: Option<&OuterSyncobjManager>,
+        qh: &QueueHandle<WprsState>,
+    ) -> Option<u64> {
+        if self.buffer_attached {
+            return None;
+        }
+        if let Some(staged) = self.pending_dmabuf.take() {
+            let surface = self.wl_surface().clone();
+            if let Some(sync) = staged.sync {
+                if self.outer_syncobj_surface.is_none()
+                    && let Some(manager) = syncobj_manager
+                {
+                    self.outer_syncobj_surface = Some(manager.get_surface(&surface, qh));
+                }
+                if let Some(sync_surface) = self.outer_syncobj_surface.as_ref() {
+                    sync_surface.set_points(&sync);
+                }
+            } else {
+                // Drop any lingering outer syncobj surface before an
+                // implicit-sync attach so the host does not raise NoAcquirePoint.
+                self.outer_syncobj_surface = None;
+            }
+            surface.attach(Some(staged.outer.wl_buffer()), 0, 0);
+            self.damage.apply_and_clear(&surface);
+            self.current_dmabuf = Some(CurrentDmabuf {
+                id: staged.id,
+                width: staged.width,
+                height: staged.height,
+            });
+            self.buffer_attached = true;
+            return Some(staged.id);
+        }
+        if let Some(buffer) = &self.buffer {
             let surface = self.wl_surface().clone();
             // The only possible error here is AlreadyActive, which we can
             // ignore.
@@ -926,16 +1054,21 @@ impl XWaylandSurface {
 
             self.buffer_attached = true;
         }
+        None
     }
 
-    fn commit_buffer(&mut self, qh: &QueueHandle<WprsState>) -> bool {
-        if !self.buffer_attached && self.buffer.is_some() {
-            self.try_draw_buffer();
+    fn commit_buffer(
+        &mut self,
+        syncobj_manager: Option<&OuterSyncobjManager>,
+        qh: &QueueHandle<WprsState>,
+    ) -> (bool, Option<u64>) {
+        if self.has_pending_buffer() {
+            let dmabuf_id = self.try_draw_buffer(syncobj_manager, qh);
             self.request_frame(qh);
             self.commit();
-            true
+            (true, dmabuf_id)
         } else {
-            false
+            (false, None)
         }
     }
 
@@ -964,7 +1097,7 @@ impl XWaylandSurface {
         )
         .log_and_ignore(loc!());
         if self.has_client_surface() {
-            let desired_opacity = self.x11_surface.as_ref().and_then(X11Surface::opacity);
+            let desired_opacity = self.desired_alpha_multiplier();
             let wl_surface = self.wl_surface().clone();
             let _ = sync_surface_alpha_modifier(
                 &mut self.alpha_modifier,
@@ -1061,6 +1194,8 @@ pub struct WprsState {
     pub(crate) relative_pointer_bridge: RelativePointerBridge,
     pub(crate) tablet_bridge: TabletBridge,
     pub(crate) viewport_bridge: ViewportBridge,
+    pub(crate) dmabuf_bridge: DmabufBridge,
+    pub(crate) syncobj_bridge: SyncobjBridge,
     retired_inner_globals: VecDeque<(GlobalId, Instant)>,
     retired_globals_timer_armed: bool,
     // Declared ahead of `outer` so outer roles, `wl_surface`s, and `wl_buffer`s
@@ -1115,6 +1250,8 @@ impl WprsState {
             relative_pointer_bridge: RelativePointerBridge::new(),
             tablet_bridge: TabletBridge::new(),
             viewport_bridge: ViewportBridge::new(),
+            dmabuf_bridge: DmabufBridge::new(),
+            syncobj_bridge: SyncobjBridge::new(),
             retired_inner_globals: VecDeque::new(),
             retired_globals_timer_armed: false,
             surfaces: HashMap::new(),
@@ -1195,6 +1332,8 @@ impl WprsState {
             relative_pointer_bridge: RelativePointerBridge::new(),
             tablet_bridge: TabletBridge::new(),
             viewport_bridge: ViewportBridge::new(),
+            dmabuf_bridge: DmabufBridge::new(),
+            syncobj_bridge: SyncobjBridge::new(),
             retired_inner_globals: VecDeque::new(),
             retired_globals_timer_armed: false,
             surfaces: HashMap::new(),
@@ -1681,7 +1820,16 @@ impl WprsState {
             });
 
         let mut buffer_changed = false;
-        if let Some(bounding_rects) = bounding_rects {
+        let mut alpha_changed = false;
+        if xwayland_surface.has_dmabuf() {
+            alpha_changed = self.outer.as_ref().is_some_and(|outer| {
+                xwayland_surface.sync_dmabuf_shape_alpha(
+                    bounding_rects,
+                    outer.client_state.alpha_modifier_manager.as_ref(),
+                    &outer.client_state.qh,
+                )
+            });
+        } else if let Some(bounding_rects) = bounding_rects {
             if let Some(outer) = self.outer.as_mut()
                 && let Some(pool) = outer.client_state.pool.as_mut()
             {
@@ -1736,15 +1884,22 @@ impl WprsState {
             }
         }
 
-        if (regions_changed || buffer_changed)
+        let mut attached_dmabuf_id = None;
+        if (regions_changed || buffer_changed || alpha_changed)
             && xwayland_surface.ready()
             && let Some(outer) = self.outer.as_ref()
         {
             if buffer_changed {
-                xwayland_surface.try_draw_buffer();
+                attached_dmabuf_id = xwayland_surface.try_draw_buffer(
+                    outer.client_state.syncobj_manager.as_ref(),
+                    &outer.client_state.qh,
+                );
             }
             xwayland_surface.commit();
             let _ = outer.client_state.conn.flush();
+        }
+        if let Some(id) = attached_dmabuf_id {
+            self.dmabuf_bridge.mark_in_use(id);
         }
     }
 
@@ -1928,6 +2083,7 @@ impl WprsState {
         self.clear_all_outer_keyboard_shortcuts_inhibitors();
         self.clear_all_outer_pointer_constraints();
         self.clear_all_outer_tablet_proxies();
+        self.clear_all_outer_dmabuf_and_syncobj();
         self.cancel_all_outer_touches();
         self.clear_outer_client_proxy_caches();
         // Destroy outer surfaces strictly deepest-children-first (nested
@@ -1979,6 +2135,7 @@ impl WprsState {
         self.on_dnd_surface_removed(surface_id);
         self.drop_outer_keyboard_shortcuts_inhibitors_for_surface(surface_id);
         self.drop_outer_pointer_constraints_for_surface(surface_id);
+        self.drop_outer_dmabuf_feedback_for_surface(surface_id);
         self.on_surface_removed_tablet(surface_id);
 
         let retained_snapshot = self.surfaces.get(surface_id).and_then(|xws| {
@@ -1996,6 +2153,10 @@ impl WprsState {
             xws.applied_alpha_multiplier = None;
             xws.outer_viewport = None;
             xws.outer_fractional_scale = None;
+            xws.outer_syncobj_surface = None;
+            xws.discard_pending_dmabuf();
+            xws.current_dmabuf = None;
+            xws.dmabuf_force_zero_alpha = false;
             xws.preferred_fractional_scale = None;
             xws.applied_outer_buffer_scale = 1;
             xws.role = None;
@@ -2097,9 +2258,13 @@ impl WprsState {
         self.on_dnd_surface_removed(surface_id);
         self.drop_outer_keyboard_shortcuts_inhibitors_for_surface(surface_id);
         self.drop_outer_pointer_constraints_for_surface(surface_id);
+        self.drop_outer_dmabuf_feedback_for_surface(surface_id);
         self.on_surface_removed_tablet(surface_id);
 
         let inner_surface = self.compositor_surface_from_id(surface_id);
+        if let Some(xws) = self.surfaces.get_mut(surface_id) {
+            xws.discard_pending_dmabuf();
+        }
         let removed = self.surfaces.remove(surface_id);
         if let Some(removed_surface) = &removed {
             for output_id in &removed_surface.output_ids {

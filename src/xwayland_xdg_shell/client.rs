@@ -173,10 +173,12 @@ use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
 use crate::xwayland_xdg_shell::decoration::handle_window_frame_pointer_event;
 use crate::xwayland_xdg_shell::decoration::should_decorate_toplevel;
+use crate::xwayland_xdg_shell::dmabuf::OuterDmabufManager;
+use crate::xwayland_xdg_shell::dmabuf::OuterSyncobjManager;
 use crate::xwayland_xdg_shell::dnd::XWaylandDndState;
 use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
 use crate::xwayland_xdg_shell::dnd::should_suppress_leave_button_release;
-use crate::xwayland_xdg_shell::dnd::x11_surface_accepts_input;
+use crate::xwayland_xdg_shell::dnd::surface_accepts_input;
 use crate::xwayland_xdg_shell::input_proxies::BoundedSerialMap;
 use crate::xwayland_xdg_shell::input_proxies::OuterPointerConstraintsManager;
 use crate::xwayland_xdg_shell::input_proxies::OuterPointerWarpManager;
@@ -574,6 +576,8 @@ pub struct XwaylandClientState {
     pub(crate) cursor_shape_manager: Option<OuterCursorShapeManager>,
     pub(crate) viewporter: Option<OuterViewporter>,
     pub(crate) fractional_scale_manager: Option<OuterFractionalScaleManager>,
+    pub(crate) dmabuf_manager: Option<OuterDmabufManager>,
+    pub(crate) syncobj_manager: Option<OuterSyncobjManager>,
     pub(crate) xdg_dialog_manager: Option<HostXdgWmDialog>,
     pub registry_state: RegistryState,
     pub seat_state: SeatState,
@@ -657,6 +661,8 @@ impl XwaylandClientState {
         let cursor_shape_manager = OuterCursorShapeManager::bind(globals, &qh);
         let viewporter = OuterViewporter::bind(globals, &qh);
         let fractional_scale_manager = OuterFractionalScaleManager::bind(globals, &qh);
+        let dmabuf_manager = OuterDmabufManager::bind(globals, &qh);
+        let syncobj_manager = OuterSyncobjManager::bind(globals, &qh);
         let registry_state = RegistryState::new(globals);
         let seat_state = SeatState::new(globals, &qh);
         let output_state = OutputState::new(globals, &qh);
@@ -687,6 +693,8 @@ impl XwaylandClientState {
             cursor_shape_manager,
             viewporter,
             fractional_scale_manager,
+            dmabuf_manager,
+            syncobj_manager,
             xdg_dialog_manager,
             registry_state,
             seat_state,
@@ -816,6 +824,7 @@ impl CompositorHandler for WprsState {
             .and_then(|(bounding, _)| bounding)
             .map(<[X11Rectangle]>::to_vec);
         let mut flushed_outer = false;
+        let mut attached_dmabuf_id = None;
         let inner_wl_surface = {
             let Some(xwayland_surface) = self.surfaces.get_mut(&compositor_surface_id) else {
                 return;
@@ -865,7 +874,8 @@ impl CompositorHandler for WprsState {
                             qh,
                         );
                         xwayland_surface.request_frame(qh);
-                        xwayland_surface.try_draw_buffer();
+                        attached_dmabuf_id = xwayland_surface
+                            .try_draw_buffer(client_state.syncobj_manager.as_ref(), qh);
                         xwayland_surface.commit();
                         flushed_outer = true;
                     }
@@ -880,6 +890,9 @@ impl CompositorHandler for WprsState {
                 .as_ref()
                 .and_then(X11Surface::wl_surface)
         };
+        if let Some(id) = attached_dmabuf_id {
+            self.dmabuf_bridge.mark_in_use(id);
+        }
         if flushed_outer {
             let _ = conn.flush();
             self.on_compositor_surface_committed_pointer_constraints(&compositor_surface_id);
@@ -1091,7 +1104,17 @@ impl WindowHandler for WprsState {
         }
 
         xdg_toplevel.configured = true;
-        if xwayland_surface.commit_buffer(&client_state.qh) {
+        let _ = xwayland_surface.sync_outer_viewport(
+            self.compositor_state.xwayland_client_scale(),
+            client_state.viewporter.as_ref(),
+            &client_state.qh,
+        );
+        let (committed, dmabuf_id) =
+            xwayland_surface.commit_buffer(client_state.syncobj_manager.as_ref(), &client_state.qh);
+        if let Some(id) = dmabuf_id {
+            self.dmabuf_bridge.mark_in_use(id);
+        }
+        if committed {
             self.on_compositor_surface_committed_pointer_constraints(&compositor_surface_id);
         }
     }
@@ -1199,14 +1222,23 @@ impl PopupHandler for WprsState {
 
         xdg_popup.configured = true;
 
-        let qh = self
+        let outer = self
             .outer
             .as_ref()
-            .expect("Outer Wayland callback invoked while detached.")
-            .client_state
-            .qh
-            .clone();
-        if xwayland_surface.commit_buffer(&qh) {
+            .expect("Outer Wayland callback invoked while detached.");
+        let _ = xwayland_surface.sync_outer_viewport(
+            self.compositor_state.xwayland_client_scale(),
+            outer.client_state.viewporter.as_ref(),
+            &outer.client_state.qh,
+        );
+        let (committed, dmabuf_id) = xwayland_surface.commit_buffer(
+            outer.client_state.syncobj_manager.as_ref(),
+            &outer.client_state.qh,
+        );
+        if let Some(id) = dmabuf_id {
+            self.dmabuf_bridge.mark_in_use(id);
+        }
+        if committed {
             self.on_compositor_surface_committed_pointer_constraints(&compositor_surface_id);
         }
     }
@@ -1903,6 +1935,7 @@ impl PointerHandler for WprsState {
                 continue;
             };
             let is_popup_surface = matches!(xwayland_surface.role, Some(Role::XdgPopup(_)));
+            let has_dmabuf = xwayland_surface.has_dmabuf();
             let Ok(x11_surface) = xwayland_surface.get_x11_surface().cloned() else {
                 continue;
             };
@@ -1912,7 +1945,7 @@ impl PointerHandler for WprsState {
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     self.expect_client_state_mut().pending_popup_enter = None;
-                    if !x11_surface_accepts_input(&x11_surface, event.position) {
+                    if !surface_accepts_input(&x11_surface, event.position, has_dmabuf) {
                         continue;
                     }
                     if is_popup_surface {
@@ -2046,7 +2079,7 @@ impl PointerHandler for WprsState {
                     ) {
                         continue;
                     }
-                    if !x11_surface_accepts_input(&x11_surface, event.position) {
+                    if !surface_accepts_input(&x11_surface, event.position, has_dmabuf) {
                         continue;
                     }
                     let target_focus = XWaylandPointerFocus::X11(x11_surface);
@@ -2144,7 +2177,7 @@ impl PointerHandler for WprsState {
                     if !compositor_pointer.is_grabbed()
                         && compositor_pointer.current_focus().as_ref()
                             != Some(&XWaylandPointerFocus::X11(x11_surface.clone()))
-                        && x11_surface_accepts_input(&x11_surface, event.position)
+                        && surface_accepts_input(&x11_surface, event.position, has_dmabuf)
                     {
                         let cs = self.expect_client_state_mut();
                         let outer_serial = cs.last_enter_serial;
@@ -3699,6 +3732,8 @@ impl ProvidesRegistryState for WprsState {
         OuterCursorShapeManager,
         OuterViewporter,
         OuterFractionalScaleManager,
+        OuterDmabufManager,
+        OuterSyncobjManager,
         HostXdgWmDialog,
     ];
 }

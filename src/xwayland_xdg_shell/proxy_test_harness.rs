@@ -34,6 +34,12 @@ use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_curs
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as srv_cursor_mgr;
 use smithay::reexports::wayland_protocols::wp::fractional_scale::v1::server::wp_fractional_scale_manager_v1 as srv_frac_mgr;
 use smithay::reexports::wayland_protocols::wp::fractional_scale::v1::server::wp_fractional_scale_v1 as srv_frac;
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_buffer_params_v1 as srv_params;
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1 as srv_feedback;
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1 as srv_dmabuf;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1 as srv_sync_mgr;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1 as srv_sync_surf;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_timeline_v1 as srv_sync_tl;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1 as srv_confined;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1 as srv_locked;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1 as srv_constraints;
@@ -73,6 +79,7 @@ use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId as CompositorObjectId;
 use smithay::reexports::wayland_server::protocol::wl_buffer as srv_buffer;
+use smithay::reexports::wayland_server::protocol::wl_callback as srv_callback;
 use smithay::reexports::wayland_server::protocol::wl_compositor as srv_compositor;
 use smithay::reexports::wayland_server::protocol::wl_data_device as srv_data_dev;
 use smithay::reexports::wayland_server::protocol::wl_data_device_manager as srv_ddm;
@@ -129,6 +136,11 @@ pub(crate) struct TestHostConfig {
     pub(crate) viewporter: bool,
     pub(crate) fractional_scale: bool,
     pub(crate) output_scales: Vec<i32>,
+    pub(crate) dmabuf_version: Option<u32>,
+    pub(crate) syncobj: bool,
+    pub(crate) dmabuf_fail_create: bool,
+    pub(crate) dmabuf_v3_formats: Vec<u32>,
+    pub(crate) dmabuf_v3_modifiers: Vec<(u32, u32, u32)>,
 }
 
 impl TestHostConfig {
@@ -171,6 +183,14 @@ pub(crate) enum HostEvent {
         surface: u32,
         buffer: Option<u32>,
     },
+    SurfaceDamageBuffer {
+        surface: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    SurfaceFrame(u32),
     SurfaceDestroy(u32),
     PointerSetCursor {
         serial: u32,
@@ -317,6 +337,47 @@ pub(crate) enum HostEvent {
         surface: u32,
     },
     FractionalScaleDestroy(u32),
+    DmabufParamsAdd {
+        params: u32,
+        plane_idx: u32,
+        offset: u32,
+        stride: u32,
+        modifier_hi: u32,
+        modifier_lo: u32,
+    },
+    DmabufParamsCreate {
+        params: u32,
+        w: i32,
+        h: i32,
+        format: u32,
+        flags: u32,
+        immed: bool,
+    },
+    DmabufParamsDestroy(u32),
+    DmabufFeedbackGet {
+        id: u32,
+        surface: Option<u32>,
+    },
+    DmabufFeedbackDestroy(u32),
+    SyncobjImportTimeline(u32),
+    SyncobjTimelineDestroy(u32),
+    SyncobjGetSurface {
+        id: u32,
+        surface: u32,
+    },
+    SyncobjSetAcquire {
+        id: u32,
+        timeline: u32,
+        point_hi: u32,
+        point_lo: u32,
+    },
+    SyncobjSetRelease {
+        id: u32,
+        timeline: u32,
+        point_hi: u32,
+        point_lo: u32,
+    },
+    SyncobjSurfaceDestroy(u32),
 }
 
 fn wenum_raw<T: Into<u32>>(v: WEnum<T>) -> u32 {
@@ -341,6 +402,8 @@ pub(crate) struct TestHostServer {
     pub(crate) activation_global: Option<GlobalId>,
     pub(crate) viewporter_global: Option<GlobalId>,
     pub(crate) fractional_scale_global: Option<GlobalId>,
+    pub(crate) dmabuf_global: Option<GlobalId>,
+    pub(crate) syncobj_global: Option<GlobalId>,
     pub(crate) seats: Vec<srv_seat::WlSeat>,
     pub(crate) pointers: Vec<srv_pointer::WlPointer>,
     pub(crate) touches: Vec<srv_touch::WlTouch>,
@@ -353,6 +416,9 @@ pub(crate) struct TestHostServer {
     pub(crate) icon_managers: Vec<srv_icon_mgr::XdgToplevelIconManagerV1>,
     pub(crate) fractional_scales: Vec<(u32, srv_frac::WpFractionalScaleV1)>,
     pub(crate) outputs: Vec<srv_output::WlOutput>,
+    pub(crate) dmabuf_buffers: Vec<srv_buffer::WlBuffer>,
+    pub(crate) dmabuf_feedbacks: Vec<(Option<u32>, srv_feedback::ZwpLinuxDmabufFeedbackV1)>,
+    pub(crate) frame_callbacks: Vec<(u32, srv_callback::WlCallback)>,
 }
 
 impl TestHostServer {
@@ -497,7 +563,7 @@ impl ServerDispatch<srv_surface::WlSurface, ()> for TestHostServer {
         request: srv_surface::Request,
         _data: &(),
         _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, Self>,
+        data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
             srv_surface::Request::Attach { buffer, .. } => {
@@ -511,6 +577,26 @@ impl ServerDispatch<srv_surface::WlSurface, ()> for TestHostServer {
                     surface: resource.id().protocol_id(),
                     scale,
                 });
+            },
+            srv_surface::Request::DamageBuffer {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state.events.push(HostEvent::SurfaceDamageBuffer {
+                    surface: resource.id().protocol_id(),
+                    x,
+                    y,
+                    w: width,
+                    h: height,
+                });
+            },
+            srv_surface::Request::Frame { callback } => {
+                let cb = data_init.init(callback, ());
+                let pid = resource.id().protocol_id();
+                state.events.push(HostEvent::SurfaceFrame(pid));
+                state.frame_callbacks.push((pid, cb));
             },
             srv_surface::Request::Commit => {
                 state
@@ -529,6 +615,7 @@ impl ServerDispatch<srv_surface::WlSurface, ()> for TestHostServer {
 
 impl_noop_global!(srv_subcompositor::WlSubcompositor);
 impl_noop_dispatch!(srv_subcompositor::WlSubcompositor);
+impl_noop_dispatch!(srv_callback::WlCallback);
 
 impl_noop_global!(srv_xdg_wm::XdgWmBase);
 impl ServerDispatch<srv_xdg_wm::XdgWmBase, ()> for TestHostServer {
@@ -1478,6 +1565,246 @@ impl ServerDispatch<srv_frac::WpFractionalScaleV1, ()> for TestHostServer {
     }
 }
 
+impl GlobalDispatch<srv_dmabuf::ZwpLinuxDmabufV1, ()> for TestHostServer {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<srv_dmabuf::ZwpLinuxDmabufV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let bound = data_init.init(resource, ());
+        for &fmt in &state.config.dmabuf_v3_formats {
+            bound.format(fmt);
+        }
+        for &(fmt, hi, lo) in &state.config.dmabuf_v3_modifiers {
+            bound.modifier(fmt, hi, lo);
+        }
+    }
+}
+
+impl ServerDispatch<srv_dmabuf::ZwpLinuxDmabufV1, ()> for TestHostServer {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &srv_dmabuf::ZwpLinuxDmabufV1,
+        request: srv_dmabuf::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            srv_dmabuf::Request::CreateParams { params_id } => {
+                let _ = data_init.init(params_id, ());
+            },
+            srv_dmabuf::Request::GetDefaultFeedback { id } => {
+                let fb = data_init.init(id, ());
+                state.events.push(HostEvent::DmabufFeedbackGet {
+                    id: fb.id().protocol_id(),
+                    surface: None,
+                });
+                state.dmabuf_feedbacks.push((None, fb));
+            },
+            srv_dmabuf::Request::GetSurfaceFeedback { id, surface } => {
+                let fb = data_init.init(id, ());
+                let surf_pid = surface.id().protocol_id();
+                state.events.push(HostEvent::DmabufFeedbackGet {
+                    id: fb.id().protocol_id(),
+                    surface: Some(surf_pid),
+                });
+                state.dmabuf_feedbacks.push((Some(surf_pid), fb));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<srv_params::ZwpLinuxBufferParamsV1, ()> for TestHostServer {
+    fn request(
+        state: &mut Self,
+        client: &ServerClient,
+        resource: &srv_params::ZwpLinuxBufferParamsV1,
+        request: srv_params::Request,
+        _data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let params_pid = resource.id().protocol_id();
+        match request {
+            srv_params::Request::Add {
+                plane_idx,
+                offset,
+                stride,
+                modifier_hi,
+                modifier_lo,
+                ..
+            } => state.events.push(HostEvent::DmabufParamsAdd {
+                params: params_pid,
+                plane_idx,
+                offset,
+                stride,
+                modifier_hi,
+                modifier_lo,
+            }),
+            srv_params::Request::Create {
+                width,
+                height,
+                format,
+                flags,
+            } => {
+                state.events.push(HostEvent::DmabufParamsCreate {
+                    params: params_pid,
+                    w: width,
+                    h: height,
+                    format,
+                    flags: wenum_raw(flags),
+                    immed: false,
+                });
+                if state.config.dmabuf_fail_create {
+                    resource.failed();
+                } else {
+                    let buf = client
+                        .create_resource::<srv_buffer::WlBuffer, (), Self>(dh, 1, ())
+                        .unwrap();
+                    resource.created(&buf);
+                    state.dmabuf_buffers.push(buf);
+                }
+            },
+            srv_params::Request::CreateImmed {
+                buffer_id,
+                width,
+                height,
+                format,
+                flags,
+            } => {
+                let buf = data_init.init(buffer_id, ());
+                state.events.push(HostEvent::DmabufParamsCreate {
+                    params: params_pid,
+                    w: width,
+                    h: height,
+                    format,
+                    flags: wenum_raw(flags),
+                    immed: true,
+                });
+                state.dmabuf_buffers.push(buf);
+            },
+            srv_params::Request::Destroy => {
+                state
+                    .events
+                    .push(HostEvent::DmabufParamsDestroy(params_pid));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<srv_feedback::ZwpLinuxDmabufFeedbackV1, ()> for TestHostServer {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &srv_feedback::ZwpLinuxDmabufFeedbackV1,
+        request: srv_feedback::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, srv_feedback::Request::Destroy) {
+            state.events.push(HostEvent::DmabufFeedbackDestroy(
+                resource.id().protocol_id(),
+            ));
+        }
+    }
+}
+
+impl_noop_global!(srv_sync_mgr::WpLinuxDrmSyncobjManagerV1);
+impl ServerDispatch<srv_sync_mgr::WpLinuxDrmSyncobjManagerV1, ()> for TestHostServer {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &srv_sync_mgr::WpLinuxDrmSyncobjManagerV1,
+        request: srv_sync_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            srv_sync_mgr::Request::GetSurface { id, surface } => {
+                let res = data_init.init(id, ());
+                state.events.push(HostEvent::SyncobjGetSurface {
+                    id: res.id().protocol_id(),
+                    surface: surface.id().protocol_id(),
+                });
+            },
+            srv_sync_mgr::Request::ImportTimeline { id, .. } => {
+                let res = data_init.init(id, ());
+                state
+                    .events
+                    .push(HostEvent::SyncobjImportTimeline(res.id().protocol_id()));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<srv_sync_tl::WpLinuxDrmSyncobjTimelineV1, ()> for TestHostServer {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &srv_sync_tl::WpLinuxDrmSyncobjTimelineV1,
+        request: srv_sync_tl::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, srv_sync_tl::Request::Destroy) {
+            state.events.push(HostEvent::SyncobjTimelineDestroy(
+                resource.id().protocol_id(),
+            ));
+        }
+    }
+}
+
+impl ServerDispatch<srv_sync_surf::WpLinuxDrmSyncobjSurfaceV1, ()> for TestHostServer {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &srv_sync_surf::WpLinuxDrmSyncobjSurfaceV1,
+        request: srv_sync_surf::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let id = resource.id().protocol_id();
+        match request {
+            srv_sync_surf::Request::SetAcquirePoint {
+                timeline,
+                point_hi,
+                point_lo,
+            } => state.events.push(HostEvent::SyncobjSetAcquire {
+                id,
+                timeline: timeline.id().protocol_id(),
+                point_hi,
+                point_lo,
+            }),
+            srv_sync_surf::Request::SetReleasePoint {
+                timeline,
+                point_hi,
+                point_lo,
+            } => state.events.push(HostEvent::SyncobjSetRelease {
+                id,
+                timeline: timeline.id().protocol_id(),
+                point_hi,
+                point_lo,
+            }),
+            srv_sync_surf::Request::Destroy => {
+                state.events.push(HostEvent::SyncobjSurfaceDestroy(id));
+            },
+            _ => {},
+        }
+    }
+}
+
 fn build_outer_host(
     config: TestHostConfig,
 ) -> (
@@ -1528,6 +1855,12 @@ fn build_outer_host(
     let fractional_scale_global = config.fractional_scale.then(|| {
         dh.create_global::<TestHostServer, srv_frac_mgr::WpFractionalScaleManagerV1, _>(1, ())
     });
+    let dmabuf_global = config
+        .dmabuf_version
+        .map(|v| dh.create_global::<TestHostServer, srv_dmabuf::ZwpLinuxDmabufV1, _>(v, ()));
+    let syncobj_global = config.syncobj.then(|| {
+        dh.create_global::<TestHostServer, srv_sync_mgr::WpLinuxDrmSyncobjManagerV1, _>(1, ())
+    });
     for &scale in &config.output_scales {
         dh.create_global::<TestHostServer, srv_output::WlOutput, _>(4, scale);
     }
@@ -1548,6 +1881,8 @@ fn build_outer_host(
         activation_global,
         viewporter_global,
         fractional_scale_global,
+        dmabuf_global,
+        syncobj_global,
         ..TestHostServer::default()
     };
 

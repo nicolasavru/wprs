@@ -254,6 +254,24 @@ pub(crate) fn x11_surface_accepts_input(x11_surface: &X11Surface, position: (f64
     true
 }
 
+/// Same as [`x11_surface_accepts_input`], except non-DnD override-redirect
+/// surfaces presenting a proxied DMA-BUF return `true` because Smithay's
+/// `X11Surface::surface_under` yields `None` for custom `wl_buffer` user data
+/// whose `RendererSurfaceState` has no `surface_view`.
+pub(crate) fn surface_accepts_input(
+    x11_surface: &X11Surface,
+    position: (f64, f64),
+    has_dmabuf: bool,
+) -> bool {
+    if x11_surface.window_type() == Some(WmWindowType::Dnd) {
+        return false;
+    }
+    if x11_surface.is_override_redirect() && has_dmabuf {
+        return true;
+    }
+    x11_surface_accepts_input(x11_surface, position)
+}
+
 /// Deferred events emitted by [`OuterWaylandDndSource`] so Smithay `Source`
 /// callbacks run without re-entering `XwmOfferState`'s lock or needing
 /// `&mut WprsState`.
@@ -1506,7 +1524,11 @@ impl WprsState {
             self.leave_outgoing_local_target();
             return;
         };
-        if !x11_surface_accepts_input(&x11_surface, (x, y)) {
+        let has_dmabuf = self
+            .surfaces
+            .get(&compositor_surface_id)
+            .is_some_and(crate::xwayland_xdg_shell::XWaylandSurface::has_dmabuf);
+        if !surface_accepts_input(&x11_surface, (x, y), has_dmabuf) {
             drag_offer.accept_mime_type(drag_offer.serial, None);
             drag_offer.set_actions(SctkDndAction::empty(), SctkDndAction::empty());
             let _ = self.expect_client_state().conn.flush();
@@ -1647,7 +1669,11 @@ impl WprsState {
             return;
         };
 
-        if !x11_surface_accepts_input(&x11_surface, (x, y)) {
+        let has_dmabuf = self
+            .surfaces
+            .get(&compositor_surface_id)
+            .is_some_and(crate::xwayland_xdg_shell::XWaylandSurface::has_dmabuf);
+        if !surface_accepts_input(&x11_surface, (x, y), has_dmabuf) {
             drag_offer.accept_mime_type(drag_offer.serial, None);
             drag_offer.set_actions(SctkDndAction::empty(), SctkDndAction::empty());
             let _ = self.expect_client_state().conn.flush();
@@ -1713,7 +1739,11 @@ impl WprsState {
         if let Some(outgoing) = &self.expect_client_state().dnd.outgoing {
             if let Some(target) = &outgoing.local_target {
                 let x11_surface = target.x11_surface.clone();
-                if !x11_surface_accepts_input(&x11_surface, (x, y)) {
+                let has_dmabuf = self
+                    .surfaces
+                    .get(&target.compositor_surface_id)
+                    .is_some_and(crate::xwayland_xdg_shell::XWaylandSurface::has_dmabuf);
+                if !surface_accepts_input(&x11_surface, (x, y), has_dmabuf) {
                     return;
                 }
                 let surface_loc = crate::xwayland_xdg_shell::x11_root_geometry(&x11_surface).loc;

@@ -1077,6 +1077,7 @@ impl WprsState {
         self.clear_all_outer_keyboard_shortcuts_inhibitors();
         self.clear_all_outer_pointer_constraints();
         self.clear_all_outer_tablet_proxies();
+        self.clear_all_outer_dmabuf_and_syncobj();
         self.cancel_all_outer_touches();
         self.clear_outer_client_proxy_caches();
 
@@ -1223,6 +1224,10 @@ impl WprsState {
             xwayland_surface.applied_alpha_multiplier = None;
             xwayland_surface.outer_viewport = None;
             xwayland_surface.outer_fractional_scale = None;
+            xwayland_surface.outer_syncobj_surface = None;
+            xwayland_surface.discard_pending_dmabuf();
+            xwayland_surface.current_dmabuf = None;
+            xwayland_surface.dmabuf_force_zero_alpha = false;
             xwayland_surface.preferred_fractional_scale = None;
             xwayland_surface.applied_outer_buffer_scale = 1;
             xwayland_surface.role = None;
@@ -1250,6 +1255,7 @@ impl WprsState {
         self.sync_dynamic_input_inner_globals();
         self.sync_dynamic_tablet_inner_global();
         self.sync_dynamic_viewporter_inner_global();
+        self.sync_dynamic_dmabuf_inner_globals();
         self.sync_inner_touch_capability();
     }
 
@@ -1329,6 +1335,7 @@ impl WprsState {
 
         self.materialize_all_outer_keyboard_shortcuts_inhibitors();
         self.materialize_all_outer_pointer_constraints();
+        self.materialize_all_dmabuf_feedback();
         self.on_outer_seat_added_tablet();
     }
 
@@ -1383,6 +1390,7 @@ impl WprsState {
         self.sync_dynamic_input_inner_globals();
         self.sync_dynamic_tablet_inner_global();
         self.sync_dynamic_viewporter_inner_global();
+        self.sync_dynamic_dmabuf_inner_globals();
         self.sync_inner_touch_capability();
         self.recompute_xwayland_client_scale();
         self.rematerialize_surfaces();
