@@ -138,6 +138,7 @@ use crate::xwayland_xdg_shell::shape::x11_shape_input_region;
 use crate::xwayland_xdg_shell::wmname;
 use crate::xwayland_xdg_shell::wmname::X11AuxConnection;
 use crate::xwayland_xdg_shell::x11_root_geometry;
+use crate::xwayland_xdg_shell::xsettings::XSettingsPublisher;
 
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
 pub enum DecorationBehavior {
@@ -574,6 +575,7 @@ pub struct WprsCompositorState {
     pub(crate) xauthority_file: Option<XauthorityFile>,
     pub(crate) x11_shape_mirror: Option<X11ShapeMirror>,
     pub(crate) x11_aux: Option<X11AuxConnection>,
+    pub(crate) xsettings_publisher: Option<XSettingsPublisher>,
 }
 
 #[cfg(all(test, not(miri)))]
@@ -632,6 +634,7 @@ impl WprsCompositorState {
             xauthority_file: None,
             x11_shape_mirror: None,
             x11_aux: None,
+            xsettings_publisher: None,
         })
     }
 

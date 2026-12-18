@@ -27,8 +27,6 @@ use x11rb::wrapper::ConnectionExt;
 use crate::prelude::*;
 use crate::xwayland_xdg_shell::compositor::connect_x11_display;
 
-const MAX_RESOURCE_MANAGER_WORDS: u32 = 262_144; // 1 MiB
-
 x11rb::atom_manager! {
     pub Atoms: AtomsCookie {
         _NET_SUPPORTING_WM_CHECK,
@@ -43,7 +41,6 @@ x11rb::atom_manager! {
         _NET_DESKTOP_GEOMETRY,
         _NET_WORKAREA,
         _NET_WM_FULLSCREEN_MONITORS,
-        RESOURCE_MANAGER,
     }
 }
 
@@ -117,63 +114,9 @@ pub(crate) fn set_wmname_with_auth(
     Ok(())
 }
 
-/// Sanitizes an Xresource value by escaping backslashes and stripping NUL and
-/// line-break bytes that could inject extra `RESOURCE_MANAGER` entries.
-fn sanitize_xresource_value(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\0' | '\r' | '\n' => {},
-            '\\' => out.push_str("\\\\"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Merges `entries` (`(key, value)`) into an existing `RESOURCE_MANAGER`
-/// string, replacing matching keys while preserving unrelated entries,
-/// comments, and blank lines.
-pub(crate) fn merge_resource_manager(existing: &str, entries: &[(&str, &str)]) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    let mut replaced = vec![false; entries.len()];
-    for line in existing.lines() {
-        let trimmed = line.trim_start();
-        let matched = if trimmed.starts_with('!') || trimmed.starts_with('#') {
-            None
-        } else {
-            trimmed.split_once(':').and_then(|(key, _)| {
-                let key = key.trim_end();
-                entries.iter().position(|(k, _)| *k == key)
-            })
-        };
-        if let Some(idx) = matched {
-            if !replaced[idx] {
-                let (key, val) = entries[idx];
-                lines.push(format!("{key}:\t{}", sanitize_xresource_value(val)));
-                replaced[idx] = true;
-            }
-        } else {
-            lines.push(line.to_string());
-        }
-    }
-    for (idx, &(key, val)) in entries.iter().enumerate() {
-        if !replaced[idx] {
-            lines.push(format!("{key}:\t{}", sanitize_xresource_value(val)));
-        }
-    }
-    if lines.is_empty() {
-        String::new()
-    } else {
-        let mut out = lines.join("\n");
-        out.push('\n');
-        out
-    }
-}
-
 /// Lightweight auxiliary X11 connection used by `xwayland-xdg-shell` to query
 /// client-window properties (`WM_CLIENT_LEADER`, `_NET_WM_FULLSCREEN_MONITORS`)
-/// and publish root desktop/workarea/resource properties without blocking `X11Wm`.
+/// and publish root desktop/workarea properties without blocking `X11Wm`.
 pub(crate) struct X11AuxConnection {
     conn: RustConnection,
     root: u32,
@@ -265,36 +208,6 @@ impl X11AuxConnection {
             .location(loc!())?
             .check()
             .location(loc!())?;
-        Ok(())
-    }
-
-    pub(crate) fn update_resource_manager(&self, entries: &[(&str, &str)]) -> Result<()> {
-        let existing_bytes = self
-            .conn
-            .get_property(
-                false,
-                self.root,
-                self.atoms.RESOURCE_MANAGER,
-                AtomEnum::STRING,
-                0,
-                MAX_RESOURCE_MANAGER_WORDS,
-            )
-            .location(loc!())?
-            .reply()
-            .map(|r| r.value)
-            .unwrap_or_default();
-        let existing = String::from_utf8_lossy(&existing_bytes);
-        let merged = merge_resource_manager(&existing, entries);
-        self.conn
-            .change_property8(
-                PropMode::REPLACE,
-                self.root,
-                self.atoms.RESOURCE_MANAGER,
-                AtomEnum::STRING,
-                merged.as_bytes(),
-            )
-            .location(loc!())?;
-        self.conn.flush().location(loc!())?;
         Ok(())
     }
 }

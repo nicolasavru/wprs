@@ -22,6 +22,8 @@ use std::time::Duration;
 use bimap::BiMap;
 use calloop::PostAction;
 use calloop::RegistrationToken;
+#[cfg(feature = "dbus")]
+use calloop::channel::Event as ChannelEvent;
 use calloop::timer::TimeoutAction;
 use calloop::timer::Timer;
 use smithay::backend::input::InputTime;
@@ -92,6 +94,7 @@ pub(crate) mod shape;
 #[path = "mod_tests.rs"]
 mod tests;
 pub mod wmname;
+pub(crate) mod xsettings;
 pub mod xwayland;
 
 use client::Role;
@@ -114,6 +117,12 @@ use shape::X11ShapeMirror;
 use shape::masked_retained_buffer;
 use shape::x11_shape_input_region;
 use wmname::X11AuxConnection;
+#[cfg(any(feature = "dbus", test))]
+use xsettings::PortalFontSettings;
+#[cfg(feature = "dbus")]
+use xsettings::PortalSettingsWatcher;
+use xsettings::XSettingsPublisher;
+use xsettings::XftSettings;
 
 /// Maximum UTF-8 byte length forwarded for X11 window titles and `WM_CLASS`
 /// `app_id` strings over the outer Wayland socket (well under `wayland-backend`'s
@@ -924,6 +933,10 @@ pub struct WprsState {
     randr_primary_retry_count: u8,
     randr_primary_retry_scheduled: bool,
     shape_drain_rescheduled: bool,
+    #[cfg(any(feature = "dbus", test))]
+    pub(crate) portal_font_settings: PortalFontSettings,
+    #[cfg(feature = "dbus")]
+    portal_settings_watcher: Option<PortalSettingsWatcher>,
     systemd_notifier: SystemdNotifier,
     notified_ready: bool,
 }
@@ -965,6 +978,10 @@ impl WprsState {
             randr_primary_retry_count: 0,
             randr_primary_retry_scheduled: false,
             shape_drain_rescheduled: false,
+            #[cfg(any(feature = "dbus", test))]
+            portal_font_settings: PortalFontSettings::default(),
+            #[cfg(feature = "dbus")]
+            portal_settings_watcher: None,
             systemd_notifier: SystemdNotifier::default(),
             notified_ready: false,
         })
@@ -1035,6 +1052,10 @@ impl WprsState {
             randr_primary_retry_count: 0,
             randr_primary_retry_scheduled: false,
             shape_drain_rescheduled: false,
+            #[cfg(any(feature = "dbus", test))]
+            portal_font_settings: PortalFontSettings::default(),
+            #[cfg(feature = "dbus")]
+            portal_settings_watcher: None,
             systemd_notifier: SystemdNotifier::default(),
             notified_ready: false,
         })
@@ -1318,20 +1339,70 @@ impl WprsState {
         }
     }
 
-    pub(crate) fn sync_x11_outputs_metadata(&mut self) {
-        let rects = self.compositor_state.output_logical_rects();
-        let dpi = xft_dpi_for_scale(self.compositor_state.global_output_scale(), 1.0);
-        if let Some(aux) = self.compositor_state.x11_aux.as_ref() {
-            if let Some((w, h)) = compositor::desktop_bounding_size(&rects)
-                && let Err(err) = aux.set_desktop_geometry_and_workarea(w, h)
-            {
-                warn!("Failed to update _NET_DESKTOP_GEOMETRY/_NET_WORKAREA: {err:#}");
+    pub(crate) fn sync_xsettings(&mut self) {
+        let scale = self.compositor_state.global_output_scale();
+        #[cfg(any(feature = "dbus", test))]
+        let settings = XftSettings::resolve(&self.portal_font_settings, scale);
+        #[cfg(not(any(feature = "dbus", test)))]
+        let settings = XftSettings::for_output_scale(scale);
+        if let Some(publisher) = self.compositor_state.xsettings_publisher.as_mut()
+            && let Err(err) = publisher.publish(&settings)
+        {
+            warn!("Failed to publish XSETTINGS / RESOURCE_MANAGER Xft settings: {err:#}");
+        }
+    }
+
+    /// Starts the non-blocking `org.freedesktop.portal.Settings` watcher on the
+    /// session D-Bus (when built with the `dbus` feature) so live Xft font
+    /// preference changes republish `_XSETTINGS_S0` and `RESOURCE_MANAGER`.
+    ///
+    /// No-op when built without `dbus` or when already started. Called only from
+    /// the standalone binary so tests stay hermetic from any host session bus.
+    pub fn start_portal_settings_watcher(&mut self) {
+        #[cfg(feature = "dbus")]
+        {
+            if self.portal_settings_watcher.is_some() {
+                return;
             }
-            let dpi_str = format_xft_dpi(dpi);
-            if let Err(err) = aux.update_resource_manager(&[("Xft.dpi", &dpi_str)]) {
-                warn!("Failed to update RESOURCE_MANAGER Xft.dpi: {err:#}");
+            let (watcher, rx) = PortalSettingsWatcher::start();
+            match self
+                .event_loop_handle
+                .insert_source(rx, |event, _, state: &mut Self| {
+                    if let ChannelEvent::Msg(settings) = event
+                        && state.portal_font_settings != settings
+                    {
+                        state.portal_font_settings = settings;
+                        state.sync_xsettings();
+                    }
+                }) {
+                Ok(token) => {
+                    self.registration_tokens.push(token);
+                    self.portal_settings_watcher = Some(watcher);
+                },
+                Err(err) => {
+                    warn!("Failed to register portal Xft settings channel: {err}");
+                    drop(watcher);
+                },
             }
         }
+    }
+
+    pub(crate) fn stop_portal_settings_watcher(&mut self) {
+        #[cfg(feature = "dbus")]
+        {
+            let _ = self.portal_settings_watcher.take();
+        }
+    }
+
+    pub(crate) fn sync_x11_outputs_metadata(&mut self) {
+        let rects = self.compositor_state.output_logical_rects();
+        if let Some(aux) = self.compositor_state.x11_aux.as_ref()
+            && let Some((w, h)) = compositor::desktop_bounding_size(&rects)
+            && let Err(err) = aux.set_desktop_geometry_and_workarea(w, h)
+        {
+            warn!("Failed to update _NET_DESKTOP_GEOMETRY/_NET_WORKAREA: {err:#}");
+        }
+        self.sync_xsettings();
         self.randr_primary_retry_count = 0;
         self.sync_randr_primary_output();
     }
@@ -1375,6 +1446,17 @@ impl WprsState {
                 None
             },
         };
+        self.compositor_state.xsettings_publisher =
+            match XSettingsPublisher::connect(display_number, auth_cookie) {
+                Ok(publisher) => Some(publisher),
+                Err(err) => {
+                    warn!(
+                        display_number,
+                        "Failed to initialize XSETTINGS publisher: {err:#}"
+                    );
+                    None
+                },
+            };
         self.compositor_state.randr_primary_output_id = None;
         self.sync_x11_outputs_metadata();
         let status = self.format_systemd_status();
@@ -1389,6 +1471,7 @@ impl WprsState {
     pub(crate) fn on_xwayland_error(&mut self) {
         let _ = self.compositor_state.xwm.take();
         self.compositor_state.x11_aux = None;
+        self.compositor_state.xsettings_publisher = None;
         self.compositor_state.randr_primary_output_id = None;
         self.compositor_state.known_x11_windows.clear();
         self.stop_x11_shape_mirror();
@@ -2056,6 +2139,7 @@ impl WprsState {
 
 impl Drop for WprsState {
     fn drop(&mut self) {
+        self.stop_portal_settings_watcher();
         self.stop_outer_reconnect_driver();
         self.stop_x11_shape_mirror();
         self.teardown_outer_session_for_drop();

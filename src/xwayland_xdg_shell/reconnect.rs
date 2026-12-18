@@ -1824,6 +1824,7 @@ impl WprsState {
     /// Stops the outer reconnect driver cleanly for local shutdown
     /// (`SIGINT`/`SIGTERM`).
     pub fn stop_for_shutdown(&mut self) {
+        self.stop_portal_settings_watcher();
         self.stop_outer_reconnect_driver();
     }
 
