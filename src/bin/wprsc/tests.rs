@@ -236,3 +236,44 @@ fn test_wprsc_config_auto_reconnect_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_secctx_ron_and_cli() {
+    assert_eq!(WprscConfig::default().secctx, None);
+
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let ron_cfg: OptionalWprscConfig = opts
+        .from_str("(secctx: Some(\"com.example.App\"))")
+        .unwrap();
+    let mut cfg = WprscConfig::default();
+    ron_cfg.apply_to(&mut cfg);
+    assert_eq!(cfg.secctx.as_deref(), Some("com.example.App"));
+
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.secctx, None);
+    empty_cli.apply_to(&mut cfg);
+    assert_eq!(cfg.secctx.as_deref(), Some("com.example.App"));
+
+    let cli_override = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--secctx", "com.example.Other"][..])
+        .unwrap();
+    cli_override.apply_to(&mut cfg);
+    assert_eq!(cfg.secctx.as_deref(), Some("com.example.Other"));
+
+    let too_long = "a".repeat(wprs::client::secctx::MAX_SECCTX_APP_ID_LEN + 1);
+    for bad in ["", "bad\nid", "bad\0id", too_long.as_str()] {
+        assert!(
+            OptionalWprscConfig::args_parser()
+                .to_options()
+                .run_inner(&["--secctx", bad][..])
+                .is_err(),
+            "expected CLI rejection for {bad:?}"
+        );
+    }
+}

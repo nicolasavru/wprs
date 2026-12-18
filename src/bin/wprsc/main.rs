@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use bpaf::Parser;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::channel::Event;
 use smithay_client_toolkit::reexports::client::ConnectError;
@@ -35,7 +36,9 @@ use wprs::client::ClientOptions;
 use wprs::client::ReconnectConfig;
 use wprs::client::SessionLockMonitor;
 use wprs::client::WprsClientState;
+use wprs::client::connect_via_security_context;
 use wprs::client::should_retry_disconnect;
+use wprs::client::validate_app_id;
 use wprs::control_server;
 use wprs::prelude::*;
 use wprs::serialization::ClientConnectOptions;
@@ -51,6 +54,15 @@ use wprs::time::BootTime;
 use wprs::utils;
 use wprs::xwayland_xdg_shell::reconnect::OuterWaylandEvent;
 use wprs::xwayland_xdg_shell::reconnect::ReconnectableWaylandSource;
+
+fn secctx() -> impl Parser<Option<Option<String>>> {
+    bpaf::long("secctx")
+        .argument::<String>("APP_ID")
+        .help("Connect to the host compositor through a wp_security_context_v1 sandbox tagged with APP_ID.")
+        .parse(|app_id| validate_app_id(&app_id).map(|()| app_id))
+        .optional()
+        .map(|app_id| app_id.map(Some))
+}
 
 wprs::define_bin_config! {
     bin_name = "wprsc",
@@ -68,6 +80,7 @@ wprs::define_bin_config! {
         pub tile_cache_l2_mib: TileCacheL2MiB = TileCacheL2MiB::default() => args::tile_cache_l2_mib(),
         pub force: bool = true => args::force(),
         pub auto_reconnect: bool = true => args::auto_reconnect(),
+        pub secctx: Option<String> = None => secctx(),
     }
 }
 
@@ -101,6 +114,9 @@ fn format_connect_error(socket: &Path, force: bool, reason: DisconnectReason) ->
 }
 fn main() -> Result<()> {
     let config = args::init_config::<WprscConfig, OptionalWprscConfig>().location(loc!())?;
+    if let Some(app_id) = &config.secctx {
+        validate_app_id(app_id)?;
+    }
     let compression_mode = config.resolved_compression_mode();
     let tile_cache_l1_bytes = config.tile_cache_l1_mib.bytes();
     let tile_cache_l2 = config.resolved_tile_cache_l2();
@@ -116,6 +132,13 @@ fn main() -> Result<()> {
         },
         _ => anyhow!(e),
     })?;
+    let (conn, secctx_guard) = match &config.secctx {
+        Some(app_id) => {
+            let (sandboxed, guard) = connect_via_security_context(conn, app_id).location(loc!())?;
+            (sandboxed, Some(guard))
+        },
+        None => (conn, None),
+    };
 
     let (globals, event_queue) = registry_queue_init(&conn)?;
 
@@ -265,6 +288,7 @@ fn main() -> Result<()> {
 
     event_loop.run(None, &mut state, |_| {}).location(loc!())?;
     drop(session_lock_monitor);
+    drop(secctx_guard);
 
     if let Some(reason) = host_wayland_error.borrow_mut().take() {
         return Err(anyhow!("Host Wayland connection disconnected: {reason}"));
