@@ -578,6 +578,15 @@ pub fn quic_key() -> impl Parser<Option<Option<PathBuf>>> {
         .map(|path| path.map(Some))
 }
 
+pub fn av_sync_shm() -> impl Parser<Option<Option<PathBuf>>> {
+    bpaf::long("av-sync-shm")
+        .argument::<PathBuf>("PATH")
+        .help("Path to the 64-byte mode-0600 shared-memory file used to exchange A/V lip-sync timing with audiofwd.")
+        .parse(|path| validate_cli_file_path("--av-sync-shm", path))
+        .optional()
+        .map(|path| path.map(Some))
+}
+
 pub fn quic_authorized_clients() -> impl Parser<Option<Option<PathBuf>>> {
     bpaf::long("quic-authorized-clients")
         .argument::<PathBuf>("PATH")

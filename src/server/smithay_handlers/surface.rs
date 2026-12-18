@@ -87,8 +87,6 @@ use crate::serialization::framing::StreamingCompressedTiles;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
-#[cfg(feature = "av1")]
-use crate::serialization::monotonic_clock_us_u64;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
@@ -150,6 +148,8 @@ use crate::server::proto_conv::SurfaceStateExt;
 use crate::server::proto_conv::TryFromSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::sharding_compression::ShardingCompressor;
+#[cfg(feature = "av1")]
+use crate::time::monotonic_now_us;
 #[cfg(feature = "av1")]
 use crate::video;
 #[cfg(feature = "av1")]
@@ -1171,7 +1171,7 @@ fn snapshot_buffer_pixels(
                         region: ActiveVideoRegion::FullSurface,
                         stats,
                         outside_tiles: Vec::new(),
-                        capture_ts_us: monotonic_clock_us_u64(),
+                        capture_ts_us: monotonic_now_us(),
                     };
                 }
             },
@@ -1247,7 +1247,7 @@ fn snapshot_buffer_pixels(
                                 region: ActiveVideoRegion::SubRect(rect),
                                 stats,
                                 outside_tiles: Vec::new(),
-                                capture_ts_us: monotonic_clock_us_u64(),
+                                capture_ts_us: monotonic_now_us(),
                             };
                         },
                         OutsideSubrectScan::DisjointOutside { tiles, .. } => {
@@ -1284,7 +1284,7 @@ fn snapshot_buffer_pixels(
                                 region: ActiveVideoRegion::SubRect(rect),
                                 stats,
                                 outside_tiles: tiles,
-                                capture_ts_us: monotonic_clock_us_u64(),
+                                capture_ts_us: monotonic_now_us(),
                             };
                         },
                         OutsideSubrectScan::LargeChange => {

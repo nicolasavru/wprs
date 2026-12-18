@@ -746,6 +746,7 @@ impl WprsClientState {
             self.border_width.get(),
             &self.qh,
         );
+        let av_sync = &mut self.av_sync;
         let surfaces = &mut self.remote_display.client(&client_id).surfaces;
         // Decouple `wl_surface.commit` from `frame_callback_completed` so new
         // remote frames are published immediately (mailbox semantics) while
@@ -800,9 +801,28 @@ impl WprsClientState {
             },
             CommitAction::Draw => {
                 let commit_now = Instant::now();
+                let mut av_sync_video = None;
+                let mut scheduled_delay_us = 0u64;
                 let delayed = {
                     let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
                     let video_timing = remote_surface.pending_video_timing.take();
+                    if had_new_buffer
+                        && let Some(timing) = video_timing
+                        && timing.capture_ts_us > 0
+                    {
+                        let content_type = remote_surface.effective_content_type();
+                        av_sync_video = Some((content_type, timing.capture_ts_us));
+                        if timing.is_full_surface {
+                            let av_sync_delay_ms = av_sync.recommended_video_delay_ms(
+                                content_type,
+                                remote_surface.playout_pacer.margin_ms(),
+                                commit_now,
+                            );
+                            remote_surface
+                                .playout_pacer
+                                .set_av_sync_delay_ms(av_sync_delay_ms);
+                        }
+                    }
                     if had_new_buffer
                         && let Some(timing) = video_timing
                         && timing.is_full_surface
@@ -819,6 +839,12 @@ impl WprsClientState {
                             .staged_playout
                             .back()
                             .map_or(deadline, |back| deadline.max(back.deadline));
+                        scheduled_delay_us = u64::try_from(
+                            monotonic_deadline
+                                .saturating_duration_since(commit_now)
+                                .as_micros(),
+                        )
+                        .unwrap_or(u64::MAX);
                         remote_surface.frame_damage = FrameDamage::Empty;
                         remote_surface.staged_playout.push_back(StagedPlayoutFrame {
                             buffer,
@@ -845,6 +871,17 @@ impl WprsClientState {
                         false
                     }
                 };
+                if av_sync.is_enabled()
+                    && let Some((content_type, capture_ts_us)) = av_sync_video
+                {
+                    av_sync.record_video_frame(
+                        content_type,
+                        capture_ts_us,
+                        crate::time::monotonic_now_us(),
+                        scheduled_delay_us,
+                        commit_now,
+                    );
+                }
                 if !delayed {
                     let _ = draw_surface_with_border(
                         surfaces,

@@ -996,6 +996,21 @@ fn test_quic_cli_parsers() {
     assert!(key_opts.run_inner(&["--quic-key", ""][..]).is_err());
     assert!(key_opts.run_inner(&["--quic-key", "   "][..]).is_err());
 
+    let av_sync_opts = av_sync_shm().to_options();
+    assert_eq!(av_sync_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        av_sync_opts
+            .run_inner(&["--av-sync-shm", "/run/user/1000/wprs-av-sync_abc.shm"][..])
+            .unwrap(),
+        Some(Some(PathBuf::from("/run/user/1000/wprs-av-sync_abc.shm")))
+    );
+    assert!(av_sync_opts.run_inner(&["--av-sync-shm", ""][..]).is_err());
+    assert!(
+        av_sync_opts
+            .run_inner(&["--av-sync-shm", "   "][..])
+            .is_err()
+    );
+
     let auth_opts = quic_authorized_clients().to_options();
     assert_eq!(auth_opts.run_inner(empty).unwrap(), None);
     assert_eq!(

@@ -65,6 +65,7 @@ pub(crate) struct VideoPlayoutPacer {
     anchor_recv_at: Option<Instant>,
     pending_deadline: Option<Instant>,
     generation: u64,
+    av_sync_delay_ms: u64,
 }
 
 impl VideoPlayoutPacer {
@@ -77,12 +78,14 @@ impl VideoPlayoutPacer {
         self.anchor_recv_at = None;
         self.pending_deadline = None;
         self.generation = self.generation.wrapping_add(1);
+        self.av_sync_delay_ms = 0;
     }
 
     /// Clears only the pending timer deadline without wiping jitter history.
     pub(crate) fn clear_pending(&mut self) {
         self.pending_deadline = None;
         self.generation = self.generation.wrapping_add(1);
+        self.av_sync_delay_ms = 0;
     }
 
     #[inline]
@@ -110,6 +113,19 @@ impl VideoPlayoutPacer {
                 .round()
                 .clamp(MIN_MARGIN_MS, MAX_MARGIN_MS) as u64
         }
+    }
+
+    /// Sets the extra AV lip-sync video delay (clamped to `0..=150 ms`),
+    /// applied strictly while `content_type == ContentType::Video`.
+    #[inline]
+    pub(crate) fn set_av_sync_delay_ms(&mut self, delay_ms: u64) {
+        self.av_sync_delay_ms = delay_ms.min(MAX_PLAYOUT_DELAY.as_millis() as u64);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn av_sync_delay_ms(&self) -> u64 {
+        self.av_sync_delay_ms
     }
 
     /// Arms a fresh timer generation for `deadline` when another staged frame
@@ -185,7 +201,10 @@ impl VideoPlayoutPacer {
             },
         };
 
-        let margin = self.margin_ms();
+        let margin = self
+            .margin_ms()
+            .max(self.av_sync_delay_ms)
+            .min(MAX_PLAYOUT_DELAY.as_millis() as u64);
         if margin == 0 {
             return PlayoutDecision::Immediate;
         }
