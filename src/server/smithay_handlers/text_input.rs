@@ -570,7 +570,7 @@ impl TextInputResourceData {
 
 /// Server-side `zwp_text_input_manager_v3` (v1) global and text-input registry.
 pub struct TextInputManagerState {
-    _global: GlobalId,
+    global: Option<GlobalId>,
     registry: TextInputRegistry<ZwpTextInputV3>,
 }
 
@@ -578,9 +578,21 @@ impl TextInputManagerState {
     pub fn new(dh: &DisplayHandle) -> Self {
         let global = dh.create_global::<WprsServerState, ZwpTextInputManagerV3, _>(1, ());
         Self {
-            _global: global,
+            global: Some(global),
             registry: TextInputRegistry::new(),
         }
+    }
+
+    pub(crate) fn ensure_global(&mut self, dh: &DisplayHandle) -> bool {
+        if self.global.is_some() {
+            return false;
+        }
+        self.global = Some(dh.create_global::<WprsServerState, ZwpTextInputManagerV3, _>(1, ()));
+        true
+    }
+
+    pub(crate) fn take_global(&mut self) -> Option<GlobalId> {
+        self.global.take()
     }
 
     pub fn live_count(&self) -> usize {

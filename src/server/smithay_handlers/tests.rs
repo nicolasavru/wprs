@@ -1400,7 +1400,7 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     );
 
     // Initial bufferless commit carries the buffered `maximized` and
-    // `decoration_mode` state.
+    // `decoration_intent` state.
     surface.commit();
     roundtrip(
         &mut display,
@@ -1421,13 +1421,14 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
                 &st.role,
                 Some(Role::XdgToplevel(tl))
                     if tl.maximized == Some(false)
-                        && tl.decoration_mode == Some(DecorationMode::Server)
+                        && tl.decoration_intent
+                            == crate::serialization::xdg_shell::DecorationIntent::Server
             )
     )));
 
     // 2. Post-commit `set_maximized` forwards `ToplevelRequest` and
-    // post-commit `set_mode(ClientSide)` forwards an immediate bufferless
-    // `Commit` without waiting for `wl_surface.commit()`.
+    // post-commit `set_mode(ClientSide)` forwards a dedicated
+    // `SetDecorationIntent` request without issuing a synthetic commit.
     toplevel.set_maximized();
     dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
     roundtrip(
@@ -1447,16 +1448,23 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     )));
     assert!(post_reqs.iter().any(|r| matches!(
         r,
-        Request::Surface(SurfaceRequest {
+        Request::Toplevel(ToplevelRequest {
             surface,
-            payload: SurfaceRequestPayload::Commit(st),
+            payload: ToplevelRequestPayload::SetDecorationIntent(
+                crate::serialization::xdg_shell::DecorationIntent::Client
+            ),
         }) if surface.surface == surface_id
-            && matches!(
-                &st.role,
-                Some(Role::XdgToplevel(tl))
-                    if tl.decoration_mode == Some(DecorationMode::Client)
-            )
     )));
+    assert!(
+        !post_reqs.iter().any(|r| matches!(
+            r,
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(_),
+            }) if surface.surface == surface_id
+        )),
+        "Post-commit decoration change must not emit a synthetic SurfaceRequest::Commit.",
+    );
 
     // 3. `attach(buffer)` -> `attach(NULL)` unmap -> bufferless remap commit
     // must NOT be deduplicated away.
@@ -2620,7 +2628,7 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
 
     // Part A: Connected mode defers initial configure until host configure.
     {
-        let (mut display, _el, mut state, conn, mut eq, qh, mut cd, _rx, conn_id) =
+        let (mut display, _el, mut state, conn, mut eq, qh, mut cd, rx, conn_id) =
             make_harness(true);
         let compositor = cd.compositor.clone().unwrap();
         let xdg_wm_base = cd.xdg_wm_base.clone().unwrap();
@@ -2696,13 +2704,40 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
         state.handle_event(
             conn_id,
             RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-                ToplevelConfigure::from_sctk_configure(&surf2_id, host_configure2, 2),
+                ToplevelConfigure::from_sctk_configure(&surf2_id, host_configure2.clone(), 2),
             ))),
         );
         roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        while rx.try_recv().is_ok() {}
         cd.configures.clear();
 
+        // While connected to a host advertising `zxdg_decoration_manager_v1`,
+        // late `get_toplevel_decoration` upgrades `NoDecorationObject` ->
+        // `ServerDefault` and forwards `SetDecorationIntent` to `wprsc` so the
+        // host chooses the mode instead of `wprsd` replying locally.
         let _dec2 = dec_mgr.get_toplevel_decoration(&tl2, &qh, ());
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert!(cd.configures.is_empty());
+        let mut late_reqs = Vec::new();
+        while let Ok(SendType::Object(req)) = rx.try_recv() {
+            late_reqs.push(req);
+        }
+        assert!(late_reqs.iter().any(|r| matches!(
+            r,
+            Request::Toplevel(crate::serialization::xdg_shell::ToplevelRequest {
+                surface,
+                payload:
+                    crate::serialization::xdg_shell::ToplevelRequestPayload::SetDecorationIntent(
+                        crate::serialization::xdg_shell::DecorationIntent::ServerDefault
+                    ),
+            }) if surface.surface == surf2_id
+        )));
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                ToplevelConfigure::from_sctk_configure(&surf2_id, host_configure2, 3),
+            ))),
+        );
         roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
         assert_eq!(
             cd.configures,
@@ -10860,5 +10895,472 @@ fn test_xdg_shell_parent_configure_serial_grab_reposition_and_detach_wire() {
         eq,
         cd,
     ));
+    let _ = display.dispatch_clients(&mut state);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_host_protocol_caps_gating_and_decoration_intent_wire() {
+    use std::collections::BTreeSet;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+    use smithay::wayland::background_effect::Capability as BackgroundEffectCapability;
+    use smithay::wayland::background_effect::ExtBackgroundEffectHandler;
+    use smithay_client_toolkit::reexports::client::Connection;
+    use smithay_client_toolkit::reexports::client::Dispatch;
+    use smithay_client_toolkit::reexports::client::EventQueue;
+    use smithay_client_toolkit::reexports::client::Proxy;
+    use smithay_client_toolkit::reexports::client::QueueHandle;
+    use smithay_client_toolkit::reexports::client::WEnum;
+    use smithay_client_toolkit::reexports::client::delegate_noop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_device;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_offer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_source;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1;
+    use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1;
+    use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base;
+    use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1;
+    use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_v1;
+    use smithay_client_toolkit::reexports::protocols_misc::server_decoration::client::org_kde_kwin_server_decoration;
+    use smithay_client_toolkit::reexports::protocols_misc::server_decoration::client::org_kde_kwin_server_decoration_manager;
+
+    use crate::client::proto_conv::ToplevelConfigureExt;
+    use crate::serialization::ClientAttachInfo;
+    use crate::serialization::Event;
+    use crate::serialization::HostProtocolCaps;
+    use crate::serialization::RecvType;
+    use crate::serialization::Request;
+    use crate::serialization::SendType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::xdg_shell::DecorationIntent;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
+    use crate::serialization::xdg_shell::ToplevelRequest;
+    use crate::serialization::xdg_shell::ToplevelRequestPayload;
+    use crate::server::RETIRED_GLOBAL_GRACE;
+    use crate::server::WprsServerState;
+    use crate::server::smithay_handlers::ClientState;
+
+    const GATED_INTERFACES: [&str; 6] = [
+        "wp_pointer_warp_v1",
+        "ext_background_effect_manager_v1",
+        "xdg_system_bell_v1",
+        "wp_cursor_shape_manager_v1",
+        "xdg_toplevel_drag_manager_v1",
+        "zwp_text_input_manager_v3",
+    ];
+
+    #[derive(Default)]
+    struct CapsClientData {
+        globals: BTreeSet<String>,
+        global_names: Vec<(u32, String)>,
+        removed: Vec<u32>,
+        compositor: Option<wl_compositor::WlCompositor>,
+        xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
+        xdg_dec_mgr: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+        kde_dec_mgr:
+            Option<org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager>,
+        be_mgr: Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+        drag_mgr: Option<xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1>,
+        ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
+        seat: Option<wl_seat::WlSeat>,
+        deco_modes: Vec<zxdg_toplevel_decoration_v1::Mode>,
+        surface_configures: usize,
+        kde_modes: Vec<org_kde_kwin_server_decoration::Mode>,
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for CapsClientData {
+        fn event(
+            _: &mut Self,
+            _: &wl_callback::WlCallback,
+            _: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            done.store(true, Ordering::Release);
+        }
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for CapsClientData {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } => {
+                    state.globals.insert(interface.clone());
+                    state.global_names.push((name, interface.clone()));
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        },
+                        "xdg_wm_base" => {
+                            state.xdg_wm_base = Some(reg.bind(name, version.min(6), qh, ()));
+                        },
+                        "zxdg_decoration_manager_v1" => {
+                            state.xdg_dec_mgr = Some(reg.bind(name, version.min(2), qh, ()));
+                        },
+                        "org_kde_kwin_server_decoration_manager" => {
+                            state.kde_dec_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        },
+                        "ext_background_effect_manager_v1" => {
+                            state.be_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        },
+                        "xdg_toplevel_drag_manager_v1" => {
+                            state.drag_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        },
+                        "wl_data_device_manager" => {
+                            state.ddm = Some(reg.bind(name, version.min(3), qh, ()));
+                        },
+                        "wl_seat" => {
+                            state.seat = Some(reg.bind(name, version.min(9), qh, ()));
+                        },
+                        _ => {},
+                    }
+                },
+                wl_registry::Event::GlobalRemove { name } => {
+                    state.removed.push(name);
+                    if let Some((_, iface)) = state.global_names.iter().find(|(n, _)| *n == name) {
+                        state.globals.remove(iface);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CapsClientData {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for CapsClientData {
+        fn event(
+            state: &mut Self,
+            xdg: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                state.surface_configures += 1;
+                xdg.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for CapsClientData {
+        fn event(
+            state: &mut Self,
+            _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+            event: zxdg_toplevel_decoration_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let zxdg_toplevel_decoration_v1::Event::Configure {
+                mode: WEnum::Value(mode),
+            } = event
+            {
+                state.deco_modes.push(mode);
+            }
+        }
+    }
+
+    impl Dispatch<org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration, ()> for CapsClientData {
+        fn event(
+            state: &mut Self,
+            _: &org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration,
+            event: org_kde_kwin_server_decoration::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let org_kde_kwin_server_decoration::Event::Mode {
+                mode: WEnum::Value(mode),
+            } = event
+            {
+                state.kde_modes.push(mode);
+            }
+        }
+    }
+
+    delegate_noop!(CapsClientData: ignore wl_compositor::WlCompositor);
+    delegate_noop!(CapsClientData: ignore ClientWlSurface);
+    delegate_noop!(CapsClientData: ignore xdg_toplevel::XdgToplevel);
+    delegate_noop!(CapsClientData: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+    delegate_noop!(CapsClientData: ignore org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager);
+    delegate_noop!(CapsClientData: ignore ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1);
+    delegate_noop!(CapsClientData: ignore xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1);
+    delegate_noop!(CapsClientData: ignore xdg_toplevel_drag_v1::XdgToplevelDragV1);
+    delegate_noop!(CapsClientData: ignore wl_data_device_manager::WlDataDeviceManager);
+    delegate_noop!(CapsClientData: ignore wl_data_device::WlDataDevice);
+    delegate_noop!(CapsClientData: ignore wl_data_offer::WlDataOffer);
+    delegate_noop!(CapsClientData: ignore wl_data_source::WlDataSource);
+    delegate_noop!(CapsClientData: ignore wl_seat::WlSeat);
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        Serializer::new_test_server(),
+        false,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    assert!(!state.host_protocol_caps_received());
+    assert_eq!(state.host_protocol_caps(), HostProtocolCaps::ALL);
+
+    let sync = |display: &mut Display<WprsServerState>,
+                state: &mut WprsServerState,
+                conn: &Connection,
+                eq: &mut EventQueue<CapsClientData>,
+                cd: &mut CapsClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        while !done.load(Ordering::Acquire) {
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+        }
+    };
+    let probe_globals =
+        |display: &mut Display<WprsServerState>, state: &mut WprsServerState| -> BTreeSet<String> {
+            let (srv, cli) = UnixStream::pair().unwrap();
+            display
+                .handle()
+                .insert_client(srv, Arc::new(ClientState::new(state.serializer.writer())))
+                .unwrap();
+            let conn = Connection::from_socket(cli).unwrap();
+            let mut eq: EventQueue<CapsClientData> = conn.new_event_queue();
+            let mut cd = CapsClientData::default();
+            let _reg = conn.display().get_registry(&eq.handle(), ());
+            sync(display, state, &conn, &mut eq, &mut cd);
+            cd.globals
+        };
+
+    let (srv, cli) = UnixStream::pair().unwrap();
+    let server_client = display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::new(state.serializer.writer())))
+        .unwrap();
+    let conn = Connection::from_socket(cli).unwrap();
+    let mut eq: EventQueue<CapsClientData> = conn.new_event_queue();
+    let qh = eq.handle();
+    let mut cd = CapsClientData::default();
+    let reg = conn.display().get_registry(&qh, ());
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    for iface in GATED_INTERFACES {
+        assert!(cd.globals.contains(iface), "Expected {iface} initially.");
+    }
+    assert_eq!(state.capabilities(), BackgroundEffectCapability::Blur);
+
+    // 1. Clearing all host protocol caps retires all 6 gated globals through the
+    //    5s grace queue, hides them from new clients, drops blur capability for
+    //    in-flight binds, and rejects `xdg_toplevel_drag`.
+    let before_retire = Instant::now();
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::HostProtocolCaps(HostProtocolCaps::EMPTY)),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    assert!(state.host_protocol_caps_received());
+    assert_eq!(state.host_protocol_caps(), HostProtocolCaps::EMPTY);
+    assert_eq!(state.capabilities(), BackgroundEffectCapability::empty());
+    assert_eq!(state.retired_globals.len(), 6);
+    assert_eq!(state.flush_expired_retired_globals(before_retire), 0);
+
+    let fresh_empty = probe_globals(&mut display, &mut state);
+    for iface in GATED_INTERFACES {
+        assert!(
+            !fresh_empty.contains(iface),
+            "Hidden global {iface} leaked to fresh client.",
+        );
+    }
+
+    // Existing client's pre-bound `xdg_toplevel_drag_manager_v1` degrades cleanly.
+    let src = cd.ddm.as_ref().unwrap().create_data_source(&qh, ());
+    let drag = cd
+        .drag_mgr
+        .as_ref()
+        .unwrap()
+        .get_xdg_toplevel_drag(&src, &qh, ());
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let srv_src = server_client
+        .object_from_protocol_id::<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>(
+            &display.handle(),
+            src.id().protocol_id(),
+        )
+        .unwrap();
+    assert!(state.on_xdg_toplevel_drag_started(&srv_src, 7).is_none());
+
+    assert_eq!(
+        state.flush_expired_retired_globals(
+            before_retire + RETIRED_GLOBAL_GRACE + Duration::from_secs(1)
+        ),
+        6
+    );
+
+    // 2. Re-enabling caps re-advertises all 6 globals and restores blur capability.
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::HostProtocolCaps(HostProtocolCaps::ALL)),
+    );
+    assert_eq!(state.capabilities(), BackgroundEffectCapability::Blur);
+    let fresh_all = probe_globals(&mut display, &mut state);
+    for iface in GATED_INTERFACES {
+        assert!(
+            fresh_all.contains(iface),
+            "Expected {iface} to be re-advertised.",
+        );
+    }
+
+    // 3. On a CSD-only host (missing `XDG_DECORATION`), post-commit `new_decoration`,
+    //    `set_mode(ServerSide)`, and `unset_mode()` emit no `SetDecorationIntent`
+    //    or synthetic `Commit` and immediately answer `ClientSide`, and KDE SSD
+    //    `request_mode(Server)` clamps to `Client`.
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::HostProtocolCaps(HostProtocolCaps::EMPTY)),
+    );
+    let compositor = cd.compositor.clone().unwrap();
+    let wm = cd.xdg_wm_base.clone().unwrap();
+    let dec_mgr = cd.xdg_dec_mgr.clone().unwrap();
+    let kde_mgr = cd.kde_dec_mgr.clone().unwrap();
+
+    let surf = compositor.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&surf, &qh, ());
+    let tl = xdg.get_toplevel(&qh, ());
+    surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let sid = *state
+        .object_map
+        .iter()
+        .find_map(|(sid, oid)| (oid.protocol_id() == surf.id().protocol_id()).then_some(sid))
+        .unwrap();
+    let mut initial_reqs = Vec::new();
+    while let Ok(SendType::Object(req)) = rx.try_recv() {
+        initial_reqs.push(req);
+    }
+    assert!(initial_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == sid
+            && matches!(
+                &st.role,
+                Some(Role::XdgToplevel(t))
+                    if t.decoration_intent == DecorationIntent::NoDecorationObject
+            )
+    )));
+
+    let host_cfg = smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure::from_sctk_configure(&sid, host_cfg, 1),
+        ))),
+    );
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    while rx.try_recv().is_ok() {}
+    cd.deco_modes.clear();
+    cd.surface_configures = 0;
+
+    let dec = dec_mgr.get_toplevel_decoration(&tl, &qh, ());
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    dec.unset_mode();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(
+        cd.deco_modes,
+        vec![zxdg_toplevel_decoration_v1::Mode::ClientSide]
+    );
+    assert_eq!(cd.surface_configures, 3);
+    dec.destroy();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let mut csd_reqs = Vec::new();
+    while let Ok(SendType::Object(req)) = rx.try_recv() {
+        csd_reqs.push(req);
+    }
+    assert!(
+        !csd_reqs.iter().any(|r| matches!(
+            r,
+            Request::Toplevel(ToplevelRequest {
+                payload: ToplevelRequestPayload::SetDecorationIntent(_),
+                ..
+            }) | Request::Surface(SurfaceRequest {
+                payload: SurfaceRequestPayload::Commit(_),
+                ..
+            })
+        )),
+        "CSD-only host must not receive SetDecorationIntent or synthetic Commit: {csd_reqs:?}",
+    );
+
+    let kde_surf = compositor.create_surface(&qh, ());
+    let kde_xdg = wm.get_xdg_surface(&kde_surf, &qh, ());
+    let kde_tl = kde_xdg.get_toplevel(&qh, ());
+    let kde_dec = kde_mgr.create(&kde_surf, &qh, ());
+    kde_dec.request_mode(org_kde_kwin_server_decoration::Mode::Server);
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(
+        cd.kde_modes.last().copied(),
+        Some(org_kde_kwin_server_decoration::Mode::Client),
+        "KDE SSD request must clamp to Client when host lacks xdg_decoration.",
+    );
+
+    drop((kde_dec, kde_tl, kde_xdg, kde_surf, tl, xdg, surf, drag, src));
+    drop((reg, conn, eq, cd));
     let _ = display.dispatch_clients(&mut state);
 }

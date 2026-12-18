@@ -93,6 +93,7 @@ use crate::serialization::ClientAttachInfo;
 use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
+use crate::serialization::HostProtocolCaps;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
@@ -4763,6 +4764,13 @@ impl WprsServerState {
     }
 
     #[instrument(skip_all, level = "debug")]
+    fn handle_host_protocol_caps(&mut self, caps: HostProtocolCaps) -> Result<()> {
+        self.session_mut().host_protocol_caps_received = true;
+        self.apply_host_protocol_caps(caps);
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
     fn handle_activation_token_done(
         &mut self,
         request_id: u64,
@@ -4961,6 +4969,7 @@ impl WprsServerState {
             RecvType::Object(Event::ToplevelIconSizes(sizes)) => {
                 self.handle_toplevel_icon_sizes(sizes)
             },
+            RecvType::Object(Event::HostProtocolCaps(caps)) => self.handle_host_protocol_caps(caps),
             RecvType::Object(Event::ActivationTokenDone { request_id, token }) => {
                 self.handle_activation_token_done(request_id, token)
             },

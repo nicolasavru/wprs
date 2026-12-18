@@ -14,6 +14,8 @@
 
 use super::*;
 use crate::serialization::ClientId;
+use crate::serialization::Event;
+use crate::serialization::HostProtocolCaps;
 use crate::serialization::Request;
 
 #[test]
@@ -280,4 +282,61 @@ fn test_wm_capabilities_and_popup_requests_roundtrip() {
         let decoded = rkyv::from_bytes::<PopupRequestPayload, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(decoded, payload);
     }
+}
+
+#[test]
+fn test_decoration_intent_and_host_protocol_caps_wire_roundtrip() {
+    assert_eq!(
+        DecorationIntent::default(),
+        DecorationIntent::NoDecorationObject
+    );
+    assert_eq!(
+        DecorationIntent::from(DecorationMode::Client),
+        DecorationIntent::Client
+    );
+    assert_eq!(
+        DecorationIntent::from(DecorationMode::Server),
+        DecorationIntent::Server
+    );
+    let surface = ClientSurface {
+        client: ClientId(4),
+        surface: WlSurfaceId(18),
+    };
+    for intent in [
+        DecorationIntent::NoDecorationObject,
+        DecorationIntent::ServerDefault,
+        DecorationIntent::Client,
+        DecorationIntent::Server,
+    ] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&intent).unwrap();
+        let decoded = rkyv::from_bytes::<DecorationIntent, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, intent);
+
+        let req = Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::SetDecorationIntent(intent),
+        });
+        let req_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded_req = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&req_bytes).unwrap();
+        assert_eq!(decoded_req, req);
+    }
+
+    assert_eq!(HostProtocolCaps::default(), HostProtocolCaps::EMPTY);
+    assert_eq!(HostProtocolCaps::from_bits(u32::MAX), None);
+    assert_eq!(
+        HostProtocolCaps::from_bits_truncate(u32::MAX),
+        HostProtocolCaps::ALL
+    );
+    let mut subset = HostProtocolCaps::POINTER_WARP | HostProtocolCaps::XDG_DECORATION;
+    subset |= HostProtocolCaps::TEXT_INPUT_V3;
+    assert_eq!(HostProtocolCaps::from_bits(subset.bits()), Some(subset));
+    assert!(subset.contains(HostProtocolCaps::POINTER_WARP));
+    assert!(subset.contains(HostProtocolCaps::XDG_DECORATION));
+    assert!(subset.contains(HostProtocolCaps::TEXT_INPUT_V3));
+    assert!(!subset.contains(HostProtocolCaps::SYSTEM_BELL));
+
+    let ev = Event::HostProtocolCaps(subset);
+    let ev_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ev).unwrap();
+    let decoded_ev = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&ev_bytes).unwrap();
+    assert_eq!(decoded_ev, ev);
 }

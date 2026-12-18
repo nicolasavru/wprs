@@ -33,6 +33,7 @@ use smithay::utils::Size;
 use smithay::utils::Transform as SmithayTransform;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
 use smithay::wayland::background_effect::BackgroundEffectSurfaceCachedState;
+use smithay::wayland::background_effect::Capability as BackgroundEffectCapability;
 use smithay::wayland::background_effect::ExtBackgroundEffectHandler;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
@@ -357,7 +358,18 @@ impl CompositorHandler for WprsServerState {
     }
 }
 
-impl ExtBackgroundEffectHandler for WprsServerState {}
+impl ExtBackgroundEffectHandler for WprsServerState {
+    fn capabilities(&self) -> BackgroundEffectCapability {
+        if self
+            .host_protocol_caps
+            .contains(crate::serialization::HostProtocolCaps::BACKGROUND_EFFECT_BLUR)
+        {
+            BackgroundEffectCapability::Blur
+        } else {
+            BackgroundEffectCapability::empty()
+        }
+    }
+}
 
 impl FractionalScaleHandler for WprsServerState {
     #[instrument(skip_all, level = "debug")]

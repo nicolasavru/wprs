@@ -92,6 +92,7 @@ use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
+use crate::serialization::HostProtocolCaps;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
@@ -1065,6 +1066,9 @@ pub(crate) struct ClientSession {
     /// (`Event::SessionLocked(true)`), pausing all surfaces and blocking
     /// clipboard/input exposure until unlocked.
     pub(crate) session_locked: bool,
+    /// Whether `wprsc` has delivered [`Event::HostProtocolCaps`] for this
+    /// session.
+    pub(crate) host_protocol_caps_received: bool,
     pub(crate) peer_supports_av1: bool,
     /// Per-session frame compression mode negotiated via
     /// [`Event::SetCompressionMode`]; resets to [`CompressionMode::Lossless`]
@@ -1124,6 +1128,7 @@ impl ClientSession {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             session_locked: false,
+            host_protocol_caps_received: false,
             peer_supports_av1,
             compression_mode: base_mode,
             local_fd_channel: shared_fd_channel,
@@ -1772,17 +1777,18 @@ pub struct WprsServerState {
     pub content_type_state: ContentTypeState,
     pub tearing_control_manager_state: TearingControlManagerState,
     pub alpha_modifier_state: AlphaModifierState,
-    pub background_effect_state: BackgroundEffectState,
-    pub cursor_shape_manager_state: smithay_handlers::WprsCursorShapeManagerState,
+    pub(crate) host_protocol_caps: HostProtocolCaps,
+    pub background_effect_state: Option<BackgroundEffectState>,
+    pub cursor_shape_manager_state: Option<smithay_handlers::WprsCursorShapeManagerState>,
     pub pointer_gestures_state: PointerGesturesState,
     pub relative_pointer_manager_state: RelativePointerManagerState,
     pub pointer_constraints_state: PointerConstraintsManagerState,
-    pub pointer_warp_manager: PointerWarpManager,
+    pub pointer_warp_manager: Option<PointerWarpManager>,
     pub text_input_manager_state: TextInputManagerState,
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub idle_notify_manager_state: IdleNotifyManagerState,
     pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitManagerState,
-    pub xdg_system_bell_state: XdgSystemBellState,
+    pub xdg_system_bell_state: Option<XdgSystemBellState>,
     pub tablet_manager_state: TabletManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
@@ -2036,17 +2042,20 @@ impl WprsServerState {
             content_type_state: ContentTypeState::new::<Self>(&dh),
             tearing_control_manager_state: TearingControlManagerState::new(&dh),
             alpha_modifier_state: AlphaModifierState::new::<Self>(&dh),
-            background_effect_state: BackgroundEffectState::new::<Self>(&dh),
-            cursor_shape_manager_state: smithay_handlers::WprsCursorShapeManagerState::new(&dh),
+            host_protocol_caps: HostProtocolCaps::ALL,
+            background_effect_state: Some(BackgroundEffectState::new::<Self>(&dh)),
+            cursor_shape_manager_state: Some(smithay_handlers::WprsCursorShapeManagerState::new(
+                &dh,
+            )),
             pointer_gestures_state: PointerGesturesState::new::<Self>(&dh),
             relative_pointer_manager_state: RelativePointerManagerState::new::<Self>(&dh),
             pointer_constraints_state: PointerConstraintsManagerState::new(&dh),
-            pointer_warp_manager: PointerWarpManager::new::<Self>(&dh),
+            pointer_warp_manager: Some(PointerWarpManager::new::<Self>(&dh)),
             text_input_manager_state: TextInputManagerState::new(&dh),
             idle_inhibit_manager_state: IdleInhibitManagerState::new(&dh),
             idle_notify_manager_state: IdleNotifyManagerState::new(&dh),
             keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitManagerState::new(&dh),
-            xdg_system_bell_state: XdgSystemBellState::new::<Self>(&dh),
+            xdg_system_bell_state: Some(XdgSystemBellState::new::<Self>(&dh)),
             tablet_manager_state: TabletManagerState::new(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
@@ -2111,6 +2120,85 @@ impl WprsServerState {
     pub(crate) fn retire_dmabuf_global(&mut self, global: DmabufGlobal) {
         self.dmabuf_state.disable_global::<Self>(&self.dh, &global);
         self.retire_global_entry(RetiredGlobal::Dmabuf(global));
+    }
+
+    pub(crate) fn apply_host_protocol_caps(&mut self, raw_caps: HostProtocolCaps) {
+        let caps = HostProtocolCaps::from_bits_truncate(raw_caps.bits());
+        let prev = self.host_protocol_caps;
+        self.host_protocol_caps = caps;
+        let mut to_retire = Vec::new();
+        let mut changed = false;
+
+        if caps.contains(HostProtocolCaps::POINTER_WARP) {
+            if self.pointer_warp_manager.is_none() {
+                self.pointer_warp_manager = Some(PointerWarpManager::new::<Self>(&self.dh));
+                changed = true;
+            }
+        } else if let Some(mgr) = self.pointer_warp_manager.take() {
+            to_retire.push(mgr.global());
+            changed = true;
+        }
+
+        if caps.contains(HostProtocolCaps::BACKGROUND_EFFECT_BLUR) {
+            if self.background_effect_state.is_none() {
+                self.background_effect_state = Some(BackgroundEffectState::new::<Self>(&self.dh));
+                changed = true;
+            }
+        } else if let Some(state) = self.background_effect_state.take() {
+            to_retire.push(state.global());
+            changed = true;
+        }
+
+        if caps.contains(HostProtocolCaps::SYSTEM_BELL) {
+            if self.xdg_system_bell_state.is_none() {
+                self.xdg_system_bell_state = Some(XdgSystemBellState::new::<Self>(&self.dh));
+                changed = true;
+            }
+        } else if let Some(state) = self.xdg_system_bell_state.take() {
+            to_retire.push(state.global());
+            changed = true;
+        }
+
+        if caps.contains(HostProtocolCaps::CURSOR_SHAPE) {
+            if self.cursor_shape_manager_state.is_none() {
+                self.cursor_shape_manager_state =
+                    Some(smithay_handlers::WprsCursorShapeManagerState::new(&self.dh));
+                changed = true;
+            }
+        } else if let Some(state) = self.cursor_shape_manager_state.take() {
+            to_retire.push(state.into_global());
+            changed = true;
+        }
+
+        if caps.contains(HostProtocolCaps::XDG_TOPLEVEL_DRAG) {
+            if self.xdg_toplevel_drag_state.ensure_global(&self.dh) {
+                changed = true;
+            }
+        } else if let Some(id) = self.xdg_toplevel_drag_state.take_global() {
+            to_retire.push(id);
+            changed = true;
+        }
+
+        if caps.contains(HostProtocolCaps::TEXT_INPUT_V3) {
+            if self.text_input_manager_state.ensure_global(&self.dh) {
+                changed = true;
+            }
+        } else if let Some(id) = self.text_input_manager_state.take_global() {
+            to_retire.push(id);
+            changed = true;
+        }
+
+        for id in to_retire {
+            self.retire_global(id);
+        }
+        if prev.contains(HostProtocolCaps::TEXT_INPUT_V3)
+            && !caps.contains(HostProtocolCaps::TEXT_INPUT_V3)
+        {
+            self.clear_text_input_focus();
+        }
+        if changed {
+            self.dh.flush_clients().log_and_ignore(loc!());
+        }
     }
 
     fn retire_global_entry(&mut self, entry: RetiredGlobal) {
@@ -3293,6 +3381,19 @@ impl WprsServerState {
         self.is_connected()
             .then(|| self.toplevel_icon_manager_state.host_icon_sizes())
             .flatten()
+    }
+
+    /// Returns the optional host protocol capabilities currently enforced by
+    /// `wprsd`.
+    pub fn host_protocol_caps(&self) -> HostProtocolCaps {
+        self.host_protocol_caps
+    }
+
+    /// Returns whether the active `wprsc` session has delivered its initial
+    /// [`Event::HostProtocolCaps`] bitmask.
+    pub fn host_protocol_caps_received(&self) -> bool {
+        self.active_session()
+            .is_some_and(|session| session.host_protocol_caps_received)
     }
 
     /// Returns the number of `xdg_activation_token_v1` requests currently

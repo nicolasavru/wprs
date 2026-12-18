@@ -45,6 +45,7 @@ use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
 use smithay_client_toolkit::data_device_manager::data_offer::SelectionOffer;
 use smithay_client_toolkit::data_device_manager::data_source::CopyPasteSource;
 use smithay_client_toolkit::data_device_manager::data_source::DragSource;
+use smithay_client_toolkit::globals::ProvidesBoundGlobal;
 use smithay_client_toolkit::output::OutputData;
 use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::primary_selection::PrimarySelectionManagerState;
@@ -78,6 +79,7 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::cli
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use smithay_client_toolkit::dmabuf::DmabufState;
@@ -142,6 +144,7 @@ use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::DisconnectReason;
 use crate::serialization::Event;
+use crate::serialization::HostProtocolCaps;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
@@ -783,6 +786,13 @@ impl WaylandGlobals {
 
     pub(crate) fn xdg_dialog_manager(&self) -> Option<&HostXdgWmDialog> {
         self.xdg_dialog_manager.as_ref()
+    }
+
+    pub(crate) fn xdg_decoration_manager(&self) -> Option<ZxdgDecorationManagerV1> {
+        <XdgShell as ProvidesBoundGlobal<ZxdgDecorationManagerV1, 1>>::bound_global(
+            &self.xdg_shell_state,
+        )
+        .ok()
     }
 }
 
@@ -1949,6 +1959,7 @@ pub struct WprsClientState {
     pub(crate) preserved_live_children: HashSet<ClientSurface>,
     initial_sync_completed_sessions: u64,
     pub(crate) initial_output_sync_sent: bool,
+    pub(crate) last_sent_host_protocol_caps: Option<HostProtocolCaps>,
     pub(crate) compression_mode: CompressionMode,
     pub(crate) tile_cache_l2: TileCacheConfig,
     pub(crate) tile_cache_session_id: [u8; 16],
@@ -2070,6 +2081,7 @@ impl WprsClientState {
             preserved_live_children: HashSet::new(),
             initial_sync_completed_sessions: 0,
             initial_output_sync_sent: false,
+            last_sent_host_protocol_caps: None,
             compression_mode: options.compression_mode,
             tile_cache_l2: options.tile_cache_l2,
             tile_cache_session_id: [0u8; 16],
@@ -3419,6 +3431,7 @@ impl WprsClientState {
             }
         }
         self.globals.text_input_manager = Some(manager);
+        self.send_host_protocol_caps_if_changed();
     }
 
     pub(crate) fn on_text_input_global_removed(&mut self, name: u32) {
@@ -3439,6 +3452,7 @@ impl WprsClientState {
             }
         }
         self.globals.text_input_manager = None;
+        self.send_host_protocol_caps_if_changed();
         for leave in leaves {
             self.send_text_input_event(leave);
         }
@@ -3822,6 +3836,7 @@ impl WprsClientState {
         }
         if let Some(bell) = HostSystemBell::bind_runtime(&self.globals.registry_state, qh, name) {
             self.globals.system_bell = Some(bell);
+            self.send_host_protocol_caps_if_changed();
         }
     }
 
@@ -3833,6 +3848,7 @@ impl WprsClientState {
             .is_some_and(|bell| bell.global_name() == name)
         {
             self.globals.system_bell = None;
+            self.send_host_protocol_caps_if_changed();
         }
     }
 
@@ -3844,6 +3860,7 @@ impl WprsClientState {
             HostPointerWarpManager::bind_runtime(&self.globals.registry_state, qh, name)
         {
             self.globals.pointer_warp_manager = Some(manager);
+            self.send_host_protocol_caps_if_changed();
         }
     }
 
@@ -3855,6 +3872,7 @@ impl WprsClientState {
             .is_some_and(|mgr| mgr.global_name() == name)
         {
             self.globals.pointer_warp_manager = None;
+            self.send_host_protocol_caps_if_changed();
         }
     }
 
@@ -4295,8 +4313,14 @@ impl WprsClientState {
         }
         match manager.update_capabilities(raw_bits) {
             BlurCapabilityTransition::Unchanged => {},
-            BlurCapabilityTransition::Enabled => self.materialize_all_background_effects(),
-            BlurCapabilityTransition::Disabled => self.clear_all_host_background_effects(),
+            BlurCapabilityTransition::Enabled => {
+                self.materialize_all_background_effects();
+                self.send_host_protocol_caps_if_changed();
+            },
+            BlurCapabilityTransition::Disabled => {
+                self.clear_all_host_background_effects();
+                self.send_host_protocol_caps_if_changed();
+            },
         }
     }
 
@@ -4330,6 +4354,7 @@ impl WprsClientState {
         // surface's desired blur region for future re-advertisement.
         self.clear_all_host_background_effects();
         self.globals.background_effect_manager = None;
+        self.send_host_protocol_caps_if_changed();
     }
 
     fn materialize_all_toplevel_tags(&mut self) {
@@ -4439,6 +4464,7 @@ impl WprsClientState {
             HostXdgToplevelDragManager::bind_runtime(&self.globals.registry_state, qh, name)
         {
             self.globals.xdg_toplevel_drag_manager = Some(manager);
+            self.send_host_protocol_caps_if_changed();
         }
     }
 
@@ -4456,6 +4482,7 @@ impl WprsClientState {
         // any live `xdg_toplevel_drag_v1` valid (destroying an in-flight drag
         // early would raise `ongoing_drag`).
         self.globals.xdg_toplevel_drag_manager = None;
+        self.send_host_protocol_caps_if_changed();
     }
 
     pub fn has_xdg_session_manager(&self) -> bool {
@@ -5104,6 +5131,51 @@ impl WprsClientState {
         }
     }
 
+    pub(crate) fn current_host_protocol_caps(&self) -> HostProtocolCaps {
+        let mut caps = HostProtocolCaps::EMPTY;
+        if self.globals.pointer_warp_manager.is_some() {
+            caps |= HostProtocolCaps::POINTER_WARP;
+        }
+        if self
+            .globals
+            .background_effect_manager
+            .as_ref()
+            .is_some_and(HostBackgroundEffectManager::supports_blur)
+        {
+            caps |= HostProtocolCaps::BACKGROUND_EFFECT_BLUR;
+        }
+        if self.globals.system_bell.is_some() {
+            caps |= HostProtocolCaps::SYSTEM_BELL;
+        }
+        if self.globals.cursor_shape_manager.is_some() {
+            caps |= HostProtocolCaps::CURSOR_SHAPE;
+        }
+        if self.globals.xdg_toplevel_drag_manager.is_some() {
+            caps |= HostProtocolCaps::XDG_TOPLEVEL_DRAG;
+        }
+        if self.globals.text_input_manager.is_some() {
+            caps |= HostProtocolCaps::TEXT_INPUT_V3;
+        }
+        if self.globals.xdg_decoration_manager().is_some() {
+            caps |= HostProtocolCaps::XDG_DECORATION;
+        }
+        caps
+    }
+
+    pub(crate) fn send_host_protocol_caps_if_changed(&mut self) {
+        if self.transport_closed || !self.initial_output_sync_sent {
+            return;
+        }
+        let caps = self.current_host_protocol_caps();
+        if self.last_sent_host_protocol_caps == Some(caps) {
+            return;
+        }
+        self.last_sent_host_protocol_caps = Some(caps);
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::HostProtocolCaps(caps)));
+    }
+
     #[instrument(skip(self), level = "debug")]
     fn send_initial_session_state(&mut self) {
         let writer = self.serializer.writer();
@@ -5137,6 +5209,9 @@ impl WprsClientState {
         // `BufferAssignment::LocalDmabuf` commits on reconnect.
         self.send_local_dmabuf_host_caps_if_ready();
         self.send_preserved_dmabuf_surface_feedbacks_if_ready();
+        let host_caps = self.current_host_protocol_caps();
+        self.last_sent_host_protocol_caps = Some(host_caps);
+        writer.send(SendType::Object(Event::HostProtocolCaps(host_caps)));
         writer.send(SendType::Object(Event::Output(OutputEvent::SyncComplete)));
         self.initial_output_sync_sent = true;
 
@@ -5253,6 +5328,7 @@ impl WprsClientState {
             .reset_session(preserve_tile_cache)
             .log_and_ignore(loc!());
         self.initial_output_sync_sent = false;
+        self.last_sent_host_protocol_caps = None;
         self.pipe_pump.cancel_all(false);
         self.capabilities.clear();
 

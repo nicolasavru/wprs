@@ -891,8 +891,6 @@ impl AppClientState {
             && self.xdg_activation.is_some()
             && self.content_type_manager.is_some()
             && self.alpha_modifier.is_some()
-            && self.background_effect_manager.is_some()
-            && self.cursor_shape_manager.is_some()
             && self.fractional_scale_manager.is_some()
             && self.pointer_gestures.is_some()
             && self.swipe_gesture.is_some()
@@ -901,14 +899,11 @@ impl AppClientState {
             && self.relative_pointer_manager.is_some()
             && self.relative_pointer.is_some()
             && self.pointer_constraints.is_some()
-            && self.pointer_warp.is_some()
             && self.fixes.is_some()
-            && self.text_input_manager.is_some()
             && self.idle_inhibit_manager.is_some()
             && self.idle_notifier.is_some()
             && self.keyboard_shortcuts_inhibit_manager.is_some()
             && self.xwayland_keyboard_grab_manager.is_some()
-            && self.system_bell.is_some()
             && self.single_pixel_buffer_manager.is_some()
             && self.viewporter.is_some()
     }
@@ -4117,6 +4112,23 @@ impl RemoteApp {
 
     pub fn fixes_global_version(&self) -> Option<u32> {
         self.state.fixes_global.map(|(_, version)| version)
+    }
+
+    pub fn get_toplevel_decoration(&self, toplevel: &AppToplevel) -> ZxdgToplevelDecorationV1 {
+        let mgr = self
+            .state
+            .xdg_decoration_manager
+            .as_ref()
+            .expect("Remote app has not bound zxdg_decoration_manager_v1.");
+        let deco = mgr.get_toplevel_decoration(
+            &toplevel.xdg_toplevel,
+            &self.qh,
+            toplevel.xdg_surface.id(),
+        );
+        self.conn
+            .flush()
+            .expect("Failed to flush get_toplevel_decoration.");
+        deco
     }
 
     pub fn create_tracked_registry(

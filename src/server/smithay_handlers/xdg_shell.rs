@@ -44,9 +44,9 @@ use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 
-use super::surface::get_surface_z_order;
 use crate::prelude::*;
 use crate::serialization;
+use crate::serialization::HostProtocolCaps;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::geometry::Point as SerPoint;
@@ -54,10 +54,9 @@ use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::Role;
-use crate::serialization::wayland::SurfaceRequest;
-use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell::DecorationIntent;
 use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::FullscreenState;
 use crate::serialization::xdg_shell::Move;
@@ -77,7 +76,6 @@ use crate::server::WprsServerState;
 use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::FromSmithay;
-use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::TryFromSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::utils::SerialKind;
@@ -266,18 +264,18 @@ impl WprsServerState {
     }
 
     pub(crate) fn send_detached_toplevel_configure(&self, toplevel: &ToplevelSurface) {
-        let (decoration_mode, maximized, fullscreen) =
+        let (decoration_intent, maximized, fullscreen) =
             compositor::with_states(toplevel.wl_surface(), |surface_data| {
                 surface_data
                     .data_map
                     .get::<LockedSurfaceState>()
                     .and_then(|locked| match &locked.0.lock().unwrap().state.role {
                         Some(Role::XdgToplevel(tl)) => {
-                            Some((tl.decoration_mode, tl.maximized, tl.fullscreen))
+                            Some((tl.decoration_intent, tl.maximized, tl.fullscreen))
                         },
                         _ => None,
                     })
-                    .unwrap_or((None, None, None))
+                    .unwrap_or((DecorationIntent::NoDecorationObject, None, None))
             });
         let fullscreen_output = match fullscreen {
             Some(FullscreenState::Set(output_id)) => {
@@ -306,24 +304,27 @@ impl WprsServerState {
                 None => {},
             }
             state.fullscreen_output = fullscreen_output;
-            state.decoration_mode = Some(
-                decoration_mode
-                    .map(IntoSmithay::into_smithay)
-                    .unwrap_or(XdgDecorationMode::ClientSide),
-            );
+            state.decoration_mode = Some(match decoration_intent {
+                DecorationIntent::Server => XdgDecorationMode::ServerSide,
+                DecorationIntent::NoDecorationObject
+                | DecorationIntent::ServerDefault
+                | DecorationIntent::Client => XdgDecorationMode::ClientSide,
+            });
         });
         toplevel.send_configure();
     }
 
-    fn set_decoration_mode(&mut self, surface: &WlSurface, mode: Option<DecorationMode>) -> bool {
+    fn set_decoration_intent(&mut self, surface: &WlSurface, intent: DecorationIntent) -> bool {
         let surface_id = WlSurfaceId::from_surface(surface);
         let is_committed = self
             .active_session()
             .is_some_and(|session| session.is_surface_committed(surface_id));
-        let surface_order = is_committed.then(|| get_surface_z_order(surface));
-        compositor::with_states(surface, |surface_data| {
+        let host_supports_xdg_decoration = self
+            .host_protocol_caps
+            .contains(HostProtocolCaps::XDG_DECORATION);
+        let (changed, client_surface) = compositor::with_states(surface, |surface_data| {
             let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
-                return false;
+                return (false, None);
             };
             let tracked = &mut locked_state.0.lock().unwrap();
 
@@ -331,46 +332,47 @@ impl WprsServerState {
             // decorations for any surface, only forward them for XdgToplevel
             // since that's what wprs currently expects.
             let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role else {
-                return false;
+                return (false, None);
             };
-            let changed = toplevel_state.decoration_mode != mode;
-            toplevel_state.decoration_mode = mode;
+            let changed = toplevel_state.decoration_intent != intent;
+            toplevel_state.decoration_intent = intent;
 
-            if let Some(surface_order) = surface_order {
-                // `zxdg_toplevel_decoration_v1::{set_mode, unset_mode}` are not
-                // double-buffered: forward mode changes immediately so `wprsc`
-                // updates the host compositor without waiting for a commit.
-                if changed {
-                    tracked.state.z_ordered_children = surface_order;
-                    let surface_state_to_send = tracked.state.clone_without_buffer();
-                    let surface = surface_state_to_send.client_surface();
-                    self.serializer
-                        .writer()
-                        .send(SendType::Object(Request::Surface(SurfaceRequest {
-                            surface,
-                            payload: SurfaceRequestPayload::Commit(surface_state_to_send),
-                        })));
-                    if tracked.state.buffer.is_some()
-                        && !self.active_session().is_some_and(|session| {
-                            session.frame_backpressure.is_deferred(surface_id)
-                                || session.is_surface_paused(surface_id)
-                        })
-                    {
-                        tracked.dirty = false;
-                    }
-                    return true;
-                }
-            } else {
+            if !is_committed {
                 tracked.dirty = true;
+                return (false, None);
             }
-            false
-        })
+            (changed, Some(tracked.state.client_surface()))
+        });
+        if changed
+            && host_supports_xdg_decoration
+            && let Some(client_surface) = client_surface
+        {
+            // Decoration requests are not double-buffered: send a dedicated
+            // `ToplevelRequest` so `wprsc` updates the host without emitting a
+            // synthetic `wl_surface.commit()`.
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Toplevel(ToplevelRequest {
+                    surface: client_surface,
+                    payload: ToplevelRequestPayload::SetDecorationIntent(intent),
+                })));
+            return true;
+        }
+        false
     }
 
     fn send_post_commit_decoration_configure(&self, toplevel: &ToplevelSurface) {
         if !self.is_connected() {
             self.send_detached_toplevel_configure(toplevel);
         } else {
+            if !self
+                .host_protocol_caps
+                .contains(HostProtocolCaps::XDG_DECORATION)
+            {
+                toplevel.with_pending_state(|state| {
+                    state.decoration_mode = Some(XdgDecorationMode::ClientSide);
+                });
+            }
             toplevel.send_configure();
         }
     }
@@ -893,19 +895,21 @@ impl XdgDecorationHandler for WprsServerState {
     #[instrument(skip(self), level = "debug")]
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         // Wait for the initial commit before sending the initial configure.
-        // Only emit a configure here if the toplevel was already configured
-        // before creating its decoration object so the client still receives
-        // the mandatory initial `zxdg_toplevel_decoration_v1.configure`.
-        if toplevel.is_initial_configure_sent() {
+        // Upgrade from `NoDecorationObject` to `ServerDefault` so `wprsc`
+        // instantiates a host `zxdg_toplevel_decoration_v1`; if the toplevel
+        // was already configured and the update was not forwarded to a host
+        // with `zxdg_decoration_manager_v1`, emit the mandatory configure now.
+        let forwarded =
+            self.set_decoration_intent(toplevel.wl_surface(), DecorationIntent::ServerDefault);
+        if !forwarded && toplevel.is_initial_configure_sent() {
             self.send_post_commit_decoration_configure(&toplevel);
         }
     }
 
     #[instrument(skip(self), level = "debug")]
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: XdgDecorationMode) {
-        let mode: Option<DecorationMode> = DecorationMode::try_from_smithay(mode).log(loc!()).ok();
-        if mode.is_some() {
-            let forwarded = self.set_decoration_mode(toplevel.wl_surface(), mode);
+        if let Ok(mode) = DecorationMode::try_from_smithay(mode).log(loc!()) {
+            let forwarded = self.set_decoration_intent(toplevel.wl_surface(), mode.into());
             if !forwarded && toplevel.is_initial_configure_sent() {
                 self.send_post_commit_decoration_configure(&toplevel);
             }
@@ -914,7 +918,8 @@ impl XdgDecorationHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        let forwarded = self.set_decoration_mode(toplevel.wl_surface(), None);
+        let forwarded =
+            self.set_decoration_intent(toplevel.wl_surface(), DecorationIntent::ServerDefault);
         if !forwarded && toplevel.is_initial_configure_sent() {
             self.send_post_commit_decoration_configure(&toplevel);
         }
@@ -922,7 +927,7 @@ impl XdgDecorationHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
-        self.set_decoration_mode(toplevel.wl_surface(), Some(DecorationMode::Client));
+        self.set_decoration_intent(toplevel.wl_surface(), DecorationIntent::NoDecorationObject);
     }
 }
 
@@ -931,8 +936,10 @@ impl KdeDecorationHandler for WprsServerState {
         &self.kde_decoration_state
     }
 
-    #[instrument(skip(self, _surface, _decoration), level = "debug")]
-    fn new_decoration(&mut self, _surface: &WlSurface, _decoration: &OrgKdeKwinServerDecoration) {}
+    #[instrument(skip(self, _decoration), level = "debug")]
+    fn new_decoration(&mut self, surface: &WlSurface, _decoration: &OrgKdeKwinServerDecoration) {
+        self.set_decoration_intent(surface, DecorationIntent::ServerDefault);
+    }
 
     #[instrument(skip(self, decoration), level = "debug")]
     fn request_mode(
@@ -941,20 +948,28 @@ impl KdeDecorationHandler for WprsServerState {
         decoration: &OrgKdeKwinServerDecoration,
         mode: WEnum<KdeDecorationMode>,
     ) {
-        let mode = mode.into_result().log(loc!()).ok();
-        if let Some(mode) = mode {
-            decoration.mode(mode);
-        }
-
-        let mode: Option<DecorationMode> =
-            mode.and_then(|m| DecorationMode::try_from_smithay(m).log(loc!()).ok());
-        if mode.is_some() {
-            self.set_decoration_mode(surface, mode);
+        let Some(requested) = mode.into_result().log(loc!()).ok() else {
+            return;
         };
+        let effective = if self.is_connected()
+            && !self
+                .host_protocol_caps
+                .contains(HostProtocolCaps::XDG_DECORATION)
+            && requested == KdeDecorationMode::Server
+        {
+            KdeDecorationMode::Client
+        } else {
+            requested
+        };
+        decoration.mode(effective);
+
+        if let Ok(wire_mode) = DecorationMode::try_from_smithay(effective).log(loc!()) {
+            self.set_decoration_intent(surface, wire_mode.into());
+        }
     }
 
     #[instrument(skip(self, _decoration), level = "debug")]
     fn release(&mut self, _decoration: &OrgKdeKwinServerDecoration, surface: &WlSurface) {
-        self.set_decoration_mode(surface, None);
+        self.set_decoration_intent(surface, DecorationIntent::NoDecorationObject);
     }
 }

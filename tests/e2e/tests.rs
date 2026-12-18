@@ -297,6 +297,14 @@ fn commit_toplevel_frame(
     buf
 }
 
+fn fresh_registry_contains(h: &mut E2eHarness, interface: &str) -> bool {
+    let (_reg, log) = h.app.create_tracked_registry();
+    h.roundtrip_app();
+    log.lock().unwrap().iter().any(
+        |ev| matches!(ev, AppRegistryEvent::Global { interface: seen, .. } if seen == interface),
+    )
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn e2e_surface_commits_lossless_and_partial_damage() {
@@ -4044,6 +4052,10 @@ fn e2e_wp_cursor_shape_v1_fallback_when_host_lacks_global() {
         ClientOptions::default(),
         MockHost::with_cursor_shape(false),
     );
+    assert!(
+        !fresh_registry_contains(&mut h, "wp_cursor_shape_manager_v1"),
+        "Fresh registry must not see wp_cursor_shape_manager_v1 when host omits it.",
+    );
 
     let frame = make_pattern_frame(160, 120, 101);
     let (toplevel, _buf) = map_initial_toplevel(
@@ -6672,6 +6684,10 @@ fn e2e_zwp_text_input_v3_missing_global_graceful_noop() {
         MockHost::with_text_input(false),
     );
     assert_eq!(h.host.state.ti_created, 0);
+    assert!(
+        !fresh_registry_contains(&mut h, "zwp_text_input_manager_v3"),
+        "Fresh registry must not see zwp_text_input_manager_v3 when host omits it.",
+    );
 
     let frame = make_pattern_frame(160, 120, 197);
     let (toplevel, _buf) = map_initial_toplevel(
@@ -7137,6 +7153,10 @@ fn e2e_xdg_system_bell_v1_missing_host_global_degrades_gracefully() {
         "system-bell-v1-missing-host",
         ClientOptions::default(),
         MockHost::with_system_bell(false),
+    );
+    assert!(
+        !fresh_registry_contains(&mut h, "xdg_system_bell_v1"),
+        "Fresh registry must not see xdg_system_bell_v1 when host omits it.",
     );
     let frame1 = make_pattern_frame(160, 120, 251);
     let (toplevel, _buf1) = map_initial_toplevel(
@@ -9890,6 +9910,10 @@ fn e2e_wp_pointer_warp_v1_missing_host_global_degrades_gracefully() {
         ClientOptions::default(),
         MockHost::with_pointer_warp(false),
     );
+    assert!(
+        !fresh_registry_contains(&mut h, "wp_pointer_warp_v1"),
+        "Fresh registry must not see wp_pointer_warp_v1 when host omits it.",
+    );
     let frame1 = make_pattern_frame(160, 120, 251);
     let (toplevel, _buf1) = map_initial_toplevel(
         &mut h,
@@ -10709,6 +10733,10 @@ fn e2e_ext_background_effect_v1_degrades_gracefully_without_host_global_or_blur_
 
     for (tag, host) in cases {
         let mut h = E2eHarness::with_mock_host(tag, ClientOptions::default(), host);
+        assert!(
+            !fresh_registry_contains(&mut h, "ext_background_effect_manager_v1"),
+            "Fresh registry must not see ext_background_effect_manager_v1 without host blur ({tag}).",
+        );
 
         let frame1 = make_pattern_frame(256, 192, 91);
         let (toplevel, _buf1) = map_initial_toplevel(
@@ -11510,8 +11538,11 @@ fn e2e_xdg_toplevel_drag_v1_missing_host_global_degrades_gracefully() {
         ClientOptions::default(),
         MockHost::with_xdg_toplevel_drag(false),
     );
-    assert_eq!(h.app.xdg_toplevel_drag_global_version(), Some(1));
     assert_eq!(h.host.state.xdg_toplevel_drag_bind_count, 0);
+    assert!(
+        !fresh_registry_contains(&mut h, "xdg_toplevel_drag_manager_v1"),
+        "Fresh registry must not see xdg_toplevel_drag_manager_v1 when host omits it.",
+    );
 
     let origin_frame = make_pattern_frame(160, 120, 97);
     let (origin, _origin_buf) = map_initial_toplevel(
@@ -21371,4 +21402,164 @@ fn e2e_stale_selection_offer_rejected_on_focus_loss_while_data_control_stays_ena
     let mut dc_reader = h.extra_apps[dc_idx].receive_ext_dc_clipboard(MIME_UTF8);
     let dc_bytes = h.read_pipe_to_end(&mut dc_reader, "data-control read");
     assert_eq!(dc_bytes, secret);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_host_protocol_caps_gating_and_decoration_intent() {
+    const GATED: [&str; 6] = [
+        "wp_pointer_warp_v1",
+        "ext_background_effect_manager_v1",
+        "xdg_system_bell_v1",
+        "wp_cursor_shape_manager_v1",
+        "xdg_toplevel_drag_manager_v1",
+        "zwp_text_input_manager_v3",
+    ];
+
+    // 1. CSD-only host lacking all 6 gated optional globals and xdg_decoration.
+    let mut h = E2eHarness::with_mock_host(
+        "caps-and-deco-csd",
+        ClientOptions::default(),
+        MockHost::without_gated_optional_globals(),
+    );
+    for iface in GATED {
+        assert!(
+            !fresh_registry_contains(&mut h, iface),
+            "Expected {iface} to be hidden on host without it.",
+        );
+    }
+
+    let frame = make_pattern_frame(160, 120, 41);
+    let (mut qt_tl, _qt_buf) = map_initial_toplevel(
+        &mut h,
+        "Qt6 CSD-only",
+        "org.wprs.e2e.qt6.csd",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let qt_xdg_id = qt_tl.xdg_surface.id();
+    let commits_before = h.host.toplevel_total_commit_count(0);
+    let cfg_before = h.app.state.toplevel_configures.len();
+    let dec = h.app.get_toplevel_decoration(&qt_tl);
+    dec.set_mode(ClientDecoMode::ServerSide);
+    dec.unset_mode();
+    qt_tl.decoration = Some(dec);
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "CSD-only host answers post-map decoration requests immediately with ClientSide",
+        |h| {
+            h.app.state.toplevel_configures[cfg_before..]
+                .iter()
+                .filter(|c| c.xdg_surface_id == qt_xdg_id)
+                .count()
+                >= 3
+        },
+    );
+    let qt_cfgs: Vec<Option<ClientDecoMode>> = h.app.state.toplevel_configures[cfg_before..]
+        .iter()
+        .filter(|c| c.xdg_surface_id == qt_xdg_id)
+        .map(|c| c.decoration_mode)
+        .collect();
+    assert_eq!(
+        qt_cfgs.first().copied(),
+        Some(Some(ClientDecoMode::ClientSide))
+    );
+    assert!(qt_cfgs[1..].iter().all(Option::is_none));
+    assert_eq!(h.host.toplevel_total_commit_count(0), commits_before);
+    qt_tl.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "Qt6 CSD window destroyed", |h| {
+        h.host.toplevel_count() == 0
+    });
+
+    // 2. Reconnect to an SSD-default host advertising all optional globals.
+    h.disconnect_client();
+    h.reconnect_client_on_host(
+        ClientOptions::default(),
+        MockHost::with_default_decoration_mode(HostDecoMode::ServerSide),
+    );
+    for iface in GATED {
+        assert!(
+            fresh_registry_contains(&mut h, iface),
+            "Expected {iface} to reappear after reconnecting to capable host.",
+        );
+    }
+
+    // GTK4-style window without a decoration object must NOT get a host decoration.
+    let (gtk_tl, _gtk_buf) = map_initial_toplevel(
+        &mut h,
+        "GTK4 Frameless",
+        "org.wprs.e2e.gtk4.csd",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    assert!(
+        !h.host.toplevel_has_decoration(0),
+        "NoDecorationObject must not create a host zxdg_toplevel_decoration_v1.",
+    );
+
+    // Post-map ServerDefault -> ClientSide -> ServerSide -> destroy without synthetic commit.
+    let gtk_xdg_id = gtk_tl.xdg_surface.id();
+    let ssd_commits_before = h.host.toplevel_total_commit_count(0);
+    let cfg_len = h.app.state.toplevel_configures.len();
+    let deco = h.app.get_toplevel_decoration(&gtk_tl);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "post-map ServerDefault creates host decoration and configures ServerSide",
+        |h| {
+            h.host.toplevel_has_decoration(0)
+                && h.app.state.toplevel_configures[cfg_len..].iter().any(|c| {
+                    c.xdg_surface_id == gtk_xdg_id
+                        && c.decoration_mode == Some(ClientDecoMode::ServerSide)
+                })
+        },
+    );
+    let cfg_len2 = h.app.state.toplevel_configures.len();
+    deco.set_mode(ClientDecoMode::ClientSide);
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "post-map set_mode(ClientSide) updates host decoration",
+        |h| {
+            h.host.toplevel_requested_decoration_mode(0) == Some(HostDecoMode::ClientSide)
+                && h.app.state.toplevel_configures[cfg_len2..].iter().any(|c| {
+                    c.xdg_surface_id == gtk_xdg_id
+                        && c.decoration_mode == Some(ClientDecoMode::ClientSide)
+                })
+        },
+    );
+    let cfg_len3 = h.app.state.toplevel_configures.len();
+    deco.unset_mode();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "post-map unset_mode restores host default ServerSide",
+        |h| {
+            h.host.toplevel_requested_decoration_mode(0).is_none()
+                && h.app.state.toplevel_configures[cfg_len3..].iter().any(|c| {
+                    c.xdg_surface_id == gtk_xdg_id
+                        && c.decoration_mode == Some(ClientDecoMode::ServerSide)
+                })
+        },
+    );
+    assert_eq!(h.host.toplevel_total_commit_count(0), ssd_commits_before);
+    deco.destroy();
+    gtk_tl.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "destroying remote decoration destroys host decoration",
+        |h| !h.host.toplevel_has_decoration(0),
+    );
+
+    gtk_tl.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "GTK4 window destroyed", |h| {
+        h.host.toplevel_count() == 0
+    });
 }

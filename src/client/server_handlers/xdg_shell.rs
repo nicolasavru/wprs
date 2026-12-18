@@ -168,6 +168,7 @@ impl WprsClientState {
             return Ok(());
         };
 
+        let mut commit_decoration_destroy = false;
         if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
             match request.payload {
                 ToplevelRequestPayload::Destroyed
@@ -226,7 +227,19 @@ impl WprsClientState {
                 ToplevelRequestPayload::SetDialogHint(hint) => {
                     toplevel.set_dialog_hint(hint, self.globals.xdg_dialog_manager(), &self.qh);
                 },
+                ToplevelRequestPayload::SetDecorationIntent(intent) => {
+                    let decoration_manager = self.globals.xdg_decoration_manager();
+                    commit_decoration_destroy = toplevel.set_decoration_intent(
+                        intent,
+                        decoration_manager.as_ref(),
+                        request.surface,
+                        &self.qh,
+                    );
+                },
             }
+        }
+        if commit_decoration_destroy && surface.can_commit_surface_extension_update() {
+            surface.commit();
         }
         Ok(())
     }

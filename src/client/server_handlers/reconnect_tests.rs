@@ -2096,11 +2096,17 @@ fn test_r1_r3_r4_poll_withheld_skips_detached_and_unlock_replays_host_focus_and_
     let (ser2, rx2) = Serializer::new_test_client();
     h.client.on_transport_reconnected(ser2);
     let replayed = drain_receiver(&rx2);
+    let caps_idx = replayed
+        .iter()
+        .position(|ev| matches!(ev, Event::HostProtocolCaps(_)))
+        .expect("Reconnect initial state must emit Event::HostProtocolCaps.");
+    let sync_idx = replayed
+        .iter()
+        .position(|ev| matches!(ev, Event::Output(OutputEvent::SyncComplete)))
+        .expect("Reconnect initial state must emit OutputEvent::SyncComplete.");
     assert!(
-        replayed
-            .iter()
-            .any(|ev| matches!(ev, Event::Output(OutputEvent::SyncComplete))),
-        "Reconnect initial state must emit OutputEvent::SyncComplete: {replayed:?}",
+        caps_idx < sync_idx,
+        "Event::HostProtocolCaps must precede OutputEvent::SyncComplete: {replayed:?}",
     );
 
     // Arm a withheld frame timer on preserved T1 and advance past threshold ->

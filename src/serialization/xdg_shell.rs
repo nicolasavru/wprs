@@ -54,6 +54,34 @@ pub enum DecorationMode {
     Server,
 }
 
+/// Client's requested `xdg_toplevel` decoration state.
+///
+/// Distinguishes a client that never created a `zxdg_toplevel_decoration_v1`
+/// object (and therefore draws its own CSD or is frameless) from a client that
+/// created one and left the mode unset (`unset_mode` / initial state).
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum DecorationIntent {
+    /// No decoration object exists on the remote toplevel.
+    #[default]
+    NoDecorationObject,
+    /// A decoration object exists with no explicit client preference.
+    ServerDefault,
+    /// Explicit client-side decoration request.
+    Client,
+    /// Explicit server-side decoration request.
+    Server,
+}
+
+impl From<DecorationMode> for DecorationIntent {
+    #[inline]
+    fn from(mode: DecorationMode) -> Self {
+        match mode {
+            DecorationMode::Client => Self::Client,
+            DecorationMode::Server => Self::Server,
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum FullscreenState {
     Unset,
@@ -114,7 +142,7 @@ pub struct XdgToplevelState {
     pub tag: Option<String>,
     pub description: Option<String>,
     pub dialog_hint: DialogHint,
-    pub decoration_mode: Option<DecorationMode>,
+    pub decoration_intent: DecorationIntent,
     pub maximized: Option<bool>,
     pub fullscreen: Option<FullscreenState>,
     pub icon: ToplevelIconUpdate,
@@ -338,6 +366,9 @@ pub enum ToplevelRequestPayload {
     /// (late `add_toplevel`, `xdg_toplevel_session_v1.rename`, or explicit
     /// removal returning the live window to `wprsc`'s `"surf:..."` namespace).
     SetSessionBinding(Option<ToplevelSessionBinding>),
+    /// Immediate `zxdg_toplevel_decoration_v1` (or legacy KDE decoration)
+    /// intent update without issuing a synthetic `wl_surface.commit()`.
+    SetDecorationIntent(DecorationIntent),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]

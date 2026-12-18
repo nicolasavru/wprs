@@ -37,6 +37,7 @@ use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::prelude::*;
+use crate::serialization::HostProtocolCaps;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::geometry::Point;
@@ -502,7 +503,7 @@ impl XdgToplevelDragResourceData {
 // support (Smithay `57e6972` has no `xdg_toplevel_drag_v1` implementation).
 /// Server-side `xdg_toplevel_drag_manager_v1` (v1) global and drag registry.
 pub struct XdgToplevelDragManagerState {
-    _global: GlobalId,
+    global: Option<GlobalId>,
     registry: XdgToplevelDragRegistry<ObjectId, ObjectId, WlSurfaceId, XdgToplevelDragTarget>,
 }
 
@@ -513,9 +514,26 @@ impl XdgToplevelDragManagerState {
             XdgToplevelDragGlobalData,
         );
         Self {
-            _global: global,
+            global: Some(global),
             registry: XdgToplevelDragRegistry::new(),
         }
+    }
+
+    pub(crate) fn ensure_global(&mut self, dh: &DisplayHandle) -> bool {
+        if self.global.is_some() {
+            return false;
+        }
+        self.global = Some(
+            dh.create_global::<WprsServerState, XdgToplevelDragManagerV1, _>(
+                1,
+                XdgToplevelDragGlobalData,
+            ),
+        );
+        true
+    }
+
+    pub(crate) fn take_global(&mut self) -> Option<GlobalId> {
+        self.global.take()
     }
 
     pub fn live_drag_count(&self) -> usize {
@@ -545,6 +563,15 @@ impl WprsServerState {
         source: &WlDataSource,
         source_id: u64,
     ) -> Option<ToplevelDragStart> {
+        if !self
+            .host_protocol_caps
+            .contains(HostProtocolCaps::XDG_TOPLEVEL_DRAG)
+        {
+            self.xdg_toplevel_drag_state
+                .registry
+                .on_drag_ended_by_source(&source.id());
+            return None;
+        }
         let session = self
             .session
             .as_ref()
@@ -573,7 +600,11 @@ impl WprsServerState {
     }
 
     pub(crate) fn flush_pending_xdg_toplevel_drag_attach(&mut self, surface_id: WlSurfaceId) {
-        if self.is_session_locked() {
+        if self.is_session_locked()
+            || !self
+                .host_protocol_caps
+                .contains(HostProtocolCaps::XDG_TOPLEVEL_DRAG)
+        {
             return;
         }
         if let Some((source_id, offset, target)) = self
