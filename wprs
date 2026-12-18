@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import collections
-from collections.abc import Generator, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Set
 import contextlib
 import curses
 import dataclasses
@@ -196,6 +196,18 @@ def wprs_state_dir() -> str:
   return os.path.join(base, 'wprs')
 
 
+def xdg_config_home() -> str:
+  xdg_config = os.getenv('XDG_CONFIG_HOME')
+  if xdg_config and os.path.isabs(xdg_config):
+    return xdg_config
+  else:
+    return os.path.join(os.path.expanduser('~'), '.config')
+
+
+def default_config_file_path() -> str:
+  return os.path.join(xdg_config_home(), 'wprs', 'wprs.json')
+
+
 def sessions_dir() -> str:
   return os.path.join(socket_dir(), 'wprs', 'sessions')
 
@@ -205,6 +217,17 @@ def unlink_if_exists(path: str) -> None:
     os.unlink(path)
   except FileNotFoundError:
     pass
+
+
+def _resolve_binary_path(binary_arg: str) -> str | None:
+  if os.path.sep in binary_arg:
+    return (
+        os.path.abspath(binary_arg)
+        if os.path.isfile(binary_arg) and os.access(binary_arg, os.X_OK)
+        else None
+    )
+  else:
+    return shutil.which(binary_arg)
 
 
 _UNIX_SUN_PATH_MAX = 103 if sys.platform == 'darwin' else 107
@@ -539,6 +562,14 @@ def get_wprs_control_socket_path(args: argparse.Namespace) -> str:
   return _hashed_socket_path('wprsc-ctrl', get_hashed_destination_params(args))
 
 
+def _fidofwd_socket_path_for_hash(destination_hash: str) -> str:
+  return _hashed_socket_path('fidofwd', destination_hash)
+
+
+def get_fidofwd_socket_path(args: argparse.Namespace) -> str:
+  return _fidofwd_socket_path_for_hash(get_hashed_destination_params(args))
+
+
 def _legacy_wprs_pid_file(destination_hash: str) -> str:
   return os.path.join(socket_dir(), f'wprsc_{destination_hash}.pid')
 
@@ -602,6 +633,16 @@ def _require_str_list(mapping: Mapping[str, object], key: str) -> list[str]:
   return items
 
 
+def _require_optional_str_list(
+    mapping: Mapping[str, object], key: str
+) -> list[str] | None:
+  value = mapping.get(key)
+  if value is None:
+    return None
+  else:
+    return _require_str_list(mapping, key)
+
+
 def _require_str_dict(
     mapping: Mapping[str, object], key: str
 ) -> dict[str, str]:
@@ -639,6 +680,12 @@ class SessionRecord:
   started_at: str
   transport: str = 'ssh'
   proc_starttime: str | None = None
+  fidofwd_socket_path: str | None = None
+  fidofwd_unit_name: str | None = None
+  fidofwd_pid: int | None = None
+  fidofwd_log_file: str | None = None
+  fidofwd_proc_starttime: str | None = None
+  fidofwd_cmd: list[str] | None = None
 
   def __post_init__(self) -> None:
     if self.transport not in _VALID_TRANSPORTS:
@@ -677,6 +724,14 @@ class SessionRecord:
         started_at=_require_str(data, 'started_at'),
         transport=transport,
         proc_starttime=_require_optional_str(data, 'proc_starttime'),
+        fidofwd_socket_path=_require_optional_str(data, 'fidofwd_socket_path'),
+        fidofwd_unit_name=_require_optional_str(data, 'fidofwd_unit_name'),
+        fidofwd_pid=_require_optional_int(data, 'fidofwd_pid'),
+        fidofwd_log_file=_require_optional_str(data, 'fidofwd_log_file'),
+        fidofwd_proc_starttime=_require_optional_str(
+            data, 'fidofwd_proc_starttime'
+        ),
+        fidofwd_cmd=_require_optional_str_list(data, 'fidofwd_cmd'),
     )
 
 
@@ -842,6 +897,7 @@ def stop_ssh_tunnel(args: argparse.Namespace) -> None:
       get_wprs_socket_path(args),
       args.additional_ssh_tunnel_args,
   )
+  unlink_if_exists(get_fidofwd_socket_path(args))
 
 
 def check_ssh_tunnel(args: argparse.Namespace) -> bool:
@@ -1216,17 +1272,24 @@ def pulse_socket() -> str:
 def forward_sockets(
     args: argparse.Namespace, *, forward_wprs_socket: bool = True
 ) -> None:
-  remote_dir = remote_socket_dir(args)
+  need_remote_dir = forward_wprs_socket or args.pulseaudio_forwarding
+  remote_dir = remote_socket_dir(args) if need_remote_dir else None
   forward_args: list[str] = []
-  if forward_wprs_socket:
+  if forward_wprs_socket and remote_dir is not None:
     forward_args.extend(
         ['-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock']
     )
 
-  if args.pulseaudio_forwarding:
+  if args.pulseaudio_forwarding and remote_dir is not None:
     forward_args.extend(
         ['-R', f'{remote_dir}/wprs-pulse:{pulse_socket()}']
     )
+
+  if getattr(args, 'fido_forwarding', False):
+    forward_args.extend([
+        '-L',
+        f'{get_fidofwd_socket_path(args)}:{args.fidofwd_remote_socket}',
+    ])
 
   if not forward_args:
     return
@@ -1244,14 +1307,15 @@ def forward_sockets(
 def cancel_socket_forwards(
     args: argparse.Namespace, *, forward_wprs_socket: bool = True
 ) -> None:
-  remote_dir = remote_socket_dir(args)
+  need_remote_dir = forward_wprs_socket or args.pulseaudio_forwarding
+  remote_dir = remote_socket_dir(args) if need_remote_dir else None
   forward_args: list[str] = []
-  if forward_wprs_socket:
+  if forward_wprs_socket and remote_dir is not None:
     forward_args.extend(
         ['-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock']
     )
 
-  if args.pulseaudio_forwarding:
+  if args.pulseaudio_forwarding and remote_dir is not None:
     try:
       local_pulse = pulse_socket()
     except RuntimeError:
@@ -1260,6 +1324,12 @@ def cancel_socket_forwards(
       forward_args.extend(
           ['-R', f'{remote_dir}/wprs-pulse:{local_pulse}']
       )
+
+  if getattr(args, 'fido_forwarding', False):
+    forward_args.extend([
+        '-L',
+        f'{get_fidofwd_socket_path(args)}:{args.fidofwd_remote_socket}',
+    ])
 
   if not forward_args:
     return
@@ -1326,8 +1396,22 @@ def _systemd_wprsc_env(wayland_debug: bool) -> dict[str, str]:
   return env
 
 
+def _systemd_helper_env() -> dict[str, str]:
+  env = {
+      var: os.environ[var]
+      for var in _SYSTEMD_FORWARDED_ENV_VARS
+      if var in os.environ
+  }
+  env['RUST_BACKTRACE'] = '1'
+  return env
+
+
 def systemd_unit_name(destination_hash: str) -> str:
   return f'wprs-wprsc-{destination_hash[:12]}.service'
+
+
+def fidofwd_systemd_unit_name(destination_hash: str) -> str:
+  return f'wprs-fidofwd-{destination_hash[:12]}.service'
 
 
 def has_systemd_user() -> bool:
@@ -1402,8 +1486,8 @@ def is_systemd_unit_active(unit_name: str) -> bool:
   return proc.stdout.strip() in ('active', 'activating', 'reloading')
 
 
-def stop_systemd_unit(unit_name: str) -> None:
-  print(f'Stopping wprsc systemd unit {unit_name}.')
+def stop_systemd_unit(unit_name: str, *, label: str = 'wprsc') -> None:
+  print(f'Stopping {label} systemd unit {unit_name}.')
   try:
     subprocess.run(
         ['systemctl', '--user', 'stop', unit_name],
@@ -1514,7 +1598,7 @@ def is_pid_alive(pid: int) -> bool:
   return True
 
 
-def _send_detached_signal(pid: int, sig: int) -> bool:
+def _send_detached_signal(pid: int, sig: int, label: str = 'wprsc') -> bool:
   try:
     os.killpg(pid, sig)
     return True
@@ -1526,7 +1610,7 @@ def _send_detached_signal(pid: int, sig: int) -> bool:
       return False
     except PermissionError as ex:
       print(
-          f'Warning: Failed to stop wprsc ({pid}): {ex}',
+          f'Warning: Failed to stop {label} ({pid}): {ex}',
           file=sys.stderr,
       )
       return False
@@ -1556,14 +1640,15 @@ def stop_detached_pid(
     timeout_s: float = 2.0,
     poll_interval_s: float = 0.05,
     *,
+    label: str = 'wprsc',
     expected_starttime: str | None = None,
     kill_on_timeout: bool = False,
 ) -> None:
   if pid <= 0 or not _matches_expected_starttime(pid, expected_starttime):
     return
 
-  print(f'Stopping wprsc ({pid}).')
-  if not _send_detached_signal(pid, signal.SIGTERM):
+  print(f'Stopping {label} ({pid}).')
+  if not _send_detached_signal(pid, signal.SIGTERM, label):
     return
 
   deadline = time.monotonic() + timeout_s
@@ -1580,7 +1665,7 @@ def stop_detached_pid(
       still_alive
       and kill_on_timeout
       and _matches_expected_starttime(pid, expected_starttime)
-      and _send_detached_signal(pid, signal.SIGKILL)
+      and _send_detached_signal(pid, signal.SIGKILL, label)
   ):
     kill_deadline = time.monotonic() + 1.0
     while is_pid_alive(pid):
@@ -1621,6 +1706,313 @@ def stop_session_wprsc(record: SessionRecord) -> None:
     )
 
 
+_MAX_DETACHED_LOG_BYTES = 10 * 1024 * 1024
+
+
+def _rotate_log_if_needed(
+    log_file: str, max_bytes: int = _MAX_DETACHED_LOG_BYTES
+) -> None:
+  try:
+    size = os.lstat(log_file).st_size
+  except FileNotFoundError:
+    return
+
+  if size >= max_bytes:
+    os.replace(log_file, f'{log_file}.1')
+
+
+def _is_helper_alive(
+    unit_name: str | None,
+    pid: int | None,
+    proc_starttime: str | None = None,
+) -> bool:
+  if unit_name is not None:
+    return is_systemd_unit_active(unit_name)
+  elif pid is not None:
+    if not is_pid_alive(pid):
+      return False
+
+    if proc_starttime is not None:
+      return _read_proc_starttime(pid) == proc_starttime
+    else:
+      return True
+
+  else:
+    return False
+
+
+def _stop_helper(
+    unit_name: str | None,
+    pid: int | None,
+    *,
+    label: str,
+    proc_starttime: str | None = None,
+) -> None:
+  if unit_name is not None:
+    stop_systemd_unit(unit_name, label=label)
+  elif pid is not None:
+    stop_detached_pid(
+        pid,
+        label=label,
+        expected_starttime=proc_starttime,
+        kill_on_timeout=True,
+    )
+
+
+def _ensure_helper_binary(
+    label: str, binary_path: str, install_hint: str
+) -> None:
+  if _resolve_binary_path(binary_path) is None:
+    raise FileNotFoundError(
+        f'Could not find executable {label} binary {binary_path!r}.'
+        f' {install_hint}'
+    )
+
+
+def _start_systemd_helper(
+    destination: str,
+    unit_name: str,
+    cmd: Sequence[str],
+    *,
+    label: str,
+    binary_path: str,
+    install_hint: str,
+) -> tuple[str, int | None]:
+  if is_systemd_unit_active(unit_name):
+    stop_systemd_unit(unit_name, label=label)
+
+  _reset_failed_systemd_unit(unit_name)
+  systemd_env = _systemd_helper_env()
+  systemd_cmd = [
+      'systemd-run',
+      '--user',
+      f'--unit={unit_name}',
+      f'--description={label} session for {destination}',
+      '--property=CollectMode=inactive-or-failed',
+      '--property=Slice=app.slice',
+      '--property=StandardInput=null',
+      '--property=StandardOutput=journal',
+      '--property=StandardError=journal',
+      *[f'--setenv={k}={v}' for k, v in systemd_env.items()],
+      '--',
+      *cmd,
+  ]
+  print(f'Starting supervised {label} ({unit_name}): {list(cmd)!r}')
+  try:
+    subprocess.run(systemd_cmd, env=os.environ, check=True)
+  except (FileNotFoundError, subprocess.CalledProcessError) as ex:
+    raise RuntimeError(
+        f'Failed to start supervised {label} ({unit_name}) using'
+        f' {binary_path!r}. {install_hint}'
+    ) from ex
+
+  return unit_name, _get_systemd_main_pid(unit_name)
+
+
+def _start_detached_helper(
+    dest_hash: str,
+    cmd: Sequence[str],
+    *,
+    label: str,
+    binary_path: str,
+    install_hint: str,
+) -> tuple[int, str]:
+  state_dir = wprs_state_dir()
+  _ensure_private_dir(state_dir)
+  log_file = os.path.join(state_dir, f'{label}_{dest_hash[:12]}.log')
+  _rotate_log_if_needed(log_file)
+  fd = os.open(
+      log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600
+  )
+  opened = False
+  try:
+    os.fchmod(fd, 0o600)
+    log_fp = os.fdopen(fd, 'ab')
+    opened = True
+  finally:
+    if not opened:
+      os.close(fd)
+
+  env = os.environ | {'RUST_BACKTRACE': '1'}
+  print(f'Starting detached {label} (log: {log_file}): {list(cmd)!r}')
+  with log_fp:
+    try:
+      proc = subprocess.Popen(
+          list(cmd),
+          env=env,
+          stdin=subprocess.DEVNULL,
+          stdout=log_fp,
+          stderr=subprocess.STDOUT,
+          start_new_session=True,
+          close_fds=True,
+      )
+    except FileNotFoundError as ex:
+      raise FileNotFoundError(
+          f'Could not find {label} binary {binary_path!r}. {install_hint}'
+      ) from ex
+
+  return proc.pid, log_file
+
+
+def _start_helper(
+    destination: str,
+    dest_hash: str,
+    unit_name: str,
+    cmd: Sequence[str],
+    *,
+    label: str,
+    binary_path: str,
+    install_hint: str,
+) -> tuple[str | None, int | None, str | None]:
+  if has_systemd_user():
+    started_unit, started_pid = _start_systemd_helper(
+        destination,
+        unit_name,
+        cmd,
+        label=label,
+        binary_path=binary_path,
+        install_hint=install_hint,
+    )
+    return started_unit, started_pid, None
+  else:
+    started_pid, log_file = _start_detached_helper(
+        dest_hash,
+        cmd,
+        label=label,
+        binary_path=binary_path,
+        install_hint=install_hint,
+    )
+    return None, started_pid, log_file
+
+
+def _clear_helper_record_fields(record: SessionRecord, label: str) -> None:
+  setattr(record, f'{label}_socket_path', None)
+  setattr(record, f'{label}_unit_name', None)
+  setattr(record, f'{label}_pid', None)
+  setattr(record, f'{label}_log_file', None)
+  setattr(record, f'{label}_proc_starttime', None)
+  setattr(record, f'{label}_cmd', None)
+
+
+def _maybe_start_helper(
+    args: argparse.Namespace,
+    *,
+    label: str,
+    helper_socket: str,
+    unit_name: str,
+    cmd: list[str],
+    binary_path: str,
+    install_hint: str,
+    is_alive_fn: Callable[[SessionRecord], bool],
+    stop_fn: Callable[[SessionRecord], None],
+    extra_matches_fn: Callable[[SessionRecord], bool] | None = None,
+    clear_extra_fn: Callable[[SessionRecord], None] | None = None,
+    set_extra_fn: Callable[[SessionRecord], None] | None = None,
+) -> None:
+  dest_hash = get_hashed_destination_params(args)
+  with _destination_lock(dest_hash):
+    session_entry = find_session_by_hash(dest_hash)
+    record = session_entry[1] if session_entry is not None else None
+    if (
+        record is not None
+        and getattr(record, f'{label}_socket_path') == helper_socket
+        and getattr(record, f'{label}_cmd') == cmd
+        and (extra_matches_fn is None or extra_matches_fn(record))
+        and is_alive_fn(record)
+    ):
+      return
+
+    _ensure_helper_binary(label, binary_path, install_hint)
+
+    if record is not None:
+      had_state = any(
+          getattr(record, f'{label}_{suffix}') is not None
+          for suffix in (
+              'socket_path',
+              'unit_name',
+              'pid',
+              'log_file',
+              'proc_starttime',
+              'cmd',
+          )
+      )
+      stop_fn(record)
+      if had_state:
+        _clear_helper_record_fields(record, label)
+        if clear_extra_fn is not None:
+          clear_extra_fn(record)
+
+        save_session_record(record)
+
+    started_unit, started_pid, log_file = _start_helper(
+        args.destination,
+        dest_hash,
+        unit_name,
+        cmd,
+        label=label,
+        binary_path=binary_path,
+        install_hint=install_hint,
+    )
+    proc_starttime = (
+        _read_proc_starttime(started_pid)
+        if started_unit is None and started_pid is not None
+        else None
+    )
+    if record is not None:
+      setattr(record, f'{label}_socket_path', helper_socket)
+      setattr(record, f'{label}_unit_name', started_unit)
+      setattr(record, f'{label}_pid', started_pid)
+      setattr(record, f'{label}_log_file', log_file)
+      setattr(record, f'{label}_proc_starttime', proc_starttime)
+      setattr(record, f'{label}_cmd', list(cmd))
+      if set_extra_fn is not None:
+        set_extra_fn(record)
+
+      save_session_record(record)
+
+
+def is_fidofwd_alive(record: SessionRecord) -> bool:
+  return _is_helper_alive(
+      record.fidofwd_unit_name,
+      record.fidofwd_pid,
+      record.fidofwd_proc_starttime,
+  )
+
+
+def stop_session_fidofwd(record: SessionRecord) -> None:
+  _stop_helper(
+      record.fidofwd_unit_name,
+      record.fidofwd_pid,
+      label='fidofwd',
+      proc_starttime=record.fidofwd_proc_starttime,
+  )
+
+
+_FIDOFWD_INSTALL_HINT = (
+    'Build it from `fidofwd/` or pass `--fidofwd-path <PATH>`.'
+)
+
+
+def maybe_start_fidofwd(args: argparse.Namespace) -> None:
+  if not getattr(args, 'fido_forwarding', False):
+    return
+
+  dest_hash = get_hashed_destination_params(args)
+  fidofwd_socket = _fidofwd_socket_path_for_hash(dest_hash)
+  cmd = [args.fidofwd_path, '--socket', fidofwd_socket, *args.fidofwd_args]
+  _maybe_start_helper(
+      args,
+      label='fidofwd',
+      helper_socket=fidofwd_socket,
+      unit_name=fidofwd_systemd_unit_name(dest_hash),
+      cmd=cmd,
+      binary_path=args.fidofwd_path,
+      install_hint=_FIDOFWD_INSTALL_HINT,
+      is_alive_fn=is_fidofwd_alive,
+      stop_fn=stop_session_fidofwd,
+  )
+
+
 def _start_systemd_wprsc(
     args: argparse.Namespace,
     dest_hash: str,
@@ -1647,21 +2039,6 @@ def _start_systemd_wprsc(
   print(f'Starting supervised wprsc ({unit_name}): {list(cmd)!r}')
   subprocess.run(systemd_cmd, env=os.environ, check=True)
   return unit_name, _get_systemd_main_pid(unit_name)
-
-
-_MAX_DETACHED_LOG_BYTES = 10 * 1024 * 1024
-
-
-def _rotate_log_if_needed(
-    log_file: str, max_bytes: int = _MAX_DETACHED_LOG_BYTES
-) -> None:
-  try:
-    size = os.lstat(log_file).st_size
-  except FileNotFoundError:
-    return
-
-  if size >= max_bytes:
-    os.replace(log_file, f'{log_file}.1')
 
 
 def _start_detached_wprsc(
@@ -1772,12 +2149,17 @@ def stop_wprsc(args: argparse.Namespace) -> None:
   if session_entry is not None:
     session_path, record = session_entry
     stop_session_wprsc(record)
+    stop_session_fidofwd(record)
     unlink_if_exists(record.control_socket_path)
     unlink_if_exists(session_path)
-  else:
+  elif has_systemd_user():
     unit_name = systemd_unit_name(dest_hash)
-    if has_systemd_user() and is_systemd_unit_active(unit_name):
+    if is_systemd_unit_active(unit_name):
       stop_systemd_unit(unit_name)
+
+    fidofwd_unit = fidofwd_systemd_unit_name(dest_hash)
+    if is_systemd_unit_active(fidofwd_unit):
+      stop_systemd_unit(fidofwd_unit, label='fidofwd')
 
   unlink_if_exists(get_wprs_control_socket_path(args))
   unlink_if_exists(_legacy_wprs_pid_file(dest_hash))
@@ -2320,6 +2702,11 @@ def _detach_record(session_path: str, record: SessionRecord) -> list[str]:
     except (OSError, subprocess.SubprocessError) as ex:
       session_errors.append(f'stop wprsc: {ex}')
 
+    try:
+      stop_session_fidofwd(record)
+    except (OSError, subprocess.SubprocessError) as ex:
+      session_errors.append(f'stop fidofwd: {ex}')
+
     if record.transport in ('ssh', 'quic'):
       try:
         _stop_ssh_tunnel_for(
@@ -2335,6 +2722,13 @@ def _detach_record(session_path: str, record: SessionRecord) -> list[str]:
         session_path,
         _legacy_wprs_pid_file(record.destination_hash),
     ]
+    if record.fidofwd_socket_path:
+      paths_to_unlink.insert(0, record.fidofwd_socket_path)
+
+    if record.transport in ('ssh', 'quic'):
+      helper_sock = _fidofwd_socket_path_for_hash(record.destination_hash)
+      if helper_sock not in paths_to_unlink:
+        paths_to_unlink.insert(0, helper_sock)
     if record.transport == 'ssh':
       paths_to_unlink.insert(0, record.socket_path)
     elif record.transport == 'quic':
@@ -2479,17 +2873,6 @@ _REMOTE_ATTACH_PREPARE_QUIC = (
     'PY\n'
     'fi'
 )
-
-
-def _resolve_binary_path(binary_arg: str) -> str | None:
-  if os.path.sep in binary_arg:
-    return (
-        os.path.abspath(binary_arg)
-        if os.path.isfile(binary_arg) and os.access(binary_arg, os.X_OK)
-        else None
-    )
-  else:
-    return shutil.which(binary_arg)
 
 
 def _probe_local_binary(binary_arg: str) -> dict[str, Any]:
@@ -2913,6 +3296,16 @@ def _build_quic_endpoint_uri(
     return uri
 
 
+def _unlink_enabled_helper_sockets(args: argparse.Namespace) -> None:
+  if getattr(args, 'fido_forwarding', False):
+    unlink_if_exists(get_fidofwd_socket_path(args))
+
+
+def _validate_required_helper_binaries(args: argparse.Namespace) -> None:
+  if getattr(args, 'fido_forwarding', False):
+    _ensure_helper_binary('fidofwd', args.fidofwd_path, _FIDOFWD_INSTALL_HINT)
+
+
 def _forward_sockets_with_retry(
     args: argparse.Namespace, *, forward_wprs_socket: bool = True
 ) -> None:
@@ -2932,6 +3325,7 @@ def _forward_sockets_with_retry(
         else:
           cancel_socket_forwards(args, forward_wprs_socket=False)
 
+        _unlink_enabled_helper_sockets(args)
         if args.pulseaudio_forwarding:
           _remove_remote_pulse_socket(args)
 
@@ -2948,6 +3342,7 @@ def _forward_sockets_with_retry(
     start_ssh_tunnel(args)
     wait_for_ssh_tunnel(args)
     prepare_remote_attach(args)
+    _unlink_enabled_helper_sockets(args)
     if forward_wprs_socket:
       forward_sockets(args)
     else:
@@ -2958,6 +3353,7 @@ def _attach_ssh(args: argparse.Namespace) -> Capabilities | None:
   started_tunnel = False
   if not check_ssh_tunnel(args):
     unlink_if_exists(get_wprs_socket_path(args))
+    _unlink_enabled_helper_sockets(args)
     start_ssh_tunnel(args)
     started_tunnel = True
 
@@ -2981,6 +3377,7 @@ def _attach_ssh(args: argparse.Namespace) -> Capabilities | None:
         try:
           cancel_socket_forwards(args)
           unlink_if_exists(get_wprs_socket_path(args))
+          _unlink_enabled_helper_sockets(args)
           if args.pulseaudio_forwarding:
             _remove_remote_pulse_socket(args)
 
@@ -2996,6 +3393,7 @@ def _attach_ssh(args: argparse.Namespace) -> Capabilities | None:
         started_tunnel = True
         wait_for_ssh_tunnel(args)
         prepare_remote_attach(args)
+        _unlink_enabled_helper_sockets(args)
         forward_sockets(args)
 
     caps = maybe_start_wprsc(args)
@@ -3025,10 +3423,14 @@ def _attach_quic(
     )
     return _attach_ssh(args)
 
-  need_tunnel = allow_fallback or bool(args.pulseaudio_forwarding)
+  fido_forwarding = bool(getattr(args, 'fido_forwarding', False))
+  need_tunnel = (
+      allow_fallback or bool(args.pulseaudio_forwarding) or fido_forwarding
+  )
   started_tunnel = False
   if need_tunnel and not check_ssh_tunnel(args):
     unlink_if_exists(get_wprs_socket_path(args))
+    _unlink_enabled_helper_sockets(args)
     start_ssh_tunnel(args)
     started_tunnel = True
 
@@ -3095,7 +3497,7 @@ def _attach_quic(
           transport_override='quic',
       )
     else:
-      if args.pulseaudio_forwarding:
+      if args.pulseaudio_forwarding or fido_forwarding:
         _forward_sockets_with_retry(args, forward_wprs_socket=False)
 
       caps = maybe_start_wprsc(
@@ -3113,6 +3515,26 @@ def _attach_quic(
 
 
 def attach(args: argparse.Namespace) -> Capabilities | None:
+  fido_forwarding = bool(getattr(args, 'fido_forwarding', False))
+  if is_local_destination(args):
+    if fido_forwarding:
+      raise RuntimeError(
+          '--fido-forwarding is not supported for local destination'
+          f' {args.destination!r} because local sessions already access local'
+          ' security keys directly.'
+      )
+
+  elif is_direct_transport_destination(args):
+    if fido_forwarding:
+      raise RuntimeError(
+          '--fido-forwarding is not supported for direct transport destination'
+          f' {args.destination!r} because direct non-SSH transports do not'
+          f' have an SSH tunnel to forward {args.fidofwd_remote_socket}.'
+      )
+
+  else:
+    _validate_required_helper_binaries(args)
+
   with _destination_lock(get_hashed_destination_params(args)):
     if is_local_destination(args):
       sock_path = get_wprs_socket_path(args)
@@ -3139,9 +3561,14 @@ def attach(args: argparse.Namespace) -> Capabilities | None:
       allow_fallback = requested_transport == 'auto' or bool(
           getattr(args, 'quic_fallback', True)
       )
-      return _attach_quic(args, allow_fallback=allow_fallback)
+      caps = _attach_quic(args, allow_fallback=allow_fallback)
     else:
-      return _attach_ssh(args)
+      caps = _attach_ssh(args)
+
+    if fido_forwarding:
+      maybe_start_fidofwd(args)
+
+    return caps
 
 
 def run(args: argparse.Namespace) -> int:
@@ -3750,8 +4177,35 @@ def _probe_remote_doctor(
   return parsed
 
 
-def _session_record_summary(record: SessionRecord) -> dict[str, Any]:
+def _helper_record_summary(
+    record: SessionRecord,
+    *,
+    socket_path: str | None,
+    unit_name: str | None,
+    pid: int | None,
+    log_file: str | None,
+    proc_starttime: str | None = None,
+) -> dict[str, Any] | None:
+  if socket_path is None and unit_name is None and pid is None:
+    return None
+
+  helper_supervisor = (
+      'systemd'
+      if unit_name is not None
+      else ('detached' if pid is not None else record.supervisor)
+  )
   return {
+      'alive': _is_helper_alive(unit_name, pid, proc_starttime),
+      'supervisor': helper_supervisor,
+      'unit_name': unit_name,
+      'pid': pid,
+      'socket_path': socket_path,
+      'log_file': log_file,
+  }
+
+
+def _session_record_summary(record: SessionRecord) -> dict[str, Any]:
+  summary: dict[str, Any] = {
       'destination': record.destination,
       'destination_hash': record.destination_hash,
       'transport': record.transport,
@@ -3764,6 +4218,18 @@ def _session_record_summary(record: SessionRecord) -> dict[str, Any]:
       'log_file': record.log_file,
       'started_at': record.started_at,
   }
+  fidofwd_summary = _helper_record_summary(
+      record,
+      socket_path=record.fidofwd_socket_path,
+      unit_name=record.fidofwd_unit_name,
+      pid=record.fidofwd_pid,
+      log_file=record.fidofwd_log_file,
+      proc_starttime=record.fidofwd_proc_starttime,
+  )
+  if fidofwd_summary is not None:
+    summary['fidofwd'] = fidofwd_summary
+
+  return summary
 
 
 def _extract_schema_hash(
@@ -3885,6 +4351,11 @@ def collect_info_snapshot(
 
   if wprsc_ctrl_path is not None:
     local_sockets['wprsc-ctrl.sock'] = _inspect_local_socket(wprsc_ctrl_path)
+
+  if record is not None and record.fidofwd_socket_path is not None:
+    local_sockets['fidofwd.sock'] = _inspect_local_socket(
+        record.fidofwd_socket_path
+    )
 
   wprsd_ctrl_path: str | None = None
   local_wprsd_bin: dict[str, Any] | None = None
@@ -4205,6 +4676,20 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
     lines.append(
         f'  session:   {status}  supervisor={supervisor}  target={target}'
     )
+    for helper_name in ('fidofwd',):
+      helper = session.get(helper_name)
+      if isinstance(helper, Mapping):
+        helper_status = 'active' if helper.get('alive') else 'stopped'
+        helper_sup = helper.get('supervisor', '?')
+        helper_target = (
+            helper.get('unit_name')
+            if helper_sup == 'systemd' and helper.get('unit_name')
+            else (f'pid={helper.get("pid")}' if helper.get('pid') else '-')
+        )
+        lines.append(
+            f'  {helper_name + ":":<10} {helper_status}'
+            f'  supervisor={helper_sup}  target={helper_target}'
+        )
 
   for name, sock in (local.get('sockets') or {}).items():
     if isinstance(sock, Mapping):
@@ -4231,8 +4716,17 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
     for item in sessions_list:
       if isinstance(item, Mapping):
         st = 'active' if item.get('alive') else 'stopped'
+        helper_parts = [
+            f'{name}={"active" if helper.get("alive") else "stopped"}'
+            for name in ('fidofwd',)
+            if isinstance(helper := item.get(name), Mapping)
+        ]
+        helper_suffix = (
+            ', ' + ', '.join(helper_parts) if helper_parts else ''
+        )
         lines.append(
-            f'    - {item.get("destination")} ({item.get("transport")}, {st})'
+            f'    - {item.get("destination")} ({item.get("transport")},'
+            f' {st}{helper_suffix})'
         )
 
   lines.append('')
@@ -6664,6 +7158,245 @@ def _normalize_cli_argv(
     return args
 
 
+_DEFAULT_FIDOFWD_REMOTE_SOCKET = '/run/fidofwd/fidofwd.sock'
+_TITLE_PREFIX_DESTS = frozenset((
+    'title_prefix',
+    'title_prefix_hostname',
+    'title_prefix_fqdn',
+))
+_TRANSPORT_CHOICES = frozenset(('ssh', 'quic', 'auto'))
+
+
+@dataclasses.dataclass(frozen=True)
+class _LauncherOptionSpec:
+  dest: str
+  kind: str
+  default: Any
+
+
+_LAUNCHER_CONFIG_SPECS: Mapping[str, _LauncherOptionSpec] = {
+    'pulseaudio_forwarding': _LauncherOptionSpec(
+        'pulseaudio_forwarding', 'bool', True
+    ),
+    'fido_forwarding': _LauncherOptionSpec('fido_forwarding', 'bool', False),
+    'fidofwd_path': _LauncherOptionSpec(
+        'fidofwd_path', 'non_empty_str', 'fidofwd'
+    ),
+    'fidofwd_remote_socket': _LauncherOptionSpec(
+        'fidofwd_remote_socket',
+        'non_empty_str',
+        _DEFAULT_FIDOFWD_REMOTE_SOCKET,
+    ),
+    'fidofwd_args': _LauncherOptionSpec('fidofwd_args', 'args_list', ()),
+    'wprsc_path': _LauncherOptionSpec('wprsc_path', 'non_empty_str', 'wprsc'),
+    'wprsc_wayland_debug': _LauncherOptionSpec(
+        'wprsc_wayland_debug', 'bool', False
+    ),
+    'wprsc_args': _LauncherOptionSpec('wprsc_args', 'args_list', ()),
+    'allow_insecure_tcp': _LauncherOptionSpec(
+        'allow_insecure_tcp', 'bool', False
+    ),
+    'transport': _LauncherOptionSpec('transport', 'transport', 'ssh'),
+    'quic_fallback': _LauncherOptionSpec('quic_fallback', 'bool', True),
+    'quic_allow_remote_relay': _LauncherOptionSpec(
+        'quic_allow_remote_relay', 'bool', False
+    ),
+    'additional_ssh_tunnel_args': _LauncherOptionSpec(
+        'additional_ssh_tunnel_args', 'args_list', ()
+    ),
+    'additional_ssh_command_args': _LauncherOptionSpec(
+        'additional_ssh_command_args', 'args_list', ()
+    ),
+    'additional_command_env_vars': _LauncherOptionSpec(
+        'additional_command_env_vars', 'str', ''
+    ),
+    'command_wayland_debug': _LauncherOptionSpec(
+        'command_wayland_debug', 'bool', False
+    ),
+    'disable_gtk_portals': _LauncherOptionSpec(
+        'disable_gtk_portals', 'bool', True
+    ),
+    'wprsd_wayland_display': _LauncherOptionSpec(
+        'wprsd_wayland_display', 'str', 'wprs-0'
+    ),
+    'xwayland': _LauncherOptionSpec('xwayland', 'bool', True),
+    'wprsd_xwayland_display': _LauncherOptionSpec(
+        'wprsd_xwayland_display', 'optional_str', None
+    ),
+    'print_stacktrace': _LauncherOptionSpec('debug', 'bool', True),
+    'title_prefix': _LauncherOptionSpec('title_prefix', 'str', ''),
+    'title_prefix_hostname': _LauncherOptionSpec(
+        'title_prefix_hostname', 'bool', False
+    ),
+    'title_prefix_fqdn': _LauncherOptionSpec(
+        'title_prefix_fqdn', 'bool', False
+    ),
+}
+
+
+def _validate_non_empty_no_ctrl(value: str, label: str) -> str:
+  if not value.strip() or any(ch in value for ch in ('\r', '\n', '\0')):
+    raise ValueError(
+        f'{label} must be non-empty and must not contain CR, LF, or NUL'
+        ' characters.'
+    )
+  else:
+    return value
+
+
+def _validate_config_value(
+    path: str, key: str, value: object, spec: _LauncherOptionSpec
+) -> Any:
+  if spec.kind == 'bool':
+    if not isinstance(value, bool):
+      raise ValueError(
+          f'Invalid value for {key!r} in config file {path!r}: expected'
+          f' boolean, got {type(value).__name__}.'
+      )
+    else:
+      return value
+
+  elif spec.kind == 'str':
+    if not isinstance(value, str):
+      raise ValueError(
+          f'Invalid value for {key!r} in config file {path!r}: expected'
+          f' string, got {type(value).__name__}.'
+      )
+    else:
+      return value
+
+  elif spec.kind == 'optional_str':
+    if value is not None and not isinstance(value, str):
+      raise ValueError(
+          f'Invalid value for {key!r} in config file {path!r}: expected'
+          f' string or null, got {type(value).__name__}.'
+      )
+    else:
+      return value
+
+  elif spec.kind == 'non_empty_str':
+    if not isinstance(value, str):
+      raise ValueError(
+          f'Invalid value for {key!r} in config file {path!r}: expected'
+          f' string, got {type(value).__name__}.'
+      )
+
+    if not value.strip() or any(ch in value for ch in ('\r', '\n', '\0')):
+      raise ValueError(
+          f'Invalid value for {key!r} in config file {path!r}: must be'
+          ' non-empty and must not contain CR, LF, or NUL characters.'
+      )
+    else:
+      return value
+
+  elif spec.kind == 'transport':
+    if not isinstance(value, str) or value not in _TRANSPORT_CHOICES:
+      choices = ', '.join(sorted(_TRANSPORT_CHOICES))
+      raise ValueError(
+          f'Invalid value for {key!r} in config file {path!r}: expected one of'
+          f' {choices}.'
+      )
+    else:
+      return value
+
+  elif spec.kind == 'args_list':
+    if isinstance(value, str):
+      try:
+        return shlex.split(value)
+      except ValueError as ex:
+        raise ValueError(
+            f'Invalid argument string for {key!r} in config file {path!r}: {ex}'
+        ) from None
+
+    elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+      return list(value)
+    else:
+      raise ValueError(
+          f'Invalid value for {key!r} in config file {path!r}: expected list of'
+          ' strings or argument string.'
+      )
+
+  else:
+    raise ValueError(f'Unsupported config option kind {spec.kind!r}.')
+
+
+def load_launcher_config(
+    path: str, *, required: bool = False
+) -> dict[str, Any]:
+  """Loads and validates a `wprs` launcher JSON configuration file.
+
+  Args:
+    path: Path to the JSON configuration file.
+    required: If False, a missing file returns an empty dict. If True, a
+      missing file raises FileNotFoundError.
+
+  Returns:
+    Mapping from argparse Namespace destination names to validated values.
+
+  Raises:
+    FileNotFoundError: If `required` is True and `path` does not exist.
+    OSError: If `path` cannot be opened or read.
+    ValueError: If `path` is not valid UTF-8/JSON, not a JSON object, contains
+      unknown keys, has invalid value types/values, or enables multiple
+      mutually exclusive title prefix options.
+  """
+  try:
+    with open(path, 'r', encoding='utf-8') as f:
+      raw_text = f.read()
+
+  except FileNotFoundError:
+    if not required:
+      return {}
+    else:
+      raise FileNotFoundError(
+          f'Config file {path!r} does not exist.'
+      ) from None
+
+  except UnicodeDecodeError as ex:
+    raise ValueError(
+        f'Failed to decode config file {path!r} as UTF-8: {ex.reason}.'
+    ) from None
+  except OSError as ex:
+    detail = ex.strerror or str(ex)
+    raise OSError(f'Failed to read config file {path!r}: {detail}.') from None
+
+  try:
+    data = json.loads(raw_text)
+  except json.JSONDecodeError as ex:
+    raise ValueError(
+        f'Invalid JSON in config file {path!r}: {ex.msg}'
+        f' (line {ex.lineno}, column {ex.colno}).'
+    ) from None
+
+  if not isinstance(data, dict):
+    raise ValueError(
+        f'Invalid config file {path!r}: expected a top-level JSON object.'
+    )
+
+  resolved: dict[str, Any] = {}
+  for key, value in data.items():
+    spec = _LAUNCHER_CONFIG_SPECS.get(key)
+    if spec is None:
+      raise ValueError(
+          f'Unknown configuration key {key!r} in config file {path!r}.'
+      )
+
+    resolved[spec.dest] = _validate_config_value(path, key, value, spec)
+
+  active_title_prefixes = sum((
+      bool(resolved.get('title_prefix')),
+      bool(resolved.get('title_prefix_hostname')),
+      bool(resolved.get('title_prefix_fqdn')),
+  ))
+  if active_title_prefixes > 1:
+    raise ValueError(
+        f'Invalid config file {path!r}: title_prefix, title_prefix_hostname,'
+        ' and title_prefix_fqdn are mutually exclusive.'
+    )
+
+  return resolved
+
+
 _N = TypeVar('_N')
 
 
@@ -6719,6 +7452,56 @@ class _WprsArgumentParser(argparse.ArgumentParser):
     subcmd = getattr(parsed, 'subcommands', None)
     if subcmd is None:
       self.error('A subcommand must be provided.')
+
+    explicit_config_file = getattr(parsed, 'config_file', None)
+    if explicit_config_file is not None:
+      try:
+        _validate_non_empty_no_ctrl(explicit_config_file, '--config-file')
+      except ValueError as ex:
+        self.error(str(ex))
+
+      config_path = explicit_config_file
+      config_required = True
+    else:
+      config_path = default_config_file_path()
+      config_required = False
+
+    try:
+      config_values = load_launcher_config(
+          config_path, required=config_required
+      )
+    except (OSError, ValueError) as ex:
+      self.error(str(ex))
+
+    cli_has_title_prefix = any(
+        hasattr(parsed, dest) for dest in _TITLE_PREFIX_DESTS
+    )
+    for spec in _LAUNCHER_CONFIG_SPECS.values():
+      if hasattr(parsed, spec.dest):
+        continue
+
+      if cli_has_title_prefix and spec.dest in _TITLE_PREFIX_DESTS:
+        default_val = (
+            list(spec.default) if spec.kind == 'args_list' else spec.default
+        )
+        setattr(parsed, spec.dest, default_val)
+      elif spec.dest in config_values:
+        val = config_values[spec.dest]
+        setattr(parsed, spec.dest, list(val) if isinstance(val, list) else val)
+      else:
+        default_val = (
+            list(spec.default) if spec.kind == 'args_list' else spec.default
+        )
+        setattr(parsed, spec.dest, default_val)
+
+    for opt_flag, attr_name in (
+        ('--fidofwd-path', 'fidofwd_path'),
+        ('--fidofwd-remote-socket', 'fidofwd_remote_socket'),
+    ):
+      try:
+        _validate_non_empty_no_ctrl(getattr(parsed, attr_name), opt_flag)
+      except ValueError as ex:
+        self.error(str(ex))
 
     if subcmd == 'detach':
       has_all = bool(getattr(parsed, 'all', False))
@@ -6825,31 +7608,72 @@ def build_parser() -> argparse.ArgumentParser:
       description='A launcher/control script for wprsc.',
   )
   parser.add_argument(
+      '--config-file',
+      default=None,
+      metavar='PATH',
+      help=(
+          'Path to optional launcher JSON config file (defaults to'
+          ' $XDG_CONFIG_HOME/wprs/wprs.json or ~/.config/wprs/wprs.json).'
+      ),
+  )
+  parser.add_argument(
       '--pulseaudio-forwarding',
       type=boolean,
       choices=[True, False],
-      default=True,
+      default=argparse.SUPPRESS,
+  )
+  parser.add_argument(
+      '--fido-forwarding',
+      type=boolean,
+      choices=[True, False],
+      default=argparse.SUPPRESS,
+      help=(
+          'Forward the remote fidofwdd Unix socket over SSH (-L) and supervise'
+          ' local fidofwd on attach/detach (default False).'
+      ),
+  )
+  parser.add_argument(
+      '--fidofwd-path',
+      default=argparse.SUPPRESS,
+      metavar='PATH',
+      help='Path to local fidofwd binary (default: fidofwd).',
+  )
+  parser.add_argument(
+      '--fidofwd-remote-socket',
+      default=argparse.SUPPRESS,
+      metavar='PATH',
+      help=(
+          'Remote fidofwdd Unix socket path to forward via SSH -L'
+          f' (default: {_DEFAULT_FIDOFWD_REMOTE_SOCKET}).'
+      ),
+  )
+  parser.add_argument(
+      '--fidofwd-args',
+      type=shlex.split,
+      default=argparse.SUPPRESS,
+      metavar='ARGS',
+      help='Extra arguments passed to local fidofwd.',
   )
   parser.add_argument(
       '--wprsc-path',
-      default='wprsc',
+      default=argparse.SUPPRESS,
   )
   parser.add_argument(
       '--wprsc-wayland-debug',
       type=boolean,
       choices=[True, False],
-      default=False,
+      default=argparse.SUPPRESS,
   )
   parser.add_argument(
       '--wprsc-args',
       type=shlex.split,
-      default='',
+      default=argparse.SUPPRESS,
   )
   parser.add_argument(
       '--allow-insecure-tcp',
       type=boolean,
       choices=[True, False],
-      default=False,
+      default=argparse.SUPPRESS,
       help=(
           'Opt in to unencrypted, unauthenticated tcp:// direct transport'
           ' endpoints, including loopback (forwarded as --allow-insecure-tcp'
@@ -6860,7 +7684,7 @@ def build_parser() -> argparse.ArgumentParser:
   transport_group.add_argument(
       '--transport',
       choices=['ssh', 'quic', 'auto'],
-      default='ssh',
+      default=argparse.SUPPRESS,
       help=(
           'Transport mode for remote SSH destinations: ssh (default), quic'
           ' (QUIC via one-shot SSH bootstrap), or auto (prefer QUIC, fall back'
@@ -6872,13 +7696,14 @@ def build_parser() -> argparse.ArgumentParser:
       action='store_const',
       const='quic',
       dest='transport',
+      default=argparse.SUPPRESS,
       help='Shorthand for --transport=quic.',
   )
   parser.add_argument(
       '--quic-fallback',
       type=boolean,
       choices=[True, False],
-      default=True,
+      default=argparse.SUPPRESS,
       help=(
           'When using --transport=quic or --quic, automatically fall back to'
           ' SSH forwarding if QUIC bootstrap or UDP connectivity fails'
@@ -6889,7 +7714,7 @@ def build_parser() -> argparse.ArgumentParser:
       '--quic-allow-remote-relay',
       type=boolean,
       choices=[True, False],
-      default=False,
+      default=argparse.SUPPRESS,
       help=(
           'Allow using a public https:// relay_url advertised by the remote'
           ' quic_bootstrap response (default False; disabled to prevent SSRF).'
@@ -6898,28 +7723,28 @@ def build_parser() -> argparse.ArgumentParser:
   parser.add_argument(
       '--additional-ssh-tunnel-args',
       type=shlex.split,
-      default='',
+      default=argparse.SUPPRESS,
   )
   parser.add_argument(
       '--additional-ssh-command-args',
       type=shlex.split,
-      default='',
+      default=argparse.SUPPRESS,
   )
   parser.add_argument(
       '--additional-command-env-vars',
-      default='',
+      default=argparse.SUPPRESS,
   )
   parser.add_argument(
       '--command-wayland-debug',
       type=boolean,
       choices=[True, False],
-      default=False,
+      default=argparse.SUPPRESS,
   )
   parser.add_argument(
       '--disable-gtk-portals',
       type=boolean,
       choices=[True, False],
-      default=True,
+      default=argparse.SUPPRESS,
       help=(
           'Sets GTK_USE_PORTAL=0 and appends no-portals to GDK_DEBUG when'
           ' launching applications via `wprs run`, so GTK3/GTK4 native dialogs'
@@ -6929,18 +7754,18 @@ def build_parser() -> argparse.ArgumentParser:
   )
   parser.add_argument(
       '--wprsd-wayland-display',
-      default='wprs-0',
+      default=argparse.SUPPRESS,
       help='The WAYLAND_DISPLAY wprsd is listening on.',
   )
   parser.add_argument(
       '--xwayland',
       type=boolean,
       choices=[True, False],
-      default=True,
+      default=argparse.SUPPRESS,
   )
   parser.add_argument(
       '--wprsd-xwayland-display',
-      default=None,
+      default=argparse.SUPPRESS,
       help=(
           'The DISPLAY wprsd is listening on (defaults to the display'
           ' advertised by wprsd, falling back to :100).'
@@ -6950,7 +7775,7 @@ def build_parser() -> argparse.ArgumentParser:
       '--print-stacktrace',
       type=boolean,
       choices=[True, False],
-      default=True,
+      default=argparse.SUPPRESS,
       dest='debug',
       help='Adds python stacktrace context to errors.',
   )
@@ -6960,21 +7785,21 @@ def build_parser() -> argparse.ArgumentParser:
       '--title-prefix',
       type=str,
       help='Prefix window titles with a string.',
-      default='',
+      default=argparse.SUPPRESS,
   )
   title_prefix_group.add_argument(
       '--title-prefix-hostname',
       type=boolean,
       choices=[True, False],
       help='Prefix window titles with the destination hostname.',
-      default=False,
+      default=argparse.SUPPRESS,
   )
   title_prefix_group.add_argument(
       '--title-prefix-fqdn',
       type=boolean,
       choices=[True, False],
       help='Prefix window titles with the destination fqdn.',
-      default=False,
+      default=argparse.SUPPRESS,
   )
 
   subparsers = parser.add_subparsers(
