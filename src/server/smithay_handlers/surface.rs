@@ -90,7 +90,6 @@ use crate::serialization::geometry::Rectangle;
 #[cfg(feature = "av1")]
 use crate::serialization::monotonic_clock_us_u64;
 use crate::serialization::wayland::BufferAssignment;
-#[cfg(feature = "av1")]
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ContentType;
@@ -1030,6 +1029,7 @@ enum SnapshotOutcome {
         synced: SyncedSurfaceBuffer,
         metadata: BufferMetadata,
         snapshot: filtering::IncrementalSnapshot,
+        opaque_region: filtering::SurfaceOpaqueRegion,
         #[cfg(feature = "av1")]
         outside_subrect: Option<VideoRect>,
         #[cfg(feature = "av1")]
@@ -1039,6 +1039,7 @@ enum SnapshotOutcome {
         synced: SyncedSurfaceBuffer,
         metadata: BufferMetadata,
         snapshot: filtering::FullSnapshot,
+        opaque_region: filtering::SurfaceOpaqueRegion,
     },
     #[cfg(feature = "av1")]
     Video {
@@ -1096,13 +1097,30 @@ fn snapshot_buffer_pixels(
     #[cfg(feature = "av1")]
     let mut outside_subrect: Option<VideoRect> = None;
 
+    let opaque_region = filtering::SurfaceOpaqueRegion::from_surface_state(
+        surface_state,
+        (metadata.width, metadata.height),
+    );
+    let surface_is_fully_opaque = opaque_region.is_fully_opaque();
+    let force_full_for_opaque_transition = metadata.format == BufferFormat::Argb8888
+        && surface_is_fully_opaque
+        && prev_synced.as_mut().is_some_and(|synced| {
+            synced.metadata == metadata
+                && !synced.shadow.was_opaque_override()
+                && synced.shadow.has_any_translucent_alpha(
+                    compressor,
+                    (metadata.height as usize) * (metadata.stride as usize),
+                )
+        });
+
     #[cfg(feature = "av1")]
     if let Some(region) = video_active_region {
         let width_u32 = metadata.width as u32;
         let height_u32 = metadata.height as u32;
         let stride = metadata.stride as usize;
         let byte_len = (metadata.height as usize) * stride;
-        let check_alpha = metadata.format == BufferFormat::Argb8888;
+        let full_check_alpha =
+            metadata.format == BufferFormat::Argb8888 && !surface_is_fully_opaque;
         match region {
             ActiveVideoRegion::FullSurface => {
                 let video_dims_ok = width_u32 >= MIN_VIDEO_MODE_DIM
@@ -1128,6 +1146,12 @@ fn snapshot_buffer_pixels(
                         },
                     };
                     synced.last_copy_rects.clear();
+                    if same_meta && synced.shadow.was_opaque_override() && !surface_is_fully_opaque
+                    {
+                        synced
+                            .shadow
+                            .normalize_alpha_to_opaque(compressor, byte_len);
+                    }
                     let shadow_raw = synced.shadow.ensure_raw_mut(compressor, byte_len);
                     let stats = video::snapshot_video_buffer(
                         data,
@@ -1136,7 +1160,10 @@ fn snapshot_buffer_pixels(
                         metadata.width as usize,
                         metadata.height as usize,
                         same_meta,
-                        check_alpha,
+                        full_check_alpha,
+                    );
+                    synced.shadow.set_opaque_override(
+                        metadata.format == BufferFormat::Argb8888 && surface_is_fully_opaque,
                     );
                     return SnapshotOutcome::Video {
                         synced,
@@ -1154,6 +1181,7 @@ fn snapshot_buffer_pixels(
                     && rect.height >= MIN_VIDEO_MODE_DIM
                     && rect.area_px() >= video_min_area_px;
                 if rect_ok
+                    && !force_full_for_opaque_transition
                     && prev_synced
                         .as_ref()
                         .is_some_and(|synced| synced.metadata == metadata)
@@ -1161,6 +1189,19 @@ fn snapshot_buffer_pixels(
                     let mut synced = prev_synced
                         .take()
                         .expect("checked prev_synced.is_some() above");
+                    if synced.shadow.was_opaque_override() && !surface_is_fully_opaque {
+                        synced
+                            .shadow
+                            .normalize_alpha_to_opaque(compressor, byte_len);
+                    }
+                    let subrect_tile = TileRect {
+                        x: rect.x,
+                        y: rect.y,
+                        w: rect.width,
+                        h: rect.height,
+                    };
+                    let subrect_check_alpha = metadata.format == BufferFormat::Argb8888
+                        && !opaque_region.covers_buffer_rect(subrect_tile);
                     let damage_inside =
                         damage_contained_in_video_rect(scan_damage, surface_state, metadata, rect);
                     let outside_scan = if damage_inside {
@@ -1174,7 +1215,7 @@ fn snapshot_buffer_pixels(
                             metadata.width as usize,
                             metadata.height as usize,
                             rect,
-                            check_alpha,
+                            full_check_alpha,
                             large_outside_subrect_threshold(rect),
                         )
                     };
@@ -1189,8 +1230,17 @@ fn snapshot_buffer_pixels(
                                 metadata.width as usize,
                                 metadata.height as usize,
                                 rect,
-                                check_alpha,
+                                subrect_check_alpha,
                             );
+                            if metadata.format == BufferFormat::Argb8888 {
+                                if surface_is_fully_opaque {
+                                    synced.shadow.set_opaque_override(true);
+                                } else if !subrect_check_alpha {
+                                    synced
+                                        .shadow
+                                        .normalize_rect_alpha_to_opaque(stride, subrect_tile);
+                                }
+                            }
                             return SnapshotOutcome::Video {
                                 synced,
                                 metadata,
@@ -1217,8 +1267,17 @@ fn snapshot_buffer_pixels(
                                 metadata.width as usize,
                                 metadata.height as usize,
                                 rect,
-                                check_alpha,
+                                subrect_check_alpha,
                             );
+                            if metadata.format == BufferFormat::Argb8888 {
+                                if surface_is_fully_opaque {
+                                    synced.shadow.set_opaque_override(true);
+                                } else if !subrect_check_alpha {
+                                    synced
+                                        .shadow
+                                        .normalize_rect_alpha_to_opaque(stride, subrect_tile);
+                                }
+                            }
                             return SnapshotOutcome::Video {
                                 synced,
                                 metadata,
@@ -1240,8 +1299,10 @@ fn snapshot_buffer_pixels(
         }
     }
 
+    let force_full = force_full_speshka || force_full_for_opaque_transition;
+
     match prev_synced {
-        Some(mut synced) if synced.metadata == metadata && !force_full_speshka => {
+        Some(mut synced) if synced.metadata == metadata && !force_full => {
             // Use partial row-bands when `< 75%` of height is damaged to avoid
             // scanning undamaged rows, while still running full-frame
             // incremental diffing on `>= 75%` or undamaged commits to skip
@@ -1282,7 +1343,7 @@ fn snapshot_buffer_pixels(
             };
             #[cfg(feature = "av1")]
             let motion_hint = frame_hints.translation.and_then(|t| t.delta_px);
-            match filtering::snapshot_incremental_frame(
+            match filtering::snapshot_incremental_frame_with_opaque(
                 data,
                 metadata,
                 compression_mode,
@@ -1292,6 +1353,7 @@ fn snapshot_buffer_pixels(
                 frame_hints,
                 Some(tile_cache_ref),
                 compressor,
+                surface_is_fully_opaque,
             ) {
                 IncrementalSnapshotOutcome::Unchanged => {
                     SnapshotOutcome::Unchanged { synced, metadata }
@@ -1300,6 +1362,7 @@ fn snapshot_buffer_pixels(
                     synced,
                     metadata,
                     snapshot,
+                    opaque_region,
                     #[cfg(feature = "av1")]
                     outside_subrect,
                     #[cfg(feature = "av1")]
@@ -1309,13 +1372,14 @@ fn snapshot_buffer_pixels(
         },
         other => {
             let mut shadow = other.map_or_else(filtering::ShadowBuffer::new, |old| old.shadow);
-            let snapshot = filtering::snapshot_full_frame(
+            let snapshot = filtering::snapshot_full_frame_with_opaque(
                 data,
                 metadata,
                 compression_mode,
                 &mut shadow,
                 Some(tile_cache_ref),
                 compressor,
+                surface_is_fully_opaque,
             );
             SnapshotOutcome::Full {
                 synced: SyncedSurfaceBuffer {
@@ -1327,6 +1391,7 @@ fn snapshot_buffer_pixels(
                 },
                 metadata,
                 snapshot,
+                opaque_region,
             }
         },
     }
@@ -1967,6 +2032,7 @@ impl WprsServerState {
                 mut synced,
                 metadata,
                 snapshot,
+                opaque_region,
                 #[cfg(feature = "av1")]
                 outside_subrect,
                 #[cfg(feature = "av1")]
@@ -1977,13 +2043,16 @@ impl WprsServerState {
                     .tile_cache
                     .as_mut()
                     .expect("tile_cache must be owned before finalizing Phase A");
-                let (header, prepared) = filtering::finalize_incremental_frame(
+                let (header, mut prepared) = filtering::finalize_incremental_frame(
                     snapshot,
                     surface_state.client,
                     surface_id,
                     &mut synced.shadow,
                     Some(tile_cache),
                 );
+                if metadata.format == BufferFormat::Argb8888 && opaque_region.has_partial() {
+                    prepared.set_partial_opaque_region(opaque_region);
+                }
                 #[cfg(feature = "av1")]
                 {
                     if !header.copy_rects.is_empty()
@@ -2044,6 +2113,7 @@ impl WprsServerState {
                 synced,
                 metadata,
                 snapshot,
+                opaque_region,
             } => {
                 #[cfg(feature = "av1")]
                 if video_active_region.is_some() {
@@ -2062,13 +2132,16 @@ impl WprsServerState {
                     .tile_cache
                     .as_mut()
                     .expect("tile_cache must be owned before finalizing Phase A");
-                let (header, prepared) = filtering::finalize_full_frame(
+                let (header, mut prepared) = filtering::finalize_full_frame(
                     snapshot,
                     surface_state.client,
                     surface_id,
                     Some(&synced.shadow),
                     Some(tile_cache),
                 );
+                if metadata.format == BufferFormat::Argb8888 && opaque_region.has_partial() {
+                    prepared.set_partial_opaque_region(opaque_region);
+                }
                 self.dispatch_prepared_frame(
                     header,
                     prepared,

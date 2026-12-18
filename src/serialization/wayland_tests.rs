@@ -1508,6 +1508,65 @@ fn test_text_input_string_payload_rkyv_roundtrip() {
 }
 
 #[test]
+fn test_region_covers_rect_add_subtract_readd_and_overflow() {
+    let target = Rectangle::new(0, 0, 100, 80);
+    assert!(!Region::new().covers_rect(target));
+    assert!(!Region::new().covers_rect(Rectangle::new(0, 0, 0, 10)));
+    assert!(!Region::new().covers_rect(Rectangle::new(0, 0, 10, -1)));
+
+    // Single Add covering target (including negative overhang and i32::MAX width).
+    let single = Region::from_rects([(RectangleKind::Add, Rectangle::new(-10, -5, i32::MAX, 100))]);
+    assert!(single.covers_rect(target));
+
+    // Disjoint multi-rect union covering target seamlessly.
+    let split = Region::from_rects([
+        (RectangleKind::Add, Rectangle::new(0, 0, 60, 80)),
+        (RectangleKind::Add, Rectangle::new(60, 0, 40, 50)),
+        (RectangleKind::Add, Rectangle::new(60, 50, 40, 30)),
+    ]);
+    assert!(split.covers_rect(target));
+
+    // Subtracting an interior corner or margin breaks full coverage, while
+    // re-adding a rect covering the hole restores coverage.
+    let holed = Region::from_rects([
+        (RectangleKind::Add, Rectangle::new(0, 0, 100, 80)),
+        (RectangleKind::Subtract, Rectangle::new(10, 10, 5, 5)),
+    ]);
+    assert!(!holed.covers_rect(target));
+    assert!(holed.covers_rect(Rectangle::new(15, 0, 85, 80)));
+
+    let patched = Region::from_rects([
+        (RectangleKind::Add, Rectangle::new(0, 0, 100, 80)),
+        (RectangleKind::Subtract, Rectangle::new(10, 10, 5, 5)),
+        (RectangleKind::Add, Rectangle::new(8, 8, 10, 10)),
+    ]);
+    assert!(patched.covers_rect(target));
+
+    // Subtracting a rect strictly outside `target` does not break coverage.
+    let outer_sub = Region::from_rects([
+        (RectangleKind::Add, Rectangle::new(0, 0, 100, 80)),
+        (RectangleKind::Subtract, Rectangle::new(100, 0, 50, 80)),
+    ]);
+    assert!(outer_sub.covers_rect(target));
+
+    // Full-cover subtract after add yields false.
+    let wiped = Region::from_rects([
+        (RectangleKind::Add, Rectangle::new(0, 0, 100, 80)),
+        (RectangleKind::Subtract, Rectangle::new(-10, -10, 200, 200)),
+    ]);
+    assert!(!wiped.covers_rect(target));
+
+    // Multi-word bitset (> 64 X intervals) exercises multi-u64 bitmask paths.
+    let mut strips = Vec::new();
+    for i in 0..70 {
+        strips.push((RectangleKind::Add, Rectangle::new(i * 2, 0, 2, 10)));
+    }
+    let wide = Region::from_rects(strips);
+    assert!(wide.covers_rect(Rectangle::new(0, 0, 140, 10)));
+    assert!(!wide.covers_rect(Rectangle::new(0, 0, 141, 10)));
+}
+
+#[test]
 fn test_idle_inhibit_wire_roundtrip() {
     use crate::serialization::Request;
 
