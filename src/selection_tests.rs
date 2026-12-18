@@ -601,3 +601,52 @@ fn test_selection_coordinator_data_control_revocation_clears_only_data_control_l
         }
     ));
 }
+
+#[test]
+fn test_mime_type_validation_dedup_and_cap() {
+    assert!(!is_valid_mime_type(""));
+    assert!(!is_valid_mime_type("text/plain\0evil"));
+    assert!(!is_valid_mime_type("text/plain\n"));
+    assert!(!is_valid_mime_type("text/\x7fplain"));
+    assert!(!is_valid_mime_type("text/\u{0085}plain"));
+    assert!(is_valid_mime_type(&"a".repeat(MAX_MIME_TYPE_LEN)));
+    assert!(!is_valid_mime_type(&"a".repeat(MAX_MIME_TYPE_LEN + 1)));
+
+    let mut small = Vec::new();
+    assert!(push_mime_type(&mut small, "text/plain".to_string()));
+    assert!(!push_mime_type(&mut small, "text/plain".to_string()));
+    assert!(!push_mime_type(&mut small, String::new()));
+    assert!(!push_mime_type(&mut small, "bad\x01mime".to_string()));
+    assert_eq!(small, vec!["text/plain"]);
+
+    // Pre-populate unique entries to `MAX_MIME_TYPES - 1` so we test dedup at
+    // head/tail and the exact cap boundary without O(N^2) Miri overhead.
+    let mut list: Vec<String> = (0..(MAX_MIME_TYPES - 1))
+        .map(|i| {
+            String::from_utf8(vec![
+                b't',
+                b'/',
+                b'a' + (i / 26) as u8,
+                b'a' + (i % 26) as u8,
+            ])
+            .unwrap()
+        })
+        .collect();
+    let first = list[0].clone();
+    let last = list[MAX_MIME_TYPES - 2].clone();
+    assert!(!push_mime_type(&mut list, first));
+    assert!(!push_mime_type(&mut list, last));
+    assert!(push_mime_type(&mut list, "z/ok".to_string()));
+    assert!(!push_mime_type(&mut list, "z/over".to_string()));
+    assert_eq!(list.len(), MAX_MIME_TYPES);
+
+    // Echo marker past index MAX_MIME_TYPES is still detected before capping.
+    let mut coord: SelectionCoordinator<u32, u32> = SelectionCoordinator::new();
+    let mut echoed = list;
+    echoed.push("z/over".to_string());
+    echoed.push(SELECTION_ECHO_MARKER_MIME.to_string());
+    assert!(matches!(
+        coord.set_local(SelectionKind::Clipboard, echoed, None, 1, false),
+        SetLocalOutcome::IgnoredEcho
+    ));
+}

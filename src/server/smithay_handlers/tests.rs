@@ -603,7 +603,7 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
 
     let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
     let writer = state.serializer.writer();
-    display
+    let srv_client = display
         .handle()
         .insert_client(srv_sock, Arc::new(ClientState::new(writer)))
         .unwrap();
@@ -625,7 +625,28 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
     surf.commit();
     rt(&mut display, &mut state, &conn, &mut queue, &mut client);
 
-    let server_serial = state.session_mut().serial_map.insert(777);
+    let sid = *state
+        .object_map
+        .keys()
+        .next()
+        .expect("committed toplevel surface must be tracked");
+    state.handle_event(
+        conn_id,
+        RecvType::Object(crate::serialization::Event::PointerFrame(vec![
+            crate::serialization::wayland::PointerEvent {
+                surface_id: sid,
+                position: (10.0, 10.0).into(),
+                kind: crate::serialization::wayland::PointerEventKind::Enter { serial: 776 },
+            },
+        ])),
+    );
+    let server_serial = state.session_mut().serial_map.insert(
+        <serialization::ClientId as crate::server::proto_conv::ClientIdExt>::from_client(
+            &srv_client,
+        ),
+        crate::utils::SerialKind::PointerButtonPress,
+        777,
+    );
     while rx.try_recv().is_ok() {}
 
     tl._move(&seat, u32::from(server_serial));

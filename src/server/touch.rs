@@ -25,10 +25,13 @@ use smithay::reexports::wayland_server::protocol::wl_touch::WlTouch;
 use smithay::utils::SERIAL_COUNTER;
 
 use crate::prelude::*;
+use crate::serialization::ClientId;
 use crate::serialization::wayland::TouchEvent;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::WprsServerState;
 use crate::server::client_handlers::UnknownSurfaceErr;
+use crate::server::proto_conv::ClientIdExt;
+use crate::utils::SerialKind;
 
 /// Returns whether a bound `wl_touch` at `version` supports the v6 `shape`
 /// event.
@@ -82,6 +85,12 @@ impl<C: PartialEq + Clone, S, T: PartialEq> ServerTouchTracker<C, S, T> {
 
     pub(crate) fn active_slot_count(&self) -> usize {
         self.active_slots.len()
+    }
+
+    pub(crate) fn client_has_active_slot(&self, client: &C, is_alive: impl Fn(&S) -> bool) -> bool {
+        self.active_slots
+            .values()
+            .any(|slot| slot.client == *client && is_alive(&slot.surface))
     }
 
     /// Inserts a newly pressed touch slot, returning `false` without mutating
@@ -328,7 +337,11 @@ impl WprsServerState {
                     return Ok(());
                 }
 
-                let server_serial = self.session_mut().serial_map.insert(serial);
+                let server_serial = self.session_mut().serial_map.insert(
+                    ClientId::from_client(&client),
+                    SerialKind::TouchDown,
+                    serial,
+                );
                 let inserted = self.session_mut().touch.record_down(
                     id,
                     client.clone(),
@@ -440,7 +453,11 @@ impl WprsServerState {
                 let Some(touch_handle) = self.seat.get_touch() else {
                     return Ok(());
                 };
-                let server_serial = self.session_mut().serial_map.insert(serial);
+                let server_serial = self.session_mut().serial_map.insert(
+                    ClientId::from_client(&slot.client),
+                    SerialKind::TouchUp,
+                    serial,
+                );
                 let touches: Vec<WlTouch> = touch_handle.client_touch(&slot.client).collect();
                 for touch in touches {
                     touch.up(server_serial.into(), time, id);

@@ -88,6 +88,7 @@ use crate::pipe_pump;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientAttachInfo;
+use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
 use crate::serialization::RecvType;
@@ -171,6 +172,7 @@ use crate::server::dmabuf::open_drm_render_node_for_syncobj;
 use crate::server::dmabuf::plan_dmabuf_read_rect;
 use crate::server::fallback_fractional_scale;
 use crate::server::link_estimator::degraded_epoch_tick;
+use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
@@ -183,6 +185,7 @@ use crate::server::smithay_handlers::ScanDamage;
 use crate::server::smithay_handlers::committed_subsurface_location;
 use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
+use crate::utils::SerialKind;
 use crate::server::touch::ServerTouchState;
 use crate::systemd;
 use crate::time::BootTime;
@@ -487,13 +490,14 @@ impl WprsServerState {
                 })
                 .warn(loc!());
 
-            let surface = match res {
-                Ok((_, _, surface)) => surface,
+            let (client, surface) = match res {
+                Ok((_, client, surface)) => (client, surface),
                 Err(_) => {
                     // We do not want to propogate this error since we already warned about it.
                     continue;
                 },
             };
+            let client_id = ClientId::from_client(&client);
 
             let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
 
@@ -514,7 +518,9 @@ impl WprsServerState {
                             Some((event.surface_id, (event.position.x, event.position.y)));
                         session.last_pointer_input_at = Some(Instant::now());
                         session.last_pointer_enter_serial = Some(serial);
-                        session.serial_map.insert(serial)
+                        session
+                            .serial_map
+                            .insert(client_id, SerialKind::PointerEnter, serial)
                     };
                     pointer.motion(
                         self,
@@ -556,7 +562,11 @@ impl WprsServerState {
                         );
                     }
 
-                    let serial = self.session_mut().serial_map.insert(serial);
+                    let serial = self.session_mut().serial_map.insert(
+                        client_id,
+                        SerialKind::PointerLeave,
+                        serial,
+                    );
                     pointer.motion(
                         self,
                         None,
@@ -609,7 +619,9 @@ impl WprsServerState {
                         session.last_pointer_pos =
                             Some((event.surface_id, (event.position.x, event.position.y)));
                         session.last_pointer_input_at = Some(Instant::now());
-                        session.serial_map.insert(serial)
+                        session
+                            .serial_map
+                            .insert(client_id, SerialKind::PointerButtonPress, serial)
                     };
                     pointer.button(
                         self,
@@ -624,7 +636,11 @@ impl WprsServerState {
                 },
                 PointerEventKind::Release { serial, button } => {
                     debug!("button {:x} released at {:?}", button, event.position);
-                    let serial = self.session_mut().serial_map.insert(serial);
+                    let serial = self.session_mut().serial_map.insert(
+                        client_id,
+                        SerialKind::PointerButtonRelease,
+                        serial,
+                    );
                     pointer.button(
                         self,
                         &ButtonEvent {
@@ -814,7 +830,7 @@ impl WprsServerState {
                         },
                     })
                     .warn(loc!());
-                let Ok((_, _, surface)) = res else {
+                let Ok((_, client, surface)) = res else {
                     return Ok(());
                 };
                 if !surface.is_alive() {
@@ -845,7 +861,11 @@ impl WprsServerState {
                 }
 
                 let gesture_kind = event.kind.gesture_kind();
-                let server_serial = self.session_mut().serial_map.insert(serial);
+                let server_serial = self.session_mut().serial_map.insert(
+                    ClientId::from_client(&client),
+                    SerialKind::PointerGesture,
+                    serial,
+                );
                 self.session_mut().active_pointer_gesture = Some(ActivePointerGesture {
                     kind: gesture_kind,
                     surface_id: event.surface_id,
@@ -954,7 +974,16 @@ impl WprsServerState {
                     return Ok(());
                 };
                 let server_serial = match serial {
-                    Some(host_serial) => self.session_mut().serial_map.insert(host_serial),
+                    Some(host_serial) => {
+                        match self.object_client_surface_from_id(&active.surface_id) {
+                            Ok((_, client, _)) => self.session_mut().serial_map.insert(
+                                ClientId::from_client(&client),
+                                SerialKind::PointerGesture,
+                                host_serial,
+                            ),
+                            Err(_) => SERIAL_COUNTER.next_serial(),
+                        }
+                    },
                     None => SERIAL_COUNTER.next_serial(),
                 };
                 self.send_pointer_gesture_end(active, server_serial, time, cancelled);
@@ -1272,9 +1301,12 @@ impl WprsServerState {
                 }
 
                 let serial = {
+                    let client_id = ClientId::from_client(&client);
                     let session = self.session_mut();
                     session.last_keyboard_input_at = Some(Instant::now());
-                    session.serial_map.insert(serial)
+                    session
+                        .serial_map
+                        .insert(client_id, SerialKind::KeyboardEnter, serial)
                 };
 
                 debug!("setting keyboard focus to surface {surface:?}");
@@ -1286,7 +1318,18 @@ impl WprsServerState {
                 keyboard.set_focus(self, Some(surface), serial);
             },
             KeyboardEvent::Leave { serial } => {
-                let serial = self.session_mut().serial_map.insert(serial);
+                let prev_client_id = keyboard
+                    .current_focus()
+                    .and_then(|surface| surface.client())
+                    .map(|client| ClientId::from_client(&client));
+                let serial = match prev_client_id {
+                    Some(cid) => {
+                        self.session_mut()
+                            .serial_map
+                            .insert(cid, SerialKind::KeyboardLeave, serial)
+                    },
+                    None => SERIAL_COUNTER.next_serial(),
+                };
                 keyboard.set_focus(self, None, serial);
                 self.data_device_state.set_selection_focus(&self.dh, None);
                 self.release_all_pressed_keys().location(loc!())?;
@@ -1296,10 +1339,21 @@ impl WprsServerState {
                 raw_code,
                 state: istate,
             }) => {
+                let focused_client_id = keyboard
+                    .current_focus()
+                    .and_then(|surface| surface.client())
+                    .map(|client| ClientId::from_client(&client));
                 let serial = {
                     let session = self.session_mut();
                     session.last_keyboard_input_at = Some(Instant::now());
-                    session.serial_map.insert(serial)
+                    match focused_client_id {
+                        Some(cid) => {
+                            session
+                                .serial_map
+                                .insert(cid, SerialKind::KeyboardKey, serial)
+                        },
+                        None => SERIAL_COUNTER.next_serial(),
+                    }
                 };
 
                 self.set_key_state(raw_code, istate, serial)

@@ -17,8 +17,6 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
 use std::hash::Hash;
 
 use smithay::reexports::wayland_protocols::xdg::foreign::zv2::server::zxdg_exported_v2;
@@ -48,6 +46,7 @@ use crate::prelude::*;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::WprsServerState;
 use crate::server::proto_conv::WlSurfaceIdExt;
+use crate::state_dir;
 
 /// Monotonic internal identifier for a live `zxdg_exported_v2` resource.
 #[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
@@ -88,10 +87,8 @@ struct ImportEntry<S, I> {
     children: BTreeSet<S>,
 }
 
-fn generate_foreign_handle(nonce: u64) -> String {
-    let hi = RandomState::new().hash_one((nonce, 0u8));
-    let lo = RandomState::new().hash_one((nonce, 1u8));
-    format!("{hi:016x}{lo:016x}")
+fn generate_foreign_handle() -> String {
+    state_dir::format_id_128_hex(state_dir::mint_random_id_128([0u8; 16]))
 }
 
 /// Pure-Rust registry tracking `zxdg_exported_v2` handles, `zxdg_imported_v2`
@@ -170,13 +167,11 @@ where
         exported_surface: E,
     ) -> (XdgExportedId, String) {
         let export_id = self.allocate_export_id();
-        let mut attempt = 0u64;
         let handle = loop {
-            let candidate = generate_foreign_handle(export_id.0.wrapping_add(attempt));
+            let candidate = generate_foreign_handle();
             if !self.by_handle.contains_key(&candidate) {
                 break candidate;
             }
-            attempt = attempt.wrapping_add(1);
         };
 
         let prev_handle = self.by_handle.insert(handle.clone(), export_id);

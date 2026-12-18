@@ -34,6 +34,7 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 use crate::prelude::*;
+use crate::serialization::ClientId;
 
 pub fn configure_tracing<P: AsRef<Path>>(
     stderr_log_level: Level,
@@ -88,9 +89,87 @@ pub fn join_unwrap<T>(handle: ScopedJoinHandle<T>) -> T {
     }
 }
 
+/// Wayland event category associated with a tracked server-to-host serial.
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq)]
+pub enum SerialKind {
+    PointerEnter,
+    PointerLeave,
+    PointerButtonPress,
+    PointerButtonRelease,
+    PointerGesture,
+    KeyboardEnter,
+    KeyboardLeave,
+    KeyboardKey,
+    TouchDown,
+    TouchUp,
+    DataDeviceEnter,
+    TabletToolProximity,
+    TabletToolDown,
+    TabletToolButton,
+    TabletPadEnter,
+    TabletPadLeave,
+    TabletPadModeSwitch,
+}
+
+impl SerialKind {
+    /// Returns whether this serial kind may authorize an `xdg_activation_v1`
+    /// token (input events and enters, excluding leave and DnD enter serials).
+    pub const fn is_activation_input(self) -> bool {
+        matches!(
+            self,
+            Self::PointerEnter
+                | Self::PointerButtonPress
+                | Self::PointerButtonRelease
+                | Self::PointerGesture
+                | Self::KeyboardEnter
+                | Self::KeyboardKey
+                | Self::TouchDown
+                | Self::TouchUp
+                | Self::TabletToolProximity
+                | Self::TabletToolDown
+                | Self::TabletToolButton
+                | Self::TabletPadEnter
+                | Self::TabletPadModeSwitch
+        )
+    }
+
+    /// Returns whether this serial kind represents an implicit press/down grab
+    /// suitable for interactive `xdg_toplevel.move`/`resize` or `start_drag`.
+    pub const fn is_interactive_grab(self) -> bool {
+        matches!(
+            self,
+            Self::PointerButtonPress
+                | Self::TouchDown
+                | Self::TabletToolDown
+                | Self::TabletToolButton
+        )
+    }
+
+    /// Returns whether this serial kind may authorize `xdg_popup.grab` or
+    /// `xdg_toplevel.show_window_menu`.
+    pub const fn is_popup_or_menu_grab(self) -> bool {
+        matches!(
+            self,
+            Self::PointerButtonPress
+                | Self::KeyboardKey
+                | Self::TouchDown
+                | Self::TabletToolDown
+                | Self::TabletToolButton
+        )
+    }
+}
+
+/// Server-to-host serial mapping tagged with its owning client and event kind.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct SerialEntry {
+    pub host_serial: u32,
+    pub client: ClientId,
+    pub kind: SerialKind,
+}
+
 #[derive(Debug)]
 pub struct SerialMap {
-    map: HashMap<u32, u32>,
+    map: HashMap<u32, SerialEntry>,
     last_serial: u32,
 }
 
@@ -113,19 +192,45 @@ impl SerialMap {
         }
     }
 
-    fn insert_with_server_serial(&mut self, server_serial: u32, client_serial: u32) -> Serial {
+    fn insert_with_server_serial(
+        &mut self,
+        server_serial: u32,
+        client: ClientId,
+        kind: SerialKind,
+        host_serial: u32,
+    ) -> Serial {
         self.last_serial = server_serial;
-        self.map.insert(self.last_serial, client_serial);
+        self.map.insert(
+            self.last_serial,
+            SerialEntry {
+                host_serial,
+                client,
+                kind,
+            },
+        );
         self.prune();
         self.last_serial.into()
     }
 
-    pub fn insert(&mut self, client_serial: u32) -> Serial {
-        self.insert_with_server_serial(SERIAL_COUNTER.next_serial().into(), client_serial)
+    pub fn insert(&mut self, client: ClientId, kind: SerialKind, host_serial: u32) -> Serial {
+        self.insert_with_server_serial(
+            SERIAL_COUNTER.next_serial().into(),
+            client,
+            kind,
+            host_serial,
+        )
     }
 
-    pub fn get(&self, server_serial: Serial) -> Option<u32> {
+    /// Returns the raw tracked entry for `server_serial` regardless of owner.
+    pub fn get_entry(&self, server_serial: Serial) -> Option<SerialEntry> {
         self.map.get(&server_serial.into()).copied()
+    }
+
+    /// Returns the tracked entry for `server_serial` only when it was issued to
+    /// `client`.
+    pub fn get_for_client(&self, server_serial: Serial, client: ClientId) -> Option<SerialEntry> {
+        self.get_entry(server_serial)
+            .filter(|entry| entry.client == client)
     }
 
     pub fn clear(&mut self) {

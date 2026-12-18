@@ -2004,3 +2004,67 @@ fn test_surface_event_paused_wire_roundtrip() {
     let decoded = rkyv::from_bytes::<SurfaceEvent, rkyv::rancor::Error>(&bytes).unwrap();
     assert_eq!(decoded, pli);
 }
+
+#[test]
+fn test_region_from_rects_caps_and_collapses_to_bounding_box() {
+    let at_cap = Region::from_rects((0..MAX_REGION_RECTS as i32).map(|i| {
+        (
+            if i % 2 == 0 {
+                RectangleKind::Add
+            } else {
+                RectangleKind::Subtract
+            },
+            Rectangle::new(i, i * 2, 10, 5),
+        )
+    }));
+    assert_eq!(at_cap.rects().len(), MAX_REGION_RECTS);
+
+    let over_cap = Region::from_rects(
+        (0..=MAX_REGION_RECTS as i32)
+            .map(|i| (RectangleKind::Add, Rectangle::new(-10 + i, 5 + i, 10, 20))),
+    );
+    assert_eq!(
+        over_cap.rects(),
+        &[RegionRect {
+            kind: RectangleKind::Add,
+            rect: Rectangle::new(
+                -10,
+                5,
+                MAX_REGION_RECTS as i32 + 10,
+                MAX_REGION_RECTS as i32 + 20,
+            ),
+        }]
+    );
+
+    // Subtract-only or zero-area overflow collapses to empty.
+    let subtract_only = Region::from_rects((0..=MAX_REGION_RECTS as i32).map(|i| {
+        (
+            if i == 0 {
+                RectangleKind::Add
+            } else {
+                RectangleKind::Subtract
+            },
+            Rectangle::new(i, i, if i == 0 { 0 } else { 10 }, 10),
+        )
+    }));
+    assert!(subtract_only.rects().is_empty());
+
+    // Extreme i32 coordinates must not overflow width/height arithmetic.
+    let extreme = Region::from_rects(
+        [
+            (RectangleKind::Add, Rectangle::new(i32::MIN, -50, 10, 10)),
+            (RectangleKind::Add, Rectangle::new(i32::MAX - 5, 100, 5, 25)),
+        ]
+        .into_iter()
+        .chain(
+            (0..MAX_REGION_RECTS).map(|_| (RectangleKind::Subtract, Rectangle::new(0, 0, 1, 1))),
+        ),
+    );
+    assert_eq!(
+        extreme.rects(),
+        &[RegionRect {
+            kind: RectangleKind::Add,
+            rect: Rectangle::new(i32::MIN, -50, i32::MAX, 175),
+        }]
+    );
+}

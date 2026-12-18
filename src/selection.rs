@@ -22,6 +22,42 @@ use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::TransferId;
 
+/// Maximum number of MIME types retained per selection or drag-and-drop offer.
+pub const MAX_MIME_TYPES: usize = 256;
+
+/// Maximum UTF-8 byte length of a single MIME type string.
+pub const MAX_MIME_TYPE_LEN: usize = 256;
+
+/// Returns `true` when `mime_type` is non-empty, within [`MAX_MIME_TYPE_LEN`],
+/// and free of NUL or Unicode/ASCII control characters.
+pub fn is_valid_mime_type(mime_type: &str) -> bool {
+    !mime_type.is_empty()
+        && mime_type.len() <= MAX_MIME_TYPE_LEN
+        && !mime_type.chars().any(char::is_control)
+}
+
+/// Appends `mime_type` to `mime_types` when valid, unique, and below
+/// [`MAX_MIME_TYPES`]. Returns `true` when inserted.
+pub fn push_mime_type(mime_types: &mut Vec<String>, mime_type: String) -> bool {
+    if !is_valid_mime_type(&mime_type)
+        || mime_types.len() >= MAX_MIME_TYPES
+        || mime_types.contains(&mime_type)
+    {
+        return false;
+    }
+    mime_types.push(mime_type);
+    true
+}
+
+/// Filters, deduplicates, and caps `mime_types` using [`push_mime_type`].
+pub fn sanitize_mime_types(mime_types: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for mime_type in mime_types {
+        push_mime_type(&mut out, mime_type);
+    }
+    out
+}
+
 /// Echo-suppression marker MIME type appended to proxy selection sources
 /// installed on a host compositor so our own offers are ignored when echoed
 /// back by the compositor.
@@ -287,6 +323,7 @@ impl<L, P> SelectionCoordinator<L, P> {
         if is_echo_offer(&mime_types) {
             return SetLocalOutcome::IgnoredEcho;
         }
+        let mime_types = sanitize_mime_types(mime_types);
         let selection_id = self.allocate_selection_id();
         let idx = kind.index();
         self.local_advertised[idx] |= !suppressed;
@@ -413,7 +450,7 @@ impl<L, P> SelectionCoordinator<L, P> {
         if selection_id.0 != 0 && selection_id.0 < self.last_peer_selection_id[slot_idx] {
             return ApplyPeerOutcome::IgnoredStale;
         }
-        let mime_types = strip_echo_marker(mime_types);
+        let mime_types = sanitize_mime_types(strip_echo_marker(mime_types));
         if mime_types.is_empty() {
             self.last_peer_selection_id[slot_idx] =
                 self.last_peer_selection_id[slot_idx].max(selection_id.0);
