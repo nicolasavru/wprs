@@ -2347,6 +2347,7 @@ impl WprsServerState {
         }
         self.seat.remove_touch();
         let in_flight_sid = self.encode_in_flight.as_ref().map(|e| e.surface_id);
+        let mut compressor_ref = self.compressor.take();
         self.for_each_mapped_surface(|_, surface_data, tracked| {
             let surface_id = WlSurfaceId::from_surface_data(surface_data);
             tracked.pending_buffer_delta = None;
@@ -2361,7 +2362,16 @@ impl WprsServerState {
                         .surfaces
                         .get_mut(&surface_id)
                         .and_then(|s| s.synced_buffer.take())
-                        .map(|synced| (synced.metadata, synced.shadow))
+                        .map(|mut synced| {
+                            if synced.shadow.was_opaque_override()
+                                && let Some(comp) = compressor_ref.as_mut()
+                            {
+                                let byte_len = (synced.metadata.height as usize)
+                                    .saturating_mul(synced.metadata.stride as usize);
+                                synced.shadow.normalize_alpha_to_opaque(comp, byte_len);
+                            }
+                            (synced.metadata, synced.shadow)
+                        })
                 } else {
                     None
                 };
@@ -2389,6 +2399,7 @@ impl WprsServerState {
                 tracked.shm_resync_snapshot = snap;
             }
         });
+        self.compressor = compressor_ref;
         for (surface_id, surface_state) in session.surfaces {
             if let Some(held) = surface_state.held_frame_callbacks {
                 self.schedule_or_fire_frame_callbacks(

@@ -5163,3 +5163,494 @@ fn test_client_l1_skips_encoded_palette_tiles_and_keeps_lockstep() {
         assert_eq!(srv.used_bytes(), cli.used_bytes());
     });
 }
+
+#[test]
+fn test_surface_opaque_region_scale_transform_viewport_and_csd_subrect() {
+    use crate::filtering::SurfaceOpaqueRegion;
+    use crate::serialization::geometry::Rectangle;
+    use crate::serialization::geometry::Size;
+    use crate::serialization::wayland::RectangleKind;
+    use crate::serialization::wayland::Region;
+    use crate::serialization::wayland::SurfaceState;
+    use crate::serialization::wayland::Transform;
+    use crate::serialization::wayland::ViewportState;
+
+    // 1. HiDPI `buffer_scale = 2`: 1000x600 buffer -> 500x300 logical.
+    let mut st = SurfaceState::new(ClientId(1), WlSurfaceId(10), None);
+    st.buffer_scale = 2;
+    st.opaque_region = Some(Region::from_rects([(
+        RectangleKind::Add,
+        Rectangle::new(0, 0, 500, 300),
+    )]));
+    let r = SurfaceOpaqueRegion::from_surface_state(&st, (1000, 600));
+    assert!(r.is_fully_opaque());
+    assert!(!r.has_partial());
+    assert!(r.covers_buffer_rect(TileRect {
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 600,
+    }));
+
+    // 2. `Transform::_90`: 600x1000 buffer -> oriented 1000x600 -> 500x300 logical at scale 2.
+    st.buffer_transform = Some(Transform::_90);
+    let r_rot = SurfaceOpaqueRegion::from_surface_state(&st, (600, 1000));
+    assert!(r_rot.is_fully_opaque());
+    // Missing 1px along logical width breaks full opacity.
+    st.opaque_region = Some(Region::from_rects([(
+        RectangleKind::Add,
+        Rectangle::new(0, 0, 499, 300),
+    )]));
+    let r_rot_partial = SurfaceOpaqueRegion::from_surface_state(&st, (600, 1000));
+    assert!(!r_rot_partial.is_fully_opaque());
+    assert!(r_rot_partial.has_partial());
+
+    // 3. `viewport_state.dst`: Chromium scales via viewport with `buffer_scale = 1`.
+    let mut vp_st = SurfaceState::new(ClientId(1), WlSurfaceId(11), None);
+    vp_st.buffer_scale = 1;
+    vp_st.viewport_state = Some(ViewportState {
+        src: None,
+        dst: Some(Size { w: 400, h: 200 }),
+    });
+    vp_st.opaque_region = Some(Region::from_rects([(
+        RectangleKind::Add,
+        Rectangle::new(0, 0, 400, 200),
+    )]));
+    assert!(SurfaceOpaqueRegion::from_surface_state(&vp_st, (800, 400)).is_fully_opaque());
+
+    // 4. CSD window with 16px logical drop-shadow border around opaque interior:
+    //    buffer 1024x512 @ scale 2 -> logical 512x256, opaque [16, 16, 480, 224].
+    let mut csd = SurfaceState::new(ClientId(1), WlSurfaceId(12), None);
+    csd.buffer_scale = 2;
+    csd.opaque_region = Some(Region::from_rects([(
+        RectangleKind::Add,
+        Rectangle::new(16, 16, 480, 224),
+    )]));
+    let csd_reg = SurfaceOpaqueRegion::from_surface_state(&csd, (1024, 512));
+    assert!(!csd_reg.is_fully_opaque());
+    assert!(csd_reg.has_partial());
+    // Buffer rect `[32, 32, 960, 448]` maps exactly to logical `[16, 16, 480, 224]`.
+    assert!(csd_reg.covers_buffer_rect(TileRect {
+        x: 32,
+        y: 32,
+        w: 960,
+        h: 448,
+    }));
+    // Overlapping the left shadow margin by 1 buffer pixel (`x = 31` -> `floor(15.5) = 15`).
+    assert!(!csd_reg.covers_buffer_rect(TileRect {
+        x: 31,
+        y: 32,
+        w: 960,
+        h: 448,
+    }));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_opaque_region_fast_path_roundtrip_and_tile_cache_parity() {
+    use crate::filtering::FrameHints;
+    use crate::filtering::IncrementalSnapshotOutcome;
+    use crate::filtering::ShadowBuffer;
+    use crate::filtering::SurfaceOpaqueRegion;
+    use crate::filtering::encode_prepared_frame_with_stats;
+    use crate::filtering::finalize_full_frame;
+    use crate::filtering::finalize_incremental_frame;
+    use crate::filtering::prepare_shadow_full_frame;
+    use crate::filtering::snapshot_full_frame_with_opaque;
+    use crate::filtering::snapshot_incremental_frame_with_opaque;
+    use crate::serialization::framing::AlphaChannel;
+    use crate::serialization::framing::LeafPayload;
+    use crate::serialization::framing::StreamingCompressedTiles;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::geometry::Rectangle;
+    use crate::serialization::wayland::RectangleKind;
+    use crate::serialization::wayland::Region;
+    use crate::serialization::wayland::SurfaceState;
+
+    let width = 512usize;
+    let height = 256usize;
+    let stride = width * 4;
+    let byte_len = height * stride;
+    let meta = BufferMetadata {
+        width: width as i32,
+        height: height as i32,
+        stride: stride as i32,
+        format: BufferFormat::Argb8888,
+    };
+
+    // Build an `Argb8888` frame with non-0xFF garbage alpha bytes across:
+    // - left tile (x < 256): rich non-solid RGB with garbage alpha `0x00`/`0x42`
+    // - right tile (x >= 256): solid RGB with garbage alpha `0x11`
+    let mut frame1 = vec![0u8; byte_len];
+    for y in 0..height {
+        for x in 0..width {
+            let off = y * stride + x * 4;
+            if x < 256 {
+                frame1[off] = ((x * 7 + y * 13) & 0xFF) as u8;
+                frame1[off + 1] = (((x * 3) ^ (y * 11)) & 0xFF) as u8;
+                frame1[off + 2] = ((x.wrapping_mul(17) + y * 5) & 0xFF) as u8;
+                frame1[off + 3] = if (x + y) % 2 == 0 { 0x00 } else { 0x42 };
+            } else {
+                frame1[off] = 0x20;
+                frame1[off + 1] = 0x40;
+                frame1[off + 2] = 0x60;
+                frame1[off + 3] = 0x11;
+            }
+        }
+    }
+    let expected_opaque = |src: &[u8]| -> Vec<u8> {
+        let mut out = src.to_vec();
+        for px in out.as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+        out
+    };
+    let decode_stream = |streaming: StreamingCompressedTiles,
+                         decomp: &mut ShardingDecompressor,
+                         canvas: &mut [u8],
+                         client_cache: Option<&mut ClientTileCache>| {
+        let mut wire = Vec::new();
+        streaming
+            .framed_write(&mut wire)
+            .expect("framed_write should succeed");
+        let mut cur = std::io::Cursor::new(wire);
+        let mut stream_opt = None;
+        CompressedTileStream::read_from_stream(&mut cur, |s| {
+            stream_opt = Some(s);
+            Ok(())
+        })
+        .expect("read_from_stream should succeed");
+        let val = ValidatedTileStream::new(stream_opt.expect("stream present"))
+            .expect("stream should validate");
+        decompress_and_unfilter_streaming(val, decomp, canvas, client_cache)
+            .expect("decompress_and_unfilter_streaming should succeed");
+    };
+
+    with_test_codec(|compressor, decompressor| {
+        let mut srv = ServerTileCache::new();
+        let mut cli = ClientTileCache::new();
+        let mut shadow = ShadowBuffer::new();
+        let mut canvas = vec![0xCCu8; byte_len];
+
+        // 1. Full frame with `surface_is_fully_opaque = true`:
+        //    keeps `metadata.format == Argb8888`, emits opaque payloads only,
+        //    decodes to exact RGB with `alpha == 0xFF`, and keeps cache lockstep.
+        let bp1 = BufferPointer::from_slice(&frame1);
+        let full_snap = snapshot_full_frame_with_opaque(
+            bp1,
+            meta,
+            CompressionMode::Lossless,
+            &mut shadow,
+            Some(&srv),
+            compressor,
+            true,
+        );
+        let (header1, prepared1) = finalize_full_frame(
+            full_snap,
+            ClientId(1),
+            WlSurfaceId(1),
+            Some(&shadow),
+            Some(&mut srv),
+        );
+        assert_eq!(header1.metadata.format, BufferFormat::Argb8888);
+        let (tx1, rx1) = crossbeam_channel::unbounded();
+        let stats1 = encode_prepared_frame_with_stats(
+            prepared1,
+            &mut shadow,
+            Some(&mut srv),
+            compressor,
+            tx1,
+            None,
+            false,
+        );
+        assert!(!stats1.has_translucent_alpha);
+        let mut tiles1 = Vec::new();
+        while let Ok(t) = rx1.try_recv() {
+            match &t.payload {
+                TilePayload::Leaf(LeafPayload::Solid(px)) => assert_eq!(px[3], 0xFF),
+                TilePayload::Leaf(LeafPayload::Palette { has_alpha, .. }) => assert!(!*has_alpha),
+                TilePayload::Leaf(
+                    LeafPayload::AosZstd { alpha, .. }
+                    | LeafPayload::BandRepRow { alpha, .. }
+                    | LeafPayload::StripRans { alpha, .. }
+                    | LeafPayload::Jpeg { alpha, .. },
+                ) => assert_eq!(*alpha, AlphaChannel::Omitted),
+                TilePayload::Split(subs) => {
+                    for sub in subs {
+                        if let LeafPayload::AosZstd { alpha, .. }
+                        | LeafPayload::BandRepRow { alpha, .. }
+                        | LeafPayload::StripRans { alpha, .. }
+                        | LeafPayload::Jpeg { alpha, .. } = &sub.payload
+                        {
+                            assert_eq!(*alpha, AlphaChannel::Omitted);
+                        }
+                    }
+                },
+                TilePayload::CacheHit(_) => {},
+            }
+            tiles1.push(t);
+        }
+        let (tx_dec1, rx_dec1) = crossbeam_channel::unbounded();
+        for t in tiles1 {
+            tx_dec1.send(t).expect("send tile");
+        }
+        drop(tx_dec1);
+        decode_stream(
+            StreamingCompressedTiles {
+                header: header1,
+                tiles: rx_dec1,
+            },
+            decompressor,
+            &mut canvas,
+            Some(&mut cli),
+        );
+        assert_eq!(canvas, expected_opaque(&frame1));
+        assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+        assert_eq!(srv.used_bytes(), cli.used_bytes());
+
+        // 2. Second frame still `surface_is_fully_opaque = true` mutating ONLY
+        //    garbage alpha bytes -> incremental diff skips as `Unchanged`.
+        let mut frame2 = frame1.clone();
+        for px in frame2.as_chunks_mut::<4>().0 {
+            px[3] ^= 0x7F;
+        }
+        let bp2 = BufferPointer::from_slice(&frame2);
+        let inc2 = snapshot_incremental_frame_with_opaque(
+            bp2,
+            meta,
+            CompressionMode::Lossless,
+            None,
+            &mut shadow,
+            None,
+            FrameHints::default(),
+            Some(&srv),
+            compressor,
+            true,
+        );
+        assert!(matches!(inc2, IncrementalSnapshotOutcome::Unchanged));
+
+        // 3. Transition `surface_is_fully_opaque: true -> false`:
+        //    left tile keeps IDENTICAL RGB to Frame 1 but genuine `alpha = 0x80`;
+        //    right tile has `alpha = 0xFF` on identical RGB. Must NOT get a false
+        //    cache hit on the left tile, and must decode bit-exact `0x80` / `0xFF`.
+        let mut frame3 = expected_opaque(&frame1);
+        for y in 0..height {
+            for x in 0..256 {
+                frame3[y * stride + x * 4 + 3] = 0x80;
+            }
+        }
+        let bp3 = BufferPointer::from_slice(&frame3);
+        let snap3 = match snapshot_incremental_frame_with_opaque(
+            bp3,
+            meta,
+            CompressionMode::Lossless,
+            None,
+            &mut shadow,
+            None,
+            FrameHints::default(),
+            Some(&srv),
+            compressor,
+            false,
+        ) {
+            IncrementalSnapshotOutcome::Changed(s) => s,
+            IncrementalSnapshotOutcome::Unchanged => {
+                panic!("true -> false transition with 0x80 alpha must be detected as Changed");
+            },
+        };
+        let (header3, prepared3) = finalize_incremental_frame(
+            snap3,
+            ClientId(1),
+            WlSurfaceId(1),
+            &mut shadow,
+            Some(&mut srv),
+        );
+        let (tx3, rx3) = crossbeam_channel::unbounded();
+        let stats3 = encode_prepared_frame_with_stats(
+            prepared3,
+            &mut shadow,
+            Some(&mut srv),
+            compressor,
+            tx3,
+            None,
+            false,
+        );
+        assert!(stats3.has_translucent_alpha);
+        decode_stream(
+            StreamingCompressedTiles {
+                header: header3,
+                tiles: rx3,
+            },
+            decompressor,
+            &mut canvas,
+            Some(&mut cli),
+        );
+        assert_eq!(canvas, frame3);
+        assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+        assert_eq!(srv.used_bytes(), cli.used_bytes());
+
+        // 4. Transition `surface_is_fully_opaque: false -> true`:
+        //    `shadow.has_any_translucent_alpha` detects the `0x80` pixels, so a
+        //    full opaque re-encode updates `canvas` back to 100% `0xFF`, and a
+        //    subsequent `prepare_shadow_full_frame` preserves `0xFF` even though
+        //    `shadow` holds raw `0x80` alpha bytes.
+        assert!(shadow.has_any_translucent_alpha(compressor, byte_len));
+        let bp4 = BufferPointer::from_slice(&frame3);
+        let snap4 = snapshot_full_frame_with_opaque(
+            bp4,
+            meta,
+            CompressionMode::Lossless,
+            &mut shadow,
+            Some(&srv),
+            compressor,
+            true,
+        );
+        let (header4, prepared4) = finalize_full_frame(
+            snap4,
+            ClientId(1),
+            WlSurfaceId(1),
+            Some(&shadow),
+            Some(&mut srv),
+        );
+        let (tx4, rx4) = crossbeam_channel::unbounded();
+        let stats4 = encode_prepared_frame_with_stats(
+            prepared4,
+            &mut shadow,
+            Some(&mut srv),
+            compressor,
+            tx4,
+            None,
+            false,
+        );
+        assert!(!stats4.has_translucent_alpha);
+        decode_stream(
+            StreamingCompressedTiles {
+                header: header4,
+                tiles: rx4,
+            },
+            decompressor,
+            &mut canvas,
+            Some(&mut cli),
+        );
+        assert_eq!(canvas, expected_opaque(&frame3));
+        assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+        assert_eq!(srv.used_bytes(), cli.used_bytes());
+
+        let (header5, prepared5) = prepare_shadow_full_frame(
+            &mut shadow,
+            ClientId(1),
+            WlSurfaceId(1),
+            meta,
+            CompressionMode::Lossless,
+            Some(&mut srv),
+            compressor,
+        );
+        let (tx5, rx5) = crossbeam_channel::unbounded();
+        let stats5 = encode_prepared_frame_with_stats(
+            prepared5,
+            &mut shadow,
+            Some(&mut srv),
+            compressor,
+            tx5,
+            None,
+            false,
+        );
+        assert!(!stats5.has_translucent_alpha);
+        decode_stream(
+            StreamingCompressedTiles {
+                header: header5,
+                tiles: rx5,
+            },
+            decompressor,
+            &mut canvas,
+            Some(&mut cli),
+        );
+        assert_eq!(canvas, expected_opaque(&frame3));
+        assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+        assert_eq!(srv.used_bytes(), cli.used_bytes());
+
+        // 5. Partial `opaque_region` on a 512x512 CSD window (16px translucent
+        //    shadow border, opaque interior [16, 16, 480, 480]) with an interior
+        //    photo region `[128..384, 128..384]` carrying undefined alpha `0x00`
+        //    still classifies interior JPEG tiles in `dirty_photo_tiles` without
+        //    tainting `has_translucent_alpha`.
+        let csd_w = 512usize;
+        let csd_h = 512usize;
+        let csd_stride = csd_w * 4;
+        let csd_len = csd_h * csd_stride;
+        let csd_meta = BufferMetadata {
+            width: csd_w as i32,
+            height: csd_h as i32,
+            stride: csd_stride as i32,
+            format: BufferFormat::Argb8888,
+        };
+        let mut csd_state = SurfaceState::new(ClientId(2), WlSurfaceId(2), None);
+        csd_state.opaque_region = Some(Region::from_rects([(
+            RectangleKind::Add,
+            Rectangle::new(16, 16, 480, 480),
+        )]));
+        let csd_opaque =
+            SurfaceOpaqueRegion::from_surface_state(&csd_state, (csd_w as i32, csd_h as i32));
+        assert!(!csd_opaque.is_fully_opaque());
+        assert!(csd_opaque.has_partial());
+
+        let csd_base = vec![0u8; csd_len];
+        let mut csd_video = csd_base.clone();
+        let mut seed = 0x1234_5678u32;
+        for y in 128..384 {
+            for x in 128..384 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let off = y * csd_stride + x * 4;
+                csd_video[off] = ((x * 5 + y * 3 + (seed >> 24) as usize) & 0xFF) as u8;
+                csd_video[off + 1] =
+                    ((x * 2 + y * 7 + ((seed >> 16) & 0x3F) as usize) & 0xFF) as u8;
+                csd_video[off + 2] = ((x * 9 + y + ((seed >> 8) & 0x7F) as usize) & 0xFF) as u8;
+                csd_video[off + 3] = 0x00;
+            }
+        }
+        let mut csd_shadow = ShadowBuffer::from_pixels(csd_base);
+        let csd_snap = match snapshot_incremental_frame_with_opaque(
+            BufferPointer::from_slice(&csd_video),
+            csd_meta,
+            CompressionMode::Hybrid {
+                quality: 80,
+                subsamp: JpegSubsamp::Sub420,
+            },
+            None,
+            &mut csd_shadow,
+            None,
+            FrameHints::default(),
+            None,
+            compressor,
+            false,
+        ) {
+            IncrementalSnapshotOutcome::Changed(s) => s,
+            IncrementalSnapshotOutcome::Unchanged => panic!("CSD video frame must be Changed"),
+        };
+        let (_, mut csd_prepared) = finalize_incremental_frame(
+            csd_snap,
+            ClientId(2),
+            WlSurfaceId(2),
+            &mut csd_shadow,
+            None,
+        );
+        csd_prepared.set_partial_opaque_region(csd_opaque);
+        let (tx_csd, _rx_csd) = crossbeam_channel::unbounded();
+        let csd_stats = encode_prepared_frame_with_stats(
+            csd_prepared,
+            &mut csd_shadow,
+            None,
+            compressor,
+            tx_csd,
+            None,
+            false,
+        );
+        assert!(
+            !csd_stats.has_translucent_alpha,
+            "Interior tiles strictly inside CSD opaque_region must not set has_translucent_alpha",
+        );
+        assert!(
+            !csd_stats.dirty_photo_tiles.is_empty(),
+            "Interior photo tiles inside CSD opaque_region must populate dirty_photo_tiles",
+        );
+    });
+}

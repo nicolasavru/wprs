@@ -69,6 +69,10 @@ use crate::serialization::framing::validate_copy_rects;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::Region;
+use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::Transform;
+use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::WorkerPool;
@@ -703,6 +707,257 @@ impl MotionBypassTracker {
     }
 }
 
+/// Server-side Wayland `opaque_region` coverage evaluator for a committed
+/// surface and buffer geometry (`buffer_scale`, `buffer_transform`, and
+/// `wp_viewport`).
+///
+/// Evaluates both full-surface coverage (`is_fully_opaque`) and conservative
+/// buffer-rectangle coverage (`covers_buffer_rect`) in pure Rust without
+/// modifying wire `BufferMetadata::format`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceOpaqueRegion {
+    fully_opaque: bool,
+    partial: Option<PartialOpaqueTransform>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PartialOpaqueTransform {
+    region: Region,
+    buf_w: i32,
+    buf_h: i32,
+    buffer_scale: i32,
+    transform: Transform,
+    viewport_src: Option<(f64, f64, f64, f64)>,
+    viewport_dst: Option<(i32, i32)>,
+}
+
+#[inline]
+const fn transform_oriented_size(transform: Transform, (w, h): (i32, i32)) -> (i32, i32) {
+    match transform {
+        Transform::Normal | Transform::_180 | Transform::Flipped | Transform::Flipped180 => (w, h),
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270 => (h, w),
+    }
+}
+
+#[inline]
+const fn transform_buffer_rect_to_oriented(
+    transform: Transform,
+    rect: TileRect,
+    (buf_w, buf_h): (i32, i32),
+) -> (i64, i64, i64, i64) {
+    let x = rect.x as i64;
+    let y = rect.y as i64;
+    let w = rect.w as i64;
+    let h = rect.h as i64;
+    let bw = buf_w as i64;
+    let bh = buf_h as i64;
+    match transform {
+        Transform::Normal => (x, y, w, h),
+        Transform::_90 => (bh - y - h, x, h, w),
+        Transform::_180 => (bw - x - w, bh - y - h, w, h),
+        Transform::_270 => (y, bw - x - w, h, w),
+        Transform::Flipped => (bw - x - w, y, w, h),
+        Transform::Flipped90 => (bh - y - h, bw - x - w, h, w),
+        Transform::Flipped180 => (x, bh - y - h, w, h),
+        Transform::Flipped270 => (y, x, h, w),
+    }
+}
+
+fn surface_logical_bounds(
+    buffer_dims: (i32, i32),
+    buffer_scale: i32,
+    transform: Transform,
+    viewport_state: Option<&ViewportState>,
+) -> Option<(i32, i32)> {
+    let (buf_w, buf_h) = buffer_dims;
+    if buf_w <= 0 || buf_h <= 0 || buffer_scale < 1 {
+        return None;
+    }
+    if let Some(vp) = viewport_state {
+        if let Some(dst) = vp.dst {
+            return (dst.w > 0 && dst.h > 0).then_some((dst.w, dst.h));
+        }
+        if let Some(src) = vp.src {
+            let sw = src.size.w;
+            let sh = src.size.h;
+            if !sw.is_finite() || !sh.is_finite() || sw <= 0.0 || sh <= 0.0 {
+                return None;
+            }
+            let lw = sw.ceil();
+            let lh = sh.ceil();
+            if lw > f64::from(i32::MAX) || lh > f64::from(i32::MAX) {
+                return None;
+            }
+            return Some((lw as i32, lh as i32));
+        }
+    }
+    let (ow, oh) = transform_oriented_size(transform, (buf_w, buf_h));
+    let scale = i64::from(buffer_scale);
+    let lw = (i64::from(ow) + scale - 1) / scale;
+    let lh = (i64::from(oh) + scale - 1) / scale;
+    let lw = i32::try_from(lw).ok()?;
+    let lh = i32::try_from(lh).ok()?;
+    (lw > 0 && lh > 0).then_some((lw, lh))
+}
+
+impl SurfaceOpaqueRegion {
+    pub const NONE: Self = Self {
+        fully_opaque: false,
+        partial: None,
+    };
+
+    /// Computes opaque-region coverage from `surface_state` and raw buffer
+    /// pixel dimensions `(width, height)`. Returns [`Self::NONE`] on any
+    /// missing region or degenerate/overflowing geometry.
+    pub fn from_surface_state(surface_state: &SurfaceState, buffer_dims: (i32, i32)) -> Self {
+        let Some(region) = surface_state.opaque_region.as_ref() else {
+            return Self::NONE;
+        };
+        let transform = surface_state.buffer_transform.unwrap_or(Transform::Normal);
+        let Some((logical_w, logical_h)) = surface_logical_bounds(
+            buffer_dims,
+            surface_state.buffer_scale,
+            transform,
+            surface_state.viewport_state.as_ref(),
+        ) else {
+            return Self::NONE;
+        };
+        if region.covers_rect(Rectangle::new(0, 0, logical_w, logical_h)) {
+            return Self {
+                fully_opaque: true,
+                partial: None,
+            };
+        }
+        if !region.has_positive_add_rect() {
+            return Self::NONE;
+        }
+        let viewport_src = surface_state
+            .viewport_state
+            .as_ref()
+            .and_then(|vp| vp.src)
+            .map(|r| (r.loc.x, r.loc.y, r.size.w, r.size.h));
+        let viewport_dst = surface_state
+            .viewport_state
+            .as_ref()
+            .and_then(|vp| vp.dst)
+            .map(|s| (s.w, s.h));
+        Self {
+            fully_opaque: false,
+            partial: Some(PartialOpaqueTransform {
+                region: region.clone(),
+                buf_w: buffer_dims.0,
+                buf_h: buffer_dims.1,
+                buffer_scale: surface_state.buffer_scale,
+                transform,
+                viewport_src,
+                viewport_dst,
+            }),
+        }
+    }
+
+    /// Returns `true` when `opaque_region` covers the entire logical surface
+    /// `[0, 0, logical_w, logical_h]`.
+    #[inline]
+    pub const fn is_fully_opaque(&self) -> bool {
+        self.fully_opaque
+    }
+
+    /// Returns `true` when the surface has a non-empty partial `opaque_region`
+    /// (for example, a CSD window with a translucent drop-shadow border around
+    /// an opaque interior).
+    #[inline]
+    pub const fn has_partial(&self) -> bool {
+        self.partial.is_some()
+    }
+
+    /// Returns `true` when `rect` (in raw buffer pixel coordinates) lies
+    /// strictly inside `opaque_region` after mapping to surface-local logical
+    /// coordinates with conservative outward rounding.
+    pub fn covers_buffer_rect(&self, rect: TileRect) -> bool {
+        if self.fully_opaque {
+            return true;
+        }
+        let Some(p) = self.partial.as_ref() else {
+            return false;
+        };
+        if rect.w == 0
+            || rect.h == 0
+            || rect
+                .x
+                .checked_add(rect.w)
+                .is_none_or(|x1| x1 > p.buf_w as u32)
+            || rect
+                .y
+                .checked_add(rect.h)
+                .is_none_or(|y1| y1 > p.buf_h as u32)
+        {
+            return false;
+        }
+        let (ox0, oy0, ow, oh) =
+            transform_buffer_rect_to_oriented(p.transform, rect, (p.buf_w, p.buf_h));
+        let ox1 = ox0 + ow;
+        let oy1 = oy0 + oh;
+        let (oriented_w, oriented_h) = transform_oriented_size(p.transform, (p.buf_w, p.buf_h));
+        let scale = f64::from(p.buffer_scale);
+        let (src_px_w, src_px_h, off_px_x, off_px_y) = match p.viewport_src {
+            Some((sx, sy, sw, sh)) => {
+                if !sx.is_finite()
+                    || !sy.is_finite()
+                    || !sw.is_finite()
+                    || !sh.is_finite()
+                    || sw <= 0.0
+                    || sh <= 0.0
+                {
+                    return false;
+                }
+                let off_x = sx * scale;
+                let off_y = sy * scale;
+                let span_w = sw * scale;
+                let span_h = sh * scale;
+                if (ox0 as f64) < off_x
+                    || (ox1 as f64) > off_x + span_w
+                    || (oy0 as f64) < off_y
+                    || (oy1 as f64) > off_y + span_h
+                {
+                    return false;
+                }
+                (span_w, span_h, off_x, off_y)
+            },
+            None => (f64::from(oriented_w), f64::from(oriented_h), 0.0, 0.0),
+        };
+        let (scale_w, scale_h) = match p.viewport_dst {
+            Some((dw, dh)) if dw > 0 && dh > 0 => {
+                (src_px_w / f64::from(dw), src_px_h / f64::from(dh))
+            },
+            Some(_) => return false,
+            None => (scale, scale),
+        };
+        if !scale_w.is_finite() || !scale_h.is_finite() || scale_w <= 0.0 || scale_h <= 0.0 {
+            return false;
+        }
+        let lx0 = ((ox0 as f64 - off_px_x) / scale_w).floor();
+        let ly0 = ((oy0 as f64 - off_px_y) / scale_h).floor();
+        let lx1 = ((ox1 as f64 - off_px_x) / scale_w).ceil();
+        let ly1 = ((oy1 as f64 - off_px_y) / scale_h).ceil();
+        if lx0 < f64::from(i32::MIN)
+            || ly0 < f64::from(i32::MIN)
+            || lx1 > f64::from(i32::MAX)
+            || ly1 > f64::from(i32::MAX)
+            || lx1 <= lx0
+            || ly1 <= ly0
+        {
+            return false;
+        }
+        let lw = lx1 as i64 - lx0 as i64;
+        let lh = ly1 as i64 - ly0 as i64;
+        let (Ok(lw), Ok(lh)) = (i32::try_from(lw), i32::try_from(lh)) else {
+            return false;
+        };
+        p.region
+            .covers_rect(Rectangle::new(lx0 as i32, ly0 as i32, lw, lh))
+    }
+}
+
 /// [`Self::pixels_mut`] automatically invalidates all cached quadrant hashes so
 /// hashes can never desync from pixel contents.
 #[derive(Clone, Default)]
@@ -711,6 +966,7 @@ pub struct ShadowBuffer {
     pub(crate) quad_hashes: ShadowQuadHashes,
     pub(crate) motion_bypass: MotionBypassTracker,
     pub(crate) incompressible: bool,
+    pub(crate) was_opaque_override: bool,
 }
 
 impl ShadowBuffer {
@@ -726,7 +982,70 @@ impl ShadowBuffer {
             quad_hashes: ShadowQuadHashes::default(),
             motion_bypass: MotionBypassTracker::default(),
             incompressible: false,
+            was_opaque_override: false,
         }
+    }
+
+    /// Returns `true` when the last committed frame into this `ShadowBuffer`
+    /// used the `Argb8888` full-surface `opaque_region` override (so the remote
+    /// client displays `0xFF` alpha regardless of raw alpha bytes stored here).
+    #[inline]
+    pub const fn was_opaque_override(&self) -> bool {
+        self.was_opaque_override
+    }
+
+    #[inline]
+    pub fn set_opaque_override(&mut self, opaque_override: bool) {
+        self.was_opaque_override = opaque_override;
+    }
+
+    /// Forces alpha byte 3 to `0xFF` across `raw_pixels[..byte_len]` and clears
+    /// `was_opaque_override` so incremental diffing after a `fully_opaque: true
+    /// -> false` transition matches the exact `0xFF`-alpha framebuffer on the
+    /// client.
+    pub fn normalize_alpha_to_opaque(
+        &mut self,
+        compressor: &mut ShardingCompressor,
+        byte_len: usize,
+    ) {
+        let raw = self.ensure_raw_mut(compressor, byte_len);
+        for px in raw[..byte_len].as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+        self.quad_hashes.invalidate_all();
+        self.was_opaque_override = false;
+    }
+
+    /// Forces alpha byte 3 to `0xFF` inside `rect` so `shadow` matches opaque
+    /// AV1-decoded pixels when a CSD sub-rect video region lies inside
+    /// `opaque_region`.
+    pub fn normalize_rect_alpha_to_opaque(&mut self, stride: usize, rect: TileRect) {
+        let x0 = rect.x as usize;
+        let y0 = rect.y as usize;
+        let row_bytes = rect.w as usize * 4;
+        let raw = self.raw_pixels_mut();
+        for dy in 0..rect.h as usize {
+            let off = (y0 + dy) * stride + x0 * 4;
+            if let Some(row) = raw.get_mut(off..off + row_bytes) {
+                for px in row.as_chunks_mut::<4>().0 {
+                    px[3] = 0xFF;
+                }
+            }
+        }
+        self.quad_hashes
+            .invalidate_y_range(y0, y0 + rect.h as usize);
+    }
+
+    /// Returns `true` if any pixel in `raw_pixels[..byte_len]` currently holds
+    /// non-`0xFF` alpha.
+    pub fn has_any_translucent_alpha(
+        &mut self,
+        compressor: &mut ShardingCompressor,
+        byte_len: usize,
+    ) -> bool {
+        let raw = self.ensure_raw(compressor);
+        raw.get(..byte_len)
+            .is_some_and(|slice| slice.as_chunks::<4>().0.iter().any(|px| px[3] != 0xFF))
     }
 
     /// Returns `true` when sustained high-dirty, low-hit motion on this surface
@@ -834,6 +1153,7 @@ impl ShadowBuffer {
         self.quad_hashes.invalidate_all();
         self.motion_bypass.reset();
         self.incompressible = false;
+        self.was_opaque_override = false;
     }
 
     #[inline]
@@ -848,6 +1168,7 @@ impl ShadowBuffer {
         self.quad_hashes.clone_from(&other.quad_hashes);
         self.motion_bypass = other.motion_bypass;
         self.incompressible = other.incompressible;
+        self.was_opaque_override = other.was_opaque_override;
     }
 
     /// Consumes this buffer and returns its raw pixel vector.
@@ -5343,6 +5664,7 @@ pub(super) unsafe fn diff_and_update_dither_tol_worker_with<const HAS_ALPHA: boo
 pub struct IncrementalSnapshot {
     tier: arch::Tier,
     metadata: BufferMetadata,
+    surface_is_fully_opaque: bool,
     mode: CompressionMode,
     total_pixels: usize,
     bands_is_none: bool,
@@ -5371,6 +5693,7 @@ pub enum IncrementalSnapshotOutcome {
 pub struct FullSnapshot {
     tier: arch::Tier,
     metadata: BufferMetadata,
+    surface_is_fully_opaque: bool,
     mode: CompressionMode,
     total_pixels: usize,
     base_entries: Vec<BaseScanEntry>,
@@ -5391,6 +5714,8 @@ pub struct PreparedFrame {
     pub(super) surface: WlSurfaceId,
     pub(super) tier: arch::Tier,
     pub(super) metadata: BufferMetadata,
+    pub(super) surface_is_fully_opaque: bool,
+    pub(super) partial_opaque: Option<SurfaceOpaqueRegion>,
     pub(super) mode: CompressionMode,
     pub(super) optimize_jpeg_coding: bool,
     pub(super) band_dict: Option<PreparedBandDicts>,
@@ -5465,6 +5790,15 @@ impl PreparedFrame {
         self.optimize_jpeg_coding = optimize;
     }
 
+    /// Attaches a partial [`SurfaceOpaqueRegion`] (e.g., CSD window with a
+    /// translucent drop-shadow border around an opaque interior) so Phase-B
+    /// video sub-rect classification honors opaque interior tiles even when
+    /// `surface_is_fully_opaque` is `false`.
+    #[inline]
+    pub fn set_partial_opaque_region(&mut self, region: SurfaceOpaqueRegion) {
+        self.partial_opaque = region.has_partial().then_some(region);
+    }
+
     /// Enables or disables WAN-gated `ZSTD_lazy` RowMF dictionary compression
     /// (off by default, using LAN `ZSTD_fast`; zero wire-format change).
     #[inline]
@@ -5504,6 +5838,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
     tile_cache: Option<&ServerTileCache>,
     compressor: &mut ShardingCompressor,
     enable_screening: bool,
+    surface_is_fully_opaque: bool,
 ) -> IncrementalSnapshotOutcome {
     assert!(data.len().is_multiple_of(4));
     let total_pixels = metadata
@@ -5514,6 +5849,22 @@ pub(crate) fn snapshot_incremental_frame_impl(
     let byte_len = total_pixels * 4;
     assert!(data.len() >= byte_len);
     assert!(shadow.len() >= byte_len);
+
+    let wire_has_alpha = metadata.format == BufferFormat::Argb8888;
+    let opaque_override = wire_has_alpha && surface_is_fully_opaque;
+    let pixel_has_alpha = wire_has_alpha && !opaque_override;
+    if shadow.was_opaque_override && !opaque_override {
+        shadow.normalize_alpha_to_opaque(compressor, byte_len);
+    }
+    shadow.was_opaque_override = opaque_override;
+    let pixel_meta = BufferMetadata {
+        format: if pixel_has_alpha {
+            BufferFormat::Argb8888
+        } else {
+            BufferFormat::Xrgb8888
+        },
+        ..metadata
+    };
 
     let (sub_bands, base_entries, total_slots) =
         plan_incremental_scan(&metadata, bands).expect("server generated invalid row bands");
@@ -5528,7 +5879,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
         if let Some(cache) = active_tile_cache
             && try_prescreen_compressed_shadow(
                 data,
-                metadata,
+                pixel_meta,
                 bands,
                 &shadow.quad_hashes,
                 cache.hash_key(),
@@ -5545,7 +5896,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
     let copy_outcome = scroll::detect_copy_rects_outcome_with_last_and_hints(
         data,
         &shadow.raw_pixels()[..byte_len],
-        metadata,
+        pixel_meta,
         bands,
         last_copy_rects.as_deref(),
         hints,
@@ -5564,7 +5915,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
     let height = metadata.height as usize;
     let stride = metadata.stride as usize;
     let stride_px = stride / 4;
-    let has_alpha = metadata.format == BufferFormat::Argb8888;
+    let has_alpha = pixel_has_alpha;
     let n_qx = width.div_ceil(SUBTILE_W);
     let n_sub = sub_bands.len();
     let dirty_slots: Vec<AtomicU32> = (0..total_slots)
@@ -5961,6 +6312,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
     IncrementalSnapshotOutcome::Changed(IncrementalSnapshot {
         tier,
         metadata,
+        surface_is_fully_opaque: opaque_override,
         mode,
         total_pixels,
         bands_is_none: bands.is_none(),
@@ -5993,6 +6345,37 @@ pub fn snapshot_incremental_frame(
     tile_cache: Option<&ServerTileCache>,
     compressor: &mut ShardingCompressor,
 ) -> IncrementalSnapshotOutcome {
+    snapshot_incremental_frame_with_opaque(
+        data,
+        metadata,
+        mode,
+        bands,
+        shadow,
+        last_copy_rects,
+        hints,
+        tile_cache,
+        compressor,
+        false,
+    )
+}
+
+/// Like [`snapshot_incremental_frame`], additionally honoring a server-side
+/// `surface_is_fully_opaque` hint from `wl_surface.set_opaque_region` while
+/// keeping wire `metadata.format` and `ServerTileCache` lockstep unchanged.
+#[instrument(skip_all, level = "debug")]
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_incremental_frame_with_opaque(
+    data: BufferPointer<u8>,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    bands: Option<&[RowBand]>,
+    shadow: &mut ShadowBuffer,
+    last_copy_rects: Option<&mut LastCopyRects>,
+    hints: FrameHints,
+    tile_cache: Option<&ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    surface_is_fully_opaque: bool,
+) -> IncrementalSnapshotOutcome {
     let frame_bytes = (metadata.height as usize).saturating_mul(metadata.stride as usize);
     let enable_screening = tile_hash::has_hw_aes()
         && (compressor.pool.parallelism() > 1 || frame_bytes >= SCREEN_1T_MIN_BYTES);
@@ -6008,6 +6391,7 @@ pub fn snapshot_incremental_frame(
         tile_cache,
         compressor,
         enable_screening,
+        surface_is_fully_opaque,
     )
 }
 
@@ -6214,6 +6598,8 @@ pub fn finalize_incremental_frame(
         surface,
         tier: snapshot.tier,
         metadata: snapshot.metadata,
+        surface_is_fully_opaque: snapshot.surface_is_fully_opaque,
+        partial_opaque: None,
         mode: snapshot.mode,
         optimize_jpeg_coding: false,
         band_dict,
@@ -6235,6 +6621,7 @@ pub fn finalize_incremental_frame(
     (header, prepared)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn snapshot_full_frame_with_tier(
     tier: arch::Tier,
     data: BufferPointer<u8>,
@@ -6243,6 +6630,7 @@ fn snapshot_full_frame_with_tier(
     shadow: &mut ShadowBuffer,
     tile_cache: Option<&ServerTileCache>,
     compressor: &mut ShardingCompressor,
+    surface_is_fully_opaque: bool,
 ) -> FullSnapshot {
     assert!(data.len().is_multiple_of(4));
     let total_pixels = metadata
@@ -6257,12 +6645,15 @@ fn snapshot_full_frame_with_tier(
     let height = metadata.height as usize;
     let width_bytes = width * 4;
     let stride = metadata.stride as usize;
-    let has_alpha = metadata.format == BufferFormat::Argb8888;
+    let wire_has_alpha = metadata.format == BufferFormat::Argb8888;
+    let opaque_override = wire_has_alpha && surface_is_fully_opaque;
+    let has_alpha = wire_has_alpha && !opaque_override;
     let seed_quad_hashes = height >= MIN_2D_BAND_HEIGHT as usize;
     let (_, base_entries, total_slots) =
         plan_incremental_scan(&metadata, None).expect("full-frame tile plan cannot fail");
 
     shadow.prepare_raw_for_full(byte_len);
+    shadow.was_opaque_override = opaque_override;
 
     let cache_enabled = tile_cache.is_some_and(ServerTileCache::is_enabled);
     let hash_key = tile_cache.map(|c| *c.hash_key());
@@ -6431,6 +6822,7 @@ fn snapshot_full_frame_with_tier(
     FullSnapshot {
         tier,
         metadata,
+        surface_is_fully_opaque: opaque_override,
         mode,
         total_pixels,
         base_entries,
@@ -6452,6 +6844,22 @@ pub fn snapshot_full_frame(
     tile_cache: Option<&ServerTileCache>,
     compressor: &mut ShardingCompressor,
 ) -> FullSnapshot {
+    snapshot_full_frame_with_opaque(data, metadata, mode, shadow, tile_cache, compressor, false)
+}
+
+/// Like [`snapshot_full_frame`], additionally honoring a server-side
+/// `surface_is_fully_opaque` hint from `wl_surface.set_opaque_region` while
+/// keeping wire `metadata.format` and `ServerTileCache` lockstep unchanged.
+#[instrument(skip_all, level = "debug")]
+pub fn snapshot_full_frame_with_opaque(
+    data: BufferPointer<u8>,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    shadow: &mut ShadowBuffer,
+    tile_cache: Option<&ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    surface_is_fully_opaque: bool,
+) -> FullSnapshot {
     snapshot_full_frame_with_tier(
         arch::Tier::detect(),
         data,
@@ -6460,6 +6868,7 @@ pub fn snapshot_full_frame(
         shadow,
         tile_cache,
         compressor,
+        surface_is_fully_opaque,
     )
 }
 
@@ -6611,6 +7020,8 @@ pub fn finalize_full_frame(
         surface,
         tier: snapshot.tier,
         metadata: snapshot.metadata,
+        surface_is_fully_opaque: snapshot.surface_is_fully_opaque,
+        partial_opaque: None,
         mode: snapshot.mode,
         optimize_jpeg_coding: false,
         band_dict,
@@ -6715,84 +7126,91 @@ pub fn prepare_shadow_refresh_frame(
     assert!(shadow.len() >= byte_len);
 
     let stride_px = metadata.stride as usize / 4;
-    let has_alpha = metadata.format == BufferFormat::Argb8888;
+    let wire_has_alpha = metadata.format == BufferFormat::Argb8888;
+    let surface_is_fully_opaque = wire_has_alpha && shadow.was_opaque_override;
+    let pixel_has_alpha = wire_has_alpha && !surface_is_fully_opaque;
     let tier = arch::Tier::detect();
     let cache_enabled = tile_cache
         .as_deref()
         .is_some_and(ServerTileCache::is_enabled);
 
-    let (cache_plan, uncached_tiles, reset_tile_cache) = if cache_enabled
-        && let Some(cache) = tile_cache.as_deref_mut()
-    {
-        let mut base_entries = Vec::with_capacity(tile_rects.len());
-        let mut total_slots = 0usize;
-        for &rect in &tile_rects {
-            let (_, n_quads) = tile_quadrants(rect);
-            let mut quad_slots = [0usize; 4];
-            for slot in &mut quad_slots[..n_quads] {
-                *slot = total_slots;
-                total_slots += 1;
-            }
-            base_entries.push(BaseScanEntry::Tile2D {
-                rect,
-                quad_slots,
-                n_quads,
-            });
-        }
-
-        let mut slot_scans = SlotScans::new(total_slots, *cache.hash_key());
-        let shadow_aos =
-            BufferPointer::from_slice(&shadow.raw_pixels()[..byte_len]).cast::<Vec4u8>();
-        let n_entries = base_entries.len();
-        let next_entry = AtomicUsize::new(0);
-        compressor.pool.execute(n_entries, |_state| {
-            loop {
-                let entry_idx = next_entry.fetch_add(1, Ordering::Relaxed);
-                if entry_idx >= n_entries {
-                    break;
+    let (cache_plan, uncached_tiles, reset_tile_cache) =
+        if cache_enabled && let Some(cache) = tile_cache.as_deref_mut() {
+            let mut base_entries = Vec::with_capacity(tile_rects.len());
+            let mut total_slots = 0usize;
+            for &rect in &tile_rects {
+                let (_, n_quads) = tile_quadrants(rect);
+                let mut quad_slots = [0usize; 4];
+                for slot in &mut quad_slots[..n_quads] {
+                    *slot = total_slots;
+                    total_slots += 1;
                 }
-                let BaseScanEntry::Tile2D {
+                base_entries.push(BaseScanEntry::Tile2D {
                     rect,
                     quad_slots,
                     n_quads,
-                } = base_entries[entry_idx]
-                else {
-                    unreachable!("Shadow refresh only constructs Tile2D entries.");
-                };
-                let (quads, _) = tile_quadrants(rect);
-                for q in 0..n_quads {
-                    let scan = if has_alpha {
-                        tile_hash::hash_rect_from_ptr::<true>(
-                            slot_scans.key(),
-                            shadow_aos,
-                            stride_px,
-                            quads[q],
-                        )
-                    } else {
-                        tile_hash::hash_rect_from_ptr::<false>(
-                            slot_scans.key(),
-                            shadow_aos,
-                            stride_px,
-                            quads[q],
-                        )
-                    };
-                    // SAFETY: `quad_slots[q]` is uniquely assigned to
-                    // `(entry_idx, q)` and each `entry_idx` is claimed at
-                    // most once via `next_entry`.
-                    unsafe { slot_scans.write(quad_slots[q], scan) };
-                }
+                });
             }
-        });
 
-        let plan = cache.plan_frame(&base_entries, None, slot_scans.as_slice(), has_alpha, mode);
-        let reset = plan.reset_tile_cache;
-        (Some(plan), Vec::new(), reset)
-    } else {
-        let reset = tile_cache
-            .as_deref_mut()
-            .and_then(ServerTileCache::take_reset_pending);
-        (None, tile_rects, reset)
-    };
+            let mut slot_scans = SlotScans::new(total_slots, *cache.hash_key());
+            let shadow_aos =
+                BufferPointer::from_slice(&shadow.raw_pixels()[..byte_len]).cast::<Vec4u8>();
+            let n_entries = base_entries.len();
+            let next_entry = AtomicUsize::new(0);
+            compressor.pool.execute(n_entries, |_state| {
+                loop {
+                    let entry_idx = next_entry.fetch_add(1, Ordering::Relaxed);
+                    if entry_idx >= n_entries {
+                        break;
+                    }
+                    let BaseScanEntry::Tile2D {
+                        rect,
+                        quad_slots,
+                        n_quads,
+                    } = base_entries[entry_idx]
+                    else {
+                        unreachable!("Shadow refresh only constructs Tile2D entries.");
+                    };
+                    let (quads, _) = tile_quadrants(rect);
+                    for q in 0..n_quads {
+                        let scan = if pixel_has_alpha {
+                            tile_hash::hash_rect_from_ptr::<true>(
+                                slot_scans.key(),
+                                shadow_aos,
+                                stride_px,
+                                quads[q],
+                            )
+                        } else {
+                            tile_hash::hash_rect_from_ptr::<false>(
+                                slot_scans.key(),
+                                shadow_aos,
+                                stride_px,
+                                quads[q],
+                            )
+                        };
+                        // SAFETY: `quad_slots[q]` is uniquely assigned to
+                        // `(entry_idx, q)` and each `entry_idx` is claimed at
+                        // most once via `next_entry`.
+                        unsafe { slot_scans.write(quad_slots[q], scan) };
+                    }
+                }
+            });
+
+            let plan = cache.plan_frame(
+                &base_entries,
+                None,
+                slot_scans.as_slice(),
+                wire_has_alpha,
+                mode,
+            );
+            let reset = plan.reset_tile_cache;
+            (Some(plan), Vec::new(), reset)
+        } else {
+            let reset = tile_cache
+                .as_deref_mut()
+                .and_then(ServerTileCache::take_reset_pending);
+            (None, tile_rects, reset)
+        };
 
     let header_tile_rects = match &cache_plan {
         Some(plan) => plan.tile_rects.clone(),
@@ -6847,6 +7265,8 @@ pub fn prepare_shadow_refresh_frame(
         surface,
         tier,
         metadata,
+        surface_is_fully_opaque,
+        partial_opaque: None,
         mode,
         optimize_jpeg_coding: false,
         band_dict,

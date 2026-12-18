@@ -1135,6 +1135,138 @@ impl Region {
             rect.kind == RectangleKind::Add && rect.rect.size.w > 0 && rect.rect.size.h > 0
         })
     }
+
+    /// Returns `true` when this region covers every point in `target`
+    /// (`[x, x + w) x [y, y + h)`), accurately applying `Add` and `Subtract`
+    /// operations in order using overflow-safe `i64` coordinates.
+    pub fn covers_rect(&self, target: Rectangle<i32>) -> bool {
+        if target.size.w <= 0 || target.size.h <= 0 || self.rects.is_empty() {
+            return false;
+        }
+        let tx0 = i64::from(target.loc.x);
+        let ty0 = i64::from(target.loc.y);
+        let tx1 = tx0 + i64::from(target.size.w);
+        let ty1 = ty0 + i64::from(target.size.h);
+
+        // O(1) fast path for the common case where the final overlapping op
+        // covers the entire target (single `Add` or full-cover `Subtract`).
+        let mut saw_overlap = false;
+        for entry in self.rects.iter().rev() {
+            if entry.rect.size.w <= 0 || entry.rect.size.h <= 0 {
+                continue;
+            }
+            let rx0 = i64::from(entry.rect.loc.x);
+            let ry0 = i64::from(entry.rect.loc.y);
+            let rx1 = rx0 + i64::from(entry.rect.size.w);
+            let ry1 = ry0 + i64::from(entry.rect.size.h);
+            if rx1 <= tx0 || rx0 >= tx1 || ry1 <= ty0 || ry0 >= ty1 {
+                continue;
+            }
+            saw_overlap = true;
+            if rx0 <= tx0 && ry0 <= ty0 && rx1 >= tx1 && ry1 >= ty1 {
+                return entry.kind == RectangleKind::Add;
+            }
+            break;
+        }
+        if !saw_overlap {
+            return false;
+        }
+
+        // Exact compressed-coordinate row-bitset sweep over rects clipped to `target`.
+        let mut clipped = Vec::with_capacity(self.rects.len());
+        let mut xs = Vec::with_capacity(2 + self.rects.len() * 2);
+        let mut ys = Vec::with_capacity(2 + self.rects.len() * 2);
+        xs.push(tx0);
+        xs.push(tx1);
+        ys.push(ty0);
+        ys.push(ty1);
+
+        let mut any_add = false;
+        for entry in &self.rects {
+            if entry.rect.size.w <= 0 || entry.rect.size.h <= 0 {
+                continue;
+            }
+            let cx0 = i64::from(entry.rect.loc.x).max(tx0);
+            let cy0 = i64::from(entry.rect.loc.y).max(ty0);
+            let cx1 = (i64::from(entry.rect.loc.x) + i64::from(entry.rect.size.w)).min(tx1);
+            let cy1 = (i64::from(entry.rect.loc.y) + i64::from(entry.rect.size.h)).min(ty1);
+            if cx1 <= cx0 || cy1 <= cy0 {
+                continue;
+            }
+            if entry.kind == RectangleKind::Add {
+                any_add = true;
+            }
+            clipped.push((entry.kind, cx0, cy0, cx1, cy1));
+            xs.push(cx0);
+            xs.push(cx1);
+            ys.push(cy0);
+            ys.push(cy1);
+        }
+        if !any_add {
+            return false;
+        }
+
+        xs.sort_unstable();
+        xs.dedup();
+        ys.sort_unstable();
+        ys.dedup();
+        let nx = xs.len() - 1;
+        let ny = ys.len() - 1;
+        let words_per_row = nx.div_ceil(64);
+        let mut grid = vec![0u64; ny * words_per_row];
+
+        for (kind, cx0, cy0, cx1, cy1) in clipped {
+            let ix0 = xs.binary_search(&cx0).expect("clipped x0 present in xs");
+            let ix1 = xs.binary_search(&cx1).expect("clipped x1 present in xs");
+            let iy0 = ys.binary_search(&cy0).expect("clipped y0 present in ys");
+            let iy1 = ys.binary_search(&cy1).expect("clipped y1 present in ys");
+            let w0 = ix0 / 64;
+            let w1 = (ix1 - 1) / 64;
+            let start_mask = !0u64 << (ix0 % 64);
+            let end_rem = ix1 % 64;
+            let end_mask = if end_rem == 0 {
+                !0u64
+            } else {
+                (1u64 << end_rem) - 1
+            };
+            let is_add = kind == RectangleKind::Add;
+            for iy in iy0..iy1 {
+                let row = &mut grid[iy * words_per_row..(iy + 1) * words_per_row];
+                if w0 == w1 {
+                    let mask = start_mask & end_mask;
+                    if is_add {
+                        row[w0] |= mask;
+                    } else {
+                        row[w0] &= !mask;
+                    }
+                } else if is_add {
+                    row[w0] |= start_mask;
+                    row[w0 + 1..w1].fill(!0u64);
+                    row[w1] |= end_mask;
+                } else {
+                    row[w0] &= !start_mask;
+                    row[w0 + 1..w1].fill(0);
+                    row[w1] &= !end_mask;
+                }
+            }
+        }
+
+        let last_rem = nx % 64;
+        let last_mask = if last_rem == 0 {
+            !0u64
+        } else {
+            (1u64 << last_rem) - 1
+        };
+        for iy in 0..ny {
+            let row = &grid[iy * words_per_row..(iy + 1) * words_per_row];
+            if row[..words_per_row - 1].iter().any(|&w| w != !0u64)
+                || row[words_per_row - 1] != last_mask
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl Default for Region {

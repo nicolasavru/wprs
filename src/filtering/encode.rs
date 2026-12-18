@@ -46,6 +46,7 @@ use crate::filtering::phase_a::PhaseBAffinity;
 use crate::filtering::phase_a::PreparedFrame;
 use crate::filtering::phase_a::SCREEN_1T_MIN_BYTES;
 use crate::filtering::phase_a::ShadowBuffer;
+use crate::filtering::phase_a::SurfaceOpaqueRegion;
 use crate::filtering::phase_a::WorkBucket;
 use crate::filtering::phase_a::WorkStealIter;
 use crate::filtering::phase_a::copy_and_scan_rect_to_shadow;
@@ -3318,11 +3319,18 @@ fn leaf_video_stats(area: u64, leaf: &LeafPayload, has_alpha: bool) -> (u64, boo
 }
 
 #[inline(always)]
-fn tile_video_stats(rect: TileRect, tile: &CompressedTile, has_alpha: bool) -> (u64, u64, bool) {
+fn tile_video_stats(
+    rect: TileRect,
+    tile: &CompressedTile,
+    has_alpha: bool,
+    partial_opaque: Option<&SurfaceOpaqueRegion>,
+) -> (u64, u64, bool) {
     let area = u64::from(rect.w) * u64::from(rect.h);
     match &tile.payload {
         TilePayload::Leaf(leaf) => {
-            let (photo, translucent) = leaf_video_stats(area, leaf, has_alpha);
+            let leaf_has_alpha =
+                has_alpha && !partial_opaque.is_some_and(|m| m.covers_buffer_rect(rect));
+            let (photo, translucent) = leaf_video_stats(area, leaf, leaf_has_alpha);
             (area, photo, translucent)
         },
         TilePayload::Split(subs) => {
@@ -3330,7 +3338,9 @@ fn tile_video_stats(rect: TileRect, tile: &CompressedTile, has_alpha: bool) -> (
             let mut translucent = false;
             for sub in subs {
                 let sub_area = u64::from(sub.rect.w) * u64::from(sub.rect.h);
-                let (p, t) = leaf_video_stats(sub_area, &sub.payload, has_alpha);
+                let sub_has_alpha =
+                    has_alpha && !partial_opaque.is_some_and(|m| m.covers_buffer_rect(sub.rect));
+                let (p, t) = leaf_video_stats(sub_area, &sub.payload, sub_has_alpha);
                 photo += p;
                 translucent |= t;
             }
@@ -3341,10 +3351,17 @@ fn tile_video_stats(rect: TileRect, tile: &CompressedTile, has_alpha: bool) -> (
 }
 
 #[inline(always)]
-fn tile_opaque_photo_mask(rect: TileRect, payload: &TilePayload, has_alpha: bool) -> u8 {
+fn tile_opaque_photo_mask(
+    rect: TileRect,
+    payload: &TilePayload,
+    has_alpha: bool,
+    partial_opaque: Option<&SurfaceOpaqueRegion>,
+) -> u8 {
     match payload {
         TilePayload::Leaf(LeafPayload::Jpeg { alpha, .. }) => {
-            if !has_alpha || !alpha_channel_is_translucent(alpha) {
+            let leaf_has_alpha =
+                has_alpha && !partial_opaque.is_some_and(|m| m.covers_buffer_rect(rect));
+            if !leaf_has_alpha || !alpha_channel_is_translucent(alpha) {
                 LOSSY_MASK_FULL
             } else {
                 0
@@ -3353,8 +3370,10 @@ fn tile_opaque_photo_mask(rect: TileRect, payload: &TilePayload, has_alpha: bool
         TilePayload::Split(subs) => {
             if rect.w <= SUBTILE_W as u32 && rect.h <= SUBTILE_H as u32 {
                 if subs.iter().any(|sub| {
+                    let sub_has_alpha = has_alpha
+                        && !partial_opaque.is_some_and(|m| m.covers_buffer_rect(sub.rect));
                     matches!(&sub.payload, LeafPayload::Jpeg { alpha, .. }
-                        if !has_alpha || !alpha_channel_is_translucent(alpha))
+                        if !sub_has_alpha || !alpha_channel_is_translucent(alpha))
                 }) {
                     LOSSY_MASK_FULL
                 } else {
@@ -3363,8 +3382,10 @@ fn tile_opaque_photo_mask(rect: TileRect, payload: &TilePayload, has_alpha: bool
             } else {
                 let mut mask = 0u8;
                 for sub in subs {
+                    let sub_has_alpha = has_alpha
+                        && !partial_opaque.is_some_and(|m| m.covers_buffer_rect(sub.rect));
                     if let LeafPayload::Jpeg { alpha, .. } = &sub.payload
-                        && (!has_alpha || !alpha_channel_is_translucent(alpha))
+                        && (!sub_has_alpha || !alpha_channel_is_translucent(alpha))
                     {
                         mask |= overlapping_quadrants_mask(rect, sub.rect);
                     }
@@ -3436,7 +3457,8 @@ fn run_phase_b_exact_affinity(
     compressor: &mut ShardingCompressor,
     tier: arch::Tier,
     shadow_img: OwnedImagePointer<'_>,
-    has_alpha: bool,
+    pixel_has_alpha: bool,
+    partial_opaque: Option<&SurfaceOpaqueRegion>,
     mode: CompressionMode,
     optimize_coding: bool,
     strip_rans: bool,
@@ -3547,7 +3569,7 @@ fn run_phase_b_exact_affinity(
             let tile = encode_cached_tile(
                 tier,
                 EncodeImage::Owned(shadow_img),
-                has_alpha,
+                pixel_has_alpha,
                 mode,
                 optimize_coding,
                 strip_rans,
@@ -3566,12 +3588,14 @@ fn run_phase_b_exact_affinity(
             if track_rent {
                 local_brep_wire += tile_stateless_band_reprow_wire_bytes(&tile.payload);
             }
-            let (dirty_px, photo_px, translucent) = tile_video_stats(rect, &tile, has_alpha);
+            let (dirty_px, photo_px, translucent) =
+                tile_video_stats(rect, &tile, pixel_has_alpha, partial_opaque);
             local_dirty_pixels += dirty_px;
             local_photo_pixels += photo_px;
             local_translucent |= translucent;
             if !photo_masks.is_empty() {
-                let photo_mask = tile_opaque_photo_mask(rect, &tile.payload, has_alpha);
+                let photo_mask =
+                    tile_opaque_photo_mask(rect, &tile.payload, pixel_has_alpha, partial_opaque);
                 if photo_mask != 0 {
                     photo_masks[tile_idx].store(photo_mask, Ordering::Relaxed);
                 }
@@ -3604,7 +3628,11 @@ fn encode_prepared_frame_inner(
 ) -> (Vec<TileRect>, EncodeFrameStats) {
     let width = prepared.metadata.width as usize;
     let height = prepared.metadata.height as usize;
-    let has_alpha = prepared.metadata.format == BufferFormat::Argb8888;
+    let wire_has_alpha = prepared.metadata.format == BufferFormat::Argb8888;
+    let pixel_has_alpha = wire_has_alpha && !prepared.surface_is_fully_opaque;
+    let partial_opaque = pixel_has_alpha
+        .then_some(prepared.partial_opaque.as_ref())
+        .flatten();
     let stride_px = prepared.metadata.stride as usize / 4;
     let total_pixels = prepared.total_pixels;
     let mode = prepared.mode;
@@ -3665,7 +3693,8 @@ fn encode_prepared_frame_inner(
                 compressor,
                 tier,
                 shadow_img,
-                has_alpha,
+                pixel_has_alpha,
+                partial_opaque,
                 mode,
                 optimize_coding,
                 strip_rans,
@@ -3707,7 +3736,7 @@ fn encode_prepared_frame_inner(
                     let tile = encode_cached_tile(
                         tier,
                         EncodeImage::Owned(shadow_img),
-                        has_alpha,
+                        pixel_has_alpha,
                         mode,
                         optimize_coding,
                         strip_rans,
@@ -3727,12 +3756,17 @@ fn encode_prepared_frame_inner(
                         local_brep_wire += tile_stateless_band_reprow_wire_bytes(&tile.payload);
                     }
                     let (dirty_px, photo_px, translucent) =
-                        tile_video_stats(rect, &tile, has_alpha);
+                        tile_video_stats(rect, &tile, pixel_has_alpha, partial_opaque);
                     local_dirty_pixels += dirty_px;
                     local_photo_pixels += photo_px;
                     local_translucent |= translucent;
                     if !photo_masks.is_empty() {
-                        let photo_mask = tile_opaque_photo_mask(rect, &tile.payload, has_alpha);
+                        let photo_mask = tile_opaque_photo_mask(
+                            rect,
+                            &tile.payload,
+                            pixel_has_alpha,
+                            partial_opaque,
+                        );
                         if photo_mask != 0 {
                             photo_masks[tile_idx].store(photo_mask, Ordering::Relaxed);
                         }
@@ -3832,7 +3866,7 @@ fn encode_prepared_frame_inner(
                 cache.commit_frame_with_wal(
                     plan,
                     &put_results,
-                    has_alpha,
+                    wire_has_alpha,
                     mode,
                     prepared.cache_seq,
                     prepared.has_dict_ops,
@@ -3950,6 +3984,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
         tile_cache.as_deref(),
         compressor,
         enable_screening,
+        false,
     ) {
         IncrementalSnapshotOutcome::Unchanged => {
             return IncrementalFrameResult {
