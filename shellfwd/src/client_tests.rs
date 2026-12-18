@@ -24,6 +24,8 @@ use nix::sys::eventfd::EfdFlags;
 use nix::sys::eventfd::EventFd;
 
 use super::*;
+use crate::protocol::AppearanceSettings;
+use crate::protocol::FontHinting;
 use crate::protocol::NotificationHints;
 use crate::protocol::NotifyRequest;
 use crate::protocol::TrayActionKind;
@@ -35,6 +37,7 @@ use crate::protocol::read_frame;
 use crate::protocol::read_header;
 use crate::protocol::write_frame;
 use crate::protocol::write_header;
+use crate::theme_dbus::NoopLocalThemeBus;
 use crate::tray_dbus::NoopLocalTrayBus;
 
 #[test]
@@ -133,6 +136,60 @@ impl LocalTrayBus for PureMockLocalTray {
     fn clear_all(&mut self) {
         self.cleared += 1;
     }
+}
+
+#[derive(Default)]
+struct PureMockLocalTheme {
+    pending: Vec<AppearanceSettings>,
+}
+
+impl LocalThemeBus for PureMockLocalTheme {
+    fn wakeup_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
+    fn query_current(&mut self) -> Result<Option<AppearanceSettings>> {
+        Ok(None)
+    }
+
+    fn drain_updates(&mut self) -> Vec<AppearanceSettings> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[test]
+fn client_theme_updates_respect_capability_negotiation() {
+    let mut theme = PureMockLocalTheme::default();
+    let mut write_queue = WriteQueue::default();
+
+    let update = AppearanceSettings {
+        color_scheme: 1,
+        contrast: 1,
+        accent_color: Some([0.3, 0.6, 0.9]),
+        font_hinting: Some(FontHinting::Slight),
+        ..AppearanceSettings::default()
+    };
+
+    // Without CAP_THEME, pending updates are drained and ignored.
+    theme.pending.push(update.clone());
+    assert!(handle_local_theme_updates(
+        &mut theme,
+        CAP_NOTIFICATIONS,
+        &mut write_queue,
+    ));
+    assert!(write_queue.is_empty());
+
+    // With CAP_THEME negotiated, updates enqueue Frame::ThemeUpdate in FIFO order.
+    theme.pending.push(update.clone());
+    assert!(handle_local_theme_updates(
+        &mut theme,
+        CAP_NOTIFICATIONS | CAP_THEME,
+        &mut write_queue,
+    ));
+    let mut wire = Vec::new();
+    write_queue.flush_to(&mut wire).unwrap();
+    let mut cursor = std::io::Cursor::new(&wire);
+    assert_eq!(read_frame(&mut cursor).unwrap(), Frame::ThemeUpdate(update),);
 }
 
 #[test]
@@ -446,11 +503,13 @@ fn client_translates_ids_applies_prefix_and_relays_signals() {
     let client_shutdown = Arc::clone(&shutdown);
     let client_thread = thread::spawn(move || {
         let mut tray = NoopLocalTrayBus;
+        let mut theme = NoopLocalThemeBus;
         run_client_on_stream(
             client_stream,
             &cfg,
             &mut bus,
             &mut tray,
+            &mut theme,
             client_shutdown.as_fd(),
         )
         .unwrap()
@@ -461,7 +520,7 @@ fn client_translates_ids_applies_prefix_and_relays_signals() {
     assert_eq!(
         read_frame(&mut peer).unwrap(),
         Frame::ClientHello {
-            capabilities: CAP_NOTIFICATIONS,
+            capabilities: CAP_NOTIFICATIONS | CAP_THEME,
         },
     );
     write_header(&mut peer).unwrap();
@@ -642,11 +701,13 @@ fn client_sleep_resume_immediately_probes_with_ping() {
     let client_shutdown = Arc::clone(&shutdown);
     let client_thread = thread::spawn(move || {
         let mut tray = NoopLocalTrayBus;
+        let mut theme = NoopLocalThemeBus;
         run_client_on_stream_with_resume(
             client_stream,
             &cfg,
             &mut bus,
             &mut tray,
+            &mut theme,
             client_shutdown.as_fd(),
             Some(&mut monitor),
         )

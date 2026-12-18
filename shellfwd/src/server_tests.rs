@@ -28,6 +28,8 @@ use nix::sys::eventfd::EfdFlags;
 use nix::sys::eventfd::EventFd;
 
 use super::*;
+use crate::protocol::AppearanceSettings;
+use crate::protocol::FontHinting;
 use crate::protocol::NotificationHints;
 use crate::protocol::NotifyRequest;
 use crate::protocol::TrayActionKind;
@@ -39,6 +41,7 @@ use crate::protocol::read_frame;
 use crate::protocol::read_header;
 use crate::protocol::write_frame;
 use crate::protocol::write_header;
+use crate::theme_dbus::NoopRemoteThemeBus;
 use crate::tray_dbus::NoopRemoteTrayBus;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -238,10 +241,23 @@ impl RemoteTrayBus for PureMockRemoteTray {
     }
 }
 
+#[derive(Default)]
+struct PureMockRemoteTheme {
+    applied: Vec<AppearanceSettings>,
+}
+
+impl RemoteThemeBus for PureMockRemoteTheme {
+    fn apply_theme(&mut self, settings: AppearanceSettings) -> Result<()> {
+        self.applied.push(settings);
+        Ok(())
+    }
+}
+
 #[test]
 fn server_tray_frame_dispatch_and_capability_gating() {
     let mut bus = PureMockNotifBus::default();
     let mut tray = PureMockRemoteTray::default();
+    let mut theme = PureMockRemoteTheme::default();
     let mut q = WriteQueue::default();
 
     // Notification activation token dispatches even without CAP_TRAY.
@@ -254,6 +270,7 @@ fn server_tray_frame_dispatch_and_capability_gating() {
         &mut q,
         &mut bus,
         &mut tray,
+        &mut theme,
     ));
     assert_eq!(bus.activation_tokens, vec![(9, "notif-tok".to_string())]);
 
@@ -268,6 +285,7 @@ fn server_tray_frame_dispatch_and_capability_gating() {
         &mut q,
         &mut bus,
         &mut tray,
+        &mut theme,
     ));
     assert!(dispatch_client_frame(
         Frame::TrayItemAction {
@@ -278,6 +296,7 @@ fn server_tray_frame_dispatch_and_capability_gating() {
         &mut q,
         &mut bus,
         &mut tray,
+        &mut theme,
     ));
     assert!(dispatch_client_frame(
         Frame::TrayMenuEvent(TrayMenuEvent {
@@ -290,6 +309,7 @@ fn server_tray_frame_dispatch_and_capability_gating() {
         &mut q,
         &mut bus,
         &mut tray,
+        &mut theme,
     ));
     assert!(dispatch_client_frame(
         Frame::TrayMenuRefreshRequest {
@@ -300,6 +320,7 @@ fn server_tray_frame_dispatch_and_capability_gating() {
         &mut q,
         &mut bus,
         &mut tray,
+        &mut theme,
     ));
     assert!(tray.activation_tokens.is_empty());
     assert!(tray.actions.is_empty());
@@ -325,6 +346,7 @@ fn server_tray_frame_dispatch_and_capability_gating() {
         &mut q,
         &mut bus,
         &mut tray,
+        &mut theme,
     ));
     assert!(dispatch_client_frame(
         Frame::TrayItemAction {
@@ -338,6 +360,7 @@ fn server_tray_frame_dispatch_and_capability_gating() {
         &mut q,
         &mut bus,
         &mut tray,
+        &mut theme,
     ));
     assert!(dispatch_client_frame(
         Frame::TrayMenuEvent(TrayMenuEvent {
@@ -350,6 +373,7 @@ fn server_tray_frame_dispatch_and_capability_gating() {
         &mut q,
         &mut bus,
         &mut tray,
+        &mut theme,
     ));
     assert!(dispatch_client_frame(
         Frame::TrayMenuRefreshRequest {
@@ -360,6 +384,7 @@ fn server_tray_frame_dispatch_and_capability_gating() {
         &mut q,
         &mut bus,
         &mut tray,
+        &mut theme,
     ));
     assert_eq!(tray.activation_tokens, vec![(1, "tray-tok-42".to_string())]);
     assert_eq!(tray.actions.len(), 1);
@@ -388,6 +413,44 @@ fn server_tray_frame_dispatch_and_capability_gating() {
     assert!(!q.is_empty());
 }
 
+#[test]
+fn server_theme_frame_dispatch_and_capability_gating() {
+    let mut bus = PureMockNotifBus::default();
+    let mut tray = PureMockRemoteTray::default();
+    let mut theme = PureMockRemoteTheme::default();
+    let mut q = WriteQueue::default();
+
+    let update = AppearanceSettings {
+        color_scheme: 1,
+        contrast: 1,
+        accent_color: Some([0.2, 0.5, 0.9]),
+        font_hinting: Some(FontHinting::Slight),
+        ..AppearanceSettings::default()
+    };
+
+    // Without CAP_THEME negotiated, ThemeUpdate is ignored without disconnecting.
+    assert!(dispatch_client_frame(
+        Frame::ThemeUpdate(update.clone()),
+        CAP_NOTIFICATIONS,
+        &mut q,
+        &mut bus,
+        &mut tray,
+        &mut theme,
+    ));
+    assert!(theme.applied.is_empty());
+
+    // With CAP_THEME negotiated, ThemeUpdate dispatches to RemoteThemeBus.
+    assert!(dispatch_client_frame(
+        Frame::ThemeUpdate(update.clone()),
+        CAP_NOTIFICATIONS | CAP_THEME,
+        &mut q,
+        &mut bus,
+        &mut tray,
+        &mut theme,
+    ));
+    assert_eq!(theme.applied, vec![update]);
+}
+
 #[cfg_attr(miri, ignore)]
 #[test]
 fn server_relays_frames_handles_detached_and_displaces_client() {
@@ -401,11 +464,13 @@ fn server_relays_frames_handles_detached_and_displaces_client() {
     let server_shutdown = Arc::clone(&shutdown);
     let server = thread::spawn(move || {
         let mut tray = NoopRemoteTrayBus;
+        let mut theme = NoopRemoteThemeBus;
         run_server(
             listener,
             ServerConfig::default(),
             &mut bus,
             &mut tray,
+            &mut theme,
             server_shutdown.as_fd(),
         )
         .unwrap();
@@ -554,7 +619,16 @@ fn silent_or_invalid_pre_handshake_client_does_not_displace_or_stall_active() {
     };
     let server = thread::spawn(move || {
         let mut tray = NoopRemoteTrayBus;
-        run_server(listener, cfg, &mut bus, &mut tray, server_shutdown.as_fd()).unwrap();
+        let mut theme = NoopRemoteThemeBus;
+        run_server(
+            listener,
+            cfg,
+            &mut bus,
+            &mut tray,
+            &mut theme,
+            server_shutdown.as_fd(),
+        )
+        .unwrap();
     });
 
     // Attach legitimate active client C1.
@@ -640,11 +714,13 @@ fn bounded_read_drain_processes_ping_burst_and_bus_events() {
     let server_shutdown = Arc::clone(&shutdown);
     let server = thread::spawn(move || {
         let mut tray = NoopRemoteTrayBus;
+        let mut theme = NoopRemoteThemeBus;
         run_server(
             listener,
             ServerConfig::default(),
             &mut bus,
             &mut tray,
+            &mut theme,
             server_shutdown.as_fd(),
         )
         .unwrap();

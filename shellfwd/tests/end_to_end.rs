@@ -22,6 +22,7 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -50,14 +51,54 @@ use shellfwd::dbus::ZbusLocalNotifications;
 use shellfwd::dbus::ZbusRemoteNotifications;
 use shellfwd::dbus::ZbusSleepMonitor;
 use shellfwd::dbus::hints_from_dbus;
+use shellfwd::fontconfig::FontconfigOverlayWriter;
 use shellfwd::notifications::CLOSE_REASON_CLOSED;
 use shellfwd::notifications::CLOSE_REASON_DISMISSED;
 use shellfwd::notifications::CLOSE_REASON_UNDEFINED;
+use shellfwd::protocol::CAP_NOTIFICATIONS;
+use shellfwd::protocol::CAP_THEME;
 use shellfwd::protocol::CAP_TRAY;
+use shellfwd::protocol::Frame;
 use shellfwd::protocol::NotificationHints;
 use shellfwd::protocol::TrayMenuItem;
+use shellfwd::protocol::read_frame;
+use shellfwd::protocol::read_header;
+use shellfwd::protocol::write_frame;
+use shellfwd::protocol::write_header;
 use shellfwd::server::ServerConfig;
 use shellfwd::server::run_server;
+use shellfwd::theme::ACCENT_COLOR_KEY;
+use shellfwd::theme::APPEARANCE_NAMESPACE;
+use shellfwd::theme::BUTTON_LAYOUT_KEY;
+use shellfwd::theme::COLOR_SCHEME_KEY;
+use shellfwd::theme::CONTRAST_KEY;
+use shellfwd::theme::CURSOR_SIZE_KEY;
+use shellfwd::theme::CURSOR_THEME_KEY;
+use shellfwd::theme::ENABLE_ANIMATIONS_KEY;
+use shellfwd::theme::FONT_ANTIALIASING_KEY;
+use shellfwd::theme::FONT_HINTING_KEY;
+use shellfwd::theme::FONT_NAME_KEY;
+use shellfwd::theme::FONT_RGBA_ORDER_KEY;
+use shellfwd::theme::GNOME_INTERFACE_NAMESPACE;
+use shellfwd::theme::GNOME_WM_NAMESPACE;
+use shellfwd::theme::LCDFILTER_KEY;
+use shellfwd::theme::OVERLAY_SCROLLING_KEY;
+use shellfwd::theme::PORTAL_BUS_NAME;
+use shellfwd::theme::PORTAL_OBJECT_PATH;
+use shellfwd::theme::REDUCED_MOTION_KEY;
+use shellfwd::theme::SETTINGS_INTERFACE;
+use shellfwd::theme::SETTINGS_VERSION;
+use shellfwd::theme::TEXT_SCALING_FACTOR_KEY;
+use shellfwd::theme::UNSET_ACCENT_COLOR;
+use shellfwd::theme_dbus::CompositeRemoteTheme;
+use shellfwd::theme_dbus::PORTAL_ERROR_NOT_FOUND;
+use shellfwd::theme_dbus::SettingsError;
+use shellfwd::theme_dbus::ZbusLocalTheme;
+use shellfwd::theme_dbus::ZbusRemoteTheme;
+use shellfwd::theme_dbus::double_boxed_u32;
+use shellfwd::theme_dbus::parse_portal_rgb;
+use shellfwd::theme_dbus::parse_portal_str;
+use shellfwd::theme_dbus::parse_portal_u32;
 use shellfwd::tray_dbus::DbusIconPixmap;
 use shellfwd::tray_dbus::DbusMenuLayoutNode;
 use shellfwd::tray_dbus::DbusToolTip;
@@ -119,15 +160,38 @@ struct PrivateDbusDaemon {
 
 impl PrivateDbusDaemon {
     fn start(temp_dir: &Path, label: &str) -> Self {
+        Self::start_with_servicedir(temp_dir, label, None)
+    }
+
+    fn start_with_servicedir(temp_dir: &Path, label: &str, servicedir: Option<&Path>) -> Self {
         let bus_sock = temp_dir.join(format!("{label}-bus.sock"));
         let addr_arg = format!("unix:path={}", bus_sock.display());
+        let config_path = temp_dir.join(format!("{label}-bus.conf"));
+        let servicedir_xml = match servicedir {
+            Some(dir) => format!("  <servicedir>{}</servicedir>\n", dir.display()),
+            None => String::new(),
+        };
+        let config_xml = format!(
+            "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \
+             \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+             <busconfig>\n\
+               <type>session</type>\n\
+               <listen>{addr_arg}</listen>\n\
+             {servicedir_xml}\
+               <policy context=\"default\">\n\
+                 <allow send_destination=\"*\" eavesdrop=\"true\"/>\n\
+                 <allow eavesdrop=\"true\"/>\n\
+                 <allow own=\"*\"/>\n\
+               </policy>\n\
+             </busconfig>\n",
+        );
+        fs::write(&config_path, config_xml).expect("write private dbus-daemon config");
         let mut child = Command::new("dbus-daemon")
             .args([
-                "--session",
+                "--config-file",
+                config_path.to_str().expect("valid utf8 config path"),
                 "--nofork",
                 "--nopidfile",
-                "--address",
-                &addr_arg,
                 "--print-address=1",
             ])
             .stdin(Stdio::null())
@@ -429,10 +493,16 @@ struct RunningServer {
 
 impl RunningServer {
     fn start(sock_path: &Path, remote_bus_addr: &str) -> Self {
-        Self::start_with_tray(sock_path, remote_bus_addr, true)
+        Self::start_with_options(sock_path, remote_bus_addr, true, true, None)
     }
 
-    fn start_with_tray(sock_path: &Path, remote_bus_addr: &str, enable_tray: bool) -> Self {
+    fn start_with_options(
+        sock_path: &Path,
+        remote_bus_addr: &str,
+        enable_tray: bool,
+        enable_theme: bool,
+        fontconfig_overlay: Option<PathBuf>,
+    ) -> Self {
         let listener = UnixListener::bind(sock_path).expect("bind shellfwdd test socket");
         let mut bus = ZbusRemoteNotifications::connect(Some(remote_bus_addr))
             .expect("connect ZbusRemoteNotifications");
@@ -441,9 +511,20 @@ impl RunningServer {
         } else {
             None
         };
+        let portal_theme = if enable_theme {
+            ZbusRemoteTheme::try_connect(Some(remote_bus_addr))
+        } else {
+            None
+        };
+        let fc_writer = fontconfig_overlay
+            .map(|p| FontconfigOverlayWriter::new(p).expect("create FontconfigOverlayWriter"));
+        let mut theme = CompositeRemoteTheme::new(portal_theme, fc_writer);
         let mut config = ServerConfig::default();
         if tray.is_some() {
             config.supported_capabilities |= CAP_TRAY;
+        }
+        if theme.is_active() {
+            config.supported_capabilities |= CAP_THEME;
         }
         let shutdown = Arc::new(
             EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
@@ -456,6 +537,7 @@ impl RunningServer {
                 config,
                 &mut bus,
                 &mut tray,
+                &mut theme,
                 server_shutdown.as_fd(),
             )
             .expect("shellfwdd run_server exited with error");
@@ -494,6 +576,11 @@ impl RunningClient {
         } else {
             None
         };
+        let mut theme = if config.theme {
+            Some(ZbusLocalTheme::connect(Some(local_bus_addr)).expect("connect ZbusLocalTheme"))
+        } else {
+            None
+        };
         let shutdown = Arc::new(
             EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
                 .unwrap(),
@@ -501,8 +588,15 @@ impl RunningClient {
         let client_shutdown = Arc::clone(&shutdown);
         let sock = sock_path.to_path_buf();
         let handle = thread::spawn(move || {
-            run_client(&sock, config, &mut bus, &mut tray, client_shutdown.as_fd())
-                .expect("shellfwd run_client exited with error");
+            run_client(
+                &sock,
+                config,
+                &mut bus,
+                &mut tray,
+                &mut theme,
+                client_shutdown.as_fd(),
+            )
+            .expect("shellfwd run_client exited with error");
         });
         Self {
             shutdown,
@@ -2368,5 +2462,1107 @@ mod tests {
                 "timed out waiting for notification after watcher conflict",
             );
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct MockPortalState {
+        color_scheme: u32,
+        contrast: u32,
+        accent_color: Option<[f64; 3]>,
+        reduced_motion: u32,
+        font_name: Option<String>,
+        text_scaling_factor: Option<f64>,
+        cursor_theme: Option<String>,
+        cursor_size: Option<i32>,
+        enable_animations: Option<bool>,
+        overlay_scrolling: Option<bool>,
+        font_hinting: Option<String>,
+        font_antialiasing: Option<String>,
+        font_rgba_order: Option<String>,
+        lcdfilter: Option<String>,
+        button_layout: Option<String>,
+    }
+
+    struct MockPortalV2Iface {
+        state: Arc<Mutex<MockPortalState>>,
+    }
+
+    #[interface(name = "org.freedesktop.portal.Settings")]
+    impl MockPortalV2Iface {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            SETTINGS_VERSION
+        }
+
+        fn read_all(
+            &self,
+            namespaces: Vec<String>,
+        ) -> HashMap<String, HashMap<String, OwnedValue>> {
+            let _ = namespaces;
+            let g = self.state.lock().unwrap();
+            let mut out = HashMap::new();
+            let mut app = HashMap::new();
+            app.insert(
+                COLOR_SCHEME_KEY.to_string(),
+                OwnedValue::from(g.color_scheme),
+            );
+            app.insert(CONTRAST_KEY.to_string(), OwnedValue::from(g.contrast));
+            app.insert(
+                REDUCED_MOTION_KEY.to_string(),
+                OwnedValue::from(g.reduced_motion),
+            );
+            if let Some([r, gr, b]) = g.accent_color {
+                app.insert(
+                    ACCENT_COLOR_KEY.to_string(),
+                    OwnedValue::try_from(Value::from((r, gr, b))).unwrap(),
+                );
+            }
+            out.insert(APPEARANCE_NAMESPACE.to_string(), app);
+
+            let mut iface = HashMap::new();
+            // Include an un-allowlisted GNOME key to prove shellfwd drops it.
+            iface.insert(
+                "clock-format".to_string(),
+                OwnedValue::try_from(Value::from("24h")).unwrap(),
+            );
+            if let Some(s) = &g.font_name {
+                iface.insert(
+                    FONT_NAME_KEY.to_string(),
+                    OwnedValue::try_from(Value::from(s.clone())).unwrap(),
+                );
+            }
+            if let Some(v) = g.text_scaling_factor {
+                iface.insert(TEXT_SCALING_FACTOR_KEY.to_string(), OwnedValue::from(v));
+            }
+            if let Some(s) = &g.cursor_theme {
+                iface.insert(
+                    CURSOR_THEME_KEY.to_string(),
+                    OwnedValue::try_from(Value::from(s.clone())).unwrap(),
+                );
+            }
+            if let Some(v) = g.cursor_size {
+                iface.insert(CURSOR_SIZE_KEY.to_string(), OwnedValue::from(v));
+            }
+            if let Some(v) = g.enable_animations {
+                iface.insert(ENABLE_ANIMATIONS_KEY.to_string(), OwnedValue::from(v));
+            }
+            if let Some(v) = g.overlay_scrolling {
+                iface.insert(OVERLAY_SCROLLING_KEY.to_string(), OwnedValue::from(v));
+            }
+            if let Some(s) = &g.font_hinting {
+                iface.insert(
+                    FONT_HINTING_KEY.to_string(),
+                    OwnedValue::try_from(Value::from(s.clone())).unwrap(),
+                );
+            }
+            if let Some(s) = &g.font_antialiasing {
+                iface.insert(
+                    FONT_ANTIALIASING_KEY.to_string(),
+                    OwnedValue::try_from(Value::from(s.clone())).unwrap(),
+                );
+            }
+            if let Some(s) = &g.font_rgba_order {
+                iface.insert(
+                    FONT_RGBA_ORDER_KEY.to_string(),
+                    OwnedValue::try_from(Value::from(s.clone())).unwrap(),
+                );
+            }
+            if let Some(s) = &g.lcdfilter {
+                iface.insert(
+                    LCDFILTER_KEY.to_string(),
+                    OwnedValue::try_from(Value::from(s.clone())).unwrap(),
+                );
+            }
+            out.insert(GNOME_INTERFACE_NAMESPACE.to_string(), iface);
+
+            if let Some(layout) = &g.button_layout {
+                let mut wm = HashMap::new();
+                wm.insert(
+                    BUTTON_LAYOUT_KEY.to_string(),
+                    OwnedValue::try_from(Value::from(layout.clone())).unwrap(),
+                );
+                out.insert(GNOME_WM_NAMESPACE.to_string(), wm);
+            }
+            out
+        }
+
+        fn read_one(&self, namespace: &str, key: &str) -> Result<OwnedValue, SettingsError> {
+            let all = self.read_all(Vec::new());
+            all.get(namespace)
+                .and_then(|m| m.get(key))
+                .and_then(|v| v.try_clone().ok())
+                .ok_or_else(|| SettingsError::NotFound(format!("Missing {namespace}/{key}.")))
+        }
+
+        #[zbus(signal)]
+        async fn setting_changed(
+            emitter: &SignalEmitter<'_>,
+            namespace: &str,
+            key: &str,
+            value: Value<'_>,
+        ) -> zbus::Result<()>;
+    }
+
+    struct MockLocalPortal {
+        conn: Option<Connection>,
+        state: Arc<Mutex<MockPortalState>>,
+    }
+
+    impl MockLocalPortal {
+        fn start(bus_addr: &str, color_scheme: u32, contrast: u32) -> Self {
+            Self::start_with_state(
+                bus_addr,
+                MockPortalState {
+                    color_scheme,
+                    contrast,
+                    ..MockPortalState::default()
+                },
+            )
+        }
+
+        fn start_with_state(bus_addr: &str, initial: MockPortalState) -> Self {
+            let state = Arc::new(Mutex::new(initial));
+            let iface = MockPortalV2Iface {
+                state: Arc::clone(&state),
+            };
+            let conn = Builder::address(bus_addr)
+                .expect("valid bus addr")
+                .serve_at(PORTAL_OBJECT_PATH, iface)
+                .expect("serve mock portal")
+                .name(PORTAL_BUS_NAME)
+                .expect("claim org.freedesktop.portal.Desktop")
+                .build()
+                .expect("connect mock portal");
+            Self {
+                conn: Some(conn),
+                state,
+            }
+        }
+
+        fn emit_setting_changed(&self, namespace: &str, key: &str, value: Value<'_>) {
+            let conn = self.conn.as_ref().unwrap();
+            let emitter = SignalEmitter::new(conn.inner(), PORTAL_OBJECT_PATH).unwrap();
+            zbus::block_on(MockPortalV2Iface::setting_changed(
+                &emitter, namespace, key, value,
+            ))
+            .unwrap();
+        }
+
+        fn stop(&mut self) {
+            if let Some(conn) = self.conn.take() {
+                let _ = conn.close();
+            }
+        }
+    }
+
+    impl Drop for MockLocalPortal {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    struct MockPortalV1Iface {
+        state: Arc<Mutex<MockPortalState>>,
+    }
+
+    #[interface(name = "org.freedesktop.portal.Settings")]
+    impl MockPortalV1Iface {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn read(&self, namespace: &str, key: &str) -> Result<OwnedValue, SettingsError> {
+            let guard = self.state.lock().unwrap();
+            if namespace == APPEARANCE_NAMESPACE {
+                match key {
+                    COLOR_SCHEME_KEY => return Ok(double_boxed_u32(guard.color_scheme)),
+                    CONTRAST_KEY => return Ok(double_boxed_u32(guard.contrast)),
+                    _ => {},
+                }
+            }
+            Err(SettingsError::NotFound(format!(
+                "Mock v1 portal missing {namespace}/{key}.",
+            )))
+        }
+    }
+
+    struct MockLocalPortalV1 {
+        conn: Option<Connection>,
+    }
+
+    impl MockLocalPortalV1 {
+        fn start(bus_addr: &str, color_scheme: u32, contrast: u32) -> Self {
+            let state = Arc::new(Mutex::new(MockPortalState {
+                color_scheme,
+                contrast,
+                ..MockPortalState::default()
+            }));
+            let conn = Builder::address(bus_addr)
+                .expect("valid bus addr")
+                .serve_at(PORTAL_OBJECT_PATH, MockPortalV1Iface { state })
+                .expect("serve mock v1 portal")
+                .name(PORTAL_BUS_NAME)
+                .expect("claim org.freedesktop.portal.Desktop")
+                .build()
+                .expect("connect mock v1 portal");
+            Self { conn: Some(conn) }
+        }
+    }
+
+    impl Drop for MockLocalPortalV1 {
+        fn drop(&mut self) {
+            if let Some(conn) = self.conn.take() {
+                let _ = conn.close();
+            }
+        }
+    }
+
+    struct RemoteThemeSignalCollector {
+        conn: Option<Connection>,
+        received: Arc<Mutex<VecDeque<(String, String, String, OwnedValue)>>>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl RemoteThemeSignalCollector {
+        fn start(remote_bus_addr: &str) -> Self {
+            let conn = Builder::address(remote_bus_addr)
+                .expect("valid remote bus addr")
+                .build()
+                .expect("connect remote theme signal collector");
+            let rule = MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .interface(SETTINGS_INTERFACE)
+                .unwrap()
+                .member("SettingChanged")
+                .unwrap()
+                .path(PORTAL_OBJECT_PATH)
+                .unwrap()
+                .build();
+            let iter = MessageIterator::for_match_rule(rule, &conn, Some(128)).unwrap();
+            let received = Arc::new(Mutex::new(VecDeque::new()));
+            let rec_clone = Arc::clone(&received);
+            let thread = thread::spawn(move || {
+                for msg_res in iter {
+                    let Ok(msg) = msg_res else { break };
+                    if let Ok((ns, key, val)) =
+                        msg.body().deserialize::<(String, String, OwnedValue)>()
+                    {
+                        let sig = val.value_signature().to_string();
+                        rec_clone.lock().unwrap().push_back((ns, key, sig, val));
+                    }
+                }
+            });
+            Self {
+                conn: Some(conn),
+                received,
+                thread: Some(thread),
+            }
+        }
+
+        fn wait_for_signal(&self, timeout: Duration) -> (String, String, String, OwnedValue) {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(sig) = self.received.lock().unwrap().pop_front() {
+                    return sig;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for remote SettingChanged signal",
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for RemoteThemeSignalCollector {
+        fn drop(&mut self) {
+            if let Some(conn) = self.conn.take() {
+                let _ = conn.close();
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn call_remote_read_one(conn: &Connection, namespace: &str, key: &str) -> OwnedValue {
+        conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            PORTAL_OBJECT_PATH,
+            Some(SETTINGS_INTERFACE),
+            "ReadOne",
+            &(namespace, key),
+        )
+        .expect("call ReadOne")
+        .body()
+        .deserialize()
+        .expect("decode ReadOne reply")
+    }
+
+    fn call_remote_read(conn: &Connection, namespace: &str, key: &str) -> OwnedValue {
+        conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            PORTAL_OBJECT_PATH,
+            Some(SETTINGS_INTERFACE),
+            "Read",
+            &(namespace, key),
+        )
+        .expect("call Read")
+        .body()
+        .deserialize()
+        .expect("decode Read reply")
+    }
+
+    fn call_remote_read_all(
+        conn: &Connection,
+        namespaces: &[&str],
+    ) -> HashMap<String, HashMap<String, OwnedValue>> {
+        conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            PORTAL_OBJECT_PATH,
+            Some(SETTINGS_INTERFACE),
+            "ReadAll",
+            &(namespaces,),
+        )
+        .expect("call ReadAll")
+        .body()
+        .deserialize()
+        .expect("decode ReadAll reply")
+    }
+
+    #[test]
+    fn two_bus_theme_sync_queries_live_switch_dedup_disconnect_and_portal_restart() {
+        let tmp = TempDir::new("shellfwd_e2e_theme");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        let _local_notif = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let mut local_portal = MockLocalPortal::start_with_state(
+            &local_bus.address,
+            MockPortalState {
+                color_scheme: 1,
+                contrast: 1,
+                accent_color: Some([0.2, 0.5, 0.9]),
+                reduced_motion: 1,
+                font_name: Some("Cantarell 11".to_string()),
+                text_scaling_factor: Some(1.25),
+                cursor_theme: Some("Adwaita".to_string()),
+                cursor_size: Some(24),
+                enable_animations: Some(false),
+                overlay_scrolling: Some(true),
+                font_hinting: Some("slight".to_string()),
+                font_antialiasing: Some("rgba".to_string()),
+                font_rgba_order: Some("rgb".to_string()),
+                lcdfilter: Some("default".to_string()),
+                button_layout: Some("appmenu:minimize,maximize,close".to_string()),
+            },
+        );
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+        let signals = RemoteThemeSignalCollector::start(&remote_bus.address);
+        let mut client = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                reconnect: false,
+                ..ClientConfig::default()
+            },
+        );
+
+        let remote_app = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+
+        // Verify lowercase `version` property == 2 per freedesktop portal spec.
+        let version: u32 = read_dbus_prop(
+            &remote_app,
+            PORTAL_BUS_NAME,
+            PORTAL_OBJECT_PATH,
+            SETTINGS_INTERFACE,
+            "version",
+        );
+        assert_eq!(version, SETTINGS_VERSION);
+
+        // 1. Initial sync propagates all 15 allowlisted settings via SettingChanged
+        //    (and NEVER propagates un-allowlisted `clock-format`).
+        let mut initial_keys = Vec::new();
+        for _ in 0..15 {
+            let (ns, key, sig, val) = signals.wait_for_signal(TEST_TIMEOUT);
+            if key == ACCENT_COLOR_KEY {
+                assert_eq!(sig, "(ddd)");
+                assert_eq!(parse_portal_rgb(&val), Some([0.2, 0.5, 0.9]));
+            }
+            initial_keys.push((ns, key, sig));
+        }
+        assert!(initial_keys.contains(&(
+            APPEARANCE_NAMESPACE.to_string(),
+            COLOR_SCHEME_KEY.to_string(),
+            "u".to_string(),
+        )));
+        assert!(initial_keys.contains(&(
+            APPEARANCE_NAMESPACE.to_string(),
+            ACCENT_COLOR_KEY.to_string(),
+            "(ddd)".to_string(),
+        )));
+        assert!(initial_keys.contains(&(
+            GNOME_INTERFACE_NAMESPACE.to_string(),
+            FONT_HINTING_KEY.to_string(),
+            "s".to_string(),
+        )));
+        assert!(initial_keys.contains(&(
+            GNOME_WM_NAMESPACE.to_string(),
+            BUTTON_LAYOUT_KEY.to_string(),
+            "s".to_string(),
+        )));
+
+        // ReadOne returns single-boxed variants with exact D-Bus signatures.
+        let cs_one = call_remote_read_one(&remote_app, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY);
+        assert_eq!(cs_one.value_signature().to_string(), "u");
+        assert_eq!(u32::try_from(&cs_one).unwrap(), 1);
+
+        let accent_one = call_remote_read_one(&remote_app, APPEARANCE_NAMESPACE, ACCENT_COLOR_KEY);
+        assert_eq!(accent_one.value_signature().to_string(), "(ddd)");
+        assert_eq!(parse_portal_rgb(&accent_one), Some([0.2, 0.5, 0.9]));
+
+        let hint_one =
+            call_remote_read_one(&remote_app, GNOME_INTERFACE_NAMESPACE, FONT_HINTING_KEY);
+        assert_eq!(hint_one.value_signature().to_string(), "s");
+        assert_eq!(parse_portal_str(&hint_one), Some("slight"));
+
+        let layout_one = call_remote_read_one(&remote_app, GNOME_WM_NAMESPACE, BUTTON_LAYOUT_KEY);
+        assert_eq!(
+            parse_portal_str(&layout_one),
+            Some("appmenu:minimize,maximize,close")
+        );
+
+        // Read returns DOUBLE-boxed v(v(...)) variants per Settings v1 quirk.
+        let cs_read = call_remote_read(&remote_app, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY);
+        assert_eq!(cs_read.value_signature().to_string(), "v");
+        assert!(matches!(
+            &*cs_read,
+            Value::Value(inner) if matches!(inner.as_ref(), Value::U32(1))
+        ));
+        let accent_read = call_remote_read(&remote_app, APPEARANCE_NAMESPACE, ACCENT_COLOR_KEY);
+        assert_eq!(accent_read.value_signature().to_string(), "v");
+        assert_eq!(parse_portal_rgb(&accent_read), Some([0.2, 0.5, 0.9]));
+
+        // ReadAll handles empty, exact, glob, and non-matching namespace filters
+        // and omits un-allowlisted keys like `clock-format`.
+        let all_map = call_remote_read_all(&remote_app, &[]);
+        assert_eq!(all_map.len(), 3);
+        assert!(!all_map[GNOME_INTERFACE_NAMESPACE].contains_key("clock-format"));
+        assert_eq!(
+            parse_portal_str(&all_map[GNOME_INTERFACE_NAMESPACE][FONT_NAME_KEY]),
+            Some("Cantarell 11"),
+        );
+        assert_eq!(
+            call_remote_read_all(&remote_app, &["org.gnome.desktop.*"]).len(),
+            2,
+        );
+        assert!(call_remote_read_all(&remote_app, &["org.other"]).is_empty());
+
+        // Unknown / un-allowlisted keys return org.freedesktop.portal.Error.NotFound.
+        for method in ["ReadOne", "Read"] {
+            let err = remote_app
+                .call_method(
+                    Some(PORTAL_BUS_NAME),
+                    PORTAL_OBJECT_PATH,
+                    Some(SETTINGS_INTERFACE),
+                    method,
+                    &(GNOME_INTERFACE_NAMESPACE, "clock-format"),
+                )
+                .unwrap_err();
+            match err {
+                zbus::Error::MethodError(name, _, _) => {
+                    assert_eq!(name.as_str(), PORTAL_ERROR_NOT_FOUND);
+                },
+                other => panic!("expected MethodError({PORTAL_ERROR_NOT_FOUND}), got {other:?}"),
+            }
+        }
+
+        // 2. Live local theme, accent-color clear, and font-hinting switch.
+        {
+            let mut g = local_portal.state.lock().unwrap();
+            g.color_scheme = 2;
+            g.accent_color = None;
+            g.font_hinting = Some("full".to_string());
+        }
+        local_portal.emit_setting_changed(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, Value::U32(2));
+        local_portal.emit_setting_changed(
+            APPEARANCE_NAMESPACE,
+            ACCENT_COLOR_KEY,
+            Value::from((-1.0f64, -1.0f64, -1.0f64)),
+        );
+        local_portal.emit_setting_changed(
+            GNOME_INTERFACE_NAMESPACE,
+            FONT_HINTING_KEY,
+            Value::from("full"),
+        );
+
+        let mut switch_events = HashMap::new();
+        for _ in 0..3 {
+            let (ns, key, sig, val) = signals.wait_for_signal(TEST_TIMEOUT);
+            switch_events.insert((ns, key), (sig, val));
+        }
+        assert_eq!(
+            parse_portal_u32(
+                &switch_events[&(
+                    APPEARANCE_NAMESPACE.to_string(),
+                    COLOR_SCHEME_KEY.to_string()
+                )]
+                    .1
+            ),
+            Some(2),
+        );
+        assert_eq!(
+            parse_portal_rgb(
+                &switch_events[&(
+                    APPEARANCE_NAMESPACE.to_string(),
+                    ACCENT_COLOR_KEY.to_string()
+                )]
+                    .1
+            ),
+            Some(UNSET_ACCENT_COLOR),
+        );
+        assert_eq!(
+            parse_portal_str(
+                &switch_events[&(
+                    GNOME_INTERFACE_NAMESPACE.to_string(),
+                    FONT_HINTING_KEY.to_string()
+                )]
+                    .1
+            ),
+            Some("full"),
+        );
+
+        // 3. Unchanged repeat and un-allowlisted noise do NOT emit SettingChanged:
+        //    send duplicate color-scheme=2, un-allowlisted key, then contrast=0 fence.
+        local_portal.emit_setting_changed(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, Value::U32(2));
+        local_portal.emit_setting_changed(
+            GNOME_INTERFACE_NAMESPACE,
+            "clock-format",
+            Value::from("12h"),
+        );
+        local_portal.emit_setting_changed("org.other.ns", "ignored", Value::U32(9));
+        local_portal.state.lock().unwrap().contrast = 0;
+        local_portal.emit_setting_changed(APPEARANCE_NAMESPACE, CONTRAST_KEY, Value::U32(0));
+        let (fence_ns, fence_key, fence_sig, fence_val) = signals.wait_for_signal(TEST_TIMEOUT);
+        assert_eq!(fence_ns, APPEARANCE_NAMESPACE);
+        assert_eq!(fence_key, CONTRAST_KEY);
+        assert_eq!(fence_sig, "u");
+        assert_eq!(parse_portal_u32(&fence_val), Some(0));
+
+        // 4. Last synced state is preserved across client disconnect.
+        client.stop();
+        assert_eq!(
+            parse_portal_u32(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            )),
+            Some(2),
+        );
+        assert_eq!(
+            parse_portal_str(&call_remote_read_one(
+                &remote_app,
+                GNOME_INTERFACE_NAMESPACE,
+                FONT_HINTING_KEY,
+            )),
+            Some("full"),
+        );
+
+        // 5. Reconnect client and restart local portal with new values ->
+        //    NameOwnerChanged triggers automatic re-query & sync.
+        let _reconnected = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                reconnect: false,
+                ..ClientConfig::default()
+            },
+        );
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while call_remote_get_capabilities(&remote_app) != vec!["body".to_string()] {
+            assert!(
+                Instant::now() < deadline,
+                "reconnected client handshake timed out",
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        local_portal.stop();
+        let _restarted_portal = MockLocalPortal::start(&local_bus.address, 1, 1);
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let cs = parse_portal_u32(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            ));
+            let ct = parse_portal_u32(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                CONTRAST_KEY,
+            ));
+            if cs == Some(1) && ct == Some(1) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for restarted portal sync (got cs={cs:?}, ct={ct:?})",
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn two_bus_theme_missing_local_portal_and_v1_read_fallback_work_gracefully() {
+        let tmp = TempDir::new("shellfwd_e2e_theme_v1");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        let local_daemon = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+        let _client = RunningClient::start(&sock_path, &local_bus.address, ClientConfig::default());
+
+        let remote_app = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+
+        // Notifications work fine despite missing local portal.
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let _ = call_remote_notify(
+                &remote_app,
+                "App",
+                0,
+                "",
+                "no-portal-ok",
+                "still works",
+                &[],
+                HashMap::new(),
+                -1,
+            );
+            thread::sleep(Duration::from_millis(30));
+            if local_daemon
+                .state
+                .lock()
+                .unwrap()
+                .notifications
+                .iter()
+                .any(|n| n.summary == "no-portal-ok")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for notification with missing local portal",
+            );
+        }
+
+        // Start a v1-only local portal (no ReadAll/ReadOne, only double-boxed Read).
+        let _v1_portal = MockLocalPortalV1::start(&local_bus.address, 1, 1);
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let cs = parse_portal_u32(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            ));
+            let ct = parse_portal_u32(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                CONTRAST_KEY,
+            ));
+            if cs == Some(1) && ct == Some(1) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for late v1 portal Read fallback sync (got cs={cs:?}, ct={ct:?})",
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn theme_disabled_flag_leaves_cap_theme_unnegotiated() {
+        let tmp = TempDir::new("shellfwd_e2e_theme_off");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        let local_daemon = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let _local_portal = MockLocalPortal::start(&local_bus.address, 1, 1);
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+
+        // Verify capability negotiation directly on the wire when client omits CAP_THEME.
+        {
+            let mut raw = UnixStream::connect(&sock_path).unwrap();
+            raw.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            write_header(&mut raw).unwrap();
+            write_frame(
+                &mut raw,
+                &Frame::ClientHello {
+                    capabilities: CAP_NOTIFICATIONS,
+                },
+            )
+            .unwrap();
+            read_header(&mut raw).unwrap();
+            let Frame::ServerHello { capabilities } = read_frame(&mut raw).unwrap() else {
+                panic!("expected ServerHello");
+            };
+            assert_eq!(capabilities & CAP_THEME, 0);
+        }
+
+        let _client = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                theme: false,
+                ..ClientConfig::default()
+            },
+        );
+        let remote_app = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let _ = call_remote_notify(
+                &remote_app,
+                "App",
+                0,
+                "",
+                "theme-off-ok",
+                "works without theme",
+                &[],
+                HashMap::new(),
+                -1,
+            );
+            thread::sleep(Duration::from_millis(30));
+            if local_daemon
+                .state
+                .lock()
+                .unwrap()
+                .notifications
+                .iter()
+                .any(|n| n.summary == "theme-off-ok")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for notification while theme disabled",
+            );
+        }
+
+        assert_eq!(
+            parse_portal_u32(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            )),
+            Some(0),
+        );
+        assert_eq!(
+            parse_portal_u32(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                CONTRAST_KEY,
+            )),
+            Some(0),
+        );
+    }
+
+    #[test]
+    fn shellfwdd_degrades_cleanly_when_existing_portal_owns_bus_name() {
+        let tmp = TempDir::new("shellfwd_e2e_portal_conflict");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        // Pre-claim org.freedesktop.portal.Desktop on the remote bus.
+        let _existing_remote_portal = MockLocalPortal::start(&remote_bus.address, 2, 0);
+        let local_daemon = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let _local_portal = MockLocalPortal::start(&local_bus.address, 1, 1);
+        let local_watcher = MockLocalWatcher::start(&local_bus.address);
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+
+        // Verify shellfwdd does NOT advertise CAP_THEME when portal name is taken.
+        {
+            let mut raw = UnixStream::connect(&sock_path).unwrap();
+            raw.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            write_header(&mut raw).unwrap();
+            write_frame(
+                &mut raw,
+                &Frame::ClientHello {
+                    capabilities: CAP_NOTIFICATIONS | CAP_TRAY | CAP_THEME,
+                },
+            )
+            .unwrap();
+            read_header(&mut raw).unwrap();
+            let Frame::ServerHello { capabilities } = read_frame(&mut raw).unwrap() else {
+                panic!("expected ServerHello");
+            };
+            assert_eq!(capabilities & CAP_NOTIFICATIONS, CAP_NOTIFICATIONS);
+            assert_eq!(capabilities & CAP_TRAY, CAP_TRAY);
+            assert_eq!(capabilities & CAP_THEME, 0);
+        }
+
+        let _remote_tray =
+            MockRemoteTrayApp::start(&remote_bus.address, "/StatusNotifierItem", "/MenuBar");
+        let _client = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                tray: true,
+                theme: true,
+                ..ClientConfig::default()
+            },
+        );
+
+        let _ = local_watcher.wait_for_items(1);
+
+        let remote_app = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let _ = call_remote_notify(
+                &remote_app,
+                "App",
+                0,
+                "",
+                "portal-conflict-ok",
+                "notifications and tray survived",
+                &[],
+                HashMap::new(),
+                -1,
+            );
+            thread::sleep(Duration::from_millis(30));
+            if local_daemon
+                .state
+                .lock()
+                .unwrap()
+                .notifications
+                .iter()
+                .any(|n| n.summary == "portal-conflict-ok")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for notification after portal conflict",
+            );
+        }
+
+        // Existing remote portal remains untouched serving (2, 0).
+        assert_eq!(
+            parse_portal_u32(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            )),
+            Some(2),
+        );
+    }
+
+    #[test]
+    fn two_bus_activatable_portal_skips_bus_squatting_while_fontconfig_overlay_and_reconnect_work()
+    {
+        let tmp = TempDir::new("shellfwd_e2e_activatable_fc");
+        let service_dir = tmp.path().join("dbus-services");
+        fs::create_dir_all(&service_dir).unwrap();
+        // Install a mock activatable portal service file on the remote bus so
+        // ListActivatableNames() includes org.freedesktop.portal.Desktop.
+        fs::write(
+            service_dir.join("org.freedesktop.portal.Desktop.service"),
+            "[D-BUS Service]\nName=org.freedesktop.portal.Desktop\nExec=/bin/false\n",
+        )
+        .unwrap();
+
+        let remote_bus =
+            PrivateDbusDaemon::start_with_servicedir(tmp.path(), "remote", Some(&service_dir));
+        let local_bus_1 = PrivateDbusDaemon::start(tmp.path(), "local1");
+        let local_bus_2 = PrivateDbusDaemon::start(tmp.path(), "local2");
+
+        // Part A: without --fontconfig-overlay, shellfwdd skips claiming
+        // org.freedesktop.portal.Desktop AND does not advertise CAP_THEME.
+        {
+            let sock_a = tmp.path().join("shellfwd-no-fc.sock");
+            let _server_a = RunningServer::start(&sock_a, &remote_bus.address);
+            let mut raw = UnixStream::connect(&sock_a).unwrap();
+            raw.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            write_header(&mut raw).unwrap();
+            write_frame(
+                &mut raw,
+                &Frame::ClientHello {
+                    capabilities: CAP_NOTIFICATIONS | CAP_THEME,
+                },
+            )
+            .unwrap();
+            read_header(&mut raw).unwrap();
+            let Frame::ServerHello { capabilities } = read_frame(&mut raw).unwrap() else {
+                panic!("expected ServerHello");
+            };
+            assert_eq!(capabilities & CAP_THEME, 0);
+
+            let check_conn = Builder::address(remote_bus.address.as_str())
+                .unwrap()
+                .build()
+                .unwrap();
+            let has_owner: bool = check_conn
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "NameHasOwner",
+                    &(PORTAL_BUS_NAME,),
+                )
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap();
+            assert!(
+                !has_owner,
+                "shellfwdd must not squat on activatable org.freedesktop.portal.Desktop",
+            );
+        }
+
+        // Part B: with --fontconfig-overlay, shellfwdd STILL does not squat on
+        // org.freedesktop.portal.Desktop, yet negotiates CAP_THEME and updates
+        // the atomic FONTCONFIG_FILE overlay across live changes and
+        // heterogeneous client reconnects.
+        let session_dir = tmp.path().join("session-rt");
+        let overlay_path = session_dir.join("fonts.conf");
+        let sock_b = tmp.path().join("shellfwd-fc.sock");
+        let _server_b = RunningServer::start_with_options(
+            &sock_b,
+            &remote_bus.address,
+            false,
+            true,
+            Some(overlay_path.clone()),
+        );
+
+        // Initial passthrough overlay exists immediately on startup.
+        let initial_xml = fs::read_to_string(&overlay_path).unwrap();
+        assert!(!initial_xml.contains("<match"));
+
+        // Confirm org.freedesktop.portal.Desktop is still unowned on remote bus.
+        let check_conn = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let has_owner: bool = check_conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &(PORTAL_BUS_NAME,),
+            )
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        assert!(!has_owner);
+
+        // Client 1: Linux desktop with slight hinting + rgba + rgb.
+        let _notif_1 = MockLocalDaemon::start(&local_bus_1.address, vec!["body".to_string()]);
+        let portal_1 = MockLocalPortal::start_with_state(
+            &local_bus_1.address,
+            MockPortalState {
+                color_scheme: 1,
+                font_hinting: Some("slight".to_string()),
+                font_antialiasing: Some("rgba".to_string()),
+                font_rgba_order: Some("rgb".to_string()),
+                ..MockPortalState::default()
+            },
+        );
+        let mut client_1 = RunningClient::start(
+            &sock_b,
+            &local_bus_1.address,
+            ClientConfig {
+                reconnect: false,
+                ..ClientConfig::default()
+            },
+        );
+
+        let wait_overlay = |needle: &str| {
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            loop {
+                let xml = fs::read_to_string(&overlay_path).unwrap();
+                if xml.contains(needle) {
+                    return xml;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {needle:?} in Fontconfig overlay:\n{xml}",
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let xml_1 = wait_overlay("<const>hintslight</const>");
+        assert!(xml_1.contains("<const>rgb</const>"));
+        assert!(xml_1.contains("<const>lcddefault</const>"));
+
+        // Live SettingChanged updates overlay atomically.
+        {
+            let mut g = portal_1.state.lock().unwrap();
+            g.font_hinting = Some("full".to_string());
+            g.font_rgba_order = Some("bgr".to_string());
+            g.lcdfilter = Some("light".to_string());
+        }
+        portal_1.emit_setting_changed(
+            GNOME_INTERFACE_NAMESPACE,
+            FONT_HINTING_KEY,
+            Value::from("full"),
+        );
+        portal_1.emit_setting_changed(
+            GNOME_INTERFACE_NAMESPACE,
+            FONT_RGBA_ORDER_KEY,
+            Value::from("bgr"),
+        );
+        portal_1.emit_setting_changed(
+            GNOME_INTERFACE_NAMESPACE,
+            LCDFILTER_KEY,
+            Value::from("light"),
+        );
+        let xml_live = wait_overlay("<const>lcdlight</const>");
+        assert!(xml_live.contains("<const>hintfull</const>"));
+        assert!(xml_live.contains("<const>bgr</const>"));
+
+        // Disconnect Client 1, then attach heterogeneous Client 2 (HiDPI
+        // grayscale + no hinting -> rgba=none, lcdnone).
+        client_1.stop();
+        let _notif_2 = MockLocalDaemon::start(&local_bus_2.address, vec!["body".to_string()]);
+        let _portal_2 = MockLocalPortal::start_with_state(
+            &local_bus_2.address,
+            MockPortalState {
+                color_scheme: 2,
+                font_hinting: Some("none".to_string()),
+                font_antialiasing: Some("grayscale".to_string()),
+                ..MockPortalState::default()
+            },
+        );
+        let _client_2 = RunningClient::start(
+            &sock_b,
+            &local_bus_2.address,
+            ClientConfig {
+                reconnect: false,
+                ..ClientConfig::default()
+            },
+        );
+        let xml_2 = wait_overlay("<const>hintnone</const>");
+        assert!(xml_2.contains("<edit name=\"hinting\" mode=\"assign\"><bool>false</bool></edit>"));
+        assert!(xml_2.contains("<edit name=\"rgba\" mode=\"assign\"><const>none</const></edit>"));
+        assert!(xml_2.contains("<const>lcdnone</const>"));
     }
 }

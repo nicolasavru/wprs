@@ -5,43 +5,57 @@ Standalone desktop shell forwarding bridge over Unix stream sockets.
 `shellfwd` forwards desktop notifications (`org.freedesktop.Notifications`,
 including RGBA `image-data` hints, `replaces_id`, action buttons, and
 bidirectional `ActivationToken` / `ActionInvoked` / `NotificationClosed`
-signals) and optional system-tray icons (`org.kde.StatusNotifierWatcher` /
-`org.kde.StatusNotifierItem` and `com.canonical.dbusmenu`, including remote
-`IconThemePath` PNG resolution, `ProvideXdgActivationToken`, and dynamic
-`AboutToShow` menu updates) from a remote Linux session D-Bus to your local
-workstation over a single Unix stream socket (for example forwarded via SSH
-`-L`).
+signals), desktop appearance, interface, and font-rendering settings
+(`org.freedesktop.portal.Settings` plus an optional atomic per-session
+`FONTCONFIG_FILE` overlay), and optional system-tray icons
+(`org.kde.StatusNotifierWatcher` / `org.kde.StatusNotifierItem` and
+`com.canonical.dbusmenu`, including remote `IconThemePath` PNG resolution,
+`ProvideXdgActivationToken`, and dynamic `AboutToShow` menu updates) over a
+single Unix stream socket (for example forwarded via SSH `-L`).
 
 ## Architecture
 
 ```text
 Remote host                               Local workstation
 +---------------------------------+       +---------------------------------+
-| Remote apps (browser, CLI, IDE) |       | Local notification daemon &     |
-|   | Notifications + SNI/Menu    |       | StatusNotifierWatcher / panel   |
+| Remote apps (browser, CLI, IDE) |       | Local notification daemon,      |
+|   | Notifications, SNI/Menu,    |       | StatusNotifierWatcher / panel,  |
+|   | portal.Settings & Fontconfig|       | & org.freedesktop.portal.Settings|
 |   v                             |       |   ^                             |
 |     shellfwdd                   |  SSH  |     shellfwd                    |
 |   - Non-blocking remote IDs     | <===> |   - remote_id <-> local_id map  |
 |   - Detached NotificationClosed | Unix  |   - Body XML-escape & --prefix  |
-|   - Remote SNI/DBusMenu cache   | sock  |   - Optional --tray SNI/Menu    |
-|   - IconThemePath PNG decode    |       |   - XDG activation token relay  |
+|   - Remote SNI/DBusMenu cache   | sock  |   - Portal theme/font observer  |
+|   - IconThemePath PNG decode    |       |   - Optional --tray SNI/Menu    |
+|   - Portal Settings v2 & FC XML |       |   - XDG activation token relay  |
 |   - Async pre-handshake slots   |       |   - BootTime & sleep-resume     |
 |   - 0% idle CPU while detached  |       |   - Bounded reconnect backoff   |
 +---------------------------------+       +---------------------------------+
 ```
 
 - **`shellfwdd`** (remote user daemon): claims `org.freedesktop.Notifications`
-  (and optionally `org.kde.StatusNotifierWatcher`) on the remote session D-Bus
-  and listens on `$XDG_RUNTIME_DIR/shellfwd.sock` (`0600`, or a verified `0700`
-  per-UID temp fallback dir when `XDG_RUNTIME_DIR` is unset) or via user
-  systemd socket activation. Returns allocated non-zero notification IDs
+  (and by default `org.kde.StatusNotifierWatcher` and
+  `org.freedesktop.portal.Desktop` / `org.freedesktop.portal.Settings` v2 at
+  `/org/freedesktop/portal/desktop`) on the remote session D-Bus and listens on
+  `$XDG_RUNTIME_DIR/shellfwd.sock` (`0600`, or a verified `0700` per-UID temp
+  fallback dir when `XDG_RUNTIME_DIR` is unset) or via user systemd socket
+  activation. Before claiming `org.freedesktop.portal.Desktop`, `shellfwdd`
+  checks `ListActivatableNames()` and skips claiming when an activatable
+  `xdg-desktop-portal` service file is already installed (avoiding squatting on
+  `FileChooser` / `OpenURI`). When `--fontconfig-overlay <PATH>` is passed,
+  `shellfwdd` atomically writes a per-session `FONTCONFIG_FILE` XML overlay
+  inside a verified `0700` directory (wrapping `/etc/fonts/fonts.conf` and the
+  user's XDG `fontconfig/fonts.conf` without mutating
+  `~/.config/fontconfig/fonts.conf`) and updates it on live font setting
+  changes and client reconnects. Returns allocated non-zero notification IDs
   immediately without blocking remote applications on WAN RTT (when detached,
   returns a valid ID and immediately emits `NotificationClosed(id, 4)` so apps
   never stall for a 25 s D-Bus timeout). Caches live remote
   `org.kde.StatusNotifierItem` and `com.canonical.dbusmenu` snapshots (up to 64
   items, decoding remote `IconThemePath` / path-based `IconName` PNGs safely
   with `O_NOFOLLOW` and strict size/dimension caps) for instant replay on
-  attach/reconnect, addresses well-known SNI bus names, completes incoming
+  attach/reconnect, preserves last synced appearance and font settings across
+  transient disconnects, addresses well-known SNI bus names, completes incoming
   handshakes asynchronously without displacing the active client until
   authenticated, bounds per-tick reads and decoder buffers, and sleeps in
   `poll(2)` with 0% idle CPU while detached.
@@ -53,14 +67,22 @@ Remote host                               Local workstation
   notification bodies before local delivery; translates `remote_id <-> local_id`
   across `Notify`, `replaces_id`, `CloseNotification`, `ActivationToken`,
   `ActionInvoked`, and `NotificationClosed`; and optionally prepends `--prefix`
-  to notification summaries and proxied tray titles/tooltips. When opted in
-  with `--tray`, exports capped local `/org/wprs/shellfwd/Item/{id}`
-  (`org.kde.StatusNotifierItem`) and `/org/wprs/shellfwd/Menu/{id}`
-  (`com.canonical.dbusmenu`) objects, relays `ProvideXdgActivationToken`,
-  `Activate`/`SecondaryActivate`/`ContextMenu`/`Scroll`/`Event`/`AboutToShow`
-  back to remote apps, automatically re-registers on local
-  `StatusNotifierWatcher` restarts, and cleanly tears down all proxied local
-  icons on disconnect or shutdown.
+  to notification summaries and proxied tray titles/tooltips. By default
+  (`--theme=true`), queries local `org.freedesktop.portal.Settings` (`ReadAll`
+  with `ReadOne` / v1 `Read` fallback) for `org.freedesktop.appearance`
+  (`color-scheme`, `contrast`, `accent-color`, `reduced-motion`), allowlisted
+  `org.gnome.desktop.interface` keys (`font-name`, `text-scaling-factor`,
+  `cursor-theme`, `cursor-size`, `enable-animations`, `overlay-scrolling`,
+  `font-hinting`, `font-antialiasing`, `font-rgba-order`, `lcdfilter`), and
+  `org.gnome.desktop.wm.preferences` (`button-layout`), forwards live
+  `SettingChanged` updates, and re-queries on portal restarts or late startup.
+  When opted in with `--tray`, exports capped local
+  `/org/wprs/shellfwd/Item/{id}` (`org.kde.StatusNotifierItem`) and
+  `/org/wprs/shellfwd/Menu/{id}` (`com.canonical.dbusmenu`) objects, relays
+  `ProvideXdgActivationToken`, `Activate`/`SecondaryActivate`/`ContextMenu`/
+  `Scroll`/`Event`/`AboutToShow` back to remote apps, automatically
+  re-registers on local `StatusNotifierWatcher` restarts, and cleanly tears
+  down all proxied local icons on disconnect or shutdown.
 
 ## Building
 
@@ -86,6 +108,12 @@ systemctl --user daemon-reload
 systemctl --user enable --now shellfwdd.socket
 ```
 
+`shellfwdd.service` passes `--fontconfig-overlay %t/fontconfig-overlay.conf`, writing the per-session XML overlay inside `$XDG_RUNTIME_DIR` without touching `~/.config/fontconfig/fonts.conf`.
+
+## Launcher Integration (`wprs`)
+
+The `wprs` launcher does not start remote `shellfwdd` or `wprsd`; enable `shellfwdd.socket` on the remote host as above, then attach with `--shell-forwarding=true` (plus optional `--shell-tray=true` or `--shell-theme=false`, which also map to `shell_forwarding`, `shell_tray`, and `shell_theme` in `wprs.json`). When both `--shell-forwarding=true` and `--shell-theme=true` (the default) are active, `wprs run` exports `FONTCONFIG_FILE=<remote_runtime_dir>/fontconfig-overlay.conf` into the remote application environment unless overridden or unset via `--additional-command-env-vars`.
+
 ## Standalone Usage Over SSH (`-L`)
 
 1. Forward a local Unix socket to the remote user's `shellfwdd` socket:
@@ -104,6 +132,8 @@ ssh -N -L "${LOCAL_DIR}/shellfwd.sock:/run/user/${REMOTE_UID}/shellfwd.sock" use
 shellfwd --socket "${LOCAL_DIR}/shellfwd.sock"
 # Opt in to remote StatusNotifierItem / DBusMenu system-tray proxying:
 shellfwd --socket "${LOCAL_DIR}/shellfwd.sock" --tray
+# Disable desktop theme/font sync:
+shellfwd --socket "${LOCAL_DIR}/shellfwd.sock" --theme=false
 # Optional host prefix on forwarded notification summaries and tray titles:
 shellfwd --socket "${LOCAL_DIR}/shellfwd.sock" --tray --prefix "[remote] "
 ```
@@ -120,6 +150,14 @@ shellfwd --socket "${LOCAL_DIR}/shellfwd.sock" --tray --prefix "[remote] "
 - `--tray <BOOL>`: claim `org.kde.StatusNotifierWatcher` and proxy remote
   system-tray items (default `true`; degrades cleanly if another watcher owns
   the name).
+- `--theme <BOOL>`: claim `org.freedesktop.portal.Desktop` and serve
+  `org.freedesktop.portal.Settings` for synced desktop appearance, interface,
+  and font settings (default `true`; skips claiming if an existing or
+  activatable `xdg-desktop-portal` is already present).
+- `--fontconfig-overlay <PATH>`: optional path inside a private `0700` session
+  directory where `shellfwdd` atomically writes a per-session `FONTCONFIG_FILE`
+  XML overlay for synced font hinting, antialiasing, RGBA order, and LCD filter
+  preferences (env `SHELLFWD_FONTCONFIG_OVERLAY`).
 - `--log-level <LEVEL>`: log filter (`error`, `warn`, `info`, `debug`, `trace`).
 
 ### `shellfwd` (local)
@@ -134,6 +172,9 @@ shellfwd --socket "${LOCAL_DIR}/shellfwd.sock" --tray --prefix "[remote] "
 - `--tray <BOOL>`: opt in to local `org.kde.StatusNotifierItem` /
   `com.canonical.dbusmenu` system-tray proxying (default `false`, env
   `SHELLFWD_TRAY`).
+- `--theme <BOOL>`: sync local `org.freedesktop.portal.Settings` appearance,
+  interface, and font preferences to `shellfwdd` (default `true`, env
+  `SHELLFWD_THEME`).
 - `--reconnect <BOOL>`: reconnect with bounded backoff (`200ms..5s`) on
   disconnect (default `true`).
 - `--log-level <LEVEL>`: log filter (`error`, `warn`, `info`, `debug`, `trace`).
