@@ -272,8 +272,8 @@ use pointer_gestures::HostPointerGesturesManager;
 use pointer_gestures::PointerGestureTracker;
 use pointer_warp::HostPointerWarpManager;
 use proto_conv::CursorShapeExt;
-use proto_conv::FromSctk;
 use proto_conv::IntoSctk;
+use proto_conv::OutputInfoExt;
 use proto_conv::RegionExt;
 use reconnect::ClientTransportDriver;
 pub use reconnect::ReconnectBackoff;
@@ -5054,10 +5054,10 @@ impl WprsClientState {
         self.globals.xdg_session_manager = None;
     }
 
-    fn reset_all_host_text_inputs_for_disconnect(&mut self) {
+    fn reset_all_host_text_inputs_for_disconnect(&mut self, preserved: &HashSet<ClientSurface>) {
         for seat_obj in &mut self.input.seat_objects {
             if let Some(host_ti) = seat_obj.text_input.as_mut() {
-                host_ti.reset_for_disconnect();
+                host_ti.reset_for_disconnect_retaining(|surface| preserved.contains(&surface));
             }
         }
     }
@@ -5113,9 +5113,10 @@ impl WprsClientState {
             .collect();
         outputs.sort_unstable_by_key(|info| info.id);
         for info in outputs {
-            writer.send(SendType::Object(Event::Output(OutputEvent::New(
-                OutputInfo::from_sctk(info),
-            ))));
+            let Some(wire_info) = OutputInfo::try_from_sctk(info) else {
+                continue;
+            };
+            writer.send(SendType::Object(Event::Output(OutputEvent::New(wire_info))));
         }
         // Advertise local DMA-BUF host capabilities (and any cached per-surface
         // feedback for preserved toplevels) strictly BEFORE
@@ -5243,11 +5244,17 @@ impl WprsClientState {
         self.pipe_pump.cancel_all(false);
         self.capabilities.clear();
 
+        let preserved = if preserve_windows {
+            collect_preserved_surfaces(&self.remote_display.clients)
+        } else {
+            HashSet::new()
+        };
+
         // Destroy per-session host extension proxies strictly BEFORE destroying
         // any host `xdg_toplevel` or `wl_surface` objects while keeping host
         // manager globals, seats, outputs, and `wl_registry` alive.
         self.clear_all_host_constraint_proxies();
-        self.reset_all_host_text_inputs_for_disconnect();
+        self.reset_all_host_text_inputs_for_disconnect(&preserved);
         self.idle_inhibit.clear();
         self.idle_notify.clear();
         self.keyboard_shortcuts_inhibit.clear();
@@ -5278,12 +5285,6 @@ impl WprsClientState {
             }
         }
         self.input.reset_session_state();
-
-        let preserved = if preserve_windows {
-            collect_preserved_surfaces(&self.remote_display.clients)
-        } else {
-            HashSet::new()
-        };
 
         if preserved.is_empty() {
             self.teardown_all_remote_surfaces_ordered();

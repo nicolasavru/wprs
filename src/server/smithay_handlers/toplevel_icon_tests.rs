@@ -363,7 +363,7 @@ impl IconTestHarness {
         self.state.handle_event(
             self.conn_id,
             RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-                ToplevelConfigure::from_sctk_configure(&sid, cfg),
+                ToplevelConfigure::from_sctk_configure(&sid, cfg, 1),
             ))),
         );
         self.roundtrip();

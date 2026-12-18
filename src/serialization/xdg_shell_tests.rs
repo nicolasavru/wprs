@@ -156,6 +156,7 @@ fn test_window_state_suspended_wire_roundtrip() {
 
     let configure = ToplevelConfigure {
         surface_id: WlSurfaceId(42),
+        serial: 99,
         new_size: Size {
             w: NonZeroU32::new(640),
             h: NonZeroU32::new(480),
@@ -163,6 +164,7 @@ fn test_window_state_suspended_wire_roundtrip() {
         suggested_bounds: Some(Size { w: 1920, h: 1080 }),
         decoration_mode: DecorationMode::Server,
         state: combined,
+        capabilities: WmCapabilities::MAXIMIZE | WmCapabilities::MINIMIZE,
         session_restored: true,
     };
     let cfg_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&configure).unwrap();
@@ -236,4 +238,46 @@ fn test_toplevel_session_binding_and_app_session_requests_wire_roundtrip() {
     }
 
     assert!(reqs[3].clone().try_coalesce(reqs[4].clone()).is_err());
+}
+
+#[test]
+fn test_wm_capabilities_and_popup_requests_roundtrip() {
+    assert_eq!(WmCapabilities::default(), WmCapabilities::ALL);
+    assert_eq!(
+        WmCapabilities::from_bits_truncate(0xFF),
+        WmCapabilities::ALL
+    );
+    let subset = WmCapabilities::WINDOW_MENU | WmCapabilities::FULLSCREEN;
+    assert!(subset.contains(WmCapabilities::WINDOW_MENU));
+    assert!(!subset.contains(WmCapabilities::MAXIMIZE));
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&subset).unwrap();
+    let decoded = rkyv::from_bytes::<WmCapabilities, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, subset);
+
+    let positioner = XdgPositioner {
+        width: 120,
+        height: 80,
+        anchor_rect: crate::serialization::geometry::Rectangle {
+            loc: crate::serialization::geometry::Point { x: 10, y: 20 },
+            size: Size { w: 40, h: 30 },
+        },
+        anchor_edges: 1,
+        gravity: 2,
+        constraint_adjustment: 3,
+        offset: crate::serialization::geometry::Point { x: -2, y: 4 },
+        reactive: true,
+        parent_size: Some(Size { w: 800, h: 600 }),
+        parent_configure: Some(77),
+    };
+    for payload in [
+        PopupRequestPayload::Grab { serial: 55 },
+        PopupRequestPayload::Reposition {
+            positioner,
+            token: 19,
+        },
+    ] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&payload).unwrap();
+        let decoded = rkyv::from_bytes::<PopupRequestPayload, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, payload);
+    }
 }

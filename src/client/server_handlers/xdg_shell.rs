@@ -16,6 +16,7 @@
 
 use smithay_client_toolkit::shell::xdg::window::Window;
 
+use crate::client::RemoteXdgPopup;
 use crate::client::Role;
 use crate::client::WprsClientState;
 use crate::prelude::*;
@@ -239,6 +240,40 @@ impl WprsClientState {
                 // `surface.role` before `handle_surface_destroy`: child
                 // `wl_subsurface`s must be destroyed before the parent `wl_surface`.
                 self.handle_surface_destroy(request.surface);
+            },
+            PopupRequestPayload::Grab { serial } => {
+                let Some(seat) = self.primary_seat() else {
+                    return Ok(());
+                };
+                let Some(client) = self.remote_display.clients.get_mut(&request.surface.client)
+                else {
+                    return Ok(());
+                };
+                let Ok(surface) = client.surface(&request.surface.surface) else {
+                    warn!("Received popup grab request for unknown surface.");
+                    return Ok(());
+                };
+                if !surface.has_committed_buffer
+                    && let Some(Role::XdgPopup(popup)) = &surface.role
+                {
+                    popup.local_popup.xdg_popup().grab(&seat, serial);
+                }
+            },
+            PopupRequestPayload::Reposition { positioner, token } => {
+                let Some(client) = self.remote_display.clients.get_mut(&request.surface.client)
+                else {
+                    return Ok(());
+                };
+                let Ok(surface) = client.surface(&request.surface.surface) else {
+                    warn!("Received popup reposition request for unknown surface.");
+                    return Ok(());
+                };
+                if let Some(Role::XdgPopup(popup)) = &surface.role {
+                    let sctk_positioner =
+                        RemoteXdgPopup::new_positioner(&self.globals.xdg_shell_state, &positioner)
+                            .location(loc!())?;
+                    popup.local_popup.reposition(&sctk_positioner, token);
+                }
             },
         }
         Ok(())

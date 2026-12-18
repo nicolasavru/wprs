@@ -956,8 +956,6 @@ pub struct RemoteXdgPopup {
     pub(crate) parent: WlSurfaceId,
     pub configured: bool,
     window_geometry: WindowGeometryTracker,
-    pub positioner: XdgPositioner,
-    pub last_reposition_token: Option<u32>,
 }
 
 impl RemoteXdgPopup {
@@ -1055,8 +1053,6 @@ impl RemoteXdgPopup {
             parent: popup_state.parent_surface_id,
             configured: false,
             window_geometry: WindowGeometryTracker::default(),
-            positioner: popup_state.positioner,
-            last_reposition_token: popup_state.reposition_token,
         };
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
         surface.role = Some(Role::XdgPopup(new_popup));
@@ -1074,32 +1070,13 @@ impl RemoteXdgPopup {
         self.window_geometry.reset();
     }
 
-    pub fn update(
-        surface_state: SurfaceState,
-        surface: &mut RemoteSurface,
-        xdg_shell_state: &XdgShell,
-    ) -> Result<()> {
+    pub fn update(surface_state: SurfaceState, surface: &mut RemoteSurface) -> Result<()> {
         let remote_popup = surface.xdg_popup_mut().location(loc!())?;
         if let Some(xdg_surface_state) = surface_state.xdg_surface_state
             && let Some(window_geometry) = xdg_surface_state.window_geometry
         {
             remote_popup.window_geometry.stage(window_geometry);
         }
-
-        let popup_state = surface_state.xdg_popup().location(loc!())?;
-        let reposition_changed = remote_popup.positioner != popup_state.positioner
-            || (popup_state.reposition_token.is_some()
-                && remote_popup.last_reposition_token != popup_state.reposition_token);
-        if reposition_changed {
-            let positioner =
-                Self::new_positioner(xdg_shell_state, &popup_state.positioner).location(loc!())?;
-            remote_popup
-                .local_popup
-                .reposition(&positioner, popup_state.reposition_token.unwrap_or(0));
-            remote_popup.positioner = popup_state.positioner;
-            remote_popup.last_reposition_token = popup_state.reposition_token;
-        }
-
         Ok(())
     }
 
@@ -1121,7 +1098,7 @@ impl RemoteXdgPopup {
         )
         .location(loc!())?;
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
-        Self::update(surface_state, surface, xdg_shell_state)
+        Self::update(surface_state, surface)
     }
 }
 

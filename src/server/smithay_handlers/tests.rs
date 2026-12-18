@@ -1486,10 +1486,12 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
             crate::serialization::xdg_shell::ToplevelEvent::Configure(
                 crate::serialization::xdg_shell::ToplevelConfigure {
                     surface_id,
+                    serial: 1,
                     new_size: (None, None).into(),
                     suggested_bounds: None,
                     decoration_mode: DecorationMode::Client,
                     state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
+                    capabilities: crate::serialization::xdg_shell::WmCapabilities::ALL,
                     session_restored: false,
                 },
             ),
@@ -2002,10 +2004,12 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
             crate::serialization::xdg_shell::ToplevelEvent::Configure(
                 crate::serialization::xdg_shell::ToplevelConfigure {
                     surface_id: tl_sid,
+                    serial: 1,
                     new_size: (None, None).into(),
                     suggested_bounds: None,
                     decoration_mode: crate::serialization::xdg_shell::DecorationMode::Client,
                     state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
+                    capabilities: crate::serialization::xdg_shell::WmCapabilities::ALL,
                     session_restored: false,
                 },
             ),
@@ -2153,6 +2157,7 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         conn_id,
         RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
             surface_id: nonreactive_sid,
+            serial: 1,
             position: (10, 10).into(),
             width: 200,
             height: 150,
@@ -2183,6 +2188,7 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
             conn_id,
             RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
                 surface_id: nonreactive_sid,
+                serial: 2,
                 position: (99, 88).into(),
                 width: 300,
                 height: 250,
@@ -2258,6 +2264,7 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         conn_id,
         RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
             surface_id: reactive_sid,
+            serial: 3,
             position: (10, 10).into(),
             width: 180,
             height: 90,
@@ -2286,6 +2293,7 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         conn_id,
         RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
             surface_id: reactive_sid,
+            serial: 4,
             position: (30, 45).into(),
             width: 210,
             height: 110,
@@ -2644,7 +2652,7 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
         state.handle_event(
             conn_id,
             RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-                ToplevelConfigure::from_sctk_configure(&surface_id, host_configure),
+                ToplevelConfigure::from_sctk_configure(&surface_id, host_configure, 1),
             ))),
         );
         roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
@@ -2688,7 +2696,7 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
         state.handle_event(
             conn_id,
             RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-                ToplevelConfigure::from_sctk_configure(&surf2_id, host_configure2),
+                ToplevelConfigure::from_sctk_configure(&surf2_id, host_configure2, 2),
             ))),
         );
         roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
@@ -3035,10 +3043,12 @@ fn test_toplevel_configure_forwards_suggested_bounds_wire() {
             RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
                 ToplevelConfigure {
                     surface_id: sid,
+                    serial: 1,
                     new_size: (None, None).into(),
                     suggested_bounds,
                     decoration_mode: DecorationMode::Client,
                     state: WindowState::ACTIVATED,
+                    capabilities: crate::serialization::xdg_shell::WmCapabilities::ALL,
                     session_restored: false,
                 },
             ))),
@@ -3739,6 +3749,7 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
                 conn_id,
                 RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
                     surface_id: popup_sid,
+                    serial: 1,
                     position: (40, 20).into(),
                     width: 200,
                     height: 150,
@@ -3776,24 +3787,39 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             while let Ok(SendType::Object(req)) = rx.try_recv() {
                 reqs.push(req);
             }
-            let repositioned_state = reqs
+            let (repositioned_pos, repositioned_token) = reqs
                 .iter()
                 .find_map(|req| match req {
-                    Request::Surface(SurfaceRequest {
+                    Request::Popup(crate::serialization::xdg_shell::PopupRequest {
                         surface,
-                        payload: SurfaceRequestPayload::Commit(state),
-                    }) if surface.surface == popup_sid => state.xdg_popup().ok().copied(),
+                        payload:
+                            crate::serialization::xdg_shell::PopupRequestPayload::Reposition {
+                                positioner,
+                                token,
+                            },
+                    }) if surface.surface == popup_sid => Some((*positioner, *token)),
                     _ => None,
                 })
-                .expect("reposition must forward updated XdgPopupState");
-            assert_eq!(repositioned_state.reposition_token, Some(42));
-            assert_eq!(repositioned_state.positioner.width, 220);
-            assert_eq!(repositioned_state.positioner.height, 160);
+                .expect("reposition must forward PopupRequestPayload::Reposition");
+            assert!(
+                !reqs.iter().any(|req| matches!(
+                    req,
+                    Request::Surface(SurfaceRequest {
+                        surface,
+                        payload: SurfaceRequestPayload::Commit(_),
+                    }) if surface.surface == popup_sid
+                )),
+                "reposition must not emit a synthetic SurfaceRequestPayload::Commit",
+            );
+            assert_eq!(repositioned_token, 42);
+            assert_eq!(repositioned_pos.width, 220);
+            assert_eq!(repositioned_pos.height, 160);
 
             state.handle_event(
                 conn_id,
                 RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
                     surface_id: popup_sid,
+                    serial: 2,
                     position: (10, 15).into(),
                     width: 220,
                     height: 160,
@@ -5735,7 +5761,7 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     state.handle_event(
         conn_id,
         RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-            ToplevelConfigure::from_sctk_configure(&sid, fs_configure),
+            ToplevelConfigure::from_sctk_configure(&sid, fs_configure, 1),
         ))),
     );
     let server_tl = state
@@ -5767,7 +5793,7 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     state.handle_event(
         conn_id,
         RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-            ToplevelConfigure::from_sctk_configure(&sid, normal_configure),
+            ToplevelConfigure::from_sctk_configure(&sid, normal_configure, 2),
         ))),
     );
     let cleared_fs_out = compositor::with_states(server_tl.wl_surface(), |data| {
@@ -6065,7 +6091,7 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     state.handle_event(
         conn_id,
         RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-            ToplevelConfigure::from_sctk_configure(&sid, cfg),
+            ToplevelConfigure::from_sctk_configure(&sid, cfg, 1),
         ))),
     );
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
@@ -9481,10 +9507,12 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
             crate::serialization::xdg_shell::ToplevelEvent::Configure(
                 crate::serialization::xdg_shell::ToplevelConfigure {
                     surface_id: sid_c,
+                    serial: 1,
                     new_size: (None, None).into(),
                     suggested_bounds: None,
                     decoration_mode: crate::serialization::xdg_shell::DecorationMode::Client,
                     state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
+                    capabilities: crate::serialization::xdg_shell::WmCapabilities::ALL,
                     session_restored: false,
                 },
             ),
@@ -10313,4 +10341,517 @@ fn test_wprsd_invalid_size_and_bufferless_damage_wire() {
         )),
         "Rejected InvalidSize commit must not be forwarded."
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xdg_shell_parent_configure_serial_grab_reposition_and_detach_wire() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+    use smithay_client_toolkit::reexports::client::Connection;
+    use smithay_client_toolkit::reexports::client::Dispatch;
+    use smithay_client_toolkit::reexports::client::EventQueue;
+    use smithay_client_toolkit::reexports::client::Proxy;
+    use smithay_client_toolkit::reexports::client::QueueHandle;
+    use smithay_client_toolkit::reexports::client::delegate_noop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::serialization::ClientAttachInfo;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Request;
+    use crate::serialization::SendType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::xdg_shell::DecorationMode;
+    use crate::serialization::xdg_shell::PopupRequest;
+    use crate::serialization::xdg_shell::PopupRequestPayload;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
+    use crate::serialization::xdg_shell::WindowState;
+    use crate::serialization::xdg_shell::WmCapabilities;
+
+    #[derive(Default)]
+    struct XdgSpecClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<XdgWmBase>,
+        seat: Option<wl_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        button_serial: Option<u32>,
+        toplevel_configure_serial: Option<u32>,
+        wm_capabilities: Vec<Vec<u32>>,
+        popup_done_count: usize,
+        popup_configure_count: usize,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for XdgSpecClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    "wl_seat" => {
+                        let seat: wl_seat::WlSeat = registry.bind(name, version.min(7), qh, ());
+                        state.pointer = Some(seat.get_pointer(qh, ()));
+                        state.seat = Some(seat);
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for XdgSpecClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<wl_pointer::WlPointer, ()> for XdgSpecClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_pointer::WlPointer,
+            event: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_pointer::Event::Button { serial, .. } = event {
+                state.button_serial = Some(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, bool> for XdgSpecClient {
+        fn event(
+            state: &mut Self,
+            proxy: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            is_popup: &bool,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                proxy.ack_configure(serial);
+                if *is_popup {
+                    state.popup_configure_count += 1;
+                } else {
+                    state.toplevel_configure_serial = Some(serial);
+                }
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for XdgSpecClient {
+        fn event(
+            state: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_toplevel::Event::WmCapabilities { capabilities } = event {
+                let mut decoded: Vec<u32> = capabilities
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect();
+                decoded.sort_unstable();
+                state.wm_capabilities.push(decoded);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_popup::XdgPopup, ()> for XdgSpecClient {
+        fn event(
+            state: &mut Self,
+            _: &xdg_popup::XdgPopup,
+            event: xdg_popup::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, xdg_popup::Event::PopupDone) {
+                state.popup_done_count += 1;
+            }
+        }
+    }
+
+    delegate_noop!(XdgSpecClient: ignore wl_compositor::WlCompositor);
+    delegate_noop!(XdgSpecClient: ignore wl_shm::WlShm);
+    delegate_noop!(XdgSpecClient: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(XdgSpecClient: ignore wl_buffer::WlBuffer);
+    delegate_noop!(XdgSpecClient: ignore wl_surface::WlSurface);
+    delegate_noop!(XdgSpecClient: ignore wl_seat::WlSeat);
+    delegate_noop!(XdgSpecClient: ignore XdgWmBase);
+    delegate_noop!(XdgSpecClient: ignore xdg_positioner::XdgPositioner);
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        Serializer::new_test_server(),
+        false,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+
+    let (srv, cli) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::new(state.serializer.writer())))
+        .unwrap();
+    let conn = Connection::from_socket(cli).unwrap();
+    let mut eq: EventQueue<XdgSpecClient> = conn.new_event_queue();
+    let qh = eq.handle();
+    let reg = conn.display().get_registry(&qh, ());
+    let mut cd = XdgSpecClient::default();
+
+    let sync = |display: &mut Display<WprsServerState>,
+                state: &mut WprsServerState,
+                conn: &Connection,
+                eq: &mut EventQueue<XdgSpecClient>,
+                cd: &mut XdgSpecClient| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), done.clone());
+        for _ in 0..16 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(state);
+            let _ = display.flush_clients();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+            if done.load(Ordering::Acquire) {
+                return;
+            }
+        }
+        panic!("roundtrip did not complete");
+    };
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let comp = cd.compositor.clone().unwrap();
+    let wm = cd.wm_base.clone().unwrap();
+    let seat = cd.seat.clone().unwrap();
+    let shm = cd.shm.clone().unwrap();
+
+    let parent_surf = comp.create_surface(&qh, ());
+    let parent_xdg = wm.get_xdg_surface(&parent_surf, &qh, false);
+    let parent_tl = parent_xdg.get_toplevel(&qh, ());
+    parent_surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let sid_of = |state: &WprsServerState, s: &wl_surface::WlSurface| {
+        let pid = s.id().protocol_id();
+        state
+            .object_map
+            .iter()
+            .find_map(|(&sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+            .unwrap()
+    };
+    let parent_sid = sid_of(&state, &parent_surf);
+
+    // F7: `wm_capabilities` forwarding + F5: host configure serial 777 tracking.
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure {
+                surface_id: parent_sid,
+                serial: 777,
+                new_size: (None, None).into(),
+                suggested_bounds: None,
+                decoration_mode: DecorationMode::Client,
+                state: WindowState::ACTIVATED,
+                capabilities: WmCapabilities::WINDOW_MENU | WmCapabilities::MAXIMIZE,
+                session_restored: false,
+            },
+        ))),
+    );
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(cd.wm_capabilities.last(), Some(&vec![1, 2]));
+    let srv_cfg_serial = cd.toplevel_configure_serial.unwrap();
+
+    // Pointer enter + press so popup grab has a valid focused serial (888).
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: parent_sid,
+                position: (10.0, 10.0).into(),
+                kind: PointerEventKind::Enter { serial: 800 },
+            },
+            PointerEvent {
+                surface_id: parent_sid,
+                position: (10.0, 10.0).into(),
+                kind: PointerEventKind::Press {
+                    button: 0x110,
+                    serial: 888,
+                },
+            },
+        ])),
+    );
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let srv_btn_serial = cd.button_serial.unwrap();
+
+    let drain = || {
+        let mut out = Vec::new();
+        while let Ok(SendType::Object(req)) = rx.try_recv() {
+            out.push(req);
+        }
+        out
+    };
+    let _ = drain();
+
+    let make_pos = |parent_cfg: Option<u32>| {
+        let p = wm.create_positioner(&qh, ());
+        p.set_size(100, 60);
+        p.set_anchor_rect(10, 10, 2, 2);
+        p.set_anchor(xdg_positioner::Anchor::TopLeft);
+        p.set_gravity(xdg_positioner::Gravity::BottomRight);
+        if let Some(s) = parent_cfg {
+            p.set_parent_configure(s);
+        }
+        p
+    };
+
+    // F5: mapped configure serial translates to 777; unmapped translates to None.
+    let p_mapped_surf = comp.create_surface(&qh, ());
+    let p_mapped_xdg = wm.get_xdg_surface(&p_mapped_surf, &qh, true);
+    let p_mapped =
+        p_mapped_xdg.get_popup(Some(&parent_xdg), &make_pos(Some(srv_cfg_serial)), &qh, ());
+    p_mapped_surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let p_mapped_sid = sid_of(&state, &p_mapped_surf);
+    let reqs = drain();
+    let forwarded = reqs
+        .iter()
+        .find_map(|r| match r {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == p_mapped_sid => st.xdg_popup().ok().copied(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(forwarded.positioner.parent_configure, Some(777));
+
+    // F6: reused token + identical positioner emits two Reposition requests without Commit.
+    let pos_same = make_pos(Some(999_999));
+    p_mapped.reposition(&pos_same, 42);
+    p_mapped.reposition(&pos_same, 42);
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let reqs = drain();
+    let repositions: Vec<(u32, Option<u32>)> = reqs
+        .iter()
+        .filter_map(|r| match r {
+            Request::Popup(PopupRequest {
+                surface,
+                payload: PopupRequestPayload::Reposition { positioner, token },
+            }) if surface.surface == p_mapped_sid => Some((*token, positioner.parent_configure)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(repositions, vec![(42, None), (42, None)]);
+    assert!(!reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            payload: SurfaceRequestPayload::Commit(_),
+            ..
+        })
+    )));
+
+    // F6: grab AFTER initial bufferless commit (before `ack_configure`) emits
+    // immediate `PopupRequestPayload::Grab` on the next commit (Smithay queues
+    // `requested_grab` until `wl_surface.commit()`).
+    p_mapped.grab(&seat, srv_btn_serial);
+    p_mapped_surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert!(drain().iter().any(|r| matches!(
+        r,
+        Request::Popup(PopupRequest {
+            surface,
+            payload: PopupRequestPayload::Grab { serial: 888 },
+        }) if surface.surface == p_mapped_sid
+    )));
+
+    // F20: genuine detach sends `popup_done` to grabbed popup and skips fallback configure.
+    cd.popup_done_count = 0;
+    cd.popup_configure_count = 0;
+    state.end_session();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(cd.popup_done_count, 1);
+    assert_eq!(cd.popup_configure_count, 0);
+
+    // F6: grab AFTER mapping (attaching SHM buffer) is rejected with `InvalidGrab`
+    // and never forwarded as `PopupRequestPayload::Grab`.
+    let (conn_id2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn_id2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id2,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    state.handle_event(
+        conn_id2,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: parent_sid,
+                position: (10.0, 10.0).into(),
+                kind: PointerEventKind::Enter { serial: 900 },
+            },
+            PointerEvent {
+                surface_id: parent_sid,
+                position: (10.0, 10.0).into(),
+                kind: PointerEventKind::Press {
+                    button: 0x110,
+                    serial: 901,
+                },
+            },
+        ])),
+    );
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let srv_btn_serial2 = cd.button_serial.unwrap();
+    let tmp_path =
+        std::env::temp_dir().join(format!("wprs-xdg-spec-shm-{}.bin", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    file.write_all(&[0u8; 16]).unwrap();
+    let pool = shm.create_pool(file.as_fd(), 16, &qh, ());
+    let buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &qh, ());
+    let p2_surf = comp.create_surface(&qh, ());
+    let p2_xdg = wm.get_xdg_surface(&p2_surf, &qh, true);
+    let p2 = p2_xdg.get_popup(Some(&parent_xdg), &make_pos(None), &qh, ());
+    p2_surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let p2_sid = sid_of(&state, &p2_surf);
+    state.handle_event(
+        conn_id2,
+        RecvType::Object(Event::Popup(
+            crate::serialization::xdg_shell::PopupEvent::Configure(
+                crate::serialization::xdg_shell::PopupConfigure {
+                    surface_id: p2_sid,
+                    serial: 902,
+                    position: (0, 0).into(),
+                    width: 100,
+                    height: 60,
+                    kind: crate::serialization::xdg_shell::PopupConfigureKind::Initial,
+                },
+            ),
+        )),
+    );
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    p2_surf.attach(Some(&buf), 0, 0);
+    p2_surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    while rx2.try_recv().is_ok() {}
+    p2.grab(&seat, srv_btn_serial2);
+    p2_surf.commit();
+    let _ = conn.flush();
+    let _ = display.dispatch_clients(&mut state);
+    let _ = display.flush_clients();
+    if let Some(guard) = conn.prepare_read() {
+        let _ = guard.read();
+    }
+    let _ = eq.dispatch_pending(&mut cd);
+    let mut after_reqs = Vec::new();
+    while let Ok(SendType::Object(req)) = rx2.try_recv() {
+        after_reqs.push(req);
+    }
+    assert!(!after_reqs.iter().any(|r| matches!(
+        r,
+        Request::Popup(PopupRequest {
+            surface,
+            payload: PopupRequestPayload::Grab { .. },
+        }) if surface.surface == p2_sid
+    )));
+
+    drop((
+        p2,
+        p2_xdg,
+        p2_surf,
+        buf,
+        pool,
+        p_mapped,
+        p_mapped_xdg,
+        p_mapped_surf,
+        parent_tl,
+        parent_xdg,
+        parent_surf,
+        reg,
+        conn,
+        eq,
+        cd,
+    ));
+    let _ = display.dispatch_clients(&mut state);
 }

@@ -64,6 +64,16 @@ impl WprsClientState {
                         .set_tool_cursor(tool, serial, None, Point { x: 0, y: 0 });
                 },
             },
+            TabletRequest::SetCursorShape {
+                tool,
+                serial,
+                shape,
+            } => {
+                if let Some(manager) = self.globals.cursor_shape_manager.as_ref() {
+                    self.tablet
+                        .set_tool_cursor_shape(tool, serial, shape, manager, &self.qh);
+                }
+            },
             TabletRequest::SetFeedback {
                 pad,
                 target,

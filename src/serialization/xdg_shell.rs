@@ -199,13 +199,65 @@ impl BitOr for WindowState {
     }
 }
 
+/// Wire bitmask matching `xdg_toplevel.wm_capabilities` (v5+).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct WmCapabilities(u8);
+
+impl WmCapabilities {
+    pub const EMPTY: Self = Self(0);
+    pub const WINDOW_MENU: Self = Self(1 << 0);
+    pub const MAXIMIZE: Self = Self(1 << 1);
+    pub const FULLSCREEN: Self = Self(1 << 2);
+    pub const MINIMIZE: Self = Self(1 << 3);
+    pub const ALL: Self =
+        Self(Self::WINDOW_MENU.0 | Self::MAXIMIZE.0 | Self::FULLSCREEN.0 | Self::MINIMIZE.0);
+
+    #[inline]
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl Default for WmCapabilities {
+    #[inline]
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl BitOr for WmCapabilities {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct ToplevelConfigure {
     pub surface_id: WlSurfaceId,
+    pub serial: u32,
     pub new_size: Size<Option<NonZeroU32>>,
     pub suggested_bounds: Option<Size<u32>>,
     pub decoration_mode: DecorationMode,
     pub state: WindowState,
+    pub capabilities: WmCapabilities,
     /// Whether the host compositor emitted `xdg_toplevel_session_v1.restored`
     /// immediately ahead of this initial configure.
     pub session_restored: bool,
@@ -226,6 +278,7 @@ pub enum PopupConfigureKind {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct PopupConfigure {
     pub surface_id: WlSurfaceId,
+    pub serial: u32,
     pub position: Point<i32>,
     pub width: i32,
     pub height: i32,
@@ -302,6 +355,18 @@ pub enum ToplevelEvent {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum PopupRequestPayload {
     Destroyed,
+    /// Immediate `xdg_popup.grab` for an already-committed, currently unmapped
+    /// popup (e.g. after the initial bufferless commit or after unmap).
+    Grab {
+        serial: u32,
+    },
+    /// Immediate `xdg_popup.reposition` (not double-buffered on
+    /// `wl_surface.commit()`), preserving reused tokens and identical
+    /// positioners.
+    Reposition {
+        positioner: XdgPositioner,
+        token: u32,
+    },
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]

@@ -72,6 +72,7 @@ use crate::serialization::tablet::TabletToolDescriptor;
 use crate::serialization::tablet::TabletToolId;
 use crate::serialization::tablet::is_valid_wayland_string;
 use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::CursorShape;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::LockedSurfaceState;
@@ -2182,7 +2183,7 @@ pub struct TabletResourceData {
 
 /// Per-resource user data for `zwp_tablet_tool_v2`.
 pub struct TabletToolResourceData {
-    id: TabletToolId,
+    pub(crate) id: TabletToolId,
     handle: ToolResourceHandle,
 }
 
@@ -2729,10 +2730,10 @@ impl TabletEmitter<ServerWaylandTabletResources> for WaylandTabletEmitter<'_> {
 //    device tables instead of descriptor-equality maps),
 // 4. Exact raw axis forwarding (`u32`/`i32` without `f64 * 65535.0` truncation),
 //    per-tool cursor role exclusivity, explicit `removed` ordering before drop,
-//    and `SerialMap`-compatible `set_cursor`/`set_feedback` hooks (note: Smithay's
-//    `CursorShapeManagerState` downcasts `TabletToolUserData`, so `wp_cursor_shape_v1`
-//    `get_tablet_tool_v2` requests are currently ignored cleanly until upstream
-//    decouples them).
+//    and `SerialMap`-compatible `set_cursor`/`set_feedback` hooks (note:
+//    `WprsCursorShapeManagerState` currently serves `wp_cursor_shape_v1` so
+//    `get_tablet_tool_v2` works with `TabletToolResourceData` instead of
+//    Smithay's `TabletToolUserData`).
 /// Server-side `zwp_tablet_manager_v2` (v1 & v2) global and device registry.
 pub struct TabletManagerState {
     _global: GlobalId,
@@ -2911,6 +2912,51 @@ impl WprsServerState {
                         tool: tool_id,
                         serial: host_serial,
                         cursor,
+                    },
+                )));
+        }
+    }
+
+    pub(crate) fn handle_tablet_tool_set_cursor_shape(
+        &mut self,
+        client: &Client,
+        tool_id: TabletToolId,
+        serial: u32,
+        shape: CursorShape,
+    ) {
+        if !self
+            .tablet_manager_state
+            .registry
+            .validate_set_cursor(tool_id, client, serial)
+        {
+            return;
+        }
+        let client_id = ClientId::from_client(client);
+        let Some(host_serial) = self
+            .active_session()
+            .and_then(|session| {
+                session
+                    .serial_map
+                    .get_for_client(Serial::from(serial), client_id)
+            })
+            .filter(|entry| entry.kind == SerialKind::TabletToolProximity)
+            .map(|entry| entry.host_serial)
+        else {
+            debug!(
+                serial,
+                tool = tool_id.0,
+                "Ignoring tablet tool set_cursor_shape with unknown host serial.",
+            );
+            return;
+        };
+        if self.is_connected() {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Tablet(
+                    TabletRequest::SetCursorShape {
+                        tool: tool_id,
+                        serial: host_serial,
+                        shape,
                     },
                 )));
         }

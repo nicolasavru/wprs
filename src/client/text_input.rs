@@ -442,13 +442,42 @@ impl<S> HostTextInputTracker<S> {
         None
     }
 
-    /// Clears all per-session remote text-input focus and active state on
-    /// transport disconnect while keeping the host `zwp_text_input_v3` proxy
-    /// and its monotonic `host_commit_serial` intact.
-    pub(crate) fn reset_for_disconnect(&mut self) -> bool {
-        self.host_entered_surface = None;
+    /// Clears per-session remote text-input focus and active state on transport
+    /// disconnect while keeping the host `zwp_text_input_v3` proxy, its
+    /// monotonic `host_commit_serial`, and any `host_entered_surface` satisfied
+    /// by `keep` (so preserved host windows can replay `Enter` after reconnect).
+    pub(crate) fn reset_for_disconnect_retaining(
+        &mut self,
+        keep: impl FnOnce(ClientSurface) -> bool,
+    ) -> bool {
+        if let Some((surface, _)) = self.host_entered_surface
+            && !keep(surface)
+        {
+            self.host_entered_surface = None;
+        }
         self.forwarded_enter = None;
         self.disable_if_enabled()
+    }
+
+    /// Re-emits `Enter` when a preserved surface is re-bound after reconnect
+    /// and the host compositor still considers `target` entered.
+    pub(crate) fn replay_enter_for_target(
+        &mut self,
+        target: ClientSurface,
+        session_locked: bool,
+    ) -> Option<TextInputEvent> {
+        if session_locked || self.forwarded_enter.is_some() {
+            return None;
+        }
+        if self
+            .host_entered_surface
+            .as_ref()
+            .is_some_and(|(surface, _)| *surface == target)
+        {
+            self.forwarded_enter = Some(target);
+            return Some(TextInputEvent::Enter { surface: target });
+        }
+        None
     }
 
     /// Tears down tracker state when the host proxy or seat is removed,
@@ -579,10 +608,21 @@ impl HostTextInput {
         self.tracker.on_session_unlocked(is_surface_alive)
     }
 
-    pub(crate) fn reset_for_disconnect(&mut self) {
-        if self.tracker.reset_for_disconnect() {
+    pub(crate) fn reset_for_disconnect_retaining(
+        &mut self,
+        keep: impl FnOnce(ClientSurface) -> bool,
+    ) {
+        if self.tracker.reset_for_disconnect_retaining(keep) {
             self.send_disable_and_commit();
         }
+    }
+
+    pub(crate) fn replay_enter_for_target(
+        &mut self,
+        target: ClientSurface,
+        session_locked: bool,
+    ) -> Option<TextInputEvent> {
+        self.tracker.replay_enter_for_target(target, session_locked)
     }
 
     pub(crate) fn on_proxy_removed(&mut self) -> Option<TextInputEvent> {

@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::hash::Hash;
 
+use smithay_client_toolkit::globals::GlobalData;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
@@ -29,6 +30,7 @@ use smithay_client_toolkit::reexports::client::event_created_child;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2;
 use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2::ZwpTabletPadDialV2;
@@ -48,8 +50,10 @@ use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_t
 use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_v2::ZwpTabletV2;
 use smithay_client_toolkit::registry::RegistryHandler;
 use smithay_client_toolkit::registry::RegistryState;
+use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
 
 use crate::client::WprsClientState;
+use crate::client::proto_conv::CursorShapeExt;
 use crate::client::proto_conv::tablet_bus_type_from_client;
 use crate::client::proto_conv::tablet_button_state_from_client_pad;
 use crate::client::proto_conv::tablet_button_state_from_client_tool;
@@ -78,6 +82,7 @@ use crate::serialization::tablet::TabletPadSource;
 use crate::serialization::tablet::TabletToolCapability;
 use crate::serialization::tablet::TabletToolDescriptor;
 use crate::serialization::tablet::TabletToolId;
+use crate::serialization::wayland::CursorShape;
 use crate::serialization::tablet::TabletToolType;
 use crate::serialization::tablet::is_valid_wayland_string;
 use crate::serialization::wayland::ClientSurface;
@@ -1782,12 +1787,20 @@ impl Drop for HostPad {
 }
 
 #[derive(Debug)]
-struct HostTool(ZwpTabletToolV2);
+struct HostTool {
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    tool: ZwpTabletToolV2,
+}
 
 impl Drop for HostTool {
     fn drop(&mut self) {
-        if self.0.is_alive() {
-            self.0.destroy();
+        if let Some(device) = self.cursor_shape_device.take()
+            && device.is_alive()
+        {
+            device.destroy();
+        }
+        if self.tool.is_alive() {
+            self.tool.destroy();
         }
     }
 }
@@ -2023,7 +2036,7 @@ impl ClientTabletState {
                 self.unindex_pad(host_pad);
             }
             for host_tool in host_seat.tools.values() {
-                let _ = self.tool_by_proxy.remove(&host_tool.0.id());
+                let _ = self.tool_by_proxy.remove(&host_tool.tool.id());
             }
             for host_tablet in host_seat.tablets.values() {
                 let _ = self.tablet_by_proxy.remove(&host_tablet.0.id());
@@ -2084,13 +2097,40 @@ impl ClientTabletState {
     ) {
         for seat in self.seats.values() {
             if let Some(host_tool) = seat.tools.get(&tool_id) {
-                if host_tool.0.is_alive() {
+                if host_tool.tool.is_alive() {
                     host_tool
-                        .0
+                        .tool
                         .set_cursor(serial, surface, hotspot.x, hotspot.y);
                 }
                 return;
             }
+        }
+    }
+
+    pub(crate) fn set_tool_cursor_shape(
+        &mut self,
+        tool_id: TabletToolId,
+        serial: u32,
+        shape: CursorShape,
+        manager: &CursorShapeManager,
+        qh: &QueueHandle<WprsClientState>,
+    ) {
+        for seat in self.seats.values_mut() {
+            let Some(host_tool) = seat.tools.get_mut(&tool_id) else {
+                continue;
+            };
+            if !host_tool.tool.is_alive() {
+                return;
+            }
+            let device = host_tool.cursor_shape_device.get_or_insert_with(|| {
+                manager
+                    .inner()
+                    .get_tablet_tool_v2(&host_tool.tool, qh, GlobalData)
+            });
+            if device.is_alive() {
+                device.set_shape(serial, shape.to_wp_shape(device.version()));
+            }
+            return;
         }
     }
 
@@ -2287,7 +2327,13 @@ impl Dispatch<ZwpTabletSeatV2, TabletSeatProxyData> for WprsClientState {
                     .tool_by_proxy
                     .insert(proxy_id, (data.seat_id.clone(), tool_id));
                 if let Some(seat) = state.tablet.seats.get_mut(&data.seat_id) {
-                    seat.tools.insert(tool_id, HostTool(tool_proxy));
+                    seat.tools.insert(
+                        tool_id,
+                        HostTool {
+                            cursor_shape_device: None,
+                            tool: tool_proxy,
+                        },
+                    );
                 }
             },
             zwp_tablet_seat_v2::Event::PadAdded { id: pad_proxy } => {

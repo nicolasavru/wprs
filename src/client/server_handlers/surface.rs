@@ -120,6 +120,15 @@ impl WprsClientState {
                 }
             }
         }
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_ti) = seat_obj.text_input.as_mut()
+                && let Some(event) = host_ti.replay_enter_for_target(target, false)
+            {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::TextInput(event)));
+            }
+        }
     }
 
     fn replay_rebound_surface_host_state(&mut self, target: ClientSurface) {

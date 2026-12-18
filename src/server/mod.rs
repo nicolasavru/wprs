@@ -53,7 +53,6 @@ use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::content_type::ContentTypeState;
-use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::DmabufFeedback;
 use smithay::wayland::dmabuf::DmabufState;
 use smithay::wayland::fixes::FixesState;
@@ -263,6 +262,9 @@ pub(crate) struct TrackedSurfaceState {
     /// so detached fallback configure synthesis does not answer the unmap
     /// commit itself before the app's subsequent bufferless remap commit.
     pub(crate) last_commit_unmapped_xdg: bool,
+    /// Whether this `xdg_popup` currently holds an active `xdg_popup.grab`
+    /// that must be dismissed with `popup_done` on a genuine detach.
+    pub(crate) grabbed_popup: bool,
     /// Whether `state` has pending out-of-commit mutations (role assignment,
     /// pre-commit toplevel/decoration requests, or an `xdg_shell` unmap
     /// awaiting a bufferless remap commit) that must not be deduplicated away
@@ -1744,7 +1746,7 @@ pub struct WprsServerState {
     pub tearing_control_manager_state: TearingControlManagerState,
     pub alpha_modifier_state: AlphaModifierState,
     pub background_effect_state: BackgroundEffectState,
-    pub cursor_shape_manager_state: CursorShapeManagerState,
+    pub cursor_shape_manager_state: smithay_handlers::WprsCursorShapeManagerState,
     pub pointer_gestures_state: PointerGesturesState,
     pub relative_pointer_manager_state: RelativePointerManagerState,
     pub pointer_constraints_state: PointerConstraintsManagerState,
@@ -2005,7 +2007,7 @@ impl WprsServerState {
             tearing_control_manager_state: TearingControlManagerState::new(&dh),
             alpha_modifier_state: AlphaModifierState::new::<Self>(&dh),
             background_effect_state: BackgroundEffectState::new::<Self>(&dh),
-            cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
+            cursor_shape_manager_state: smithay_handlers::WprsCursorShapeManagerState::new(&dh),
             pointer_gestures_state: PointerGesturesState::new::<Self>(&dh),
             relative_pointer_manager_state: RelativePointerManagerState::new::<Self>(&dh),
             pointer_constraints_state: PointerConstraintsManagerState::new(&dh),
@@ -2512,7 +2514,8 @@ impl WprsServerState {
             SerialKind::PointerLeave
             | SerialKind::KeyboardLeave
             | SerialKind::DataDeviceEnter
-            | SerialKind::TabletPadLeave => false,
+            | SerialKind::TabletPadLeave
+            | SerialKind::Configure => false,
         }
     }
 
@@ -3394,6 +3397,7 @@ impl WprsServerState {
                     state: initial_state,
                     has_committed: false,
                     last_commit_unmapped_xdg: false,
+                    grabbed_popup: false,
                     dirty: true,
                     pending_buffer_delta: None,
                     pending_damage: PendingDamage::None,

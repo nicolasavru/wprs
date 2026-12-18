@@ -109,6 +109,7 @@ pub enum SerialKind {
     TabletPadEnter,
     TabletPadLeave,
     TabletPadModeSwitch,
+    Configure,
 }
 
 impl SerialKind {
@@ -219,6 +220,19 @@ impl SerialMap {
             kind,
             host_serial,
         )
+    }
+
+    /// Records a mapping for a server serial already allocated by Smithay
+    /// (such as `ToplevelSurface::send_configure` or
+    /// `PopupSurface::send_configure`).
+    pub fn insert_mapped(
+        &mut self,
+        server_serial: Serial,
+        client: ClientId,
+        kind: SerialKind,
+        host_serial: u32,
+    ) {
+        let _ = self.insert_with_server_serial(server_serial.into(), client, kind, host_serial);
     }
 
     /// Returns the raw tracked entry for `server_serial` regardless of owner.

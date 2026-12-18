@@ -604,10 +604,12 @@ impl ToplevelDragWireHarness {
             RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
                 ToplevelConfigure {
                     surface_id,
+                    serial: 1,
                     new_size: Size { w: None, h: None },
                     suggested_bounds: None,
                     decoration_mode: DecorationMode::Client,
                     state: WindowState::EMPTY,
+                    capabilities: crate::serialization::xdg_shell::WmCapabilities::ALL,
                     session_restored: false,
                 },
             ))),

@@ -570,7 +570,7 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
         cfg.new_size = (NonZeroU32::new(w), NonZeroU32::new(h));
         cfg.decoration_mode = SctkDecorationMode::Server;
         cfg.state = state;
-        ToplevelConfigure::from_sctk_configure(&surface_id, cfg)
+        ToplevelConfigure::from_sctk_configure(&surface_id, cfg, 1)
     };
     let new_buf = |w: i32, h: i32| {
         BufferAssignment::New(BufferMetadata {
