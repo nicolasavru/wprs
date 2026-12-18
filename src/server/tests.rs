@@ -101,7 +101,9 @@ fn test_client_session_remove_surface_and_state_isolation() {
     session.mark_surface_committed(s2);
     assert!(!session.set_surface_paused(s2, true));
     assert!(session.set_surface_paused(s2, true));
-    let serial = session.serial_map.insert(42);
+    let serial = session
+        .serial_map
+        .insert(ClientId(1), SerialKind::PointerButtonPress, 42);
     session.pressed_keys.insert(30);
     session.pressed_buttons.insert(272);
 
@@ -116,7 +118,10 @@ fn test_client_session_remove_surface_and_state_isolation() {
     assert!(!session.is_surface_paused(s1));
     assert!(session.surfaces.contains_key(&s2));
     assert!(session.is_surface_paused(s2));
-    assert_eq!(session.serial_map.get(serial), Some(42));
+    assert_eq!(
+        session.serial_map.get_entry(serial).map(|e| e.host_serial),
+        Some(42)
+    );
     assert!(session.pressed_keys.contains(&30));
     assert!(session.pressed_buttons.contains(&272));
 
@@ -246,7 +251,9 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
             .insert(WlSurfaceId(7), SessionSurfaceState::default());
         session.pressed_keys.insert(30);
         session.pressed_buttons.insert(272);
-        session.serial_map.insert(99)
+        session
+            .serial_map
+            .insert(ClientId(1), SerialKind::PointerButtonPress, 99)
     };
 
     // Reconnect tears down the previous session atomically before creating a new one.
@@ -276,7 +283,7 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     assert!(session.surfaces.is_empty());
     assert!(session.pressed_keys.is_empty());
     assert!(session.pressed_buttons.is_empty());
-    assert_eq!(session.serial_map.get(serial), None);
+    assert_eq!(session.serial_map.get_entry(serial), None);
 
     // Stale events and stale `Disconnected` from `c1` do not affect `c2`.
     state.handle_event(
@@ -2116,7 +2123,8 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
             .active_session()
             .unwrap()
             .serial_map
-            .get(swipe_begin_serial.into()),
+            .get_entry(swipe_begin_serial.into())
+            .map(|e| e.host_serial),
         Some(500),
     );
     assert_eq!(
@@ -2124,7 +2132,8 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
             .active_session()
             .unwrap()
             .serial_map
-            .get(swipe_end_serial.into()),
+            .get_entry(swipe_end_serial.into())
+            .map(|e| e.host_serial),
         Some(501),
     );
     app.gesture_events.clear();
@@ -2220,7 +2229,7 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
             .active_session()
             .unwrap()
             .serial_map
-            .get(synthetic_hold_end_serial.into()),
+            .get_entry(synthetic_hold_end_serial.into()),
         None,
         "synthetic gesture end with serial: None must not pollute SerialMap",
     );

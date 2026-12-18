@@ -108,11 +108,13 @@ use smithay::wayland::selection::data_device::DND_ICON_ROLE;
 use smithay::wayland::selection::data_device::default_action_chooser;
 
 use crate::prelude::*;
+use crate::selection;
 use crate::selection::ApplyPeerOutcome;
 use crate::selection::ClearOutcome;
 use crate::selection::SelectionCoordinator;
 use crate::selection::SelectionOwner;
 use crate::selection::SetLocalOutcome;
+use crate::serialization::ClientId as WireClientId;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::wayland::ClientSurface;
@@ -125,8 +127,10 @@ use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SourceMetadata;
 use crate::serialization::wayland::StartDrag;
 use crate::server::WprsServerState;
+use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::IntoSmithay;
+use crate::utils::SerialKind;
 
 #[derive(Debug)]
 struct DataSourceInner {
@@ -461,7 +465,7 @@ impl ObjectData<WprsServerState> for SelectionOfferData {
         self: Arc<Self>,
         dh: &Handle,
         state: &mut WprsServerState,
-        _client_id: ClientId,
+        client_id: ClientId,
         msg: Message<ObjectId, OwnedFd>,
     ) -> Option<Arc<dyn ObjectData<WprsServerState>>> {
         let dh = DisplayHandle::from(dh.clone());
@@ -501,6 +505,25 @@ impl ObjectData<WprsServerState> for SelectionOfferData {
                 (mime_type, fd)
             },
         };
+
+        let is_data_control = matches!(
+            self.protocol,
+            SelectionOfferProtocol::ExtDataControl | SelectionOfferProtocol::WlrDataControl
+        );
+        if !is_data_control
+            && state
+                .data_device_state
+                .selection_focus
+                .as_ref()
+                .map(Client::id)
+                != Some(client_id)
+        {
+            debug!(
+                "Denying {:?} offer receive from unfocused client.",
+                self.kind
+            );
+            return None;
+        }
 
         if !self.source.contains_mime(&mime_type) {
             debug!(
@@ -1363,16 +1386,13 @@ impl WprsDataDeviceState {
         }
     }
 
-    fn send_selection_to_focused_client_with_source(
+    fn send_selection_to_client_with_source(
         &mut self,
         dh: &DisplayHandle,
+        target_id: &ClientId,
         kind: SelectionKind,
         source: Option<&SelectionOfferSource>,
     ) {
-        let Some(focused_client) = self.selection_focus.clone() else {
-            return;
-        };
-        let focused_id = focused_client.id();
         match kind {
             SelectionKind::Clipboard => {
                 self.devices.retain(|weak| {
@@ -1381,9 +1401,9 @@ impl WprsDataDeviceState {
                     };
                     if dh
                         .get_client(device.id())
-                        .is_ok_and(|c| c.id() == focused_id)
+                        .is_ok_and(|c| c.id() == *target_id)
                     {
-                        Self::send_clipboard_to_device(dh, &device, &focused_id, source);
+                        Self::send_clipboard_to_device(dh, &device, target_id, source);
                     }
                     true
                 });
@@ -1395,14 +1415,26 @@ impl WprsDataDeviceState {
                     };
                     if dh
                         .get_client(device.id())
-                        .is_ok_and(|c| c.id() == focused_id)
+                        .is_ok_and(|c| c.id() == *target_id)
                     {
-                        Self::send_primary_to_device(dh, &device, &focused_id, source);
+                        Self::send_primary_to_device(dh, &device, target_id, source);
                     }
                     true
                 });
             },
         }
+    }
+
+    fn send_selection_to_focused_client_with_source(
+        &mut self,
+        dh: &DisplayHandle,
+        kind: SelectionKind,
+        source: Option<&SelectionOfferSource>,
+    ) {
+        let Some(focused_client) = self.selection_focus.clone() else {
+            return;
+        };
+        self.send_selection_to_client_with_source(dh, &focused_client.id(), kind, source);
     }
 
     pub(crate) fn send_selection_to_focused_client(
@@ -1455,6 +1487,12 @@ impl WprsDataDeviceState {
 
     pub fn set_selection_focus(&mut self, dh: &DisplayHandle, client: Option<Client>) {
         if self.selection_focus != client {
+            if let Some(previous) = self.selection_focus.take() {
+                let previous_id = previous.id();
+                for kind in SelectionKind::ALL {
+                    self.send_selection_to_client_with_source(dh, &previous_id, kind, None);
+                }
+            }
             self.selection_focus = client;
             for kind in SelectionKind::ALL {
                 self.send_selection_to_focused_client(dh, kind);
@@ -1630,11 +1668,18 @@ impl WprsServerState {
         &mut self,
         kind: SelectionKind,
         new_source: Option<ClientSelectionSource>,
+        client: Option<&Client>,
         client_serial: Option<Serial>,
     ) {
-        let host_serial = client_serial.and_then(|serial| {
+        let host_serial = client.zip(client_serial).and_then(|(client, serial)| {
             self.active_session()
-                .and_then(|session| session.serial_map.get(serial))
+                .and_then(|session| {
+                    session
+                        .serial_map
+                        .get_for_client(serial, WireClientId::from_client(client))
+                })
+                .filter(|entry| entry.kind.is_activation_input())
+                .map(|entry| entry.host_serial)
         });
         let suppressed = !self.is_connected() || self.is_session_locked();
 
@@ -1823,7 +1868,17 @@ impl WprsServerState {
             return;
         }
 
-        let Some(host_serial) = session.serial_map.get(serial) else {
+        let Some(origin_client) = origin.client() else {
+            self.on_xdg_toplevel_drag_ended(&source);
+            source.cancelled();
+            return;
+        };
+        let Some(host_serial) = session
+            .serial_map
+            .get_for_client(serial, WireClientId::from_client(&origin_client))
+            .filter(|entry| entry.kind.is_interactive_grab())
+            .map(|entry| entry.host_serial)
+        else {
             warn!("denying drag with unknown serial {serial:?}");
             self.on_xdg_toplevel_drag_ended(&source);
             source.cancelled();
@@ -1915,7 +1970,12 @@ impl WprsServerState {
         // intervening `leave`.
         self.leave_active_incoming_dnd();
 
-        let serial = self.session_mut().serial_map.insert(drag_enter.serial);
+        let serial = self.session_mut().serial_map.insert(
+            WireClientId::from_client(&client),
+            SerialKind::DataDeviceEnter,
+            drag_enter.serial,
+        );
+        let mime_types = selection::sanitize_mime_types(drag_enter.mime_types);
         if !self.data_device_state.proxy_dnd_grab_active {
             let start_data = GrabStartData {
                 focus: Some((surface.clone(), (0.0, 0.0).into())),
@@ -1927,7 +1987,7 @@ impl WprsServerState {
 
         let offer_state = Arc::new(Mutex::new(DndOfferState {
             offer_id: drag_enter.offer_id,
-            mime_types: drag_enter.mime_types.clone(),
+            mime_types: mime_types.clone(),
             source_actions,
             host_selected_action: selected_action,
             destination_actions: DndAction::None,
@@ -1960,7 +2020,7 @@ impl WprsServerState {
                 };
 
                 device.data_offer(&offer);
-                for mime_type in &drag_enter.mime_types {
+                for mime_type in &mime_types {
                     offer.offer(mime_type.clone());
                 }
                 if offer.version() >= wl_data_offer::EVT_SOURCE_ACTIONS_SINCE {
@@ -2105,6 +2165,7 @@ impl WprsServerState {
     }
 
     pub(crate) fn handle_dnd_source_target(&self, source_id: u64, mime_type: Option<String>) {
+        let mime_type = mime_type.filter(|m| selection::is_valid_mime_type(m));
         if let Some(active) = &self.data_device_state.active_dnd_source
             && active.id == source_id
             && source_is_alive(&active.source)
@@ -2278,7 +2339,7 @@ impl Dispatch<WlDataSource, DataSourceUserData> for WprsServerState {
     ) {
         match request {
             wl_data_source::Request::Offer { mime_type } => {
-                data.inner.lock().unwrap().mime_types.push(mime_type);
+                selection::push_mime_type(&mut data.inner.lock().unwrap().mime_types, mime_type);
             },
             wl_data_source::Request::SetActions { dnd_actions } => match dnd_actions {
                 WEnum::Value(dnd_actions) => {
@@ -2358,6 +2419,7 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for WprsServerState {
                 state.set_client_selection(
                     SelectionKind::Clipboard,
                     source.map(ClientSelectionSource::Clipboard),
+                    Some(client),
                     Some(Serial::from(serial)),
                 );
             },
@@ -2463,7 +2525,7 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, PrimarySourceUserData> for WprsServer
     ) {
         match request {
             zwp_primary_selection_source_v1::Request::Offer { mime_type } => {
-                data.mime_types.lock().unwrap().push(mime_type);
+                selection::push_mime_type(&mut data.mime_types.lock().unwrap(), mime_type);
             },
             zwp_primary_selection_source_v1::Request::Destroy => {
                 data.alive.store(false, Ordering::Release);
@@ -2520,6 +2582,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for WprsServer
                 state.set_client_selection(
                     SelectionKind::Primary,
                     source.map(ClientSelectionSource::Primary),
+                    Some(client),
                     Some(Serial::from(serial)),
                 );
             },
@@ -2634,7 +2697,7 @@ impl Dispatch<ExtDataControlSourceV1, DataControlSourceUserData> for WprsServerS
                     );
                     return;
                 }
-                guard.mime_types.push(mime_type);
+                selection::push_mime_type(&mut guard.mime_types, mime_type);
             },
             ext_data_control_source_v1::Request::Destroy => {
                 data.alive.store(false, Ordering::Release);
@@ -2699,6 +2762,7 @@ impl Dispatch<ExtDataControlDeviceV1, DataControlDeviceUserData> for WprsServerS
                     SelectionKind::Clipboard,
                     source.map(ClientSelectionSource::ExtDataControl),
                     None,
+                    None,
                 );
             },
             ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
@@ -2716,6 +2780,7 @@ impl Dispatch<ExtDataControlDeviceV1, DataControlDeviceUserData> for WprsServerS
                 state.set_client_selection(
                     SelectionKind::Primary,
                     source.map(ClientSelectionSource::ExtDataControl),
+                    None,
                     None,
                 );
             },
@@ -2832,7 +2897,7 @@ impl Dispatch<ZwlrDataControlSourceV1, DataControlSourceUserData> for WprsServer
                     );
                     return;
                 }
-                guard.mime_types.push(mime_type);
+                selection::push_mime_type(&mut guard.mime_types, mime_type);
             },
             zwlr_data_control_source_v1::Request::Destroy => {
                 data.alive.store(false, Ordering::Release);
@@ -2897,6 +2962,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for WprsServer
                     SelectionKind::Clipboard,
                     source.map(ClientSelectionSource::WlrDataControl),
                     None,
+                    None,
                 );
             },
             zwlr_data_control_device_v1::Request::SetPrimarySelection { source } => {
@@ -2918,6 +2984,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for WprsServer
                 state.set_client_selection(
                     SelectionKind::Primary,
                     source.map(ClientSelectionSource::WlrDataControl),
+                    None,
                     None,
                 );
             },

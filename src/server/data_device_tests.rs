@@ -3426,3 +3426,185 @@ fn test_wprsd_session_locked_clears_host_clipboard_without_clobbering_client_cli
     drop((source, primary_source, client));
     let _ = h.display.dispatch_clients(&mut h.state);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_selection_focus_loss_clears_offer_rejects_stale_read_and_caps_mimes() {
+    use std::io::Read;
+
+    let mut h = DndHarness::new(true);
+    let mut client = h.add_client();
+    let mut dc = h.add_headless_data_control_client(true, Some(2));
+    client.data.events.clear();
+    dc.data.events.clear();
+
+    // Host offers clipboard and primary selections; focus client to deliver offers.
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(200),
+        serial: None,
+        mime_types: vec!["text/plain".to_string()],
+    }));
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Primary,
+        selection_id: SelectionId(201),
+        serial: None,
+        mime_types: vec!["text/plain".to_string()],
+    }));
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+        serial: 10,
+        surface_id: client.surface_id,
+        keycodes: Vec::new(),
+        keysyms: Vec::new(),
+    }));
+    h.roundtrip(&mut client);
+    h.roundtrip_dc(&mut dc);
+
+    let stale_clip = client.data.last_offer.clone().unwrap();
+    let stale_primary = client.data.last_primary_offer.clone().unwrap();
+    client.data.events.clear();
+    while h.rx.try_recv().is_ok() {}
+
+    // Losing keyboard focus revokes both clipboard and primary selection with `None`.
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Leave { serial: 11 }));
+    h.roundtrip(&mut client);
+    assert!(
+        client
+            .data
+            .events
+            .contains(&RecordedEvent::DeviceSelection(false)),
+        "Focus loss must send wl_data_device.selection(None): {:?}",
+        client.data.events,
+    );
+    assert!(
+        client
+            .data
+            .events
+            .contains(&RecordedEvent::PrimarySelection(false)),
+        "Focus loss must send zwp_primary_selection_device_v1.selection(None): {:?}",
+        client.data.events,
+    );
+
+    // Calling `receive` on the retained stale offers closes the pipe immediately
+    // with EOF and does not forward `SelectionMessage::Read`.
+    let (r_clip, w_clip) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_prim, w_prim) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    stale_clip.receive("text/plain".to_string(), w_clip.as_fd());
+    stale_primary.receive("text/plain".to_string(), w_prim.as_fd());
+    drop((w_clip, w_prim));
+    h.roundtrip(&mut client);
+
+    let mut buf = Vec::new();
+    std::fs::File::from(r_clip).read_to_end(&mut buf).unwrap();
+    assert!(buf.is_empty());
+    std::fs::File::from(r_prim).read_to_end(&mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert!(
+        !h.rx.try_iter().any(|msg| matches!(
+            msg,
+            SendType::Object(Request::Selection(SelectionMessage::Read { .. }))
+        )),
+        "Unfocused stale selection offer must not trigger SelectionMessage::Read.",
+    );
+
+    // Data-control clients remain enabled and can read while unfocused.
+    let (_r_dc, w_dc) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    dc.data
+        .last_ext_clip_offer
+        .as_ref()
+        .unwrap()
+        .receive("text/plain".to_string(), w_dc.as_fd());
+    drop(w_dc);
+    h.roundtrip_dc(&mut dc);
+    assert!(
+        h.rx.try_iter().any(|msg| matches!(
+            msg,
+            SendType::Object(Request::Selection(SelectionMessage::Read { .. }))
+        )),
+        "Unfocused ext_data_control_v1 read must remain allowed.",
+    );
+
+    // Cap MIME count at `MAX_MIME_TYPES` and drop oversized/control-char MIMEs
+    // across all four `Offer` handlers.
+    let oversized = "x".repeat(selection::MAX_MIME_TYPE_LEN + 1);
+    let feed_mimes = |mut offer: Box<dyn FnMut(String)>| {
+        offer(String::new());
+        offer("bad\x07mime".to_string());
+        offer(oversized.clone());
+        for i in 0..(selection::MAX_MIME_TYPES + 16) {
+            offer(format!("text/x-cap-{i}"));
+        }
+    };
+
+    let wl_src = client
+        .data
+        .data_device_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&client.qh, ());
+    let wl_src_c = wl_src.clone();
+    feed_mimes(Box::new(move |m| wl_src_c.offer(m)));
+
+    let prim_src = client
+        .data
+        .primary_manager
+        .as_ref()
+        .unwrap()
+        .create_source(&client.qh, ());
+    let prim_src_c = prim_src.clone();
+    feed_mimes(Box::new(move |m| prim_src_c.offer(m)));
+
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+        serial: 12,
+        surface_id: client.surface_id,
+        keycodes: Vec::new(),
+        keysyms: Vec::new(),
+    }));
+    h.roundtrip(&mut client);
+    client.data_device.set_selection(Some(&wl_src), 1);
+    client.primary_device.set_selection(Some(&prim_src), 1);
+    h.roundtrip(&mut client);
+
+    let ext_src = dc
+        .data
+        .ext_dc_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&dc.qh, ());
+    let ext_src_c = ext_src.clone();
+    feed_mimes(Box::new(move |m| ext_src_c.offer(m)));
+    dc.ext_device
+        .as_ref()
+        .unwrap()
+        .set_selection(Some(&ext_src));
+
+    let wlr_src = dc
+        .data
+        .wlr_dc_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&dc.qh, ());
+    let wlr_src_c = wlr_src.clone();
+    feed_mimes(Box::new(move |m| wlr_src_c.offer(m)));
+    dc.wlr_device
+        .as_ref()
+        .unwrap()
+        .set_selection(Some(&wlr_src));
+    h.roundtrip_dc(&mut dc);
+
+    let offers: Vec<Vec<String>> = h
+        .rx
+        .try_iter()
+        .filter_map(|msg| match msg {
+            SendType::Object(Request::Selection(SelectionMessage::Offer {
+                mime_types, ..
+            })) if !mime_types.is_empty() => Some(mime_types),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offers.len(), 4);
+    for mimes in offers {
+        assert_eq!(mimes.len(), selection::MAX_MIME_TYPES);
+        assert!(mimes.iter().all(|m| selection::is_valid_mime_type(m)));
+    }
+}

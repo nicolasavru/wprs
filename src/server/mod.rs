@@ -38,6 +38,7 @@ use smithay::reexports::calloop::channel as calloop_channel;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecorationMode;
+use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
@@ -46,6 +47,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::SERIAL_COUNTER;
+use smithay::utils::Serial;
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::compositor;
@@ -107,6 +109,7 @@ use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::ToplevelIcon;
 use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::SurfaceStateExt;
 use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::sharding_compression::ShardingCompressor;
@@ -114,6 +117,7 @@ use crate::sharding_compression::default_worker_count;
 use crate::state_dir;
 use crate::systemd::SystemdNotifier;
 use crate::time::BootTime;
+use crate::utils::SerialKind;
 use crate::utils::SerialMap;
 #[cfg(feature = "av1")]
 use crate::video::motion::MotionProbeSnapshot;
@@ -2423,6 +2427,89 @@ impl WprsServerState {
     #[inline]
     pub(crate) fn is_connected(&self) -> bool {
         self.active_session().is_some()
+    }
+
+    pub(crate) fn client_has_pointer_focus(&self, client: &Client) -> bool {
+        self.seat.get_pointer().is_some_and(|pointer| {
+            pointer.current_focus().is_some_and(|surface| {
+                surface.is_alive() && surface.client().as_ref() == Some(client)
+            })
+        })
+    }
+
+    pub(crate) fn client_has_keyboard_focus(&self, client: &Client) -> bool {
+        self.seat.get_keyboard().is_some_and(|keyboard| {
+            keyboard.current_focus().is_some_and(|surface| {
+                surface.is_alive() && surface.client().as_ref() == Some(client)
+            })
+        })
+    }
+
+    pub(crate) fn client_has_any_input_focus(&self, client: &Client) -> bool {
+        self.client_has_keyboard_focus(client)
+            || self.client_has_pointer_focus(client)
+            || self.active_session().is_some_and(|session| {
+                session
+                    .touch
+                    .client_has_active_slot(client, Resource::is_alive)
+            })
+            || self.tablet_manager_state.client_has_tool_focus(client)
+            || self.tablet_manager_state.client_has_pad_focus(client)
+    }
+
+    fn client_has_focus_for_serial(&self, client: &Client, kind: SerialKind) -> bool {
+        match kind {
+            SerialKind::PointerEnter
+            | SerialKind::PointerButtonPress
+            | SerialKind::PointerButtonRelease
+            | SerialKind::PointerGesture => self.client_has_pointer_focus(client),
+            SerialKind::KeyboardEnter | SerialKind::KeyboardKey => {
+                self.client_has_keyboard_focus(client)
+            },
+            SerialKind::TouchDown => self.active_session().is_some_and(|session| {
+                session
+                    .touch
+                    .client_has_active_slot(client, Resource::is_alive)
+            }),
+            SerialKind::TouchUp => self.client_has_any_input_focus(client),
+            SerialKind::TabletToolProximity
+            | SerialKind::TabletToolDown
+            | SerialKind::TabletToolButton => {
+                self.tablet_manager_state.client_has_tool_focus(client)
+            },
+            SerialKind::TabletPadEnter | SerialKind::TabletPadModeSwitch => {
+                self.tablet_manager_state.client_has_pad_focus(client)
+            },
+            SerialKind::PointerLeave
+            | SerialKind::KeyboardLeave
+            | SerialKind::DataDeviceEnter
+            | SerialKind::TabletPadLeave => false,
+        }
+    }
+
+    /// Resolves `serial` to a host compositor serial only when it belongs to
+    /// `client`, matches `accept`, and `client` currently holds seat input
+    /// focus (either matching the serial's input modality or any seat focus).
+    pub(crate) fn resolve_client_input_serial(
+        &self,
+        client: &Client,
+        serial: Serial,
+        accept: impl FnOnce(SerialKind) -> bool,
+        require_matching_modality: bool,
+    ) -> Option<u32> {
+        let entry = self
+            .active_session()?
+            .serial_map
+            .get_for_client(serial, ClientId::from_client(client))?;
+        if !accept(entry.kind) {
+            return None;
+        }
+        let focused = if require_matching_modality {
+            self.client_has_focus_for_serial(client, entry.kind)
+        } else {
+            self.client_has_any_input_focus(client)
+        };
+        focused.then_some(entry.host_serial)
     }
 
     #[inline]

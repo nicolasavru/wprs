@@ -54,6 +54,7 @@ use smithay::utils::Serial;
 use smithay::wayland::compositor;
 
 use crate::prelude::*;
+use crate::serialization::ClientId;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::geometry::Point;
@@ -75,8 +76,10 @@ use crate::serialization::wayland::Role;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
+use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::IntoSmithay;
+use crate::utils::SerialKind;
 
 /// Surface role assigned by `zwp_tablet_tool_v2.set_cursor`.
 pub(crate) const TABLET_TOOL_CURSOR_ROLE: &str = "zwp_tablet_tool_v2_cursor";
@@ -2018,6 +2021,44 @@ impl<R: TabletResources> ServerTabletRegistry<R> {
             .is_some_and(|(_, last_serial)| last_serial == server_serial)
     }
 
+    pub(crate) fn tool_focused_client(&self, tool_id: TabletToolId) -> Option<&R::Client> {
+        self.tools
+            .get(&tool_id)
+            .and_then(|tool| tool.focus.as_ref())
+            .map(|focus| &focus.client)
+    }
+
+    pub(crate) fn pad_focused_client(&self, pad_id: TabletPadId) -> Option<&R::Client> {
+        self.pads
+            .get(&pad_id)
+            .and_then(|pad| pad.focus.as_ref())
+            .map(|focus| &focus.client)
+    }
+
+    pub(crate) fn client_has_tool_focus(
+        &self,
+        client: &R::Client,
+        is_alive: impl Fn(&R::Surface) -> bool,
+    ) -> bool {
+        self.tools.values().any(|tool| {
+            tool.focus
+                .as_ref()
+                .is_some_and(|focus| focus.client == *client && is_alive(&focus.surface))
+        })
+    }
+
+    pub(crate) fn client_has_pad_focus(
+        &self,
+        client: &R::Client,
+        is_alive: impl Fn(&R::Surface) -> bool,
+    ) -> bool {
+        self.pads.values().any(|pad| {
+            pad.focus
+                .as_ref()
+                .is_some_and(|focus| focus.client == *client && is_alive(&focus.surface))
+        })
+    }
+
     /// Returns the last surface-local coordinates of an active stylus tip-down
     /// or stylus button press on `matches_surface` whose server serial matches
     /// `serial` (for stylus-initiated `wl_data_device.start_drag`).
@@ -2726,6 +2767,16 @@ impl TabletManagerState {
         self.registry.pad_count()
     }
 
+    pub(crate) fn client_has_tool_focus(&self, client: &Client) -> bool {
+        self.registry
+            .client_has_tool_focus(client, Resource::is_alive)
+    }
+
+    pub(crate) fn client_has_pad_focus(&self, client: &Client) -> bool {
+        self.registry
+            .client_has_pad_focus(client, Resource::is_alive)
+    }
+
     pub(crate) fn grab_location_for_serial(
         &self,
         serial: u32,
@@ -2834,9 +2885,16 @@ impl WprsServerState {
             None => None,
         };
 
+        let client_id = ClientId::from_client(client);
         let Some(host_serial) = self
             .active_session()
-            .and_then(|session| session.serial_map.get(Serial::from(serial)))
+            .and_then(|session| {
+                session
+                    .serial_map
+                    .get_for_client(Serial::from(serial), client_id)
+            })
+            .filter(|entry| entry.kind == SerialKind::TabletToolProximity)
+            .map(|entry| entry.host_serial)
         else {
             debug!(
                 serial,
@@ -2880,9 +2938,21 @@ impl WprsServerState {
         {
             return;
         }
+        let client_id = ClientId::from_client(client);
         let Some(host_serial) = self
             .active_session()
-            .and_then(|session| session.serial_map.get(Serial::from(serial)))
+            .and_then(|session| {
+                session
+                    .serial_map
+                    .get_for_client(Serial::from(serial), client_id)
+            })
+            .filter(|entry| {
+                matches!(
+                    entry.kind,
+                    SerialKind::TabletPadEnter | SerialKind::TabletPadModeSwitch
+                )
+            })
+            .map(|entry| entry.host_serial)
         else {
             debug!(
                 serial,
@@ -3007,7 +3077,15 @@ impl WprsServerState {
                 if !surface.is_alive() {
                     return Ok(());
                 }
-                let server_serial: u32 = self.session_mut().serial_map.insert(serial).into();
+                let server_serial: u32 = self
+                    .session_mut()
+                    .serial_map
+                    .insert(
+                        ClientId::from_client(&client),
+                        SerialKind::TabletToolProximity,
+                        serial,
+                    )
+                    .into();
                 let mut emitter = WaylandTabletEmitter::new(&self.dh);
                 self.tablet_manager_state.registry.on_tool_proximity_in(
                     tool,
@@ -3029,7 +3107,19 @@ impl WprsServerState {
                 if session_locked {
                     return Ok(());
                 }
-                let server_serial: u32 = self.session_mut().serial_map.insert(serial).into();
+                let focused_client_id = self
+                    .tablet_manager_state
+                    .registry
+                    .tool_focused_client(tool)
+                    .map(ClientId::from_client);
+                let server_serial: u32 = match focused_client_id {
+                    Some(cid) => self
+                        .session_mut()
+                        .serial_map
+                        .insert(cid, SerialKind::TabletToolDown, serial)
+                        .into(),
+                    None => SERIAL_COUNTER.next_serial().into(),
+                };
                 let mut emitter = WaylandTabletEmitter::new(&self.dh);
                 self.tablet_manager_state
                     .registry
@@ -3127,9 +3217,18 @@ impl WprsServerState {
                 if session_locked && state == TabletButtonState::Pressed {
                     return Ok(());
                 }
-                let server_serial: u32 = match serial {
-                    Some(host_serial) => self.session_mut().serial_map.insert(host_serial).into(),
-                    None => SERIAL_COUNTER.next_serial().into(),
+                let focused_client_id = self
+                    .tablet_manager_state
+                    .registry
+                    .tool_focused_client(tool)
+                    .map(ClientId::from_client);
+                let server_serial: u32 = match (serial, focused_client_id) {
+                    (Some(host_serial), Some(cid)) => self
+                        .session_mut()
+                        .serial_map
+                        .insert(cid, SerialKind::TabletToolButton, host_serial)
+                        .into(),
+                    _ => SERIAL_COUNTER.next_serial().into(),
                 };
                 let mut emitter = WaylandTabletEmitter::new(&self.dh);
                 self.tablet_manager_state.registry.on_tool_button(
@@ -3166,7 +3265,15 @@ impl WprsServerState {
                 if !surface.is_alive() {
                     return Ok(());
                 }
-                let server_serial: u32 = self.session_mut().serial_map.insert(serial).into();
+                let server_serial: u32 = self
+                    .session_mut()
+                    .serial_map
+                    .insert(
+                        ClientId::from_client(&client),
+                        SerialKind::TabletPadEnter,
+                        serial,
+                    )
+                    .into();
                 let mut emitter = WaylandTabletEmitter::new(&self.dh);
                 self.tablet_manager_state.registry.on_pad_enter(
                     pad,
@@ -3179,8 +3286,19 @@ impl WprsServerState {
                 );
             },
             TabletEvent::PadLeave { pad, serial } => {
-                let server_serial: Option<u32> =
-                    serial.map(|s| self.session_mut().serial_map.insert(s).into());
+                let focused_client_id = self
+                    .tablet_manager_state
+                    .registry
+                    .pad_focused_client(pad)
+                    .map(ClientId::from_client);
+                let server_serial: Option<u32> = serial.map(|s| match focused_client_id {
+                    Some(cid) => self
+                        .session_mut()
+                        .serial_map
+                        .insert(cid, SerialKind::TabletPadLeave, s)
+                        .into(),
+                    None => SERIAL_COUNTER.next_serial().into(),
+                });
                 let mut emitter = WaylandTabletEmitter::new(&self.dh);
                 self.tablet_manager_state
                     .registry
@@ -3214,7 +3332,19 @@ impl WprsServerState {
                 if session_locked {
                     return Ok(());
                 }
-                let server_serial: u32 = self.session_mut().serial_map.insert(serial).into();
+                let focused_client_id = self
+                    .tablet_manager_state
+                    .registry
+                    .pad_focused_client(pad)
+                    .map(ClientId::from_client);
+                let server_serial: u32 = match focused_client_id {
+                    Some(cid) => self
+                        .session_mut()
+                        .serial_map
+                        .insert(cid, SerialKind::TabletPadModeSwitch, serial)
+                        .into(),
+                    None => SERIAL_COUNTER.next_serial().into(),
+                };
                 let mut emitter = WaylandTabletEmitter::new(&self.dh);
                 self.tablet_manager_state.registry.on_pad_group_mode_switch(
                     pad,

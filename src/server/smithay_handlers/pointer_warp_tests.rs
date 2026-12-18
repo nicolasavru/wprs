@@ -491,7 +491,8 @@ fn test_pointer_warp_v1_forwarding_validation_isolation_and_suppression_wire() {
             .active_session()
             .unwrap()
             .serial_map
-            .get(server_enter_serial.into()),
+            .get_entry(server_enter_serial.into())
+            .map(|e| e.host_serial),
         Some(4242),
         "warp_pointer must use non-destructive SerialMap::get."
     );

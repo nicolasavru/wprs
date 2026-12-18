@@ -856,7 +856,8 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
             .as_ref()
             .unwrap()
             .serial_map
-            .get(up_serial.into()),
+            .get_entry(up_serial.into())
+            .map(|e| e.host_serial),
         Some(6161)
     );
     h.client_data.touch_events.clear();
@@ -951,7 +952,7 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
             .as_ref()
             .unwrap()
             .serial_map
-            .get(synth_up_serial.into())
+            .get_entry(synth_up_serial.into())
             .is_none(),
         "Synthetic surface-destroy up serial must not be recorded in SerialMap."
     );

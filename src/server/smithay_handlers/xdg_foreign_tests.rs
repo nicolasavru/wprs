@@ -92,6 +92,22 @@ fn test_export_generates_unique_hex_handles_and_supports_multiple_exports_per_su
 }
 
 #[test]
+fn test_generate_foreign_handle_csprng_non_zero_and_unique() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..32 {
+        let handle = super::generate_foreign_handle();
+        assert_eq!(handle.len(), 32);
+        assert!(
+            handle
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_ne!(handle, "0".repeat(32));
+        assert!(seen.insert(handle));
+    }
+}
+
+#[test]
 fn test_multiple_imports_and_multiple_children_invalidated_on_revoke_and_import_destroy() {
     let mut reg: XdgForeignRegistry<u32, &'static str, &'static str> = XdgForeignRegistry::new();
     let (export_id, handle) = reg.export_surface(1, "parent-1");

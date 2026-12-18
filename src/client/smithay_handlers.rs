@@ -1260,7 +1260,8 @@ impl DataDeviceHandler for WprsClientState {
             "data offer entered x: {:.2} y: {:.2}",
             drag_offer.x, drag_offer.y
         );
-        let mime_types = drag_offer.with_mime_types(<[String]>::to_vec);
+        let mime_types =
+            crate::selection::sanitize_mime_types(drag_offer.with_mime_types(<[String]>::to_vec));
         let Some(&ClientSurface {
             client: client_id,
             surface: surface_id,

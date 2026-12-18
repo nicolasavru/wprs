@@ -1044,9 +1044,45 @@ impl From<(RectangleKind, Rectangle<i32>)> for RegionRect {
     }
 }
 
+/// Maximum number of rectangles retained in a single [`Region`].
+///
+/// Regions exceeding this bound are collapsed to the single bounding box of
+/// their positive-area [`RectangleKind::Add`] rectangles (or an empty region
+/// when none exist) so a Wayland client cannot exhaust memory or overflow wire
+/// object limits.
+pub const MAX_REGION_RECTS: usize = 256;
+
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct Region {
     rects: Vec<RegionRect>,
+}
+
+fn collapse_region_bounding_box(rects: impl IntoIterator<Item = RegionRect>) -> Option<RegionRect> {
+    let mut bounds: Option<(i64, i64, i64, i64)> = None;
+    for entry in rects {
+        if entry.kind != RectangleKind::Add || entry.rect.size.w <= 0 || entry.rect.size.h <= 0 {
+            continue;
+        }
+        let x0 = i64::from(entry.rect.loc.x);
+        let y0 = i64::from(entry.rect.loc.y);
+        let x1 = x0 + i64::from(entry.rect.size.w);
+        let y1 = y0 + i64::from(entry.rect.size.h);
+        bounds = Some(match bounds {
+            Some((min_x, min_y, max_x, max_y)) => {
+                (min_x.min(x0), min_y.min(y0), max_x.max(x1), max_y.max(y1))
+            },
+            None => (x0, y0, x1, y1),
+        });
+    }
+    bounds.map(|(min_x, min_y, max_x, max_y)| RegionRect {
+        kind: RectangleKind::Add,
+        rect: Rectangle::new(
+            min_x as i32,
+            min_y as i32,
+            (max_x - min_x).min(i64::from(i32::MAX)) as i32,
+            (max_y - min_y).min(i64::from(i32::MAX)) as i32,
+        ),
+    })
 }
 
 impl Region {
@@ -1054,10 +1090,24 @@ impl Region {
         Self { rects: Vec::new() }
     }
 
+    /// Constructs a [`Region`] capped at [`MAX_REGION_RECTS`] rectangles,
+    /// collapsing larger inputs to the bounding box of their positive-area
+    /// [`RectangleKind::Add`] rectangles without allocating beyond the cap.
     pub fn from_rects(rects: impl IntoIterator<Item = impl Into<RegionRect>>) -> Self {
-        Self {
-            rects: rects.into_iter().map(Into::into).collect(),
+        let mut iter = rects.into_iter().map(Into::into);
+        let mut collected = Vec::with_capacity(iter.size_hint().0.min(MAX_REGION_RECTS));
+        for entry in iter.by_ref().take(MAX_REGION_RECTS) {
+            collected.push(entry);
         }
+        if let Some(overflow) = iter.next() {
+            let rects = collapse_region_bounding_box(
+                collected.into_iter().chain(Some(overflow)).chain(iter),
+            )
+            .into_iter()
+            .collect();
+            return Self { rects };
+        }
+        Self { rects: collected }
     }
 
     pub fn rects(&self) -> &[RegionRect] {

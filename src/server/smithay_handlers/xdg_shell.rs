@@ -14,6 +14,7 @@
 
 //! XDG shell, XDG decoration, and KDE decoration handlers.
 
+use smithay::input::Seat;
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
@@ -78,6 +79,7 @@ use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::TryFromSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
+use crate::utils::SerialKind;
 use crate::server::proto_conv::XdgPopupStateExt;
 
 #[instrument(skip_all, level = "debug")]
@@ -583,7 +585,14 @@ impl XdgShellHandler for WprsServerState {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if Seat::<Self>::from_resource(&seat).is_none_or(|s| s != self.seat) {
+            warn!("Ignoring popup grab request for unknown wl_seat.");
+            return;
+        }
+        let Some(client) = surface.wl_surface().client() else {
+            return;
+        };
         let Some(session) = self.active_session() else {
             return;
         };
@@ -592,8 +601,15 @@ impl XdgShellHandler for WprsServerState {
             warn!("Ignoring popup grab request for already-committed surface {surface_id:?}.");
             return;
         }
-        let Some(host_serial) = session.serial_map.get(serial) else {
-            warn!("Received popup grab request with unknown serial {serial:?}.");
+        let Some(host_serial) = self.resolve_client_input_serial(
+            &client,
+            serial,
+            SerialKind::is_popup_or_menu_grab,
+            true,
+        ) else {
+            warn!(
+                "Ignoring popup grab request with invalid, foreign, or unfocused serial {serial:?}."
+            );
             return;
         };
 
@@ -663,13 +679,21 @@ impl XdgShellHandler for WprsServerState {
         self.send_toplevel_request(&surface, ToplevelRequestPayload::SetMinimized);
     }
 
-    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
-        let Some(client_serial) = self
-            .session
-            .as_ref()
-            .and_then(|session| session.serial_map.get(serial))
-        else {
-            warn!("Received move request with unknown serial {serial:?}.");
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if Seat::<Self>::from_resource(&seat).is_none_or(|s| s != self.seat) {
+            warn!("Ignoring move request for unknown wl_seat.");
+            return;
+        }
+        let Some(client) = surface.wl_surface().client() else {
+            return;
+        };
+        let Some(client_serial) = self.resolve_client_input_serial(
+            &client,
+            serial,
+            SerialKind::is_interactive_grab,
+            true,
+        ) else {
+            warn!("Ignoring move request with invalid, foreign, or unfocused serial {serial:?}.");
             return;
         };
 
@@ -684,16 +708,24 @@ impl XdgShellHandler for WprsServerState {
     fn resize_request(
         &mut self,
         surface: ToplevelSurface,
-        _seat: wl_seat::WlSeat,
+        seat: wl_seat::WlSeat,
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
-        let Some(client_serial) = self
-            .session
-            .as_ref()
-            .and_then(|session| session.serial_map.get(serial))
-        else {
-            warn!("Received resize request with unknown serial {serial:?}.");
+        if Seat::<Self>::from_resource(&seat).is_none_or(|s| s != self.seat) {
+            warn!("Ignoring resize request for unknown wl_seat.");
+            return;
+        }
+        let Some(client) = surface.wl_surface().client() else {
+            return;
+        };
+        let Some(client_serial) = self.resolve_client_input_serial(
+            &client,
+            serial,
+            SerialKind::is_interactive_grab,
+            true,
+        ) else {
+            warn!("Ignoring resize request with invalid, foreign, or unfocused serial {serial:?}.");
             return;
         };
 
@@ -766,15 +798,26 @@ impl XdgShellHandler for WprsServerState {
     fn show_window_menu(
         &mut self,
         surface: ToplevelSurface,
-        _seat: wl_seat::WlSeat,
+        seat: wl_seat::WlSeat,
         serial: Serial,
         location: Point<i32, Logical>,
     ) {
-        let Some(client_serial) = self
-            .active_session()
-            .and_then(|session| session.serial_map.get(serial))
-        else {
-            warn!("Received show_window_menu request with unknown serial {serial:?}.");
+        if Seat::<Self>::from_resource(&seat).is_none_or(|s| s != self.seat) {
+            warn!("Ignoring show_window_menu request for unknown wl_seat.");
+            return;
+        }
+        let Some(client) = surface.wl_surface().client() else {
+            return;
+        };
+        let Some(client_serial) = self.resolve_client_input_serial(
+            &client,
+            serial,
+            SerialKind::is_popup_or_menu_grab,
+            true,
+        ) else {
+            warn!(
+                "Ignoring show_window_menu request with invalid, foreign, or unfocused serial {serial:?}."
+            );
             return;
         };
 

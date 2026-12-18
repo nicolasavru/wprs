@@ -24,14 +24,17 @@ use smithay::utils::Serial;
 use smithay::wayland::pointer_warp::PointerWarpHandler;
 
 use crate::prelude::*;
+use crate::serialization::ClientId;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::geometry::Point as WirePoint;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::PointerWarpRequest;
 use crate::server::WprsServerState;
+use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::FromSmithay;
+use crate::utils::SerialKind;
 
 impl PointerWarpHandler for WprsServerState {
     #[instrument(skip_all, level = "debug")]
@@ -85,9 +88,9 @@ impl PointerWarpHandler for WprsServerState {
         // own committed surfaces per `pointer-warp-v1.xml` (enter serial is
         // valid for any surface of the client, and the host compositor enforces
         // exact surface bounds and focus policy).
-        let client_has_pointer_focus = pointer_handle
-            .current_focus()
-            .is_some_and(|focused| focused.is_alive() && focused.client() == Some(surface_client));
+        let client_has_pointer_focus = pointer_handle.current_focus().is_some_and(|focused| {
+            focused.is_alive() && focused.client().as_ref() == Some(&surface_client)
+        });
         if !client_has_pointer_focus {
             debug!("Ignoring wp_pointer_warp_v1.warp_pointer for unfocused client.");
             return;
@@ -107,7 +110,13 @@ impl PointerWarpHandler for WprsServerState {
         }
         // Non-destructive lookup so repeated warps and subsequent move/resize/
         // constraint operations using the same enter serial keep working.
-        let Some(host_serial) = session.serial_map.get(serial) else {
+        let client_id = ClientId::from_client(&surface_client);
+        let Some(host_serial) = session
+            .serial_map
+            .get_for_client(serial, client_id)
+            .filter(|entry| entry.kind == SerialKind::PointerEnter)
+            .map(|entry| entry.host_serial)
+        else {
             debug!(
                 serial = u32::from(serial),
                 "Ignoring wp_pointer_warp_v1.warp_pointer with unknown serial.",

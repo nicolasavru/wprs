@@ -21177,3 +21177,194 @@ fn e2e_local_dmabuf_reconnect_delivers_pending_buffer_before_sync_complete() {
     toplevel.destroy();
     h.app.flush();
 }
+
+#[test]
+fn e2e_cross_client_serial_hijack_rejected_for_activation_move_and_popup_grab() {
+    let mut h = E2eHarness::with_mock_host(
+        "cross-client-serial-hijack",
+        ClientOptions::default(),
+        MockHost::with_xdg_activation(true),
+    );
+    let attacker_idx = h.add_extra_remote_app();
+
+    let frame_a = make_pattern_frame(160, 120, 11);
+    let (toplevel_a, _buf_a) = map_initial_toplevel(
+        &mut h,
+        "Victim A",
+        "org.wprs.e2e.victim",
+        None,
+        160,
+        120,
+        &frame_a,
+    );
+    let host_surface_a = h.host.toplevel_surface(0);
+
+    let toplevel_b =
+        h.extra_apps[attacker_idx].create_toplevel("Attacker B", "org.wprs.e2e.attacker", None);
+    let tl_b_xdg_id = toplevel_b.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "attacker toplevel configured", |h| {
+        h.extra_apps[attacker_idx]
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == tl_b_xdg_id)
+    });
+    let cfg_b_serial = h.extra_apps[attacker_idx]
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == tl_b_xdg_id)
+        .unwrap()
+        .serial;
+    toplevel_b.xdg_surface.ack_configure(cfg_b_serial);
+    let frame_b = make_pattern_frame(120, 80, 22);
+    let buf_b =
+        h.extra_apps[attacker_idx].create_shm_buffer(120, 80, wl_shm::Format::Argb8888, &frame_b);
+    toplevel_b.surface.attach(Some(&buf_b.wl_buffer), 0, 0);
+    toplevel_b.surface.damage_buffer(0, 0, 120, 80);
+    toplevel_b.surface.commit();
+    h.extra_apps[attacker_idx].flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host sees both toplevels", |h| {
+        h.host.toplevel_count() == 2
+    });
+
+    // Click inside Victim A's window so `SerialMap` records Victim A's serial.
+    h.host.pointer_motion(&host_surface_a, 24.0, 24.0);
+    h.host.pointer_button(0x110, true);
+    let expected_host_serial = h
+        .host
+        .state
+        .last_pointer_button_serial
+        .expect("MockHost must record pointer button serial.");
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "victim app receives pointer button press",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Button {
+                        button: 0x110,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        },
+    );
+    let victim_serial = h
+        .app
+        .state
+        .pointer_events
+        .iter()
+        .find_map(|ev| match *ev {
+            AppPointerEvent::Button {
+                serial,
+                button: 0x110,
+                pressed: true,
+            } => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+
+    // Attacker B attempts to hijack Victim A's serial for activation, move, and popup grab.
+    let (tok_b, received_tok_b) = h.extra_apps[attacker_idx].request_activation_token(
+        Some(victim_serial),
+        Some(&toplevel_b.surface),
+        Some("org.wprs.e2e.attacker"),
+    );
+    h.extra_apps[attacker_idx].request_toplevel_move(&toplevel_b, victim_serial);
+    let _popup_b = h.extra_apps[attacker_idx].create_grabbed_popup(
+        &toplevel_b.xdg_surface,
+        PopupPlacement {
+            width: 80,
+            height: 60,
+            anchor_x: 0,
+            anchor_y: 0,
+            anchor_w: 10,
+            anchor_h: 10,
+            offset_x: 0,
+            offset_y: 0,
+        },
+        victim_serial,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "attacker activation token completes without victim serial",
+        |_| received_tok_b.lock().unwrap().is_some(),
+    );
+    h.pump_until(DEFAULT_TIMEOUT, "host sees attacker popup", |h| {
+        h.host.popup_count() == 1
+    });
+
+    assert_eq!(h.host.state.activation_token_commits.len(), 1);
+    assert_eq!(
+        h.host.state.activation_token_commits[0].serial, None,
+        "Attacker must not borrow victim's activation serial."
+    );
+    assert!(
+        h.host.state.move_requests.is_empty(),
+        "Attacker move with victim serial must be rejected."
+    );
+    assert!(
+        h.host.state.popup_grabs.is_empty(),
+        "Attacker popup grab with victim serial must be rejected."
+    );
+    tok_b.destroy();
+
+    // Victim A's own move with the same serial succeeds and resolves to `expected_host_serial`.
+    h.app.request_toplevel_move(&toplevel_a, victim_serial);
+    h.pump_until(DEFAULT_TIMEOUT, "host receives victim move", |h| {
+        h.host.state.move_requests.len() == 1
+    });
+    assert_eq!(h.host.state.move_requests[0].1, expected_host_serial);
+}
+
+#[test]
+fn e2e_stale_selection_offer_rejected_on_focus_loss_while_data_control_stays_enabled() {
+    const MIME_UTF8: &str = "text/plain;charset=utf-8";
+
+    let mut h = E2eHarness::with_mock_host(
+        "stale-selection-offer",
+        ClientOptions::default(),
+        MockHost::with_data_control(MockHostDataControl::ExtV1),
+    );
+    let dc_idx = h.add_extra_remote_app();
+
+    let frame = make_pattern_frame(120, 90, 33);
+    let (_tl, _buf) =
+        map_initial_toplevel(&mut h, "App", "org.wprs.e2e.sel", None, 120, 90, &frame);
+    let host_surface = h.host.toplevel_surface(0);
+    h.host.keyboard_focus(Some(&host_surface));
+
+    let secret = b"top-secret-clipboard".to_vec();
+    h.host
+        .set_host_clipboard(vec![MIME_UTF8.to_string()], secret.clone());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "focused app and default data-control client receive clipboard offer",
+        |h| {
+            h.app.state.selection_offer.is_some()
+                && h.extra_apps[dc_idx].state.ext_dc_clipboard_offer.is_some()
+                && h.extra_apps[dc_idx].state.wlr_dc_clipboard_offer.is_some()
+        },
+    );
+    let stale_offer = h.app.state.selection_offer.as_ref().unwrap().offer.clone();
+
+    // Unfocus the app: `wprsd` clears selection offer and rejects stale reads.
+    h.host.keyboard_focus(None);
+    h.pump_until(DEFAULT_TIMEOUT, "app receives selection(None)", |h| {
+        h.app.state.selection_offer.is_none()
+    });
+    let mut stale_reader = h.app.receive_data_offer(&stale_offer, MIME_UTF8);
+    let stale_bytes = h.read_pipe_to_end(&mut stale_reader, "stale selection read");
+    assert!(
+        stale_bytes.is_empty(),
+        "Unfocused client must not read stale clipboard offer."
+    );
+
+    // Data-control remains enabled by default for unfocused clients.
+    let mut dc_reader = h.extra_apps[dc_idx].receive_ext_dc_clipboard(MIME_UTF8);
+    let dc_bytes = h.read_pipe_to_end(&mut dc_reader, "data-control read");
+    assert_eq!(dc_bytes, secret);
+}

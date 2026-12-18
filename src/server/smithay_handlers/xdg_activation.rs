@@ -54,6 +54,7 @@ use crate::serialization::wayland::sanitize_activation_app_id;
 use crate::serialization::wayland::sanitize_activation_token;
 use crate::server::WprsServerState;
 use crate::server::proto_conv::ClientSurfaceExt;
+use crate::utils::SerialKind;
 
 /// Bounded registry of in-flight `xdg_activation_token_v1` requests awaiting a
 /// host compositor `done` reply from `wprsc`.
@@ -308,7 +309,7 @@ impl Dispatch<XdgActivationTokenV1, XdgActivationTokenData> for WprsServerState 
     #[instrument(skip_all, level = "debug")]
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         resource: &XdgActivationTokenV1,
         request: xdg_activation_token_v1::Request,
         data: &XdgActivationTokenData,
@@ -380,13 +381,16 @@ impl Dispatch<XdgActivationTokenV1, XdgActivationTokenData> for WprsServerState 
                         warn!("Ignoring xdg_activation_token_v1.set_serial for unknown wl_seat.");
                         return None;
                     }
-                    let mapped = state
-                        .active_session()
-                        .and_then(|session| session.serial_map.get(server_serial));
+                    let mapped = state.resolve_client_input_serial(
+                        client,
+                        server_serial,
+                        SerialKind::is_activation_input,
+                        false,
+                    );
                     if mapped.is_none() {
                         warn!(
                             serial = u32::from(server_serial),
-                            "Ignoring xdg_activation_token_v1.set_serial with unknown serial.",
+                            "Ignoring xdg_activation_token_v1.set_serial for unknown, foreign, or unfocused serial.",
                         );
                     }
                     mapped
