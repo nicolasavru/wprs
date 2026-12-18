@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Local Opus audio playback client (`audiofwd`).
+//! Local Opus audio playback (and opt-in reverse microphone) client (`audiofwd`).
 
 #![forbid(unsafe_code)]
 
@@ -23,18 +23,22 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use audiofwd::client::ClientConfig;
+use audiofwd::client::PulseCliMicInputFactory;
 use audiofwd::client::run_client;
+use audiofwd::codec::ChannelLayout;
 use audiofwd::codec::MAX_PLC_FRAMES;
 use audiofwd::codec::OpusAudioDecoder;
 use audiofwd::jitter::DEFAULT_MAX_JITTER_FRAMES;
 use audiofwd::jitter::DEFAULT_MIN_JITTER_FRAMES;
 use audiofwd::jitter::JitterConfig;
+use audiofwd::protocol::DEFAULT_MIC_BITRATE_KBPS;
 use audiofwd::protocol::FRAME_DURATION_MS;
 use audiofwd::protocol::FrameDuration;
 use audiofwd::protocol::MAX_BITRATE_KBPS;
 use audiofwd::protocol::MIN_BITRATE_KBPS;
 use audiofwd::protocol::is_valid_bitrate_kbps;
 use audiofwd::pulse::PulseCliPlayback;
+use audiofwd::pulse::validate_pulse_device;
 use audiofwd::systemd::default_socket_path;
 use clap::ArgAction;
 use clap::Parser;
@@ -151,6 +155,42 @@ struct Args {
     )]
     reconnect: bool,
 
+    /// Opt in to reverse mono VoIP Opus microphone capture from the local
+    /// microphone to the remote virtual microphone (disabled by default).
+    #[arg(
+        long,
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+        env = "AUDIOFWD_MIC",
+    )]
+    mic: bool,
+
+    /// Optional local PulseAudio/PipeWire capture source name passed to `parec`
+    /// when `--mic` is enabled (defaults to system default source).
+    #[arg(long)]
+    mic_device: Option<String>,
+
+    /// Target Opus bitrate in kbps (`16..=510`, default `30`) for reverse mono
+    /// microphone capture.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MIC_BITRATE_KBPS,
+        value_parser = parse_bitrate_kbps,
+    )]
+    mic_bitrate_kbps: u16,
+
+    /// Enable DTX silence suppression on reverse microphone capture (default `true`).
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+    )]
+    mic_dtx: bool,
+
     /// Log level filter (error, warn, info, debug, trace).
     #[arg(long, default_value = "info")]
     log_level: String,
@@ -181,8 +221,16 @@ fn main() -> Result<()> {
     let frame_duration = args.frame_ms.unwrap_or(FrameDuration::Ms20);
     let jitter = build_jitter_config(args.min_jitter_ms, args.max_jitter_ms, frame_duration)?;
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
-    let playback = PulseCliPlayback::try_new(args.device)?;
-    let decoder = OpusAudioDecoder::try_new()?;
+    let playback = PulseCliPlayback::try_new(args.device, ChannelLayout::Stereo)?;
+    let decoder = OpusAudioDecoder::try_new(ChannelLayout::Stereo)?;
+    let mic_factory = if args.mic {
+        Some(PulseCliMicInputFactory::try_new(args.mic_device)?)
+    } else {
+        if let Some(dev) = &args.mic_device {
+            validate_pulse_device(dev)?;
+        }
+        None
+    };
     let signal_fd = setup_shutdown_signalfd()?;
 
     let config = ClientConfig {
@@ -193,8 +241,18 @@ fn main() -> Result<()> {
         reconnect: args.reconnect,
         av_sync_shm_path: args.av_sync_shm,
         output_latency_ms: args.output_latency_ms,
+        mic_enabled: args.mic,
+        mic_bitrate_kbps: args.mic_bitrate_kbps,
+        mic_dtx: args.mic_dtx,
         ..ClientConfig::default()
     };
 
-    run_client(&socket_path, config, decoder, playback, signal_fd.as_fd())
+    run_client(
+        &socket_path,
+        config,
+        decoder,
+        playback,
+        mic_factory.as_ref(),
+        signal_fd.as_fd(),
+    )
 }

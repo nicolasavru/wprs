@@ -27,6 +27,11 @@ fn cli_args_parse_defaults_and_overrides() {
     assert_eq!(defaults.av_sync_shm, None);
     assert_eq!(defaults.output_latency_ms, None);
     assert!(defaults.reconnect);
+    // Microphone forwarding MUST stay strictly disabled by default.
+    assert!(!defaults.mic);
+    assert_eq!(defaults.mic_device, None);
+    assert_eq!(defaults.mic_bitrate_kbps, DEFAULT_MIC_BITRATE_KBPS);
+    assert!(defaults.mic_dtx);
     assert_eq!(defaults.log_level, "info");
 
     let jitter = build_jitter_config(
@@ -59,6 +64,12 @@ fn cli_args_parse_defaults_and_overrides() {
         "--output-latency-ms",
         "25",
         "--reconnect=false",
+        "--mic",
+        "--mic-device",
+        "alsa_input.usb",
+        "--mic-bitrate-kbps",
+        "48",
+        "--mic-dtx=false",
         "--log-level",
         "debug",
     ])
@@ -76,6 +87,10 @@ fn cli_args_parse_defaults_and_overrides() {
     );
     assert_eq!(custom.output_latency_ms, Some(25));
     assert!(!custom.reconnect);
+    assert!(custom.mic);
+    assert_eq!(custom.mic_device.as_deref(), Some("alsa_input.usb"));
+    assert_eq!(custom.mic_bitrate_kbps, 48);
+    assert!(!custom.mic_dtx);
     assert_eq!(custom.log_level, "debug");
 
     let jitter10 = build_jitter_config(20, 120, FrameDuration::Ms10).unwrap();
@@ -86,5 +101,6 @@ fn cli_args_parse_defaults_and_overrides() {
     assert!(build_jitter_config(10, 240, FrameDuration::Ms20).is_err());
     assert!(build_jitter_config(100, 60, FrameDuration::Ms20).is_err());
     assert!(Args::try_parse_from(["audiofwd", "--bitrate-kbps", "10"]).is_err());
+    assert!(Args::try_parse_from(["audiofwd", "--mic-bitrate-kbps", "8"]).is_err());
     assert!(Args::try_parse_from(["audiofwd", "--frame-ms", "15"]).is_err());
 }

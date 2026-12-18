@@ -13,26 +13,33 @@
 // limitations under the License.
 
 //! Remote Opus audio capture daemon (`audiofwdd`) that maintains a persistent
-//! PulseAudio/PipeWire null sink and streams DTX-gated Opus frames over a Unix
-//! socket with 0% idle CPU while detached.
+//! PulseAudio/PipeWire null sink, streams DTX-gated Opus frames over a Unix
+//! socket with 0% idle CPU while detached, and lazily provisions a persistent
+//! virtual microphone source when a client opts into reverse mic forwarding.
 
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
+use audiofwd::codec::ChannelLayout;
 use audiofwd::codec::OpusAudioEncoderFactory;
 use audiofwd::protocol::DEFAULT_BITRATE_KBPS;
 use audiofwd::protocol::FrameDuration;
 use audiofwd::protocol::MAX_BITRATE_KBPS;
 use audiofwd::protocol::MIN_BITRATE_KBPS;
 use audiofwd::protocol::is_valid_bitrate_kbps;
+use audiofwd::pulse::DEFAULT_MIC_SOURCE_DESCRIPTION;
+use audiofwd::pulse::DEFAULT_MIC_SOURCE_NAME;
 use audiofwd::pulse::DEFAULT_SINK_DESCRIPTION;
 use audiofwd::pulse::DEFAULT_SINK_NAME;
 use audiofwd::pulse::PulseCliCaptureFactory;
 use audiofwd::pulse::ensure_persistent_null_sink;
+use audiofwd::pulse::mic_backing_sink_name;
 use audiofwd::pulse::validate_pulse_description;
 use audiofwd::pulse::validate_pulse_identifier;
+use audiofwd::server::PulseCliMicOutputFactory;
 use audiofwd::server::ServerConfig;
 use audiofwd::server::run_server;
 use audiofwd::systemd::adopt_systemd_socket;
@@ -127,6 +134,47 @@ struct Args {
     )]
     dtx: bool,
 
+    /// Allow clients to opt into reverse mono microphone forwarding (default
+    /// `true`; clients still disable mic capture unless `--mic` is passed).
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+    )]
+    allow_mic: bool,
+
+    /// Persistent PulseAudio/PipeWire virtual microphone source name (created
+    /// lazily on first mic-enabled client attach).
+    #[arg(
+        long,
+        default_value = DEFAULT_MIC_SOURCE_NAME,
+        env = "AUDIOFWD_MIC_SOURCE_NAME",
+    )]
+    mic_source_name: String,
+
+    /// Human-readable `device.description` property for a newly created virtual
+    /// microphone source.
+    #[arg(long, default_value = DEFAULT_MIC_SOURCE_DESCRIPTION)]
+    mic_source_description: String,
+
+    /// Set the newly created virtual microphone as the default PulseAudio/PipeWire
+    /// source.
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+    )]
+    set_default_mic_source: bool,
+
+    /// Skip creating the persistent virtual microphone source (assumes
+    /// `--mic-source-name` and `<mic-source-name>_sink` already exist).
+    #[arg(long)]
+    no_create_mic_source: bool,
+
     /// Log level filter (error, warn, info, debug, trace).
     #[arg(long, default_value = "info")]
     log_level: String,
@@ -150,12 +198,26 @@ fn setup_shutdown_signalfd() -> Result<SignalFd> {
         .context("Failed to create signalfd for SIGINT/SIGTERM.")
 }
 
+fn validate_args(args: &Args) -> Result<()> {
+    validate_pulse_identifier(&args.sink_name, "sink_name")?;
+    validate_pulse_description(&args.sink_description)?;
+    let mic_backing_sink = mic_backing_sink_name(&args.mic_source_name)?;
+    validate_pulse_description(&args.mic_source_description)?;
+    if args.mic_source_name == args.sink_name || mic_backing_sink == args.sink_name {
+        bail!(
+            "Virtual mic source {:?} (backing sink {:?}) must not collide with playback sink {:?}.",
+            args.mic_source_name,
+            mic_backing_sink,
+            args.sink_name,
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     init_logging(&args.log_level);
-
-    validate_pulse_identifier(&args.sink_name, "sink_name")?;
-    validate_pulse_description(&args.sink_description)?;
+    validate_args(&args)?;
 
     // Adopt systemd socket-activated fd 3 FIRST on the initial single thread
     // before opening `signalfd` or spawning any child processes (`pactl`/`parec`).
@@ -185,8 +247,17 @@ fn main() -> Result<()> {
 
     let signal_fd = setup_shutdown_signalfd()?;
 
+    let preferred_default_sink = args.set_default_sink.then(|| args.sink_name.clone());
+    let mic_output_factory = PulseCliMicOutputFactory::try_new(
+        args.mic_source_name,
+        args.mic_source_description,
+        args.set_default_mic_source,
+        !args.no_create_mic_source,
+        preferred_default_sink,
+    )?;
+
     let capture_factory = if args.no_create_sink {
-        PulseCliCaptureFactory::try_new(args.sink_name)?
+        PulseCliCaptureFactory::try_new_monitor(args.sink_name)?
     } else {
         ensure_persistent_null_sink(
             &args.sink_name,
@@ -199,11 +270,12 @@ fn main() -> Result<()> {
             args.set_default_sink,
         )?
     };
-    let encoder_factory = OpusAudioEncoderFactory;
+    let encoder_factory = OpusAudioEncoderFactory::new(ChannelLayout::Stereo);
     let config = ServerConfig {
         default_bitrate_kbps: args.bitrate_kbps,
         default_dtx: args.dtx,
         default_frame_duration: args.frame_ms,
+        allow_mic: args.allow_mic,
         ..ServerConfig::default()
     };
 
@@ -214,6 +286,7 @@ fn main() -> Result<()> {
         config,
         &capture_factory,
         &encoder_factory,
+        Some(&mic_output_factory),
         signal_fd.as_fd(),
     )
 }

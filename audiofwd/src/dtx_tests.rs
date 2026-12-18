@@ -80,3 +80,33 @@ fn zero_keepalive_interval_emits_only_initial_silence_marker() {
         assert_eq!(det.classify(&silent), DtxAction::Suppress);
     }
 }
+
+#[test]
+fn mic_default_suppresses_room_noise_and_external_vad_silence() {
+    let mut det = SilenceDetector::new(DtxConfig {
+        keepalive_interval_frames: 3,
+        ..DtxConfig::mic_default()
+    });
+    // Room noise at ~-44 dBFS (peak ~200) must enter DTX silence after hangover.
+    let room_noise = [200i16; 32];
+    for _ in 0..DEFAULT_MIC_DTX_HANGOVER_FRAMES {
+        assert_eq!(det.classify(&room_noise), DtxAction::TransmitAudio);
+    }
+    assert_eq!(det.classify(&room_noise), DtxAction::EmitSilenceMarker);
+    assert!(det.is_in_silence());
+
+    // Speech resumes cleanly; external VAD silence enters DTX immediately.
+    let speech = [4000i16; 32];
+    assert_eq!(det.classify(&speech), DtxAction::TransmitAudio);
+    assert!(!det.is_in_silence());
+    assert_eq!(
+        det.classify_external_silence(),
+        DtxAction::EmitSilenceMarker
+    );
+    assert_eq!(det.classify_external_silence(), DtxAction::Suppress);
+    assert_eq!(det.classify_external_silence(), DtxAction::Suppress);
+    assert_eq!(
+        det.classify_external_silence(),
+        DtxAction::EmitSilenceMarker
+    );
+}
