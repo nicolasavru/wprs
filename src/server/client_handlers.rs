@@ -1591,6 +1591,11 @@ impl WprsServerState {
         );
         match configure.kind {
             PopupConfigureKind::Reposition { token } => {
+                compositor::with_states(surface.wl_surface(), |states| {
+                    if let Some(locked) = states.data_map.get::<LockedSurfaceState>() {
+                        locked.0.lock().unwrap().deferred_reactive_popup_configure = None;
+                    }
+                });
                 surface.with_pending_state(|state| {
                     state.geometry = geometry;
                 });
@@ -1607,7 +1612,12 @@ impl WprsServerState {
                 }
             },
             PopupConfigureKind::Initial | PopupConfigureKind::Reactive => {
-                let can_configure = compositor::with_states(surface.wl_surface(), |states| {
+                enum ReactiveDecision {
+                    SendNow,
+                    StashUntilAck,
+                    Ignore,
+                }
+                let decision = compositor::with_states(surface.wl_surface(), |states| {
                     let attrs = states
                         .data_map
                         .get::<XdgPopupSurfaceData>()
@@ -1615,27 +1625,54 @@ impl WprsServerState {
                         .lock()
                         .unwrap();
                     if !attrs.initial_configure_sent {
-                        return true;
+                        return ReactiveDecision::SendNow;
                     }
                     if surface.xdg_popup().version() < xdg_popup::EVT_REPOSITIONED_SINCE {
-                        return false;
+                        return ReactiveDecision::Ignore;
                     }
-                    states
-                        .cached_state
-                        .get::<PopupCachedState>()
-                        .current()
-                        .last_acked
-                        .as_ref()
-                        .is_some_and(|c| c.state.positioner.reactive)
+                    let mut cached = states.cached_state.get::<PopupCachedState>();
+                    if let Some(last_acked) = cached.current().last_acked.as_ref() {
+                        if last_acked.state.positioner.reactive {
+                            return ReactiveDecision::SendNow;
+                        }
+                        return ReactiveDecision::Ignore;
+                    }
+                    if configure.kind == PopupConfigureKind::Reactive
+                        && attrs.current_server_state().positioner.reactive
+                    {
+                        if let Some(locked) = states.data_map.get::<LockedSurfaceState>() {
+                            locked.0.lock().unwrap().deferred_reactive_popup_configure = Some((
+                                crate::serialization::geometry::Rectangle::from_smithay(geometry),
+                                configure.serial,
+                            ));
+                        }
+                        return ReactiveDecision::StashUntilAck;
+                    }
+                    ReactiveDecision::Ignore
                 });
-                if !can_configure {
-                    debug!(
-                        surface_id = ?configure.surface_id,
-                        kind = ?configure.kind,
-                        "Ignoring host xdg_popup.configure for already-configured non-reactive or v<3 popup.",
-                    );
-                    return Ok(());
+                match decision {
+                    ReactiveDecision::SendNow => {},
+                    ReactiveDecision::StashUntilAck => {
+                        debug!(
+                            surface_id = ?configure.surface_id,
+                            "Stashing host reactive popup configure until initial configure is acked+committed.",
+                        );
+                        return Ok(());
+                    },
+                    ReactiveDecision::Ignore => {
+                        debug!(
+                            surface_id = ?configure.surface_id,
+                            kind = ?configure.kind,
+                            "Ignoring host xdg_popup.configure for already-configured non-reactive or v<3 popup.",
+                        );
+                        return Ok(());
+                    },
                 }
+                compositor::with_states(surface.wl_surface(), |states| {
+                    if let Some(locked) = states.data_map.get::<LockedSurfaceState>() {
+                        locked.0.lock().unwrap().deferred_reactive_popup_configure = None;
+                    }
+                });
                 surface.with_pending_state(|state| {
                     state.geometry = geometry;
                 });
@@ -1654,6 +1691,45 @@ impl WprsServerState {
         }
 
         Ok(())
+    }
+
+    /// Flushes a host `PopupConfigureKind::Reactive` geometry stashed before
+    /// the client acked+committed the popup's initial configure.
+    pub(crate) fn flush_deferred_reactive_popup_configure(&mut self, popup: &PopupSurface) {
+        let pending = compositor::with_states(popup.wl_surface(), |states| {
+            let mut tracked = states
+                .data_map
+                .get::<LockedSurfaceState>()?
+                .0
+                .lock()
+                .unwrap();
+            let (deferred_geom, host_serial) = tracked.deferred_reactive_popup_configure?;
+            let mut cached = states.cached_state.get::<PopupCachedState>();
+            let last_acked = cached.current().last_acked.as_ref()?;
+            tracked.deferred_reactive_popup_configure = None;
+            if !last_acked.state.positioner.reactive {
+                return None;
+            }
+            let deferred_smithay = deferred_geom.into_smithay();
+            (last_acked.state.geometry != deferred_smithay)
+                .then_some((deferred_smithay, host_serial))
+        });
+        if let Some((geometry, host_serial)) = pending {
+            popup.with_pending_state(|state| {
+                state.geometry = geometry;
+            });
+            if let Ok(server_serial) = popup.send_configure().log(loc!())
+                && let (Some(session), Some(client)) =
+                    (self.session.as_mut(), popup.wl_surface().client())
+            {
+                session.serial_map.insert_mapped(
+                    server_serial,
+                    ClientId::from_client(&client),
+                    SerialKind::Configure,
+                    host_serial,
+                );
+            }
+        }
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -2270,9 +2346,48 @@ impl WprsServerState {
             keyboard.set_compositor_side_repeat(false);
         }
         self.seat.remove_touch();
-        self.for_each_mapped_surface(|_, _, tracked| {
+        let in_flight_sid = self.encode_in_flight.as_ref().map(|e| e.surface_id);
+        self.for_each_mapped_surface(|_, surface_data, tracked| {
+            let surface_id = WlSurfaceId::from_surface_data(surface_data);
             tracked.pending_buffer_delta = None;
             tracked.pending_damage = PendingDamage::None;
+            tracked.deferred_reactive_popup_configure = None;
+            if matches!(tracked.state.buffer, Some(BufferAssignment::New(_)))
+                && tracked.committed_wl_buffer_released
+                && tracked.shm_resync_snapshot.is_none()
+            {
+                let mut snap = if in_flight_sid != Some(surface_id) {
+                    session
+                        .surfaces
+                        .get_mut(&surface_id)
+                        .and_then(|s| s.synced_buffer.take())
+                        .map(|synced| (synced.metadata, synced.shadow))
+                } else {
+                    None
+                };
+                if snap.is_none()
+                    && let Some(local_shm) = session.local_shm.as_ref()
+                    && let Some((meta, pixels)) = local_shm.snapshot_surface(surface_id)
+                {
+                    snap = Some((meta, crate::filtering::ShadowBuffer::from_pixels(pixels)));
+                }
+                if snap.is_none()
+                    && let Some(wl_buf) = tracked
+                        .committed_wl_buffer
+                        .as_ref()
+                        .filter(|b| b.is_alive())
+                {
+                    let _ = compositor_utils::with_buffer_contents(wl_buf, |data, spec| {
+                        if let Ok(meta) = BufferMetadata::try_from_smithay(&spec) {
+                            let mut pixels = vec![0u8; data.len()];
+                            data.copy_to_nonoverlapping(&mut pixels);
+                            snap =
+                                Some((meta, crate::filtering::ShadowBuffer::from_pixels(pixels)));
+                        }
+                    });
+                }
+                tracked.shm_resync_snapshot = snap;
+            }
         });
         for (surface_id, surface_state) in session.surfaces {
             if let Some(held) = surface_state.held_frame_callbacks {
@@ -2540,6 +2655,8 @@ impl WprsServerState {
                                 Some(rects) => ScanDamage::BufferRects(rects),
                                 None => ScanDamage::Full,
                             };
+                            let mut encoded_from_snapshot = false;
+                            let mut encoded_from_wl_buffer = false;
                             #[cfg(feature = "dmabuf")]
                             let encoded = if tracked.committed_wl_buffer.is_none()
                                 && let Some(backing) = tracked.dmabuf.cpu_backing.as_mut()
@@ -2553,38 +2670,99 @@ impl WprsServerState {
                                     &mut tracked.state,
                                     scan_damage,
                                 ))
-                            } else {
-                                tracked.committed_wl_buffer.clone().map(|wl_buffer| {
-                                    self.encode_and_send_buffer(
-                                        &wl_buffer,
-                                        &mut tracked.state,
-                                        scan_damage,
-                                    )
-                                })
-                            };
-                            #[cfg(not(feature = "dmabuf"))]
-                            let encoded = tracked.committed_wl_buffer.clone().map(|wl_buffer| {
-                                self.encode_and_send_buffer(
-                                    &wl_buffer,
+                            } else if let Some((meta, shadow)) =
+                                tracked.shm_resync_snapshot.as_mut()
+                            {
+                                encoded_from_snapshot = true;
+                                if let Some(compressor) = self.compressor.as_mut() {
+                                    shadow.ensure_raw(compressor);
+                                }
+                                Some(self.encode_and_send_cpu_buffer(
+                                    crate::buffer_pointer::BufferPointer::from_slice(
+                                        shadow.pixels(),
+                                    ),
+                                    *meta,
                                     &mut tracked.state,
                                     scan_damage,
-                                )
-                            });
+                                ))
+                            } else {
+                                tracked
+                                    .committed_wl_buffer
+                                    .clone()
+                                    .filter(Resource::is_alive)
+                                    .map(|wl_buffer| {
+                                        encoded_from_wl_buffer = true;
+                                        self.encode_and_send_buffer(
+                                            &wl_buffer,
+                                            &mut tracked.state,
+                                            scan_damage,
+                                        )
+                                    })
+                            };
+                            #[cfg(not(feature = "dmabuf"))]
+                            let encoded = if let Some((meta, shadow)) =
+                                tracked.shm_resync_snapshot.as_mut()
+                            {
+                                encoded_from_snapshot = true;
+                                if let Some(compressor) = self.compressor.as_mut() {
+                                    shadow.ensure_raw(compressor);
+                                }
+                                Some(self.encode_and_send_cpu_buffer(
+                                    crate::buffer_pointer::BufferPointer::from_slice(
+                                        shadow.pixels(),
+                                    ),
+                                    *meta,
+                                    &mut tracked.state,
+                                    scan_damage,
+                                ))
+                            } else {
+                                tracked
+                                    .committed_wl_buffer
+                                    .clone()
+                                    .filter(Resource::is_alive)
+                                    .map(|wl_buffer| {
+                                        encoded_from_wl_buffer = true;
+                                        self.encode_and_send_buffer(
+                                            &wl_buffer,
+                                            &mut tracked.state,
+                                            scan_damage,
+                                        )
+                                    })
+                            };
                             if let Some(outcome) = encoded {
                                 match outcome {
                                     EncodeBufferOutcome::Sent { metadata, damage } => {
+                                        if encoded_from_wl_buffer {
+                                            tracked.release_committed_wl_buffer();
+                                        }
+                                        if encoded_from_snapshot {
+                                            tracked.shm_resync_snapshot = None;
+                                        }
                                         surface_state_to_send.buffer =
                                             Some(BufferAssignment::New(metadata));
                                         surface_state_to_send.damage = damage;
                                         has_buffer_to_send = true;
                                     },
                                     EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
+                                        if encoded_from_wl_buffer {
+                                            tracked.release_committed_wl_buffer();
+                                        }
+                                        if encoded_from_snapshot {
+                                            tracked.shm_resync_snapshot = None;
+                                        }
                                         surface_state_to_send.buffer =
                                             Some(BufferAssignment::LocalShm(local_ref));
                                         surface_state_to_send.damage = damage;
                                         has_buffer_to_send = true;
                                     },
-                                    EncodeBufferOutcome::Unchanged => {},
+                                    EncodeBufferOutcome::Unchanged => {
+                                        if encoded_from_wl_buffer {
+                                            tracked.release_committed_wl_buffer();
+                                        }
+                                        if encoded_from_snapshot {
+                                            tracked.shm_resync_snapshot = None;
+                                        }
+                                    },
                                     EncodeBufferOutcome::Failed(err) => {
                                         return Err(err).location(loc!());
                                     },
@@ -2635,11 +2813,8 @@ impl WprsServerState {
                         surface: client_surface,
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
-                {
-                    let session = self.session_mut();
-                    session.mark_surface_committed(surface_id);
-                    session.clear_toplevel_icon_dirty(surface_id);
-                }
+                self.mark_surface_committed_and_flush_activations(surface_id);
+                self.session_mut().clear_toplevel_icon_dirty(surface_id);
                 if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
                     popup_state.grab_serial = None;
                 }
@@ -2749,7 +2924,7 @@ impl WprsServerState {
                         surface: client_surface,
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
-                self.session_mut().mark_surface_committed(ancestor_id);
+                self.mark_surface_committed_and_flush_activations(ancestor_id);
             });
         }
     }
@@ -3028,9 +3203,9 @@ impl WprsServerState {
                 surface: client_surface,
                 payload: SurfaceRequestPayload::Commit(surface_state_to_send),
             })));
+        self.mark_surface_committed_and_flush_activations(surface_id);
         {
             let session = self.session_mut();
-            session.mark_surface_committed(surface_id);
             session.idle_refresh_frames += 1;
             session.idle_refresh_tiles += n_tiles as u64;
         }
@@ -3228,11 +3403,8 @@ impl WprsServerState {
                 surface: client_surface,
                 payload: SurfaceRequestPayload::Commit(surface_state_to_send),
             })));
-        {
-            let session = self.session_mut();
-            session.mark_surface_committed(surface_id);
-            session.video_idle_lossless_refreshes += 1;
-        }
+        self.mark_surface_committed_and_flush_activations(surface_id);
+        self.session_mut().video_idle_lossless_refreshes += 1;
         if sync {
             self.session_mut().sync_tree.mark_dirty_sync(surface_id);
             let mut ancestor = parent;
@@ -3503,9 +3675,8 @@ impl WprsServerState {
                     surface: surface_state.client_surface(),
                     payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                 })));
-            let session = self.session_mut();
-            session.mark_surface_committed(surface_id);
-            session.clear_toplevel_icon_dirty(surface_id);
+            self.mark_surface_committed_and_flush_activations(surface_id);
+            self.session_mut().clear_toplevel_icon_dirty(surface_id);
         });
         if let Some(session) = self.session.as_mut() {
             session.complete_initial_sync_surface(surface_id);
@@ -3890,37 +4061,78 @@ impl WprsServerState {
                                     self.session_mut().record_initial_sync_deferred(surface_id);
                                     return;
                                 }
-                                match tracked.committed_wl_buffer.clone() {
-                                    Some(wl_buffer) => {
-                                        match self.encode_and_send_buffer(
-                                            &wl_buffer,
-                                            &mut surface_state_to_send,
-                                            ScanDamage::Full,
-                                        ) {
-                                            EncodeBufferOutcome::Sent { metadata, .. } => {
-                                                surface_state_to_send.buffer =
-                                                    Some(BufferAssignment::New(metadata));
-                                            },
-                                            EncodeBufferOutcome::SentLocalShm {
-                                                local_ref, ..
-                                            } => {
-                                                surface_state_to_send.buffer =
-                                                    Some(BufferAssignment::LocalShm(local_ref));
-                                            },
-                                            EncodeBufferOutcome::Unchanged => {
-                                                surface_state_to_send.buffer = None;
-                                            },
-                                            EncodeBufferOutcome::Failed(err) => {
-                                                warn!(
-                                                    "skipping unreadable shm buffer during surface sync: {err:?}"
-                                                );
-                                                surface_state_to_send.buffer = None;
-                                            },
+                                let mut encoded_from_snapshot = false;
+                                let mut encoded_from_wl_buffer = false;
+                                let outcome = if let Some((meta, shadow)) =
+                                    tracked.shm_resync_snapshot.as_mut()
+                                {
+                                    encoded_from_snapshot = true;
+                                    if let Some(compressor) = self.compressor.as_mut() {
+                                        shadow.ensure_raw(compressor);
+                                    }
+                                    Some(self.encode_and_send_cpu_buffer(
+                                        crate::buffer_pointer::BufferPointer::from_slice(
+                                            shadow.pixels(),
+                                        ),
+                                        *meta,
+                                        &mut surface_state_to_send,
+                                        ScanDamage::Full,
+                                    ))
+                                } else if let Some(wl_buffer) = tracked
+                                    .committed_wl_buffer
+                                    .clone()
+                                    .filter(Resource::is_alive)
+                                {
+                                    encoded_from_wl_buffer = true;
+                                    Some(self.encode_and_send_buffer(
+                                        &wl_buffer,
+                                        &mut surface_state_to_send,
+                                        ScanDamage::Full,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                match outcome {
+                                    Some(EncodeBufferOutcome::Sent { metadata, .. }) => {
+                                        if encoded_from_wl_buffer {
+                                            tracked.release_committed_wl_buffer();
                                         }
+                                        if encoded_from_snapshot {
+                                            tracked.shm_resync_snapshot = None;
+                                        }
+                                        surface_state_to_send.buffer =
+                                            Some(BufferAssignment::New(metadata));
+                                    },
+                                    Some(EncodeBufferOutcome::SentLocalShm {
+                                        local_ref, ..
+                                    }) => {
+                                        if encoded_from_wl_buffer {
+                                            tracked.release_committed_wl_buffer();
+                                        }
+                                        if encoded_from_snapshot {
+                                            tracked.shm_resync_snapshot = None;
+                                        }
+                                        surface_state_to_send.buffer =
+                                            Some(BufferAssignment::LocalShm(local_ref));
+                                    },
+                                    Some(EncodeBufferOutcome::Unchanged) => {
+                                        if encoded_from_wl_buffer {
+                                            tracked.release_committed_wl_buffer();
+                                        }
+                                        if encoded_from_snapshot {
+                                            tracked.shm_resync_snapshot = None;
+                                        }
+                                        surface_state_to_send.buffer = None;
+                                    },
+                                    Some(EncodeBufferOutcome::Failed(err)) => {
+                                        warn!(
+                                            "skipping unreadable shm buffer during surface sync: {err:?}"
+                                        );
+                                        surface_state_to_send.buffer = None;
                                     },
                                     None => {
                                         warn!(
-                                            "surface {:?} had BufferAssignment::New without committed WlBuffer; clearing buffer for sync",
+                                            "surface {:?} had BufferAssignment::New without committed WlBuffer or snapshot; clearing buffer for sync",
                                             surface_id
                                         );
                                         surface_state_to_send.buffer = None;
@@ -3954,9 +4166,9 @@ impl WprsServerState {
                         surface: surface_state.client_surface(),
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
+                self.mark_surface_committed_and_flush_activations(surface_id);
                 {
                     let session = self.session_mut();
-                    session.mark_surface_committed(surface_id);
                     session.clear_toplevel_icon_dirty(surface_id);
                     session.complete_initial_sync_surface(surface_id);
                 }
@@ -4858,10 +5070,17 @@ impl WprsServerState {
             self.pipe_pump.cancel_all(false);
             self.clear_host_selections();
             self.cancel_dnd_for_lock();
-            let (pressed_keys, pressed_buttons, active_pointer_gesture, touch) = {
+            let (
+                pressed_keys,
+                pressed_buttons,
+                active_pointer_gesture,
+                touch,
+                stashed_create_token_ids,
+            ) = {
                 let session = self.session_mut();
                 session.last_pointer_pos = None;
                 session.last_pointer_enter_serial = None;
+                let stashed_ids = session.clear_pending_activations_for_lock();
                 (
                     mem::take(&mut session.pressed_keys).into_iter().collect(),
                     mem::take(&mut session.pressed_buttons)
@@ -4869,8 +5088,13 @@ impl WprsServerState {
                         .collect(),
                     session.active_pointer_gesture.take(),
                     mem::take(&mut session.touch),
+                    stashed_ids,
                 )
             };
+            for request_id in stashed_create_token_ids {
+                self.activation_manager_state
+                    .complete_pending_token(request_id, None);
+            }
             self.reset_input_state(pressed_keys, pressed_buttons, active_pointer_gesture, touch);
             self.on_tablet_session_locked();
             self.session_mut().drop_all_video_encoders();

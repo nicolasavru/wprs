@@ -297,6 +297,17 @@ impl CompositorHandler for WprsClientState {
         if new_factor < 1 {
             return;
         }
+        // Refresh SCTK `ThemedPointer` cursor buffer scale when the host
+        // compositor moves the themed cursor surface across mixed-DPI outputs.
+        let themed_cursor_pointer = self.input.seat_objects.iter().find_map(|seat_obj| {
+            let host_ptr = seat_obj.pointer.as_ref()?;
+            (host_ptr.themed_cursor_surface() == Some(surface)).then(|| host_ptr.pointer().clone())
+        });
+        if let Some(pointer) = themed_cursor_pointer {
+            self.apply_current_cursor_image(Some(&pointer))
+                .log_and_ignore(loc!());
+            return;
+        }
         let Some(&ClientSurface {
             client: client_id,
             surface: surface_id,
@@ -1223,15 +1234,19 @@ impl PointerHandler for WprsClientState {
                                 });
                                 self.input.current_cursor_surface = Some(target_cs);
                             } else if let Some(img) = self.input.current_cursor_image.as_mut()
-                                && matches!(
-                                    img.status,
-                                    CursorImageStatus::Hidden | CursorImageStatus::Named(_)
-                                )
-                                && match img.status {
-                                    CursorImageStatus::Hidden => true,
-                                    CursorImageStatus::Named(shape) => is_resize_edge_cursor(shape),
-                                    CursorImageStatus::Surface { .. } => false,
-                                }
+                                && (self
+                                    .input
+                                    .current_cursor_surface
+                                    .is_some_and(|owner| owner.client != target_cs.client)
+                                    || match img.status {
+                                        CursorImageStatus::Hidden => true,
+                                        CursorImageStatus::Named(shape) => {
+                                            is_resize_edge_cursor(shape)
+                                        },
+                                        CursorImageStatus::Surface { client_surface, .. } => {
+                                            client_surface.client != target_cs.client
+                                        },
+                                    })
                             {
                                 img.status = CursorImageStatus::Named(CursorShape::Default);
                                 self.input.current_cursor_surface = Some(target_cs);
@@ -1416,8 +1431,12 @@ impl DataDeviceHandler for WprsClientState {
             "data offer entered x: {:.2} y: {:.2}",
             drag_offer.x, drag_offer.y
         );
-        let mime_types =
-            crate::selection::sanitize_mime_types(drag_offer.with_mime_types(<[String]>::to_vec));
+        let (stripped_mimes, echo_source_id) = selection::extract_and_strip_dnd_echo_marker(
+            drag_offer.with_mime_types(<[String]>::to_vec),
+        );
+        let mime_types = selection::sanitize_mime_types(stripped_mimes);
+        let local_source_id =
+            echo_source_id.filter(|&id| self.selection.active_dnd_source_id() == Some(id));
         let Some(&ClientSurface {
             client: client_id,
             surface: surface_id,
@@ -1442,6 +1461,7 @@ impl DataDeviceHandler for WprsClientState {
                     source_actions: drag_offer.source_actions.into(),
                     selected_action: drag_offer.selected_action.into(),
                     mime_types,
+                    local_source_id,
                 }),
             ))));
     }

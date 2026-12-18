@@ -88,6 +88,55 @@ pub fn strip_echo_marker(mut mime_types: Vec<String>) -> Vec<String> {
     mime_types
 }
 
+/// Prefix for per-drag echo markers appended to host DnD sources so `wprsc` can
+/// identify its own echoed remote drags on `wl_data_device.enter` and let
+/// `wprsd` short-circuit same-host `wl_data_offer.receive` locally.
+pub const DND_ECHO_MARKER_PREFIX: &str = "_wprs_dnd_";
+
+/// Formats the per-drag echo marker MIME type for `source_id`.
+pub fn dnd_echo_marker(source_id: u64) -> String {
+    format!("{DND_ECHO_MARKER_PREFIX}{source_id}")
+}
+
+/// Parses a per-drag echo marker MIME type back into its `source_id`.
+pub fn parse_dnd_echo_marker(mime: &str) -> Option<u64> {
+    mime.strip_prefix(DND_ECHO_MARKER_PREFIX)?.parse().ok()
+}
+
+/// Returns `mime_types` with any existing `_wprs_dnd_*` entries stripped and
+/// one trailing marker for `source_id` appended.
+pub fn with_dnd_echo_marker(mime_types: &[String], source_id: u64) -> Vec<String> {
+    let mut out = Vec::with_capacity(mime_types.len() + 1);
+    out.extend(
+        mime_types
+            .iter()
+            .filter(|m| !m.starts_with(DND_ECHO_MARKER_PREFIX))
+            .cloned(),
+    );
+    out.push(dnd_echo_marker(source_id));
+    out
+}
+
+/// Extracts the first valid `_wprs_dnd_<source_id>` marker (if any) and removes
+/// all `_wprs_dnd_*` entries from `mime_types`.
+///
+/// Must run **before** [`sanitize_mime_types`] so a full [`MAX_MIME_TYPES`]
+/// offer with a trailing marker never loses the marker to truncation.
+pub fn extract_and_strip_dnd_echo_marker(mime_types: Vec<String>) -> (Vec<String>, Option<u64>) {
+    let mut source_id = None;
+    let mut cleaned = Vec::with_capacity(mime_types.len());
+    for mime in mime_types {
+        if mime.starts_with(DND_ECHO_MARKER_PREFIX) {
+            if source_id.is_none() {
+                source_id = parse_dnd_echo_marker(&mime);
+            }
+        } else {
+            cleaned.push(mime);
+        }
+    }
+    (cleaned, source_id)
+}
+
 /// Resolves the host Wayland input serial to pass to `set_selection`.
 ///
 /// Prefers the mapped host `peer_serial` forwarded from `wprsd` when present,

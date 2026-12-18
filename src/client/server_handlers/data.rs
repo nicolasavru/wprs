@@ -315,12 +315,14 @@ impl WprsClientState {
                 let seat_obj = self.input.seat_objects.last().unwrap();
 
                 let sanitized_mimes = selection::sanitize_mime_types(start_drag.source.mime_types);
+                let offered_mimes =
+                    selection::with_dnd_echo_marker(&sanitized_mimes, start_drag.source_id);
                 let source = self
                     .globals
                     .data_device_manager_state
                     .create_drag_and_drop_source(
                         &self.qh,
-                        sanitized_mimes.iter().map(String::as_str),
+                        offered_mimes.iter().map(String::as_str),
                         dnd_actions,
                     );
                 let (toplevel_drag, pending_attach) = match (

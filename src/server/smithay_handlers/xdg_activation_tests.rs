@@ -688,3 +688,110 @@ fn test_xdg_activation_serial_mapping_host_token_activate_and_disconnect_wire() 
     tok_6.destroy();
     h.roundtrip();
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pre_commit_activate_and_create_token_stashing_and_destroy_cleanup_wire() {
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    let mut h = ActivationWireHarness::new(true);
+    let activation = h.client_data.xdg_activation.clone().unwrap();
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let xdg_wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+
+    // 1. Pre-commit `activate` + `CreateToken(set_surface)` on a newly created
+    //    uncommitted `xdg_toplevel` are stashed until initial `Commit`, then
+    //    flushed strictly after `SurfaceRequestPayload::Commit`.
+    let surface_a = compositor.create_surface(&h.qh, ());
+    let xdg_a = xdg_wm_base.get_xdg_surface(&surface_a, &h.qh, ());
+    let _tl_a = xdg_a.get_toplevel(&h.qh, ());
+    let tok_received = Arc::new(Mutex::new(None));
+    let tok = activation.get_activation_token(&h.qh, Arc::clone(&tok_received));
+    tok.set_surface(&surface_a);
+    tok.set_app_id("org.example.precommit".to_string());
+    tok.commit();
+    activation.activate("precommit-tok-1".to_string(), &surface_a);
+    h.roundtrip();
+
+    let sid_a = h.server_surface_id(&surface_a);
+    assert!(
+        h.drain_requests().is_empty(),
+        "Pre-commit Activate and CreateToken(uncommitted surface) must wait for initial Commit.",
+    );
+
+    surface_a.commit();
+    h.roundtrip();
+    let reqs = h.drain_requests();
+    let commit_pos = reqs
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                Request::Surface(SurfaceRequest {
+                    surface,
+                    payload: SurfaceRequestPayload::Commit(_),
+                }) if surface.surface == sid_a
+            )
+        })
+        .expect("Initial Commit must be emitted.");
+    let create_pos = reqs
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                Request::Activation(ActivationRequest::CreateToken {
+                    surface: Some(cs),
+                    ..
+                }) if cs.surface == sid_a
+            )
+        })
+        .expect("Stashed CreateToken must flush after initial Commit.");
+    let activate_pos = reqs
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                Request::Activation(ActivationRequest::Activate { token, surface })
+                    if token == "precommit-tok-1" && surface.surface == sid_a
+            )
+        })
+        .expect("Stashed Activate must flush after initial Commit.");
+    assert!(commit_pos < create_pos);
+    assert!(commit_pos < activate_pos);
+    tok.destroy();
+
+    // 2. Destroying an uncommitted surface drops stashed `Activate` and flushes
+    //    stashed `CreateToken` with `surface: None` so the requester never hangs.
+    let surface_b = compositor.create_surface(&h.qh, ());
+    let xdg_b = xdg_wm_base.get_xdg_surface(&surface_b, &h.qh, ());
+    let tl_b = xdg_b.get_toplevel(&h.qh, ());
+    let tok_b_received = Arc::new(Mutex::new(None));
+    let tok_b = activation.get_activation_token(&h.qh, Arc::clone(&tok_b_received));
+    tok_b.set_surface(&surface_b);
+    tok_b.commit();
+    activation.activate("dropped-tok-2".to_string(), &surface_b);
+    h.roundtrip();
+    assert!(h.drain_requests().is_empty());
+
+    tl_b.destroy();
+    xdg_b.destroy();
+    surface_b.destroy();
+    h.roundtrip();
+    let destroy_reqs = h.drain_requests();
+    assert!(
+        !destroy_reqs
+            .iter()
+            .any(|r| matches!(r, Request::Activation(ActivationRequest::Activate { .. }))),
+        "Destroying uncommitted surface must drop stashed Activate: {destroy_reqs:?}",
+    );
+    assert!(
+        destroy_reqs.iter().any(|r| matches!(
+            r,
+            Request::Activation(ActivationRequest::CreateToken { surface: None, .. })
+        )),
+        "Destroying uncommitted surface must flush stashed CreateToken with surface: None: {destroy_reqs:?}",
+    );
+    tok_b.destroy();
+    h.roundtrip();
+}

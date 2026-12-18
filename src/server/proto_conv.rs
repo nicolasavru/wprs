@@ -136,6 +136,13 @@ impl<N, T> FromSmithay<utils::Size<N, T>> for Size<N> {
     }
 }
 
+impl<N: Coordinate, T> IntoSmithay<utils::Rectangle<N, T>> for Rectangle<N> {
+    #[inline]
+    fn into_smithay(self) -> utils::Rectangle<N, T> {
+        utils::Rectangle::new(self.loc.into_smithay(), self.size.into_smithay())
+    }
+}
+
 impl<N, T> FromSmithay<utils::Rectangle<N, T>> for Rectangle<N> {
     #[inline]
     fn from_smithay(rect: utils::Rectangle<N, T>) -> Self {

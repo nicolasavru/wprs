@@ -916,6 +916,13 @@ impl HostPointer {
         }
     }
 
+    pub(crate) fn themed_cursor_surface(&self) -> Option<&WlSurface> {
+        match &self.cursor {
+            HostPointerCursor::Themed(themed) => Some(themed.surface()),
+            HostPointerCursor::Shape { .. } => None,
+        }
+    }
+
     pub(crate) fn gestures(&self) -> Option<&HostPointerGestures> {
         self.gestures.as_ref()
     }
@@ -1180,6 +1187,24 @@ impl HostPointer {
             HostPointerCursor::Themed(themed) => match themed.set_cursor(conn, shape.into_sctk()) {
                 Ok(()) | Err(PointerThemeError::MissingEnterSerial) => Ok(()),
                 Err(PointerThemeError::CursorNotFound) => {
+                    // Fall back v2 shapes (`DndAsk` -> `Copy`, `AllResize` ->
+                    // `Move`) and `NoDrop` -> `NotAllowed` before degrading to
+                    // `CursorIcon::Default`.
+                    let v1_shape = shape.for_protocol_version(1);
+                    if v1_shape != shape {
+                        match themed.set_cursor(conn, v1_shape.into_sctk()) {
+                            Ok(()) | Err(PointerThemeError::MissingEnterSerial) => return Ok(()),
+                            Err(PointerThemeError::CursorNotFound) => {},
+                            Err(err) => return Err(err).location(loc!()),
+                        }
+                    }
+                    if shape == CursorShape::NoDrop {
+                        match themed.set_cursor(conn, CursorIcon::NotAllowed) {
+                            Ok(()) | Err(PointerThemeError::MissingEnterSerial) => return Ok(()),
+                            Err(PointerThemeError::CursorNotFound) => {},
+                            Err(err) => return Err(err).location(loc!()),
+                        }
+                    }
                     if shape != CursorShape::Default {
                         match themed.set_cursor(conn, CursorIcon::Default) {
                             Ok(()) | Err(PointerThemeError::MissingEnterSerial) => return Ok(()),
@@ -1505,6 +1530,10 @@ impl SelectionState {
 
     pub(crate) fn has_dnd_source(&self) -> bool {
         self.dnd_source.is_active()
+    }
+
+    pub(crate) fn active_dnd_source_id(&self) -> Option<u64> {
+        self.dnd_source.active_source_id()
     }
 
     pub(crate) fn set_dnd_source(
@@ -2031,6 +2060,9 @@ pub struct WprsClientState {
     pub(crate) preserved_server_instance_id: Option<[u8; 16]>,
     pub(crate) preserved_surfaces: HashSet<ClientSurface>,
     pub(crate) preserved_live_children: HashSet<ClientSurface>,
+    /// Pre-commit `ActivationRequest::Activate` tokens awaiting surface creation
+    /// on `wprsc`, flushed immediately before initial host `wl_surface.commit`.
+    pub(crate) pending_activations: HashMap<ClientSurface, String>,
     initial_sync_completed_sessions: u64,
     pub(crate) initial_output_sync_sent: bool,
     pub(crate) last_sent_host_protocol_caps: Option<HostProtocolCaps>,
@@ -2153,6 +2185,7 @@ impl WprsClientState {
             preserved_server_instance_id: None,
             preserved_surfaces: HashSet::new(),
             preserved_live_children: HashSet::new(),
+            pending_activations: HashMap::new(),
             initial_sync_completed_sessions: 0,
             initial_output_sync_sent: false,
             last_sent_host_protocol_caps: None,
@@ -2292,6 +2325,7 @@ impl WprsClientState {
     pub(crate) fn teardown_all_remote_surfaces_ordered(&mut self) {
         self.preserved_surfaces.clear();
         self.preserved_live_children.clear();
+        self.pending_activations.clear();
         self.preserved_server_instance_id = None;
         self.input.clear_all_host_focus();
         self.clear_all_host_alpha_modifiers();
@@ -2366,6 +2400,7 @@ impl WprsClientState {
             self.on_text_input_session_locked();
             self.clear_all_host_idle_inhibitors();
             self.deactivate_keyboard_shortcuts_inhibitors_for_lock();
+            self.pending_activations.clear();
             self.pipe_pump.cancel_all(true);
             if let Some(source_id) = self.selection.take_undropped_dnd_source() {
                 self.serializer.writer().send(SendType::Object(Event::Data(
@@ -5605,6 +5640,7 @@ impl WprsClientState {
             self.preserved_server_instance_id = preserve_instance_id;
             self.preserved_surfaces = preserved;
             self.preserved_live_children.clear();
+            self.pending_activations.clear();
             let _ = self.conn.flush();
         }
         reason

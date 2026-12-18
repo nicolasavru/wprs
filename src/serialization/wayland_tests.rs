@@ -210,6 +210,7 @@ fn test_dnd_and_selection_wire_roundtrip() {
             source_actions: 0b111,
             selected_action: 0b100,
             mime_types: vec!["text/uri-list".to_string()],
+            local_source_id: Some(7),
         })),
         DataEvent::DestinationEvent(DataDestinationEvent::DnDMotion {
             offer_id: 9,

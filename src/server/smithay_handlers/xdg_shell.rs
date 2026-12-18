@@ -403,6 +403,7 @@ impl WprsServerState {
             tracked.pending_buffer_delta = None;
             tracked.pending_damage = PendingDamage::None;
             tracked.pending_toplevel_icon = None;
+            tracked.deferred_reactive_popup_configure = None;
             tracked.toplevel_icon = None;
         });
         removed

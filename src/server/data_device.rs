@@ -582,6 +582,7 @@ impl ObjectData<WprsServerState> for SelectionOfferData {
 struct ActiveDndSource {
     id: u64,
     source: WlDataSource,
+    mime_types: Vec<String>,
     /// Set once `DnDDropPerformed` arrives and the pointer drag grab has ended.
     dropped: bool,
 }
@@ -589,6 +590,7 @@ struct ActiveDndSource {
 #[derive(Debug)]
 struct DndOfferState {
     offer_id: u64,
+    local_source_id: Option<u64>,
     mime_types: Vec<String>,
     source_actions: DndAction,
     host_selected_action: DndAction,
@@ -691,13 +693,22 @@ impl ObjectData<WprsServerState> for DndOfferObjectData {
                 }
             },
             wl_data_offer::Request::Receive { mime_type, fd } => {
-                let offer_id = {
+                let target = {
                     let offer_state = self.offer_state.lock().unwrap();
                     (offer_state.active && offer_state.mime_types.contains(&mime_type))
-                        .then_some(offer_state.offer_id)
+                        .then_some((offer_state.offer_id, offer_state.local_source_id))
                 };
-                if let Some(offer_id) = offer_id {
-                    state.request_host_dnd_transfer(offer_id, mime_type, fd);
+                if let Some((offer_id, local_source_id)) = target {
+                    if let Some(source_id) = local_source_id
+                        && let Some(active) = &state.data_device_state.active_dnd_source
+                        && active.id == source_id
+                        && source_is_alive(&active.source)
+                        && active.mime_types.contains(&mime_type)
+                    {
+                        active.source.send(mime_type, fd.as_fd());
+                    } else {
+                        state.request_host_dnd_transfer(offer_id, mime_type, fd);
+                    }
                 }
             },
             wl_data_offer::Request::Destroy => {
@@ -1855,6 +1866,7 @@ impl WprsServerState {
         self.data_device_state.active_dnd_source = Some(ActiveDndSource {
             id: source_id,
             source,
+            mime_types: metadata.mime_types.clone(),
             dropped: false,
         });
 
@@ -1926,6 +1938,7 @@ impl WprsServerState {
 
         let offer_state = Arc::new(Mutex::new(DndOfferState {
             offer_id: drag_enter.offer_id,
+            local_source_id: drag_enter.local_source_id,
             mime_types: mime_types.clone(),
             source_actions,
             host_selected_action: selected_action,

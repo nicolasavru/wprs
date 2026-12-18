@@ -180,6 +180,7 @@ impl WprsClientState {
         self.preserved_surfaces.retain(|cs| cs.client != client);
         self.preserved_live_children
             .retain(|cs| cs.client != client);
+        self.pending_activations.retain(|cs, _| cs.client != client);
         self.selection
             .clear_pending_toplevel_drag_attach_for_client(client);
         self.clear_toplevel_children_of_client(client);

@@ -101,11 +101,13 @@ use crate::serialization::Serializer;
 use crate::serialization::TileCacheConfig;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
+use crate::serialization::wayland::ActivationRequest;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
+use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::PointerGestureKind;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SurfaceRequest;
@@ -289,10 +291,20 @@ pub(crate) struct TrackedSurfaceState {
     /// Latest committed `xdg_toplevel_icon_v1` for reconnect resync without
     /// cloning pixel buffers on every per-frame `SurfaceState`.
     pub(crate) toplevel_icon: Option<ToplevelIcon>,
-    /// Latest committed `wl_shm` `WlBuffer` retained for reconnect sync and
-    /// deferred backpressure flushes, released when replaced, detached, or
-    /// destroyed.
+    /// Latest committed `wl_shm` `WlBuffer` retained for in-place bufferless
+    /// damage (`W4`), deferred backpressure flushes, and detached sync.
     pub(crate) committed_wl_buffer: Option<WlBuffer>,
+    /// True once `wl_buffer.release()` has already been emitted for the current
+    /// `committed_wl_buffer` so replacement/unmap/destroy never double-release.
+    pub(crate) committed_wl_buffer_released: bool,
+    /// CPU pixel snapshot lazily retained across `wprsc` disconnect when the
+    /// client's `wl_shm` buffer was already released early, ensuring lossless
+    /// reconnect resync even if the client destroyed or reused its `WlBuffer`.
+    pub(crate) shm_resync_snapshot: Option<(BufferMetadata, ShadowBuffer)>,
+    /// Latest host `PopupConfigureKind::Reactive` geometry + host serial
+    /// stashed while the initial popup configure has been sent but not yet
+    /// acked+committed by the client.
+    pub(crate) deferred_reactive_popup_configure: Option<(Rectangle<i32>, u32)>,
     /// Most recent `wl_surface.frame` wake-up instant scheduled or fired for
     /// this surface, used to allow immediate wake-up on idle-to-active commits.
     pub(crate) last_frame_callback_at: Option<Instant>,
@@ -303,11 +315,45 @@ pub(crate) struct TrackedSurfaceState {
 
 impl TrackedSurfaceState {
     pub(crate) fn set_committed_wl_buffer(&mut self, next: Option<WlBuffer>) {
+        self.shm_resync_snapshot = None;
         if self.committed_wl_buffer.as_ref() == next.as_ref() {
+            if next.is_some() {
+                self.committed_wl_buffer_released = false;
+            }
             return;
         }
-        if let Some(prev) = mem::replace(&mut self.committed_wl_buffer, next) {
+        if let Some(prev) = mem::replace(&mut self.committed_wl_buffer, next)
+            && !self.committed_wl_buffer_released
+        {
             prev.release();
+        }
+        self.committed_wl_buffer_released = false;
+    }
+
+    /// Records `buffer` as the latest committed `wl_shm` buffer and emits
+    /// `wl_buffer.release()` immediately after its pixels have been copied or
+    /// encoded synchronously (including same-buffer re-attaches).
+    pub(crate) fn set_committed_wl_buffer_released(&mut self, buffer: WlBuffer) {
+        self.shm_resync_snapshot = None;
+        if self.committed_wl_buffer.as_ref() != Some(&buffer)
+            && let Some(prev) = self.committed_wl_buffer.replace(buffer.clone())
+            && !self.committed_wl_buffer_released
+        {
+            prev.release();
+        }
+        buffer.release();
+        self.committed_wl_buffer_released = true;
+    }
+
+    /// Emits `wl_buffer.release()` for the currently held `committed_wl_buffer`
+    /// if it has not already been released, while keeping the weak handle for
+    /// bufferless in-place damage (`W4`) while still alive.
+    pub(crate) fn release_committed_wl_buffer(&mut self) {
+        if !self.committed_wl_buffer_released
+            && let Some(buffer) = &self.committed_wl_buffer
+        {
+            buffer.release();
+            self.committed_wl_buffer_released = true;
         }
     }
 
@@ -1036,6 +1082,16 @@ enum InitialSyncState {
     Complete,
 }
 
+/// Stashed `xdg_activation_token_v1.commit` referencing a surface whose
+/// initial `SurfaceRequestPayload::Commit` has not yet been sent to `wprsc`.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingActivationCreateToken {
+    pub(crate) request_id: u64,
+    pub(crate) serial: Option<u32>,
+    pub(crate) surface: ClientSurface,
+    pub(crate) app_id: Option<String>,
+}
+
 /// Per-connection state for the currently active `wprsc` client session.
 ///
 /// Created on connect and dropped atomically on disconnect so no
@@ -1092,6 +1148,13 @@ pub(crate) struct ClientSession {
     /// Per-surface `zwp_linux_dmabuf_feedback_v1` overrides forwarded from the
     /// local host compositor (e.g., fullscreen `SCANOUT` / multi-GPU tranches).
     pub(crate) dmabuf_surface_feedback_overrides: HashMap<WlSurfaceId, DmabufFeedback>,
+    /// Pre-commit `xdg_activation_v1.activate` tokens awaiting the target
+    /// surface's initial `SurfaceRequestPayload::Commit` on the wire.
+    pub(crate) pending_activations: HashMap<WlSurfaceId, (ClientSurface, String)>,
+    /// Pre-commit `xdg_activation_token_v1.commit` requests whose `set_surface`
+    /// referenced an uncommitted surface, keyed by that surface's ID.
+    pub(crate) pending_activation_create_tokens:
+        HashMap<WlSurfaceId, Vec<PendingActivationCreateToken>>,
 }
 
 impl ClientSession {
@@ -1148,6 +1211,8 @@ impl ClientSession {
             local_shm,
             local_dmabuf: None,
             dmabuf_surface_feedback_overrides: HashMap::new(),
+            pending_activations: HashMap::new(),
+            pending_activation_create_tokens: HashMap::new(),
         }
     }
 
@@ -1406,6 +1471,62 @@ impl ClientSession {
     pub(crate) fn mark_surface_committed(&mut self, surface_id: WlSurfaceId) {
         self.surfaces.entry(surface_id).or_default().committed = true;
         self.complete_initial_sync_surface(surface_id);
+    }
+
+    pub(crate) fn stash_pending_activation(
+        &mut self,
+        surface: ClientSurface,
+        token: String,
+    ) -> bool {
+        if !self.pending_activations.contains_key(&surface.surface)
+            && self.pending_activations.len() >= MAX_PENDING_ACTIVATION_TOKENS
+        {
+            return false;
+        }
+        self.pending_activations
+            .insert(surface.surface, (surface, token));
+        true
+    }
+
+    pub(crate) fn take_pending_activation(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> Option<(ClientSurface, String)> {
+        self.pending_activations.remove(&surface_id)
+    }
+
+    pub(crate) fn stash_pending_create_token(&mut self, token: PendingActivationCreateToken) {
+        self.pending_activation_create_tokens
+            .entry(token.surface.surface)
+            .or_default()
+            .push(token);
+    }
+
+    pub(crate) fn take_pending_create_tokens_for_surface(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> Vec<PendingActivationCreateToken> {
+        self.pending_activation_create_tokens
+            .remove(&surface_id)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn remove_pending_create_token_by_request_id(&mut self, request_id: u64) {
+        self.pending_activation_create_tokens.retain(|_, list| {
+            list.retain(|entry| entry.request_id != request_id);
+            !list.is_empty()
+        });
+    }
+
+    pub(crate) fn clear_pending_activations_for_lock(&mut self) -> Vec<u64> {
+        self.pending_activations.clear();
+        let mut request_ids = Vec::new();
+        for (_, list) in self.pending_activation_create_tokens.drain() {
+            for entry in list {
+                request_ids.push(entry.request_id);
+            }
+        }
+        request_ids
     }
 
     pub(crate) fn clear_surface_committed(&mut self, surface_id: WlSurfaceId) -> bool {
@@ -1680,6 +1801,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     state.on_dnd_surface_destroyed(surface);
     state.on_xdg_toplevel_drag_surface_destroyed(surface_id);
     state.on_session_surface_destroyed(surface_id);
+    state.on_activation_surface_destroyed(surface_id);
 }
 
 /// Tile-cache mutation requested while [`ServerTileCache`] is checked out to
@@ -3935,6 +4057,72 @@ impl WprsServerState {
             .map_or(0, |pool| pool.reclaim_step(now))
     }
 
+    pub(crate) fn mark_surface_committed_and_flush_activations(&mut self, surface_id: WlSurfaceId) {
+        let (pending_create_tokens, pending_activation) =
+            if let Some(session) = self.session.as_mut() {
+                session.mark_surface_committed(surface_id);
+                if session.session_locked {
+                    (Vec::new(), None)
+                } else {
+                    (
+                        session.take_pending_create_tokens_for_surface(surface_id),
+                        session.take_pending_activation(surface_id),
+                    )
+                }
+            } else {
+                (Vec::new(), None)
+            };
+        let writer = self.serializer.writer();
+        for token in pending_create_tokens {
+            writer.send(SendType::Object(Request::Activation(
+                ActivationRequest::CreateToken {
+                    request_id: token.request_id,
+                    serial: token.serial,
+                    surface: Some(token.surface),
+                    app_id: token.app_id,
+                },
+            )));
+        }
+        if let Some((surface, token)) = pending_activation {
+            writer.send(SendType::Object(Request::Activation(
+                ActivationRequest::Activate { token, surface },
+            )));
+        }
+    }
+
+    pub(crate) fn on_activation_surface_destroyed(&mut self, surface_id: WlSurfaceId) {
+        let (session_locked, pending_create_tokens) = if let Some(session) = self.session.as_mut() {
+            session.pending_activations.remove(&surface_id);
+            (
+                session.session_locked,
+                session.take_pending_create_tokens_for_surface(surface_id),
+            )
+        } else {
+            return;
+        };
+        if pending_create_tokens.is_empty() {
+            return;
+        }
+        if session_locked {
+            for token in pending_create_tokens {
+                self.activation_manager_state
+                    .complete_pending_token(token.request_id, None);
+            }
+            return;
+        }
+        let writer = self.serializer.writer();
+        for token in pending_create_tokens {
+            writer.send(SendType::Object(Request::Activation(
+                ActivationRequest::CreateToken {
+                    request_id: token.request_id,
+                    serial: token.serial,
+                    surface: None,
+                    app_id: token.app_id,
+                },
+            )));
+        }
+    }
+
     /// Inserts `surface` into `object_map` and initializes its
     /// `LockedSurfaceState` (every surface in `object_map` has
     /// `LockedSurfaceState`).
@@ -3956,6 +4144,9 @@ impl WprsServerState {
                     pending_toplevel_icon: None,
                     toplevel_icon: None,
                     committed_wl_buffer: None,
+                    committed_wl_buffer_released: false,
+                    shm_resync_snapshot: None,
+                    deferred_reactive_popup_configure: None,
                     last_frame_callback_at: None,
                     dmabuf: SurfaceDmabufState::default(),
                 }))

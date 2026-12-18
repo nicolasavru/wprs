@@ -36,6 +36,58 @@ fn test_echo_marker_helpers() {
 }
 
 #[test]
+fn test_dnd_echo_marker_helpers_and_max_mime_types() {
+    let make_mime = |prefix: u8, i: usize| -> String {
+        String::from_utf8(vec![
+            prefix,
+            b'/',
+            b'a' + (i / 26) as u8,
+            b'a' + (i % 26) as u8,
+        ])
+        .expect("ASCII MIME type is valid UTF-8")
+    };
+
+    let mut full: Vec<String> = (0..MAX_MIME_TYPES).map(|i| make_mime(b'a', i)).collect();
+    full[0] = "_wprs_dnd_999".to_string(); // spoofed entry must be stripped
+    let marked = with_dnd_echo_marker(&full, 42);
+    assert_eq!(marked.last().map(String::as_str), Some("_wprs_dnd_42"));
+    assert!(!marked.iter().any(|m| m == "_wprs_dnd_999"));
+
+    let (stripped, extracted_id) = extract_and_strip_dnd_echo_marker(marked);
+    assert_eq!(extracted_id, Some(42));
+    assert_eq!(stripped.len(), MAX_MIME_TYPES - 1);
+    assert!(
+        !stripped
+            .iter()
+            .any(|m| m.starts_with(DND_ECHO_MARKER_PREFIX))
+    );
+
+    // Full `MAX_MIME_TYPES` non-marker list plus trailing marker still extracts
+    // the marker cleanly when run before `sanitize_mime_types` / cap checks.
+    let max_user_mimes: Vec<String> = (0..MAX_MIME_TYPES).map(|i| make_mime(b't', i)).collect();
+    let marked_max = with_dnd_echo_marker(&max_user_mimes, 77);
+    assert_eq!(marked_max.len(), MAX_MIME_TYPES + 1);
+    let (mut stripped_max, id_max) = extract_and_strip_dnd_echo_marker(marked_max);
+    assert_eq!(id_max, Some(77));
+    assert_eq!(stripped_max, max_user_mimes);
+    assert!(!push_mime_type(&mut stripped_max, "z/over".to_string()));
+    if !cfg!(miri) {
+        assert_eq!(sanitize_mime_types(stripped_max), max_user_mimes);
+    } else {
+        let small = vec![
+            make_mime(b't', 0),
+            make_mime(b't', 1),
+            make_mime(b't', 0),
+            "bad\x01mime".to_string(),
+        ];
+        assert_eq!(
+            sanitize_mime_types(small),
+            vec![make_mime(b't', 0), make_mime(b't', 1)]
+        );
+    }
+}
+
+#[test]
 fn test_resolve_selection_serial_prefers_peer_and_does_not_consume_fallback() {
     let grab = Some(100);
     let mouse = Some(200);

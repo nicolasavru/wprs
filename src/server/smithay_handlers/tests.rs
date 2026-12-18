@@ -12397,3 +12397,463 @@ fn test_detach_suspends_mapped_toplevel_subsurface_destroy_and_popup_focus_trans
         pool,
     ));
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pre_ack_reactive_popup_stash_and_early_wl_shm_release_resync_wire() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::client::proto_conv::ToplevelConfigureExt;
+    use crate::serialization::ClientAttachInfo;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::BufferAssignment;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::xdg_shell::PopupConfigure;
+    use crate::serialization::xdg_shell::PopupConfigureKind;
+    use crate::serialization::xdg_shell::PopupEvent;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
+
+    #[derive(Default)]
+    struct ShmPopupClientData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        xdg_wm_base: Option<XdgWmBase>,
+        buffer_releases: usize,
+        popup_configures: Vec<(i32, i32, i32, i32)>,
+        last_popup_serial: Option<u32>,
+        auto_ack_popup: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ShmPopupClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for ShmPopupClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<wl_buffer::WlBuffer, ()> for ShmPopupClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_buffer::WlBuffer,
+            event: wl_buffer::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_buffer::Event::Release) {
+                state.buffer_releases += 1;
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, bool> for ShmPopupClientData {
+        fn event(
+            state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            &is_popup: &bool,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                if is_popup {
+                    state.last_popup_serial = Some(serial);
+                    if state.auto_ack_popup {
+                        xdg_surface.ack_configure(serial);
+                    }
+                } else {
+                    xdg_surface.ack_configure(serial);
+                }
+            }
+        }
+    }
+
+    impl Dispatch<xdg_popup::XdgPopup, ()> for ShmPopupClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &xdg_popup::XdgPopup,
+            event: xdg_popup::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } = event
+            {
+                state.popup_configures.push((x, y, width, height));
+            }
+        }
+    }
+
+    delegate_noop!(ShmPopupClientData: ignore wl_compositor::WlCompositor);
+    delegate_noop!(ShmPopupClientData: ignore ClientWlSurface);
+    delegate_noop!(ShmPopupClientData: ignore wl_shm::WlShm);
+    delegate_noop!(ShmPopupClientData: ignore WlShmPool);
+    delegate_noop!(ShmPopupClientData: ignore XdgWmBase);
+    delegate_noop!(ShmPopupClientData: ignore XdgPositioner);
+    delegate_noop!(ShmPopupClientData: ignore xdg_toplevel::XdgToplevel);
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq: EventQueue<ShmPopupClientData> = conn.new_event_queue();
+    let qh = eq.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut cd = ShmPopupClientData::default();
+
+    let sync = |display: &mut Display<WprsServerState>,
+                event_loop: &mut EventLoop<WprsServerState>,
+                state: &mut WprsServerState,
+                conn: &Connection,
+                eq: &mut EventQueue<ShmPopupClientData>,
+                cd: &mut ShmPopupClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+        for _ in 0..64 {
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            state.drain_pending_encode(event_loop);
+            display.flush_clients().unwrap();
+            if let Some(guard) = eq.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+            if done.load(Ordering::Acquire) {
+                return;
+            }
+        }
+        panic!("sync did not finish");
+    };
+    sync(
+        &mut display,
+        &mut event_loop,
+        &mut state,
+        &conn,
+        &mut eq,
+        &mut cd,
+    );
+    sync(
+        &mut display,
+        &mut event_loop,
+        &mut state,
+        &conn,
+        &mut eq,
+        &mut cd,
+    );
+
+    let compositor = cd.compositor.clone().unwrap();
+    let shm = cd.shm.clone().unwrap();
+    let wm_base = cd.xdg_wm_base.clone().unwrap();
+
+    let shm_path = std::env::temp_dir().join(format!(
+        "wprs_commit4_shm_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut shm_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&shm_path)
+        .unwrap();
+    shm_file.write_all(&[0x5A; 16]).unwrap();
+    _ = std::fs::remove_file(&shm_path);
+    let pool = shm.create_pool(shm_file.as_fd(), 16, &qh, ());
+    let buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &qh, ());
+
+    let tl_surf = compositor.create_surface(&qh, ());
+    let tl_xdg = wm_base.get_xdg_surface(&tl_surf, &qh, false);
+    let tl = tl_xdg.get_toplevel(&qh, ());
+    tl_surf.commit();
+    sync(
+        &mut display,
+        &mut event_loop,
+        &mut state,
+        &conn,
+        &mut eq,
+        &mut cd,
+    );
+
+    let find_sid = |state: &WprsServerState, surf: &ClientWlSurface| -> WlSurfaceId {
+        let pid = surf.id().protocol_id();
+        *state
+            .object_map
+            .iter()
+            .find_map(|(sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+            .expect("surface must be in object_map")
+    };
+    let tl_sid = find_sid(&state, &tl_surf);
+
+    let mut host_cfg = smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
+    host_cfg.state = smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure::from_sctk_configure(&tl_sid, host_cfg, 1),
+        ))),
+    );
+    sync(
+        &mut display,
+        &mut event_loop,
+        &mut state,
+        &conn,
+        &mut eq,
+        &mut cd,
+    );
+
+    // 1. G6: Early `wl_buffer.release()` on synchronous SHM copy/encode +
+    //    release on same-buffer re-attach + pixel-exact reconnect resync even
+    //    after client destroys the released `WlBuffer`.
+    tl_surf.attach(Some(&buf), 0, 0);
+    tl_surf.commit();
+    sync(
+        &mut display,
+        &mut event_loop,
+        &mut state,
+        &conn,
+        &mut eq,
+        &mut cd,
+    );
+    assert_eq!(
+        cd.buffer_releases, 1,
+        "wl_shm buffer must receive immediate wl_buffer.release() after synchronous encode.",
+    );
+    while let Ok(msg) = rx1.try_recv() {
+        if let SendType::RawBuffer(tiles) = msg {
+            state.handle_event(
+                conn1,
+                RecvType::Object(Event::FrameAck {
+                    seq: tiles.header.frame_seq,
+                    queue_depth: 0,
+                    decode_us: 0,
+                    client_recv_us: 0,
+                    cache_state_digest: 0,
+                }),
+            );
+        }
+    }
+
+    // Same-buffer re-attach (unchanged pixels) must ALSO release immediately.
+    tl_surf.attach(Some(&buf), 0, 0);
+    tl_surf.commit();
+    sync(
+        &mut display,
+        &mut event_loop,
+        &mut state,
+        &conn,
+        &mut eq,
+        &mut cd,
+    );
+    assert_eq!(
+        cd.buffer_releases, 2,
+        "Same-buffer re-attach must also emit wl_buffer.release() immediately.",
+    );
+
+    // Client destroys the released `WlBuffer`, then `wprsc` disconnects and
+    // reconnects -> `wprsd` resyncs the mapped surface from its retained shadow
+    // snapshot without losing the buffer!
+    buf.destroy();
+    sync(
+        &mut display,
+        &mut event_loop,
+        &mut state,
+        &conn,
+        &mut eq,
+        &mut cd,
+    );
+    state.handle_event(conn1, RecvType::Disconnected);
+    let (conn2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn2,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    state.drain_pending_encode(&mut event_loop);
+    let mut resync_msgs = Vec::new();
+    while let Ok(msg) = rx2.try_recv() {
+        resync_msgs.push(msg);
+    }
+    assert!(
+        resync_msgs.iter().any(|m| matches!(
+            m,
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(s),
+            })) if surface.surface == tl_sid && matches!(s.buffer, Some(BufferAssignment::New(_)))
+        )),
+        "Reconnect resync must still deliver BufferAssignment::New after client destroyed released wl_shm buffer: {resync_msgs:?}",
+    );
+
+    // 2. C14: Pre-ack `PopupConfigureKind::Reactive` arriving before client
+    //    acks+commits initial configure is stashed and emitted immediately on
+    //    the commit that populates `last_acked`.
+    let pos = wm_base.create_positioner(&qh, ());
+    pos.set_size(120, 80);
+    pos.set_anchor_rect(0, 0, 10, 10);
+    pos.set_reactive();
+    let popup_surf = compositor.create_surface(&qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surf, &qh, true);
+    let popup = popup_xdg.get_popup(Some(&tl_xdg), &pos, &qh, ());
+    popup_surf.commit();
+    sync(
+        &mut display,
+        &mut event_loop,
+        &mut state,
+        &conn,
+        &mut eq,
+        &mut cd,
+    );
+    let popup_sid = find_sid(&state, &popup_surf);
+
+    // Deliver Initial (10, 20, 120, 80) followed immediately by Reactive
+    // (40, 60, 150, 90) BEFORE client acks+commits.
+    state.handle_event(
+        conn2,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+            surface_id: popup_sid,
+            serial: 10,
+            position: (10, 20).into(),
+            width: 120,
+            height: 80,
+            kind: PopupConfigureKind::Initial,
+        }))),
+    );
+    state.handle_event(
+        conn2,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+            surface_id: popup_sid,
+            serial: 11,
+            position: (40, 60).into(),
+            width: 150,
+            height: 90,
+            kind: PopupConfigureKind::Reactive,
+        }))),
+    );
+    sync(
+        &mut display,
+        &mut event_loop,
+        &mut state,
+        &conn,
+        &mut eq,
+        &mut cd,
+    );
+    assert_eq!(
+        cd.popup_configures,
+        vec![(10, 20, 120, 80)],
+        "Reactive configure must stay stashed until initial configure is acked+committed.",
+    );
+
+    // Client acks initial configure and commits a buffer (mapping the popup) ->
+    // stashed reactive geometry is emitted immediately!
+    let popup_buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &qh, ());
+    let init_serial = cd.last_popup_serial.expect("initial popup serial expected");
+    popup_xdg.ack_configure(init_serial);
+    popup_surf.attach(Some(&popup_buf), 0, 0);
+    popup_surf.commit();
+    sync(
+        &mut display,
+        &mut event_loop,
+        &mut state,
+        &conn,
+        &mut eq,
+        &mut cd,
+    );
+    assert_eq!(
+        cd.popup_configures,
+        vec![(10, 20, 120, 80), (40, 60, 150, 90)],
+        "Stashed reactive popup configure must flush immediately upon initial ack+commit.",
+    );
+
+    drop((
+        popup_buf, popup, popup_xdg, popup_surf, pos, tl, tl_xdg, tl_surf, pool,
+    ));
+}

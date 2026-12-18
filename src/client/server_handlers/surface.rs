@@ -17,6 +17,7 @@
 use std::mem;
 use std::time::Instant;
 
+use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use smithay_client_toolkit::shell::WaylandSurface;
 
@@ -682,6 +683,19 @@ impl WprsClientState {
             self.selection
                 .apply_pending_toplevel_drag_attach(target, toplevel.local_window.xdg_toplevel());
         }
+        // Flush any pre-commit `xdg_activation_v1.activate` stashed for
+        // `target` strictly before its initial host `wl_surface.commit()` so
+        // the host compositor maps the new window focused.
+        if !self.session_locked
+            && let Some(token) = self.pending_activations.remove(&target)
+            && let Some(activation) = self.globals.xdg_activation.as_ref()
+            && let Some(remote_surface) = surfaces.get(&surface_id)
+        {
+            let wl_surface = remote_surface.wl_surface();
+            if wl_surface.is_alive() {
+                activation.activate(token, wl_surface);
+            }
+        }
         if buffer_removed
             && was_mapped
             && let Some(remote_surface) = surfaces.get_mut(&surface_id)
@@ -914,6 +928,7 @@ impl WprsClientState {
             .clear_cursor_for_surface(surface.client, surface.surface);
         self.preserved_surfaces.remove(&surface);
         self.preserved_live_children.remove(&surface);
+        self.pending_activations.remove(&surface);
         self.input.clear_host_focus_for_surface(surface);
         self.selection
             .clear_pending_toplevel_drag_attach_for(surface);
