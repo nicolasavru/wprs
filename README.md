@@ -249,6 +249,17 @@ in `wprsd.ron`): `xwayland-xdg-shell` (default), `xwayland-satellite`, or
 `disabled`, with `--xwayland-display` / `xwayland_display` defaulting to `100`
 (`:100`).
 
+To keep X11 applications alive across `wprsd` restarts, run `wprsd` with
+`--xwayland=disabled` (or `xwayland: Disabled` in `wprsd.ron`) and run
+`xwayland-xdg-shell` as a standalone reconnectable daemon (for example via the
+optional `xwayland-xdg-shell.service` user unit, or directly with
+`xwayland-xdg-shell --auto-reconnect --display 100`, using
+`--outer-wayland-display` or `WAYLAND_DISPLAY` to select `wprsd`'s Wayland
+socket). In `--auto-reconnect` mode, `xwayland-xdg-shell` starts `Xwayland`
+immediately, retains surface contents and window state across outer compositor
+disconnects, and re-materializes surviving X11 windows automatically when
+`wprsd` comes back.
+
 The built-in backend is implemented as a separate binary, `xwayland-xdg-shell`. The
 binary implements a wayland compositor (but only for the protocol features used
 by xwayland) and client, just like wprsd and wprsc, but in a single binary (so

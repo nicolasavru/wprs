@@ -957,35 +957,51 @@ impl WprsState {
     }
 
     pub(crate) fn has_active_outer_drag(&self) -> bool {
-        self.client_state.dnd.outgoing.is_some()
+        self.client_state()
+            .is_some_and(|client_state| client_state.dnd.outgoing.is_some())
     }
 
     fn disarm_outgoing_retry_timer(&mut self) {
-        if let Some(token) = self.client_state.dnd.retry_timer_token.take() {
+        if let Some(token) = self
+            .client_state_mut()
+            .and_then(|client_state| client_state.dnd.retry_timer_token.take())
+        {
             self.event_loop_handle.remove(token);
         }
     }
 
     fn arm_outgoing_retry_timer(&mut self) {
-        if self.client_state.dnd.retry_timer_token.is_some() {
+        let Some(client_state) = self.client_state() else {
+            return;
+        };
+        if client_state.dnd.retry_timer_token.is_some() {
             return;
         }
         let mut remaining_attempts = OUTGOING_MAX_POLL_ATTEMPTS;
         match self.event_loop_handle.insert_source(
             Timer::from_duration(OUTGOING_POLL_INTERVAL),
             move |_, _, state| {
-                if state.has_active_outer_drag() || !state.is_inner_x11_dnd_grab_active() {
-                    state.client_state.dnd.retry_timer_token = None;
+                if state.outer.is_none()
+                    || state.has_active_outer_drag()
+                    || !state.is_inner_x11_dnd_grab_active()
+                {
+                    if let Some(client_state) = state.client_state_mut() {
+                        client_state.dnd.retry_timer_token = None;
+                    }
                     return TimeoutAction::Drop;
                 }
                 if state.try_flush_pending_outgoing_drag(false) {
-                    state.client_state.dnd.retry_timer_token = None;
+                    if let Some(client_state) = state.client_state_mut() {
+                        client_state.dnd.retry_timer_token = None;
+                    }
                     return TimeoutAction::Drop;
                 }
                 remaining_attempts = remaining_attempts.saturating_sub(1);
                 if remaining_attempts == 0 {
                     let _ = state.try_flush_pending_outgoing_drag(true);
-                    state.client_state.dnd.retry_timer_token = None;
+                    if let Some(client_state) = state.client_state_mut() {
+                        client_state.dnd.retry_timer_token = None;
+                    }
                     return TimeoutAction::Drop;
                 }
                 state.nudge_xwayland_dnd_motion();
@@ -993,7 +1009,9 @@ impl WprsState {
             },
         ) {
             Ok(token) => {
-                self.client_state.dnd.retry_timer_token = Some(token);
+                if let Some(client_state) = self.client_state_mut() {
+                    client_state.dnd.retry_timer_token = Some(token);
+                }
             },
             Err(err) => {
                 warn!("Failed to arm XWayland DnD startup retry timer: {err}");
@@ -1011,9 +1029,13 @@ impl WprsState {
         if !self.is_inner_x11_dnd_grab_active() {
             return;
         }
-        let sign = self.client_state.dnd.wiggle_sign;
-        self.client_state.dnd.wiggle_sign = -sign;
-        let base = self.client_state.dnd.last_global_pointer_loc;
+        let Some((sign, base)) = self.client_state_mut().map(|client_state| {
+            let sign = client_state.dnd.wiggle_sign;
+            client_state.dnd.wiggle_sign = -sign;
+            (sign, client_state.dnd.last_global_pointer_loc)
+        }) else {
+            return;
+        };
         let nudged: SmithayPoint<f64, Logical> = (base.x + f64::from(sign), base.y).into();
         let time = self.now_input_time();
         pointer.motion(
@@ -1028,7 +1050,7 @@ impl WprsState {
         pointer.frame(self);
     }
 
-    fn release_inner_dnd_grab_and_buttons(&mut self) {
+    pub(crate) fn release_inner_dnd_grab_and_buttons(&mut self) {
         let Some(pointer) = self.compositor_state.seat.get_pointer() else {
             return;
         };
@@ -1089,6 +1111,10 @@ impl WprsState {
         offer_data: OuterBridgeOfferData,
         allow_copy_fallback: bool,
     ) -> bool {
+        if self.outer.is_none() {
+            xwm_source.cancel();
+            return true;
+        }
         let Some(metadata) = xwm_source.metadata() else {
             return false;
         };
@@ -1105,27 +1131,25 @@ impl WprsState {
             return false;
         };
 
-        let Some((seat, press_serial)) = self.client_state.last_pointer_press.clone() else {
+        let client_state = self.expect_client_state();
+        let Some((seat, press_serial)) = client_state.last_pointer_press.clone() else {
             warn!("Cancelling X11-initiated drag without a recorded outer pointer press serial.");
             xwm_source.cancel();
-            let _ = self
-                .client_state
+            let _ = client_state
                 .dnd
                 .events_tx
                 .send(OuterSourceEvent::CancelInnerGrab);
             return true;
         };
 
-        let Some(origin_surface_id) = self
-            .client_state
+        let Some(origin_surface_id) = client_state
             .last_pointer_press_surface
             .clone()
-            .or_else(|| self.client_state.last_pointer_surface.clone())
+            .or_else(|| client_state.last_pointer_surface.clone())
         else {
             warn!("Cancelling X11-initiated drag without an origin outer surface.");
             xwm_source.cancel();
-            let _ = self
-                .client_state
+            let _ = client_state
                 .dnd
                 .events_tx
                 .send(OuterSourceEvent::CancelInnerGrab);
@@ -1140,35 +1164,27 @@ impl WprsState {
         else {
             warn!("Cancelling X11-initiated drag because origin surface no longer exists.");
             xwm_source.cancel();
-            let _ = self
-                .client_state
+            let _ = client_state
                 .dnd
                 .events_tx
                 .send(OuterSourceEvent::CancelInnerGrab);
             return true;
         };
 
-        let Some(seat_obj) = self
-            .client_state
-            .seat_objects
-            .iter()
-            .find(|s| s.seat == seat)
-        else {
+        let Some(seat_obj) = client_state.seat_objects.iter().find(|s| s.seat == seat) else {
             warn!("Cancelling X11-initiated drag because seat is no longer present.");
             xwm_source.cancel();
-            let _ = self
-                .client_state
+            let _ = client_state
                 .dnd
                 .events_tx
                 .send(OuterSourceEvent::CancelInnerGrab);
             return true;
         };
 
-        let drag_source = self
-            .client_state
+        let drag_source = client_state
             .data_device_manager_state
             .create_drag_and_drop_source(
-                &self.client_state.qh,
+                &client_state.qh,
                 metadata.mime_types.iter().map(String::as_str),
                 sctk_actions,
             );
@@ -1178,7 +1194,7 @@ impl WprsState {
             None,
             press_serial,
         );
-        let _ = self.client_state.conn.flush();
+        let _ = client_state.conn.flush();
         self.disarm_outgoing_retry_timer();
 
         debug!(
@@ -1188,7 +1204,7 @@ impl WprsState {
             press_serial,
             "Started outer Wayland drag for X11 XDND source."
         );
-        self.client_state.dnd.outgoing = Some(OutgoingX11Drag {
+        self.expect_client_state_mut().dnd.outgoing = Some(OutgoingX11Drag {
             drag_source,
             xwm_source,
             seat,
@@ -1208,7 +1224,10 @@ impl WprsState {
         if self.has_active_outer_drag() {
             return true;
         }
-        let Some(pending) = self.client_state.dnd.pending_outgoing.take() else {
+        let Some(pending) = self
+            .client_state_mut()
+            .and_then(|client_state| client_state.dnd.pending_outgoing.take())
+        else {
             return false;
         };
         let allow_copy_fallback =
@@ -1220,14 +1239,20 @@ impl WprsState {
         ) {
             self.has_active_outer_drag()
         } else {
-            self.client_state.dnd.pending_outgoing = Some(pending);
+            if let Some(client_state) = self.client_state_mut() {
+                client_state.dnd.pending_outgoing = Some(pending);
+            }
             false
         }
     }
 
     #[instrument(skip(self, source), level = "debug")]
     fn on_outer_bridge_enter<S: Source>(&mut self, source: Arc<S>) -> Option<OuterBridgeOfferData> {
-        if let Some(outgoing) = &mut self.client_state.dnd.outgoing {
+        let Some(client_state) = self.client_state_mut() else {
+            source.cancel();
+            return None;
+        };
+        if let Some(outgoing) = &mut client_state.dnd.outgoing {
             let offer_data = OuterBridgeOfferData::new();
             offer_data.set_validated(
                 outgoing.dropped_on_outer
@@ -1244,16 +1269,21 @@ impl WprsState {
             return self.has_active_outer_drag().then_some(offer_data);
         }
 
-        self.client_state.dnd.pending_outgoing = Some(PendingOutgoingX11Drag {
-            xwm_source,
-            offer_data: offer_data.clone(),
-            started_at: Instant::now(),
-        });
+        if let Some(client_state) = self.client_state_mut() {
+            client_state.dnd.pending_outgoing = Some(PendingOutgoingX11Drag {
+                xwm_source,
+                offer_data: offer_data.clone(),
+                started_at: Instant::now(),
+            });
+        }
         Some(offer_data)
     }
 
     fn on_outer_bridge_motion(&mut self) {
-        if self.client_state.dnd.pending_outgoing.is_some() {
+        if self
+            .client_state()
+            .is_some_and(|client_state| client_state.dnd.pending_outgoing.is_some())
+        {
             let _ = self.try_flush_pending_outgoing_drag(false);
         }
     }
@@ -1261,31 +1291,40 @@ impl WprsState {
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn on_inner_dnd_grab_dropped(&mut self) {
         self.disarm_outgoing_retry_timer();
-        self.client_state.dnd.pending_outgoing = None;
-        if let Some(outgoing) = &self.client_state.dnd.outgoing
+        let Some(client_state) = self.client_state_mut() else {
+            return;
+        };
+        client_state.dnd.pending_outgoing = None;
+        if let Some(outgoing) = &client_state.dnd.outgoing
             && !outgoing.dropped_on_outer
             && !outgoing.dropped_locally
         {
-            self.client_state.dnd.outgoing = None;
+            client_state.dnd.outgoing = None;
         }
     }
 
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn on_inner_dnd_grab_cancelled(&mut self) {
         self.disarm_outgoing_retry_timer();
-        if let Some(pending) = self.client_state.dnd.pending_outgoing.take() {
+        let Some(client_state) = self.client_state_mut() else {
+            return;
+        };
+        if let Some(pending) = client_state.dnd.pending_outgoing.take() {
             pending.xwm_source.cancel();
         }
-        if let Some(outgoing) = &self.client_state.dnd.outgoing
+        if let Some(outgoing) = &client_state.dnd.outgoing
             && !outgoing.dropped_on_outer
             && !outgoing.dropped_locally
         {
-            self.client_state.dnd.outgoing = None;
+            client_state.dnd.outgoing = None;
         }
     }
 
     fn leave_active_incoming_dnd(&mut self) {
-        let Some(mut incoming) = self.client_state.dnd.active_incoming.take() else {
+        let Some(mut incoming) = self
+            .client_state_mut()
+            .and_then(|client_state| client_state.dnd.active_incoming.take())
+        else {
             return;
         };
         incoming.source.mark_dead();
@@ -1300,7 +1339,10 @@ impl WprsState {
     }
 
     fn sync_incoming_offer_response(&mut self, offer_id: u64) {
-        let Some(incoming) = &mut self.client_state.dnd.active_incoming else {
+        let Some(client_state) = self.client_state_mut() else {
+            return;
+        };
+        let Some(incoming) = &mut client_state.dnd.active_incoming else {
             return;
         };
         if incoming.offer_id != offer_id {
@@ -1327,17 +1369,23 @@ impl WprsState {
             .drag_offer
             .accept_mime_type(incoming.drag_offer.serial, mime);
         incoming.drag_offer.set_actions(actions, preferred);
-        let _ = self.client_state.conn.flush();
+        let _ = client_state.conn.flush();
     }
 
     #[instrument(skip(self), level = "debug")]
     fn on_outer_source_event(&mut self, event: OuterSourceEvent) {
+        if self.outer.is_none() {
+            if matches!(event, OuterSourceEvent::CancelInnerGrab) {
+                self.release_inner_dnd_grab_and_buttons();
+            }
+            return;
+        }
         match event {
             OuterSourceEvent::Accepted {
                 offer_id,
                 mime_type,
             } => {
-                if let Some(incoming) = &mut self.client_state.dnd.active_incoming
+                if let Some(incoming) = &mut self.expect_client_state_mut().dnd.active_incoming
                     && incoming.offer_id == offer_id
                 {
                     incoming.explicit_accepted = Some(mime_type);
@@ -1345,7 +1393,7 @@ impl WprsState {
                 }
             },
             OuterSourceEvent::ChooseAction { offer_id, action } => {
-                if let Some(incoming) = &mut self.client_state.dnd.active_incoming
+                if let Some(incoming) = &mut self.expect_client_state_mut().dnd.active_incoming
                     && incoming.offer_id == offer_id
                 {
                     incoming.last_chosen_action = action;
@@ -1357,20 +1405,22 @@ impl WprsState {
                 mime_type,
                 fd,
             } => {
-                let drag_offer = self
-                    .client_state
-                    .dnd
-                    .active_incoming
-                    .as_ref()
-                    .filter(|inc| inc.offer_id == offer_id)
-                    .or_else(|| {
-                        self.client_state
-                            .dnd
-                            .dropped_incoming
-                            .as_ref()
-                            .filter(|inc| inc.offer_id == offer_id)
-                    })
-                    .map(|inc| inc.drag_offer.clone());
+                let drag_offer = {
+                    let client_state = self.expect_client_state();
+                    client_state
+                        .dnd
+                        .active_incoming
+                        .as_ref()
+                        .filter(|inc| inc.offer_id == offer_id)
+                        .or_else(|| {
+                            client_state
+                                .dnd
+                                .dropped_incoming
+                                .as_ref()
+                                .filter(|inc| inc.offer_id == offer_id)
+                        })
+                        .map(|inc| inc.drag_offer.clone())
+                };
                 let Some(drag_offer) = drag_offer else {
                     debug!(offer_id, %mime_type, "Ignoring XDND transfer for stale offer.");
                     return;
@@ -1380,7 +1430,7 @@ impl WprsState {
                 }
                 match data_offer::receive(drag_offer.inner(), mime_type.clone()) {
                     Ok(read_pipe) => {
-                        let _ = self.client_state.conn.flush();
+                        let _ = self.expect_client_state().conn.flush();
                         debug!(offer_id, %mime_type, "Starting non-blocking Wayland->X11 XDND pipe relay.");
                         self.pipe_pump.start_relay(OwnedFd::from(read_pipe), fd);
                     },
@@ -1393,29 +1443,29 @@ impl WprsState {
                 debug!(offer_id, "X11 target received XdndDrop.");
             },
             OuterSourceEvent::Finished { offer_id } => {
-                if self
-                    .client_state
+                let client_state = self.expect_client_state_mut();
+                if client_state
                     .dnd
                     .dropped_incoming
                     .as_ref()
                     .is_some_and(|inc| inc.offer_id == offer_id)
-                    && let Some(dropped) = self.client_state.dnd.dropped_incoming.take()
+                    && let Some(dropped) = client_state.dnd.dropped_incoming.take()
                 {
                     finish_and_destroy_outer_offer(&dropped.drag_offer);
-                    let _ = self.client_state.conn.flush();
+                    let _ = client_state.conn.flush();
                 }
             },
             OuterSourceEvent::Cancelled { offer_id } => {
-                if self
-                    .client_state
+                let client_state = self.expect_client_state_mut();
+                if client_state
                     .dnd
                     .dropped_incoming
                     .as_ref()
                     .is_some_and(|inc| inc.offer_id == offer_id)
-                    && let Some(dropped) = self.client_state.dnd.dropped_incoming.take()
+                    && let Some(dropped) = client_state.dnd.dropped_incoming.take()
                 {
                     cancel_and_destroy_outer_offer(&dropped.drag_offer);
-                    let _ = self.client_state.conn.flush();
+                    let _ = client_state.conn.flush();
                 }
             },
             OuterSourceEvent::CancelInnerGrab => {
@@ -1436,7 +1486,7 @@ impl WprsState {
         else {
             drag_offer.accept_mime_type(drag_offer.serial, None);
             drag_offer.set_actions(SctkDndAction::empty(), SctkDndAction::empty());
-            let _ = self.client_state.conn.flush();
+            let _ = self.expect_client_state().conn.flush();
             self.leave_outgoing_local_target();
             return;
         };
@@ -1447,14 +1497,14 @@ impl WprsState {
         else {
             drag_offer.accept_mime_type(drag_offer.serial, None);
             drag_offer.set_actions(SctkDndAction::empty(), SctkDndAction::empty());
-            let _ = self.client_state.conn.flush();
+            let _ = self.expect_client_state().conn.flush();
             self.leave_outgoing_local_target();
             return;
         };
         if !x11_surface_accepts_input(&x11_surface, (x, y)) {
             drag_offer.accept_mime_type(drag_offer.serial, None);
             drag_offer.set_actions(SctkDndAction::empty(), SctkDndAction::empty());
-            let _ = self.client_state.conn.flush();
+            let _ = self.expect_client_state().conn.flush();
             self.leave_outgoing_local_target();
             return;
         }
@@ -1474,18 +1524,20 @@ impl WprsState {
         };
         drag_offer.accept_mime_type(drag_offer.serial, first_mime);
         drag_offer.set_actions(supported, preferred);
-        let _ = self.client_state.conn.flush();
+        let _ = self.expect_client_state().conn.flush();
 
         let surface_loc = x11_surface.geometry().loc;
         let global_loc = pointer_global_location(surface_loc, (x, y));
-        self.client_state.dnd.last_global_pointer_loc = global_loc;
-
-        if let Some(outgoing) = &mut self.client_state.dnd.outgoing {
-            outgoing.local_target = Some(LocalX11DndTarget {
-                compositor_surface_id,
-                x11_surface: x11_surface.clone(),
-                drag_offer,
-            });
+        {
+            let client_state = self.expect_client_state_mut();
+            client_state.dnd.last_global_pointer_loc = global_loc;
+            if let Some(outgoing) = &mut client_state.dnd.outgoing {
+                outgoing.local_target = Some(LocalX11DndTarget {
+                    compositor_surface_id,
+                    x11_surface: x11_surface.clone(),
+                    drag_offer,
+                });
+            }
         }
 
         if let Some(pointer) = self.compositor_state.seat.get_pointer() {
@@ -1503,17 +1555,20 @@ impl WprsState {
     }
 
     fn leave_outgoing_local_target(&mut self) {
-        let Some(outgoing) = &mut self.client_state.dnd.outgoing else {
+        let Some((dropped_locally, loc)) = self.client_state_mut().and_then(|client_state| {
+            let outgoing = client_state.dnd.outgoing.as_mut()?;
+            let _target = outgoing.local_target.take()?;
+            Some((
+                outgoing.dropped_locally,
+                client_state.dnd.last_global_pointer_loc,
+            ))
+        }) else {
             return;
         };
-        let Some(_target) = outgoing.local_target.take() else {
-            return;
-        };
-        if outgoing.dropped_locally {
+        if dropped_locally {
             return;
         }
         if let Some(pointer) = self.compositor_state.seat.get_pointer() {
-            let loc = self.client_state.dnd.last_global_pointer_loc;
             pointer.motion(
                 self,
                 Some((XWaylandPointerFocus::OuterBridge, (0.0, 0.0).into())),
@@ -1543,7 +1598,7 @@ impl WprsState {
         wl_surface: &ClientWlSurface,
     ) {
         let Some((seat, drag_offer)) = self
-            .client_state
+            .expect_client_state()
             .seat_objects
             .iter()
             .find(|seat| seat.data_device.inner() == data_device)
@@ -1564,14 +1619,14 @@ impl WprsState {
 
         // SCTK destroys any previous `drag_offer` when handling `Event::Enter`.
         self.leave_active_incoming_dnd();
-        self.client_state.dnd.dropped_incoming = None;
+        self.expect_client_state_mut().dnd.dropped_incoming = None;
 
         let Some(compositor_surface_id) =
             self.surface_bimap.get_by_right(&wl_surface.id()).cloned()
         else {
             drag_offer.accept_mime_type(drag_offer.serial, None);
             drag_offer.set_actions(SctkDndAction::empty(), SctkDndAction::empty());
-            let _ = self.client_state.conn.flush();
+            let _ = self.expect_client_state().conn.flush();
             return;
         };
 
@@ -1582,14 +1637,14 @@ impl WprsState {
         else {
             drag_offer.accept_mime_type(drag_offer.serial, None);
             drag_offer.set_actions(SctkDndAction::empty(), SctkDndAction::empty());
-            let _ = self.client_state.conn.flush();
+            let _ = self.expect_client_state().conn.flush();
             return;
         };
 
         if !x11_surface_accepts_input(&x11_surface, (x, y)) {
             drag_offer.accept_mime_type(drag_offer.serial, None);
             drag_offer.set_actions(SctkDndAction::empty(), SctkDndAction::empty());
-            let _ = self.client_state.conn.flush();
+            let _ = self.expect_client_state().conn.flush();
             return;
         }
 
@@ -1599,12 +1654,14 @@ impl WprsState {
             drag_offer.source_actions,
             drag_offer.inner().version(),
         );
-        let offer_id = self.client_state.dnd.allocate_offer_id();
-        let source = Arc::new(OuterWaylandDndSource::new(
-            offer_id,
-            metadata,
-            self.client_state.dnd.events_tx.clone(),
-        ));
+        let (offer_id, events_tx) = {
+            let client_state = self.expect_client_state_mut();
+            (
+                client_state.dnd.allocate_offer_id(),
+                client_state.dnd.events_tx.clone(),
+            )
+        };
+        let source = Arc::new(OuterWaylandDndSource::new(offer_id, metadata, events_tx));
         let dh = self.compositor_state.dh.clone();
         let inner_seat = self.compositor_state.seat.clone();
         let serial = SERIAL_COUNTER.next_serial();
@@ -1620,11 +1677,11 @@ impl WprsState {
         ) else {
             drag_offer.accept_mime_type(drag_offer.serial, None);
             drag_offer.set_actions(SctkDndAction::empty(), SctkDndAction::empty());
-            let _ = self.client_state.conn.flush();
+            let _ = self.expect_client_state().conn.flush();
             return;
         };
 
-        self.client_state.dnd.active_incoming = Some(IncomingX11Dnd {
+        self.expect_client_state_mut().dnd.active_incoming = Some(IncomingX11Dnd {
             offer_id,
             compositor_surface_id,
             x11_surface,
@@ -1646,7 +1703,7 @@ impl WprsState {
         x: f64,
         y: f64,
     ) {
-        if let Some(outgoing) = &self.client_state.dnd.outgoing {
+        if let Some(outgoing) = &self.expect_client_state().dnd.outgoing {
             if let Some(target) = &outgoing.local_target {
                 let x11_surface = target.x11_surface.clone();
                 if !x11_surface_accepts_input(&x11_surface, (x, y)) {
@@ -1654,7 +1711,7 @@ impl WprsState {
                 }
                 let surface_loc = x11_surface.geometry().loc;
                 let global_loc = pointer_global_location(surface_loc, (x, y));
-                self.client_state.dnd.last_global_pointer_loc = global_loc;
+                self.expect_client_state_mut().dnd.last_global_pointer_loc = global_loc;
                 if let Some(pointer) = self.compositor_state.seat.get_pointer() {
                     pointer.motion(
                         self,
@@ -1671,7 +1728,7 @@ impl WprsState {
             return;
         }
 
-        let Some(mut incoming) = self.client_state.dnd.active_incoming.take() else {
+        let Some(mut incoming) = self.expect_client_state_mut().dnd.active_incoming.take() else {
             return;
         };
         let seat = self.compositor_state.seat.clone();
@@ -1684,7 +1741,7 @@ impl WprsState {
             SmithayPoint::from((x, y)),
             time,
         );
-        self.client_state.dnd.active_incoming = Some(incoming);
+        self.expect_client_state_mut().dnd.active_incoming = Some(incoming);
     }
 
     #[instrument(skip(self, _data_device), level = "debug")]
@@ -1699,22 +1756,20 @@ impl WprsState {
     #[instrument(skip(self, data_device), level = "debug")]
     pub(crate) fn on_outer_data_device_drop_performed(&mut self, data_device: &WlDataDevice) {
         if self.has_active_outer_drag() {
-            let refreshed = self
-                .client_state
-                .seat_objects
-                .iter()
-                .find(|seat| seat.data_device.inner() == data_device)
-                .and_then(|seat| seat.data_device.data().drag_offer());
-            let target = self
-                .client_state
-                .dnd
-                .outgoing
-                .as_mut()
-                .and_then(|outgoing| {
+            let (refreshed, target) = {
+                let client_state = self.expect_client_state_mut();
+                let refreshed = client_state
+                    .seat_objects
+                    .iter()
+                    .find(|seat| seat.data_device.inner() == data_device)
+                    .and_then(|seat| seat.data_device.data().drag_offer());
+                let target = client_state.dnd.outgoing.as_mut().and_then(|outgoing| {
                     let target = outgoing.local_target.take()?;
                     outgoing.dropped_locally = true;
                     Some(target)
                 });
+                (refreshed, target)
+            };
             if let Some(target) = target {
                 self.release_inner_dnd_grab_and_buttons();
                 let tracked_selected = target.drag_offer.selected_action;
@@ -1723,21 +1778,24 @@ impl WprsState {
                     offer.selected_action = tracked_selected;
                 }
                 finish_and_destroy_outer_offer(&offer);
-                let _ = self.client_state.conn.flush();
+                let _ = self.expect_client_state().conn.flush();
             }
             return;
         }
 
-        let Some(mut incoming) = self.client_state.dnd.active_incoming.take() else {
-            return;
+        let (mut incoming, updated) = {
+            let client_state = self.expect_client_state_mut();
+            let Some(incoming) = client_state.dnd.active_incoming.take() else {
+                return;
+            };
+            let updated = client_state
+                .seat_objects
+                .iter()
+                .find(|seat| seat.data_device.inner() == data_device)
+                .and_then(|seat| seat.data_device.data().drag_offer());
+            (incoming, updated)
         };
-        if let Some(mut updated) = self
-            .client_state
-            .seat_objects
-            .iter()
-            .find(|seat| seat.data_device.inner() == data_device)
-            .and_then(|seat| seat.data_device.data().drag_offer())
-        {
+        if let Some(mut updated) = updated {
             if updated.selected_action.is_empty() {
                 updated.selected_action = incoming.drag_offer.selected_action;
             }
@@ -1753,7 +1811,7 @@ impl WprsState {
             Some(&mut incoming.offer_data),
             &seat,
         );
-        self.client_state.dnd.dropped_incoming = Some(incoming);
+        self.expect_client_state_mut().dnd.dropped_incoming = Some(incoming);
     }
 
     #[instrument(skip(self, offer), level = "debug")]
@@ -1762,7 +1820,7 @@ impl WprsState {
         offer: &DragOffer,
         actions: SctkDndAction,
     ) {
-        if let Some(incoming) = &mut self.client_state.dnd.active_incoming
+        if let Some(incoming) = &mut self.expect_client_state_mut().dnd.active_incoming
             && incoming.drag_offer == *offer
         {
             incoming.drag_offer.source_actions = actions;
@@ -1776,19 +1834,20 @@ impl WprsState {
         offer: &DragOffer,
         action: SctkDndAction,
     ) {
-        if let Some(incoming) = &mut self.client_state.dnd.active_incoming
+        let client_state = self.expect_client_state_mut();
+        if let Some(incoming) = &mut client_state.dnd.active_incoming
             && incoming.drag_offer == *offer
         {
             incoming.drag_offer.selected_action = action;
             return;
         }
-        if let Some(dropped) = &mut self.client_state.dnd.dropped_incoming
+        if let Some(dropped) = &mut client_state.dnd.dropped_incoming
             && dropped.drag_offer == *offer
         {
             dropped.drag_offer.selected_action = action;
             return;
         }
-        if let Some(outgoing) = &mut self.client_state.dnd.outgoing
+        if let Some(outgoing) = &mut client_state.dnd.outgoing
             && let Some(target) = &mut outgoing.local_target
             && target.drag_offer == *offer
         {
@@ -1797,32 +1856,36 @@ impl WprsState {
     }
 
     fn update_outgoing_effective_action(&mut self) {
-        let ddm_version = self
-            .client_state
-            .data_device_manager_state
-            .data_device_manager()
-            .version();
-        let should_nudge = if let Some(outgoing) = &mut self.client_state.dnd.outgoing {
-            if outgoing.local_target.is_some() || outgoing.dropped_locally {
+        let should_nudge = {
+            let Some(client_state) = self.client_state_mut() else {
                 return;
-            }
-            let effective = effective_outgoing_action(
-                outgoing.accepted_mime.as_deref(),
-                outgoing.outer_selected_action,
-                ddm_version,
-            );
-            outgoing
-                .offer_data
-                .set_validated(outgoing.dropped_on_outer || effective != SmithayDndAction::None);
-            if outgoing.effective_action != effective {
-                outgoing.effective_action = effective;
-                outgoing.xwm_source.choose_action(effective);
-                true
+            };
+            let ddm_version = client_state
+                .data_device_manager_state
+                .data_device_manager()
+                .version();
+            if let Some(outgoing) = &mut client_state.dnd.outgoing {
+                if outgoing.local_target.is_some() || outgoing.dropped_locally {
+                    return;
+                }
+                let effective = effective_outgoing_action(
+                    outgoing.accepted_mime.as_deref(),
+                    outgoing.outer_selected_action,
+                    ddm_version,
+                );
+                outgoing.offer_data.set_validated(
+                    outgoing.dropped_on_outer || effective != SmithayDndAction::None,
+                );
+                if outgoing.effective_action != effective {
+                    outgoing.effective_action = effective;
+                    outgoing.xwm_source.choose_action(effective);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
-        } else {
-            false
         };
         if should_nudge {
             self.nudge_xwayland_dnd_motion();
@@ -1835,7 +1898,7 @@ impl WprsState {
         source: &WlDataSource,
         mime: Option<String>,
     ) {
-        if let Some(outgoing) = &mut self.client_state.dnd.outgoing
+        if let Some(outgoing) = &mut self.expect_client_state_mut().dnd.outgoing
             && outgoing.drag_source.inner() == source
         {
             if outgoing.local_target.is_some() || outgoing.dropped_locally {
@@ -1853,7 +1916,7 @@ impl WprsState {
         source: &WlDataSource,
         action: SctkDndAction,
     ) {
-        if let Some(outgoing) = &mut self.client_state.dnd.outgoing
+        if let Some(outgoing) = &mut self.expect_client_state_mut().dnd.outgoing
             && outgoing.drag_source.inner() == source
         {
             if outgoing.local_target.is_some() || outgoing.dropped_locally {
@@ -1871,16 +1934,19 @@ impl WprsState {
         mime: &str,
         write_pipe: &mut Option<WritePipe>,
     ) -> bool {
-        let Some(outgoing) = &self.client_state.dnd.outgoing else {
+        let Some(xwm_source) = self
+            .expect_client_state()
+            .dnd
+            .outgoing
+            .as_ref()
+            .filter(|outgoing| outgoing.drag_source.inner() == source)
+            .map(|outgoing| Arc::clone(&outgoing.xwm_source))
+        else {
             return false;
         };
-        if outgoing.drag_source.inner() != source {
-            return false;
-        }
         let Some(write_pipe) = write_pipe.take() else {
             return true;
         };
-        let xwm_source = Arc::clone(&outgoing.xwm_source);
         match pipe_pump::create_nonblocking_read_pipe() {
             Ok((relay_read, relay_write)) => {
                 debug!(%mime, "Starting non-blocking X11->Wayland XDND pipe relay.");
@@ -1897,7 +1963,8 @@ impl WprsState {
 
     #[instrument(skip(self, source), level = "debug")]
     pub(crate) fn on_outer_data_source_dnd_dropped(&mut self, source: &WlDataSource) {
-        let should_release = if let Some(outgoing) = &mut self.client_state.dnd.outgoing
+        let should_release = if let Some(outgoing) =
+            &mut self.expect_client_state_mut().dnd.outgoing
             && outgoing.drag_source.inner() == source
         {
             if outgoing.dropped_locally || outgoing.local_target.is_some() {
@@ -1918,34 +1985,38 @@ impl WprsState {
 
     #[instrument(skip(self, source), level = "debug")]
     pub(crate) fn on_outer_data_source_dnd_finished(&mut self, source: &WlDataSource) {
-        if self
-            .client_state
+        let client_state = self.expect_client_state_mut();
+        if client_state
             .dnd
             .outgoing
             .as_ref()
             .is_some_and(|o| o.drag_source.inner() == source)
-            && let Some(outgoing) = self.client_state.dnd.outgoing.take()
+            && let Some(outgoing) = client_state.dnd.outgoing.take()
         {
             if !outgoing.dropped_locally {
                 outgoing.xwm_source.finished();
             }
             drop(outgoing);
-            let _ = self.client_state.conn.flush();
+            let _ = client_state.conn.flush();
         }
     }
 
     #[instrument(skip(self, source), level = "debug")]
     pub(crate) fn on_outer_data_source_cancelled(&mut self, source: &WlDataSource) -> bool {
-        let matches = self
-            .client_state
-            .dnd
-            .outgoing
-            .as_ref()
-            .is_some_and(|o| o.drag_source.inner() == source);
-        if !matches {
-            return false;
-        }
-        if let Some(outgoing) = self.client_state.dnd.outgoing.take() {
+        let outgoing = {
+            let client_state = self.expect_client_state_mut();
+            if client_state
+                .dnd
+                .outgoing
+                .as_ref()
+                .is_some_and(|o| o.drag_source.inner() == source)
+            {
+                client_state.dnd.outgoing.take()
+            } else {
+                return false;
+            }
+        };
+        if let Some(outgoing) = outgoing {
             outgoing.offer_data.set_validated(false);
             if !outgoing.dropped_locally {
                 outgoing.xwm_source.cancel();
@@ -1954,21 +2025,29 @@ impl WprsState {
                 self.release_inner_dnd_grab_and_buttons();
             }
             drop(outgoing);
-            let _ = self.client_state.conn.flush();
+            let _ = self.expect_client_state().conn.flush();
         }
         true
     }
 
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn on_dnd_surface_removed(&mut self, surface_id: &CompositorObjectId) {
-        if self
-            .client_state
-            .dnd
-            .active_incoming
-            .as_ref()
-            .is_some_and(|inc| inc.compositor_surface_id == *surface_id)
-            && let Some(mut incoming) = self.client_state.dnd.active_incoming.take()
-        {
+        if self.outer.is_none() {
+            return;
+        }
+        let active_incoming = self.client_state_mut().and_then(|client_state| {
+            if client_state
+                .dnd
+                .active_incoming
+                .as_ref()
+                .is_some_and(|inc| inc.compositor_surface_id == *surface_id)
+            {
+                client_state.dnd.active_incoming.take()
+            } else {
+                None
+            }
+        });
+        if let Some(mut incoming) = active_incoming {
             incoming.source.mark_dead();
             let seat = self.compositor_state.seat.clone();
             DndFocus::leave(
@@ -1984,38 +2063,41 @@ impl WprsState {
             incoming
                 .drag_offer
                 .set_actions(SctkDndAction::empty(), SctkDndAction::empty());
-            let _ = self.client_state.conn.flush();
+            if let Some(client_state) = self.client_state() {
+                let _ = client_state.conn.flush();
+            }
         }
 
-        if self
-            .client_state
-            .dnd
-            .dropped_incoming
-            .as_ref()
-            .is_some_and(|inc| inc.compositor_surface_id == *surface_id)
-            && let Some(dropped) = self.client_state.dnd.dropped_incoming.take()
+        if let Some(client_state) = self.client_state_mut()
+            && client_state
+                .dnd
+                .dropped_incoming
+                .as_ref()
+                .is_some_and(|inc| inc.compositor_surface_id == *surface_id)
+            && let Some(dropped) = client_state.dnd.dropped_incoming.take()
         {
             dropped.source.mark_dead();
             cancel_and_destroy_outer_offer(&dropped.drag_offer);
-            let _ = self.client_state.conn.flush();
+            let _ = client_state.conn.flush();
         }
 
         let local_target_removed = self
-            .client_state
-            .dnd
-            .outgoing
-            .as_ref()
+            .client_state()
+            .and_then(|client_state| client_state.dnd.outgoing.as_ref())
             .and_then(|o| o.local_target.as_ref())
             .is_some_and(|t| t.compositor_surface_id == *surface_id);
         if local_target_removed {
             self.leave_outgoing_local_target();
         }
 
-        let origin_removed = self.client_state.dnd.outgoing.as_ref().is_some_and(|o| {
-            o.origin_surface_id == *surface_id
-                && ((!o.dropped_on_outer && !o.dropped_locally) || !o.xwm_source.alive())
+        let origin_removed = self.client_state_mut().and_then(|client_state| {
+            let matches = client_state.dnd.outgoing.as_ref().is_some_and(|o| {
+                o.origin_surface_id == *surface_id
+                    && ((!o.dropped_on_outer && !o.dropped_locally) || !o.xwm_source.alive())
+            });
+            matches.then(|| client_state.dnd.outgoing.take()).flatten()
         });
-        if origin_removed && let Some(outgoing) = self.client_state.dnd.outgoing.take() {
+        if let Some(outgoing) = origin_removed {
             outgoing.offer_data.set_validated(false);
             if !outgoing.dropped_locally {
                 outgoing.xwm_source.cancel();
@@ -2024,20 +2106,30 @@ impl WprsState {
                 self.release_inner_dnd_grab_and_buttons();
             }
             drop(outgoing);
-            let _ = self.client_state.conn.flush();
+            if let Some(client_state) = self.client_state() {
+                let _ = client_state.conn.flush();
+            }
         }
     }
 
     #[instrument(skip(self, seat), level = "debug")]
     pub(crate) fn on_dnd_seat_removed(&mut self, seat: &WlSeat) {
-        if self
-            .client_state
-            .dnd
-            .active_incoming
-            .as_ref()
-            .is_some_and(|inc| inc.seat == *seat)
-            && let Some(mut incoming) = self.client_state.dnd.active_incoming.take()
-        {
+        if self.outer.is_none() {
+            return;
+        }
+        let active_incoming = self.client_state_mut().and_then(|client_state| {
+            if client_state
+                .dnd
+                .active_incoming
+                .as_ref()
+                .is_some_and(|inc| inc.seat == *seat)
+            {
+                client_state.dnd.active_incoming.take()
+            } else {
+                None
+            }
+        });
+        if let Some(mut incoming) = active_incoming {
             incoming.source.mark_dead();
             let inner_seat = self.compositor_state.seat.clone();
             DndFocus::leave(
@@ -2050,26 +2142,31 @@ impl WprsState {
             cancel_and_destroy_outer_offer(&incoming.drag_offer);
         }
 
-        if self
-            .client_state
-            .dnd
-            .dropped_incoming
-            .as_ref()
-            .is_some_and(|inc| inc.seat == *seat)
-            && let Some(dropped) = self.client_state.dnd.dropped_incoming.take()
+        if let Some(client_state) = self.client_state_mut()
+            && client_state
+                .dnd
+                .dropped_incoming
+                .as_ref()
+                .is_some_and(|inc| inc.seat == *seat)
+            && let Some(dropped) = client_state.dnd.dropped_incoming.take()
         {
             dropped.source.mark_dead();
             cancel_and_destroy_outer_offer(&dropped.drag_offer);
         }
 
-        if self
-            .client_state
-            .dnd
-            .outgoing
-            .as_ref()
-            .is_some_and(|o| o.seat == *seat)
-            && let Some(outgoing) = self.client_state.dnd.outgoing.take()
-        {
+        let outgoing = self.client_state_mut().and_then(|client_state| {
+            if client_state
+                .dnd
+                .outgoing
+                .as_ref()
+                .is_some_and(|o| o.seat == *seat)
+            {
+                client_state.dnd.outgoing.take()
+            } else {
+                None
+            }
+        });
+        if let Some(outgoing) = outgoing {
             self.disarm_outgoing_retry_timer();
             outgoing.offer_data.set_validated(false);
             if !outgoing.dropped_locally {
@@ -2086,11 +2183,23 @@ impl WprsState {
     /// `wl_data_offer`) strictly before outer `wl_data_device.release()`,
     /// `wl_seat.release()`, and `HostRegistryTeardown`.
     pub(crate) fn teardown_dnd(&mut self) {
+        if self.outer.is_none() {
+            return;
+        }
         self.disarm_outgoing_retry_timer();
-        if let Some(pending) = self.client_state.dnd.pending_outgoing.take() {
+        let (pending, outgoing, active_incoming, dropped_incoming) = {
+            let client_state = self.expect_client_state_mut();
+            (
+                client_state.dnd.pending_outgoing.take(),
+                client_state.dnd.outgoing.take(),
+                client_state.dnd.active_incoming.take(),
+                client_state.dnd.dropped_incoming.take(),
+            )
+        };
+        if let Some(pending) = pending {
             pending.xwm_source.cancel();
         }
-        if let Some(outgoing) = self.client_state.dnd.outgoing.take() {
+        if let Some(outgoing) = outgoing {
             outgoing.offer_data.set_validated(false);
             if !outgoing.dropped_locally {
                 outgoing.xwm_source.cancel();
@@ -2100,7 +2209,7 @@ impl WprsState {
             }
             drop(outgoing.drag_source);
         }
-        if let Some(mut incoming) = self.client_state.dnd.active_incoming.take() {
+        if let Some(mut incoming) = active_incoming {
             incoming.source.mark_dead();
             let seat = self.compositor_state.seat.clone();
             DndFocus::leave(
@@ -2112,7 +2221,7 @@ impl WprsState {
             incoming.offer_data.disable();
             cancel_and_destroy_outer_offer(&incoming.drag_offer);
         }
-        if let Some(dropped) = self.client_state.dnd.dropped_incoming.take() {
+        if let Some(dropped) = dropped_incoming {
             dropped.source.mark_dead();
             cancel_and_destroy_outer_offer(&dropped.drag_offer);
         }

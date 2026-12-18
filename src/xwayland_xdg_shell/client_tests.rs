@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2024 Google LLC
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,549 +14,246 @@
 
 use super::*;
 
+fn apply_frame(
+    active: &mut usize,
+    back: &mut Option<(usize, Option<Vec<RowBand>>)>,
+    slots: &mut Vec<Vec<u8>>,
+    released: &[bool],
+    frame: &[u8],
+    cur_bands: Option<Vec<RowBand>>,
+    height: i32,
+    stride: usize,
+) -> Option<Option<Vec<RowBand>>> {
+    let ptr = frame.as_ptr();
+    // SAFETY: `frame` outlives `data` within this call.
+    let data = unsafe { BufferPointer::new(&ptr, frame.len()) };
+    let mut written = None;
+    write_xwayland_swapchain(
+        slots,
+        active,
+        back,
+        cur_bands.as_deref(),
+        height,
+        |_, &slot_idx| released[slot_idx],
+        |slots, &slot_idx, bands| {
+            assert!(released[slot_idx], "wrote held slot {slot_idx}");
+            written = Some(bands.map(ToOwned::to_owned));
+            copy_row_bands_or_full(data, bands, stride, &mut slots[slot_idx]);
+        },
+        |slots, _| {
+            let idx = slots.len();
+            let mut buf = vec![0u8; frame.len()];
+            data.copy_to_nonoverlapping(&mut buf);
+            slots.push(buf);
+            Ok(idx)
+        },
+    )
+    .unwrap();
+    written
+}
+
 #[test]
-#[cfg_attr(miri, ignore)]
-fn test_selection_focus_ordering_missed_leave_and_clear_wire() {
-    use std::os::unix::net::UnixStream;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
+fn test_two_slot_swapchain_ping_pong_accumulation_and_fallback() {
+    let width = 8;
+    let height = 20;
+    let stride = width * 4 + 8; // padded stride (40 bytes/row)
+    let byte_len = height as usize * stride;
+    let b = |y0, y1| RowBand { y0, y1 };
 
-    use smithay::input::SeatHandler as ServerSeatHandler;
-    use smithay::input::SeatState as ServerSeatState;
-    use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ClientPrimaryManager;
-    use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1 as client_primary_device;
-    use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1 as ClientPrimaryDevice;
-    use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1 as client_primary_offer;
-    use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1 as ClientPrimaryOffer;
-    use smithay::reexports::wayland_server::Client as ServerClient;
-    use smithay::reexports::wayland_server::Display;
-    use smithay::reexports::wayland_server::backend::ClientData;
-    use smithay::reexports::wayland_server::backend::ClientId;
-    use smithay::reexports::wayland_server::backend::DisconnectReason;
-    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
-    use smithay::wayland::compositor::CompositorClientState;
-    use smithay::wayland::compositor::CompositorHandler as ServerCompositorHandler;
-    use smithay::wayland::compositor::CompositorState as ServerCompositorState;
-    use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
-    use smithay::wayland::selection::SelectionHandler as ServerSelectionHandler;
-    use smithay::wayland::selection::data_device;
-    use smithay::wayland::selection::data_device::DataDeviceHandler as ServerDataDeviceHandler;
-    use smithay::wayland::selection::data_device::DataDeviceState as ServerDataDeviceState;
-    use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
-    use smithay::wayland::selection::primary_selection;
-    use smithay::wayland::selection::primary_selection::PrimarySelectionHandler as ServerPrimarySelectionHandler;
-    use smithay::wayland::selection::primary_selection::PrimarySelectionState as ServerPrimarySelectionState;
-    use smithay_client_toolkit::reexports::client::Dispatch;
-    use smithay_client_toolkit::reexports::client::EventQueue;
-    use smithay_client_toolkit::reexports::client::backend::ObjectId as ClientObjectId;
-    use smithay_client_toolkit::reexports::client::event_created_child;
-    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
-    use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor as ClientCompositor;
-    use smithay_client_toolkit::reexports::client::protocol::wl_data_device as client_data_device;
-    use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice as ClientDataDevice;
-    use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::WlDataDeviceManager as ClientDataDeviceManager;
-    use smithay_client_toolkit::reexports::client::protocol::wl_data_offer as client_data_offer;
-    use smithay_client_toolkit::reexports::client::protocol::wl_data_offer::WlDataOffer as ClientDataOffer;
-    use smithay_client_toolkit::reexports::client::protocol::wl_keyboard as client_keyboard;
-    use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard as ClientKeyboard;
-    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
-    use smithay_client_toolkit::reexports::client::protocol::wl_registry::WlRegistry;
-    use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat as ClientSeat;
-    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientSurface;
-
-    #[derive(Default)]
-    struct TestClientData {
-        compositor_state: CompositorClientState,
-    }
-
-    impl ClientData for TestClientData {
-        fn initialized(&self, _client_id: ClientId) {}
-        fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
-    }
-
-    struct WireServer {
-        compositor_state: ServerCompositorState,
-        seat_state: ServerSeatState<Self>,
-        data_device_state: ServerDataDeviceState,
-        primary_selection_state: ServerPrimarySelectionState,
-        surfaces: Vec<ServerWlSurface>,
-    }
-
-    impl ServerCompositorHandler for WireServer {
-        fn compositor_state(&mut self) -> &mut ServerCompositorState {
-            &mut self.compositor_state
-        }
-        fn client_compositor_state<'a>(
-            &self,
-            client: &'a ServerClient,
-        ) -> &'a CompositorClientState {
-            &client
-                .get_data::<TestClientData>()
-                .unwrap()
-                .compositor_state
-        }
-        fn new_surface(&mut self, surface: &ServerWlSurface) {
-            self.surfaces.push(surface.clone());
-        }
-        fn commit(&mut self, _surface: &ServerWlSurface) {}
-    }
-
-    impl ServerSeatHandler for WireServer {
-        type KeyboardFocus = ServerWlSurface;
-        type PointerFocus = ServerWlSurface;
-        type TouchFocus = ServerWlSurface;
-        fn seat_state(&mut self) -> &mut ServerSeatState<Self> {
-            &mut self.seat_state
-        }
-    }
-
-    impl PointerConstraintsHandler for WireServer {}
-    impl ServerSelectionHandler for WireServer {
-        type SelectionUserData = ();
-    }
-    impl ServerDataDeviceHandler for WireServer {
-        fn data_device_state(&mut self) -> &mut ServerDataDeviceState {
-            &mut self.data_device_state
-        }
-    }
-    impl WaylandDndGrabHandler for WireServer {}
-    impl ServerPrimarySelectionHandler for WireServer {
-        fn primary_selection_state(&mut self) -> &mut ServerPrimarySelectionState {
-            &mut self.primary_selection_state
-        }
-    }
-
-    smithay::delegate_dispatch2!(WireServer);
-
-    #[derive(Debug, Eq, PartialEq)]
-    enum WireEvent {
-        DataOfferMime(String),
-        DataDeviceSelection(bool),
-        PrimaryOfferMime(String),
-        PrimarySelection(bool),
-        KeyboardEnter(ClientObjectId),
-        KeyboardLeave(ClientObjectId),
-    }
-
-    #[derive(Default)]
-    struct WireClient {
-        compositor: Option<ClientCompositor>,
-        seat: Option<ClientSeat>,
-        data_device_manager: Option<ClientDataDeviceManager>,
-        primary_manager: Option<ClientPrimaryManager>,
-        events: Vec<WireEvent>,
-    }
-
-    impl Dispatch<WlRegistry, ()> for WireClient {
-        fn event(
-            state: &mut Self,
-            registry: &WlRegistry,
-            event: wl_registry::Event,
-            _data: &(),
-            _conn: &Connection,
-            qh: &QueueHandle<Self>,
-        ) {
-            if let wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } = event
-            {
-                match interface.as_str() {
-                    "wl_compositor" => {
-                        state.compositor = Some(registry.bind(name, version.min(5), qh, ()));
-                    },
-                    "wl_seat" => {
-                        state.seat = Some(registry.bind(name, version.min(8), qh, ()));
-                    },
-                    "wl_data_device_manager" => {
-                        state.data_device_manager =
-                            Some(registry.bind(name, version.min(3), qh, ()));
-                    },
-                    "zwp_primary_selection_device_manager_v1" => {
-                        state.primary_manager = Some(registry.bind(name, version.min(1), qh, ()));
-                    },
-                    _ => {},
-                }
-            }
-        }
-    }
-
-    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for WireClient {
-        fn event(
-            _state: &mut Self,
-            _proxy: &wl_callback::WlCallback,
-            _event: wl_callback::Event,
-            done: &Arc<AtomicBool>,
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-            done.store(true, Ordering::Release);
-        }
-    }
-
-    impl Dispatch<ClientCompositor, ()> for WireClient {
-        fn event(
-            _state: &mut Self,
-            _proxy: &ClientCompositor,
-            _event: <ClientCompositor as Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-        }
-    }
-
-    impl Dispatch<ClientSurface, ()> for WireClient {
-        fn event(
-            _state: &mut Self,
-            _proxy: &ClientSurface,
-            _event: <ClientSurface as Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-        }
-    }
-
-    impl Dispatch<ClientSeat, ()> for WireClient {
-        fn event(
-            _state: &mut Self,
-            _proxy: &ClientSeat,
-            _event: <ClientSeat as Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-        }
-    }
-
-    impl Dispatch<ClientDataDeviceManager, ()> for WireClient {
-        fn event(
-            _state: &mut Self,
-            _proxy: &ClientDataDeviceManager,
-            _event: <ClientDataDeviceManager as Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-        }
-    }
-
-    impl Dispatch<ClientPrimaryManager, ()> for WireClient {
-        fn event(
-            _state: &mut Self,
-            _proxy: &ClientPrimaryManager,
-            _event: <ClientPrimaryManager as Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-        }
-    }
-
-    impl Dispatch<ClientKeyboard, ()> for WireClient {
-        fn event(
-            state: &mut Self,
-            _proxy: &ClientKeyboard,
-            event: client_keyboard::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-            match event {
-                client_keyboard::Event::Enter { surface, .. } => {
-                    state.events.push(WireEvent::KeyboardEnter(surface.id()));
-                },
-                client_keyboard::Event::Leave { surface, .. } => {
-                    state.events.push(WireEvent::KeyboardLeave(surface.id()));
-                },
-                _ => {},
-            }
-        }
-    }
-
-    impl Dispatch<ClientDataOffer, ()> for WireClient {
-        fn event(
-            state: &mut Self,
-            _proxy: &ClientDataOffer,
-            event: client_data_offer::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-            if let client_data_offer::Event::Offer { mime_type } = event {
-                state.events.push(WireEvent::DataOfferMime(mime_type));
-            }
-        }
-    }
-
-    impl Dispatch<ClientDataDevice, ()> for WireClient {
-        event_created_child!(WireClient, ClientDataDevice, [
-            client_data_device::EVT_DATA_OFFER_OPCODE => (ClientDataOffer, ()),
-        ]);
-
-        fn event(
-            state: &mut Self,
-            _proxy: &ClientDataDevice,
-            event: client_data_device::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-            if let client_data_device::Event::Selection { id } = event {
-                state
-                    .events
-                    .push(WireEvent::DataDeviceSelection(id.is_some()));
-            }
-        }
-    }
-
-    impl Dispatch<ClientPrimaryOffer, ()> for WireClient {
-        fn event(
-            state: &mut Self,
-            _proxy: &ClientPrimaryOffer,
-            event: client_primary_offer::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-            if let client_primary_offer::Event::Offer { mime_type } = event {
-                state.events.push(WireEvent::PrimaryOfferMime(mime_type));
-            }
-        }
-    }
-
-    impl Dispatch<ClientPrimaryDevice, ()> for WireClient {
-        event_created_child!(WireClient, ClientPrimaryDevice, [
-            client_primary_device::EVT_DATA_OFFER_OPCODE => (ClientPrimaryOffer, ()),
-        ]);
-
-        fn event(
-            state: &mut Self,
-            _proxy: &ClientPrimaryDevice,
-            event: client_primary_device::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-            if let client_primary_device::Event::Selection { id } = event {
-                state.events.push(WireEvent::PrimarySelection(id.is_some()));
-            }
-        }
-    }
-
-    let mut display: Display<WireServer> = Display::new().unwrap();
-    let mut dh = display.handle();
-    let mut seat_state = ServerSeatState::new();
-    let mut server_seat = seat_state.new_wl_seat(&dh, "seat0");
-    let server_kb = server_seat
-        .add_keyboard(Default::default(), 200, 25)
-        .unwrap();
-    let mut server = WireServer {
-        compositor_state: ServerCompositorState::new::<WireServer>(&dh),
-        seat_state,
-        data_device_state: ServerDataDeviceState::new::<WireServer>(&dh),
-        primary_selection_state: ServerPrimarySelectionState::new::<WireServer>(&dh),
-        surfaces: Vec::new(),
+    let make_frame = |seed: u8| -> Vec<u8> {
+        (0..byte_len)
+            .map(|i| seed.wrapping_mul(31).wrapping_add(i as u8))
+            .collect()
     };
 
-    let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
-    let server_client = dh
-        .insert_client(srv_sock, Arc::new(TestClientData::default()))
-        .unwrap();
-    let conn = Connection::from_socket(cli_sock).unwrap();
-    let mut queue: EventQueue<WireClient> = conn.new_event_queue();
-    let qh = queue.handle();
-    let _registry = conn.display().get_registry(&qh, ());
-    let mut client = WireClient::default();
+    // Initial full frame in slot 0.
+    let mut frame = make_frame(1);
+    let mut slots = vec![frame.clone()];
+    let mut active = 0usize;
+    let mut back: Option<(usize, Option<Vec<RowBand>>)> = None;
 
-    let roundtrip = |display: &mut Display<WireServer>,
-                     server: &mut WireServer,
-                     conn: &Connection,
-                     queue: &mut EventQueue<WireClient>,
-                     client: &mut WireClient| {
-        let done = Arc::new(AtomicBool::new(false));
-        let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
-        conn.flush().unwrap();
-        display.dispatch_clients(server).unwrap();
-        display.flush_clients().unwrap();
-        while !done.load(Ordering::Acquire) {
-            queue.blocking_dispatch(client).unwrap();
-        }
-    };
+    // 1. Compositor holds slot 0 (`released[0] == false`): partial update on
+    // rows 2..5 allocates slot 1 via fallback (`back` was `None`) and copies full.
+    let f2 = make_frame(2);
+    frame[2 * stride..5 * stride].copy_from_slice(&f2[2 * stride..5 * stride]);
+    let written = apply_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[false],
+        &frame,
+        Some(vec![b(2, 5)]),
+        height,
+        stride,
+    );
+    assert_eq!(written, None);
+    assert_eq!(active, 1);
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[active], frame);
+    assert_eq!(back, Some((0, Some(vec![b(2, 5)]))));
 
-    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
-    let seat = client.seat.clone().unwrap();
-    let _kbd = seat.get_keyboard(&qh, ());
-    let _dd = client
-        .data_device_manager
-        .as_ref()
-        .unwrap()
-        .get_data_device(&seat, &qh, ());
-    let _pd = client
-        .primary_manager
-        .as_ref()
-        .unwrap()
-        .get_device(&seat, &qh, ());
-    let s1 = client.compositor.as_ref().unwrap().create_surface(&qh, ());
-    let s2 = client.compositor.as_ref().unwrap().create_surface(&qh, ());
-    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
-    assert_eq!(server.surfaces.len(), 2);
-    let srv_s1 = server.surfaces[0].clone();
-    let srv_s2 = server.surfaces[1].clone();
+    // 2. Ping-pong: compositor now holds slot 1 and releases slot 0.
+    // Updating rows 10..13 must copy `2..5 ∪ 10..13` into slot 0 so slot 0
+    // matches `frame` without missing frame 2's rows!
+    let f3 = make_frame(3);
+    frame[10 * stride..13 * stride].copy_from_slice(&f3[10 * stride..13 * stride]);
+    let written = apply_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[true, false],
+        &frame,
+        Some(vec![b(10, 13)]),
+        height,
+        stride,
+    );
+    assert_eq!(written, Some(Some(vec![b(2, 5), b(10, 13)])));
+    assert_eq!(active, 0);
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[active], frame);
+    assert_eq!(back, Some((1, Some(vec![b(10, 13)]))));
 
-    // 1. Seed clipboard + primary selections while unfocused: client receives
-    //    nothing yet, then receives BOTH selections strictly before enter.
-    client.events.clear();
-    data_device::set_data_device_selection(
-        &dh,
-        &server_seat,
-        vec!["text/plain;charset=utf-8".to_string()],
-        (),
+    // 3. In-place reuse of `active` (slot 0 released across two frames) must
+    // accumulate both frames' bands into `back_bands` for slot 1.
+    let f4 = make_frame(4);
+    frame[0..2 * stride].copy_from_slice(&f4[0..2 * stride]);
+    let written = apply_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[true, false],
+        &frame,
+        Some(vec![b(0, 2)]),
+        height,
+        stride,
     );
-    primary_selection::set_primary_selection(
-        &dh,
-        &server_seat,
-        vec!["text/x-primary".to_string()],
-        (),
-    );
-    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
-    assert!(
-        client.events.is_empty(),
-        "Unfocused client must not receive selections before enter: {:?}",
-        client.events,
-    );
+    assert_eq!(written, Some(Some(vec![b(0, 2)])));
+    assert_eq!(active, 0);
+    assert_eq!(slots[active], frame);
 
-    focus_seat_with_selection(
-        &dh,
-        &server_seat,
-        &mut server,
-        &server_kb,
-        srv_s1.clone(),
-        server_client.clone(),
-        |_| Ok(()),
-    )
-    .unwrap();
-    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
-    let clip1 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::DataDeviceSelection(true))
-        .expect("wl_data_device.selection missing on enter.");
-    let prim1 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::PrimarySelection(true))
-        .expect("zwp_primary_selection_device_v1.selection missing on enter.");
-    let enter1 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::KeyboardEnter(s1.id()))
-        .expect("wl_keyboard.enter missing for surface 1.");
-    assert!(
-        clip1 < enter1 && prim1 < enter1,
-        "Selections must arrive strictly before wl_keyboard.enter: {:?}",
-        client.events,
+    let f5 = make_frame(5);
+    frame[stride..4 * stride].copy_from_slice(&f5[stride..4 * stride]);
+    let written = apply_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[true, false],
+        &frame,
+        Some(vec![b(1, 4)]),
+        height,
+        stride,
     );
+    assert_eq!(written, Some(Some(vec![b(1, 4)])));
+    assert_eq!(active, 0);
+    assert_eq!(slots[active], frame);
+    assert_eq!(back, Some((1, Some(vec![b(0, 4), b(10, 13)]))));
 
-    // 2. Missed `Leave` -> enter on second surface of the SAME client: fresh
-    //    clipboard + primary selections arrive strictly before enter.
-    client.events.clear();
-    focus_seat_with_selection(
-        &dh,
-        &server_seat,
-        &mut server,
-        &server_kb,
-        srv_s2,
-        server_client.clone(),
-        |_| Ok(()),
-    )
-    .unwrap();
-    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
-    let clip2 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::DataDeviceSelection(true))
-        .expect("Missed-leave enter must re-send wl_data_device.selection.");
-    let prim2 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::PrimarySelection(true))
-        .expect("Missed-leave enter must re-send primary selection.");
-    let enter2 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::KeyboardEnter(s2.id()))
-        .expect("wl_keyboard.enter missing for surface 2.");
-    assert!(
-        clip2 < enter2 && prim2 < enter2,
-        "Missed-leave selections must arrive strictly before wl_keyboard.enter: {:?}",
-        client.events,
+    // Now hold slot 0 and release slot 1: slot 1 catches up `0..4 ∪ 10..13 ∪ 18..20`.
+    let f6 = make_frame(6);
+    frame[18 * stride..20 * stride].copy_from_slice(&f6[18 * stride..20 * stride]);
+    let written = apply_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[false, true],
+        &frame,
+        Some(vec![b(18, 20)]),
+        height,
+        stride,
     );
+    assert_eq!(written, Some(Some(vec![b(0, 4), b(10, 13), b(18, 20)])));
+    assert_eq!(active, 1);
+    assert_eq!(slots[active], frame);
 
-    // 3. `unmapped_window` clears focus via `clear_seat_focus_and_selection`:
-    //    selection updates while unfocused are NOT pushed, and re-entering
-    //    delivers the updated offers strictly before `wl_keyboard.enter`.
-    clear_seat_focus_and_selection(&dh, &server_seat, &mut server);
-    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
-    client.events.clear();
+    // 4. `>= 75%` height promotion (`0..13 ∪ 18..20` covers `15 / 20 == 75%`)
+    // promotes `back_bands` to `None`.
+    let f7 = make_frame(7);
+    frame[0..13 * stride].copy_from_slice(&f7[0..13 * stride]);
+    let written = apply_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[false, true],
+        &frame,
+        Some(vec![b(0, 13)]),
+        height,
+        stride,
+    );
+    assert_eq!(written, Some(Some(vec![b(0, 13)])));
+    assert_eq!(active, 1);
+    assert_eq!(back, Some((0, None)));
+    assert_eq!(slots[active], frame);
 
-    data_device::set_data_device_selection(&dh, &server_seat, vec!["text/html".to_string()], ());
-    primary_selection::set_primary_selection(
-        &dh,
-        &server_seat,
-        vec!["text/x-primary-v2".to_string()],
-        (),
+    // 4b. Releasing slot 0 whose history is `None` must full-copy it.
+    let f9 = make_frame(9);
+    frame[8 * stride..10 * stride].copy_from_slice(&f9[8 * stride..10 * stride]);
+    let written = apply_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[true, false],
+        &frame,
+        Some(vec![b(8, 10)]),
+        height,
+        stride,
     );
-    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
-    assert!(
-        client.events.is_empty(),
-        "Cleared focus must suppress selection pushes while unfocused: {:?}",
-        client.events,
-    );
+    assert_eq!(written, Some(None));
+    assert_eq!(active, 0);
+    assert_eq!(slots[active], frame);
+    assert_eq!(back, Some((1, Some(vec![b(8, 10)]))));
 
-    focus_seat_with_selection(
-        &dh,
-        &server_seat,
-        &mut server,
-        &server_kb,
-        srv_s1,
-        server_client,
-        |_| Ok(()),
-    )
-    .unwrap();
-    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
-    let clip_mime3 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::DataOfferMime("text/html".to_string()))
-        .expect("Updated clipboard MIME missing on re-enter.");
-    let clip3 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::DataDeviceSelection(true))
-        .expect("Updated wl_data_device.selection missing on re-enter.");
-    let prim_mime3 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::PrimaryOfferMime("text/x-primary-v2".to_string()))
-        .expect("Updated primary MIME missing on re-enter.");
-    let prim3 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::PrimarySelection(true))
-        .expect("Updated primary selection missing on re-enter.");
-    let enter3 = client
-        .events
-        .iter()
-        .position(|e| *e == WireEvent::KeyboardEnter(s1.id()))
-        .expect("wl_keyboard.enter missing on re-enter.");
-    assert!(
-        clip_mime3 < clip3 && clip3 < enter3 && prim_mime3 < prim3 && prim3 < enter3,
-        "Updated selections must arrive strictly before wl_keyboard.enter after unmap clear: {:?}",
-        client.events,
+    // 4c. Full-frame (`cur_bands == None`) in-place write resets back history to `None`.
+    frame = make_frame(10);
+    let written = apply_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[true, false],
+        &frame,
+        None,
+        height,
+        stride,
     );
+    assert_eq!(written, Some(None));
+    assert_eq!(active, 0);
+    assert_eq!(slots[active], frame);
+    assert_eq!(back, Some((1, None)));
+
+    // 4d. Swapping to slot 1 after the full-frame write must full-copy it.
+    let f11 = make_frame(11);
+    frame[3 * stride..4 * stride].copy_from_slice(&f11[3 * stride..4 * stride]);
+    let written = apply_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[false, true],
+        &frame,
+        Some(vec![b(3, 4)]),
+        height,
+        stride,
+    );
+    assert_eq!(written, Some(None));
+    assert_eq!(active, 1);
+    assert_eq!(slots[active], frame);
+
+    // 5. Both `active` (1) and `back` (0) held -> allocates 3rd slot (2).
+    let f8 = make_frame(8);
+    frame[5 * stride..7 * stride].copy_from_slice(&f8[5 * stride..7 * stride]);
+    let written = apply_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[false, false],
+        &frame,
+        Some(vec![b(5, 7)]),
+        height,
+        stride,
+    );
+    assert_eq!(written, None);
+    assert_eq!(active, 2);
+    assert_eq!(slots.len(), 3);
+    assert_eq!(slots[active], frame);
+    assert_eq!(back, Some((1, Some(vec![b(5, 7)]))));
 }
 
 #[test]
@@ -1533,4 +1230,1089 @@ fn test_xdg_decoration_move_resize_and_selection_wire() {
             (SelectionTarget::Primary, false),
         ]
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_selection_focus_ordering_missed_leave_and_clear_wire() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use smithay::input::SeatHandler as ServerSeatHandler;
+    use smithay::input::SeatState as ServerSeatState;
+    use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ClientPrimaryManager;
+    use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1 as client_primary_device;
+    use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1 as ClientPrimaryDevice;
+    use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1 as client_primary_offer;
+    use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1 as ClientPrimaryOffer;
+    use smithay::reexports::wayland_server::Client as ServerClient;
+    use smithay::reexports::wayland_server::Display;
+    use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::backend::ClientId;
+    use smithay::reexports::wayland_server::backend::DisconnectReason;
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+    use smithay::wayland::compositor::CompositorClientState;
+    use smithay::wayland::compositor::CompositorHandler as ServerCompositorHandler;
+    use smithay::wayland::compositor::CompositorState as ServerCompositorState;
+    use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
+    use smithay::wayland::selection::SelectionHandler as ServerSelectionHandler;
+    use smithay::wayland::selection::data_device;
+    use smithay::wayland::selection::data_device::DataDeviceHandler as ServerDataDeviceHandler;
+    use smithay::wayland::selection::data_device::DataDeviceState as ServerDataDeviceState;
+    use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
+    use smithay::wayland::selection::primary_selection;
+    use smithay::wayland::selection::primary_selection::PrimarySelectionHandler as ServerPrimarySelectionHandler;
+    use smithay::wayland::selection::primary_selection::PrimarySelectionState as ServerPrimarySelectionState;
+    use smithay_client_toolkit::reexports::client::Dispatch;
+    use smithay_client_toolkit::reexports::client::EventQueue;
+    use smithay_client_toolkit::reexports::client::backend::ObjectId as ClientObjectId;
+    use smithay_client_toolkit::reexports::client::event_created_child;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor as ClientCompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_device as client_data_device;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice as ClientDataDevice;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::WlDataDeviceManager as ClientDataDeviceManager;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_offer as client_data_offer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_data_offer::WlDataOffer as ClientDataOffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_keyboard as client_keyboard;
+    use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard as ClientKeyboard;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry::WlRegistry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat as ClientSeat;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientSurface;
+
+    #[derive(Default)]
+    struct TestClientData {
+        compositor_state: CompositorClientState,
+    }
+
+    impl ClientData for TestClientData {
+        fn initialized(&self, _client_id: ClientId) {}
+        fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    }
+
+    struct WireServer {
+        compositor_state: ServerCompositorState,
+        seat_state: ServerSeatState<Self>,
+        data_device_state: ServerDataDeviceState,
+        primary_selection_state: ServerPrimarySelectionState,
+        surfaces: Vec<ServerWlSurface>,
+    }
+
+    impl ServerCompositorHandler for WireServer {
+        fn compositor_state(&mut self) -> &mut ServerCompositorState {
+            &mut self.compositor_state
+        }
+        fn client_compositor_state<'a>(
+            &self,
+            client: &'a ServerClient,
+        ) -> &'a CompositorClientState {
+            &client
+                .get_data::<TestClientData>()
+                .unwrap()
+                .compositor_state
+        }
+        fn new_surface(&mut self, surface: &ServerWlSurface) {
+            self.surfaces.push(surface.clone());
+        }
+        fn commit(&mut self, _surface: &ServerWlSurface) {}
+    }
+
+    impl ServerSeatHandler for WireServer {
+        type KeyboardFocus = ServerWlSurface;
+        type PointerFocus = ServerWlSurface;
+        type TouchFocus = ServerWlSurface;
+        fn seat_state(&mut self) -> &mut ServerSeatState<Self> {
+            &mut self.seat_state
+        }
+    }
+
+    impl PointerConstraintsHandler for WireServer {}
+    impl ServerSelectionHandler for WireServer {
+        type SelectionUserData = ();
+    }
+    impl ServerDataDeviceHandler for WireServer {
+        fn data_device_state(&mut self) -> &mut ServerDataDeviceState {
+            &mut self.data_device_state
+        }
+    }
+    impl WaylandDndGrabHandler for WireServer {}
+    impl ServerPrimarySelectionHandler for WireServer {
+        fn primary_selection_state(&mut self) -> &mut ServerPrimarySelectionState {
+            &mut self.primary_selection_state
+        }
+    }
+
+    smithay::delegate_dispatch2!(WireServer);
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum WireEvent {
+        DataOfferMime(String),
+        DataDeviceSelection(bool),
+        PrimaryOfferMime(String),
+        PrimarySelection(bool),
+        KeyboardEnter(ClientObjectId),
+        KeyboardLeave(ClientObjectId),
+    }
+
+    #[derive(Default)]
+    struct WireClient {
+        compositor: Option<ClientCompositor>,
+        seat: Option<ClientSeat>,
+        data_device_manager: Option<ClientDataDeviceManager>,
+        primary_manager: Option<ClientPrimaryManager>,
+        events: Vec<WireEvent>,
+    }
+
+    impl Dispatch<WlRegistry, ()> for WireClient {
+        fn event(
+            state: &mut Self,
+            registry: &WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(5), qh, ()));
+                    },
+                    "wl_seat" => {
+                        state.seat = Some(registry.bind(name, version.min(8), qh, ()));
+                    },
+                    "wl_data_device_manager" => {
+                        state.data_device_manager =
+                            Some(registry.bind(name, version.min(3), qh, ()));
+                    },
+                    "zwp_primary_selection_device_manager_v1" => {
+                        state.primary_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for WireClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            _event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            done.store(true, Ordering::Release);
+        }
+    }
+
+    impl Dispatch<ClientCompositor, ()> for WireClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientCompositor,
+            _event: <ClientCompositor as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientSurface, ()> for WireClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientSurface,
+            _event: <ClientSurface as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientSeat, ()> for WireClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientSeat,
+            _event: <ClientSeat as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientDataDeviceManager, ()> for WireClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientDataDeviceManager,
+            _event: <ClientDataDeviceManager as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientPrimaryManager, ()> for WireClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientPrimaryManager,
+            _event: <ClientPrimaryManager as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientKeyboard, ()> for WireClient {
+        fn event(
+            state: &mut Self,
+            _proxy: &ClientKeyboard,
+            event: client_keyboard::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            match event {
+                client_keyboard::Event::Enter { surface, .. } => {
+                    state.events.push(WireEvent::KeyboardEnter(surface.id()));
+                },
+                client_keyboard::Event::Leave { surface, .. } => {
+                    state.events.push(WireEvent::KeyboardLeave(surface.id()));
+                },
+                _ => {},
+            }
+        }
+    }
+
+    impl Dispatch<ClientDataOffer, ()> for WireClient {
+        fn event(
+            state: &mut Self,
+            _proxy: &ClientDataOffer,
+            event: client_data_offer::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let client_data_offer::Event::Offer { mime_type } = event {
+                state.events.push(WireEvent::DataOfferMime(mime_type));
+            }
+        }
+    }
+
+    impl Dispatch<ClientDataDevice, ()> for WireClient {
+        event_created_child!(WireClient, ClientDataDevice, [
+            client_data_device::EVT_DATA_OFFER_OPCODE => (ClientDataOffer, ()),
+        ]);
+
+        fn event(
+            state: &mut Self,
+            _proxy: &ClientDataDevice,
+            event: client_data_device::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let client_data_device::Event::Selection { id } = event {
+                state
+                    .events
+                    .push(WireEvent::DataDeviceSelection(id.is_some()));
+            }
+        }
+    }
+
+    impl Dispatch<ClientPrimaryOffer, ()> for WireClient {
+        fn event(
+            state: &mut Self,
+            _proxy: &ClientPrimaryOffer,
+            event: client_primary_offer::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let client_primary_offer::Event::Offer { mime_type } = event {
+                state.events.push(WireEvent::PrimaryOfferMime(mime_type));
+            }
+        }
+    }
+
+    impl Dispatch<ClientPrimaryDevice, ()> for WireClient {
+        event_created_child!(WireClient, ClientPrimaryDevice, [
+            client_primary_device::EVT_DATA_OFFER_OPCODE => (ClientPrimaryOffer, ()),
+        ]);
+
+        fn event(
+            state: &mut Self,
+            _proxy: &ClientPrimaryDevice,
+            event: client_primary_device::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let client_primary_device::Event::Selection { id } = event {
+                state.events.push(WireEvent::PrimarySelection(id.is_some()));
+            }
+        }
+    }
+
+    let mut display: Display<WireServer> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut seat_state = ServerSeatState::new();
+    let mut server_seat = seat_state.new_wl_seat(&dh, "seat0");
+    let server_kb = server_seat
+        .add_keyboard(Default::default(), 200, 25)
+        .unwrap();
+    let mut server = WireServer {
+        compositor_state: ServerCompositorState::new::<WireServer>(&dh),
+        seat_state,
+        data_device_state: ServerDataDeviceState::new::<WireServer>(&dh),
+        primary_selection_state: ServerPrimarySelectionState::new::<WireServer>(&dh),
+        surfaces: Vec::new(),
+    };
+
+    let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+    let server_client = dh
+        .insert_client(srv_sock, Arc::new(TestClientData::default()))
+        .unwrap();
+    let conn = Connection::from_socket(cli_sock).unwrap();
+    let mut queue: EventQueue<WireClient> = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut client = WireClient::default();
+
+    let roundtrip = |display: &mut Display<WireServer>,
+                     server: &mut WireServer,
+                     conn: &Connection,
+                     queue: &mut EventQueue<WireClient>,
+                     client: &mut WireClient| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(server).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            queue.blocking_dispatch(client).unwrap();
+        }
+    };
+
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    let seat = client.seat.clone().unwrap();
+    let _kbd = seat.get_keyboard(&qh, ());
+    let _dd = client
+        .data_device_manager
+        .as_ref()
+        .unwrap()
+        .get_data_device(&seat, &qh, ());
+    let _pd = client
+        .primary_manager
+        .as_ref()
+        .unwrap()
+        .get_device(&seat, &qh, ());
+    let s1 = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let s2 = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    assert_eq!(server.surfaces.len(), 2);
+    let srv_s1 = server.surfaces[0].clone();
+    let srv_s2 = server.surfaces[1].clone();
+
+    // 1. Seed clipboard + primary selections while unfocused: client receives
+    //    nothing yet, then receives BOTH selections strictly before enter.
+    client.events.clear();
+    data_device::set_data_device_selection(
+        &dh,
+        &server_seat,
+        vec!["text/plain;charset=utf-8".to_string()],
+        (),
+    );
+    primary_selection::set_primary_selection(
+        &dh,
+        &server_seat,
+        vec!["text/x-primary".to_string()],
+        (),
+    );
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    assert!(
+        client.events.is_empty(),
+        "Unfocused client must not receive selections before enter: {:?}",
+        client.events,
+    );
+
+    focus_seat_with_selection(
+        &dh,
+        &server_seat,
+        &mut server,
+        &server_kb,
+        srv_s1.clone(),
+        server_client.clone(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    let clip1 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::DataDeviceSelection(true))
+        .expect("wl_data_device.selection missing on enter.");
+    let prim1 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::PrimarySelection(true))
+        .expect("zwp_primary_selection_device_v1.selection missing on enter.");
+    let enter1 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::KeyboardEnter(s1.id()))
+        .expect("wl_keyboard.enter missing for surface 1.");
+    assert!(
+        clip1 < enter1 && prim1 < enter1,
+        "Selections must arrive strictly before wl_keyboard.enter: {:?}",
+        client.events,
+    );
+
+    // 2. Missed `Leave` -> enter on second surface of the SAME client: fresh
+    //    clipboard + primary selections arrive strictly before enter.
+    client.events.clear();
+    focus_seat_with_selection(
+        &dh,
+        &server_seat,
+        &mut server,
+        &server_kb,
+        srv_s2,
+        server_client.clone(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    let clip2 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::DataDeviceSelection(true))
+        .expect("Missed-leave enter must re-send wl_data_device.selection.");
+    let prim2 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::PrimarySelection(true))
+        .expect("Missed-leave enter must re-send primary selection.");
+    let enter2 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::KeyboardEnter(s2.id()))
+        .expect("wl_keyboard.enter missing for surface 2.");
+    assert!(
+        clip2 < enter2 && prim2 < enter2,
+        "Missed-leave selections must arrive strictly before wl_keyboard.enter: {:?}",
+        client.events,
+    );
+
+    // 3. `unmapped_window` clears focus via `clear_seat_focus_and_selection`:
+    //    selection updates while unfocused are NOT pushed, and re-entering
+    //    delivers the updated offers strictly before `wl_keyboard.enter`.
+    clear_seat_focus_and_selection(&dh, &server_seat, &mut server);
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    client.events.clear();
+
+    data_device::set_data_device_selection(&dh, &server_seat, vec!["text/html".to_string()], ());
+    primary_selection::set_primary_selection(
+        &dh,
+        &server_seat,
+        vec!["text/x-primary-v2".to_string()],
+        (),
+    );
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    assert!(
+        client.events.is_empty(),
+        "Cleared focus must suppress selection pushes while unfocused: {:?}",
+        client.events,
+    );
+
+    focus_seat_with_selection(
+        &dh,
+        &server_seat,
+        &mut server,
+        &server_kb,
+        srv_s1,
+        server_client,
+        |_| Ok(()),
+    )
+    .unwrap();
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    let clip_mime3 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::DataOfferMime("text/html".to_string()))
+        .expect("Updated clipboard MIME missing on re-enter.");
+    let clip3 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::DataDeviceSelection(true))
+        .expect("Updated wl_data_device.selection missing on re-enter.");
+    let prim_mime3 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::PrimaryOfferMime("text/x-primary-v2".to_string()))
+        .expect("Updated primary MIME missing on re-enter.");
+    let prim3 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::PrimarySelection(true))
+        .expect("Updated primary selection missing on re-enter.");
+    let enter3 = client
+        .events
+        .iter()
+        .position(|e| *e == WireEvent::KeyboardEnter(s1.id()))
+        .expect("wl_keyboard.enter missing on re-enter.");
+    assert!(
+        clip_mime3 < clip3 && clip3 < enter3 && prim_mime3 < prim3 && prim3 < enter3,
+        "Updated selections must arrive strictly before wl_keyboard.enter after unmap clear: {:?}",
+        client.events,
+    );
+}
+
+#[test]
+#[cfg(not(miri))]
+fn test_xwayland_enter_missed_leave_unmap_and_missing_primary_selection_live_wire() {
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use calloop::EventLoop;
+    use calloop::Interest;
+    use calloop::Mode;
+    use calloop::PostAction;
+    use calloop::generic::Generic;
+    use smithay::input::Seat as ServerSeat;
+    use smithay::input::SeatHandler as ServerSeatHandler;
+    use smithay::input::SeatState as ServerSeatState;
+    use smithay::output::Mode as OutputMode;
+    use smithay::output::Output;
+    use smithay::output::PhysicalProperties;
+    use smithay::output::Scale as OutputScale;
+    use smithay::output::Subpixel;
+    use smithay::reexports::wayland_server::Client as ServerClient;
+    use smithay::reexports::wayland_server::Display;
+    use smithay::reexports::wayland_server::Resource;
+    use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::backend::ClientId;
+    use smithay::reexports::wayland_server::backend::DisconnectReason;
+    use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat as ServerWlSeat;
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+    use smithay::utils::Serial as ServerSerial;
+    use smithay::utils::Transform as ServerTransform;
+    use smithay::wayland::buffer::BufferHandler as ServerBufferHandler;
+    use smithay::wayland::compositor::CompositorClientState;
+    use smithay::wayland::compositor::CompositorHandler as ServerCompositorHandler;
+    use smithay::wayland::compositor::CompositorState as ServerCompositorState;
+    use smithay::wayland::output::OutputHandler as ServerOutputHandler;
+    use smithay::wayland::output::OutputManagerState;
+    use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
+    use smithay::wayland::selection::SelectionHandler as ServerSelectionHandler;
+    use smithay::wayland::selection::data_device::DataDeviceHandler as ServerDataDeviceHandler;
+    use smithay::wayland::selection::data_device::DataDeviceState as ServerDataDeviceState;
+    use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
+    use smithay::wayland::shell::xdg::PopupSurface;
+    use smithay::wayland::shell::xdg::PositionerState;
+    use smithay::wayland::shell::xdg::ToplevelSurface;
+    use smithay::wayland::shell::xdg::XdgShellHandler;
+    use smithay::wayland::shell::xdg::XdgShellState;
+    use smithay::wayland::shm::ShmHandler as ServerShmHandler;
+    use smithay::wayland::shm::ShmState as ServerShmState;
+    use smithay::xwayland::X11Wm;
+    use smithay::xwayland::XWayland;
+    use smithay::xwayland::XWaylandEvent;
+    use smithay_client_toolkit::reexports::client::EventQueue;
+    use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+    use x11rb::connection::Connection as X11Connection;
+    use x11rb::protocol::xproto::ConnectionExt as XprotoExt;
+    use x11rb::protocol::xproto::CreateWindowAux;
+    use x11rb::protocol::xproto::WindowClass;
+
+    #[derive(Default)]
+    struct TestClientData {
+        compositor_state: CompositorClientState,
+    }
+
+    impl ClientData for TestClientData {
+        fn initialized(&self, _client_id: ClientId) {}
+        fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    }
+
+    /// Minimal outer host WITHOUT `zwp_primary_selection_device_manager_v1`.
+    struct OuterHostNoPrimary {
+        compositor_state: ServerCompositorState,
+        shm_state: ServerShmState,
+        xdg_shell_state: XdgShellState,
+        seat_state: ServerSeatState<Self>,
+        data_device_state: ServerDataDeviceState,
+        _output_manager_state: OutputManagerState,
+        _output: Output,
+        toplevel_surfaces: Vec<ServerWlSurface>,
+    }
+
+    impl ServerCompositorHandler for OuterHostNoPrimary {
+        fn compositor_state(&mut self) -> &mut ServerCompositorState {
+            &mut self.compositor_state
+        }
+        fn client_compositor_state<'a>(
+            &self,
+            client: &'a ServerClient,
+        ) -> &'a CompositorClientState {
+            &client
+                .get_data::<TestClientData>()
+                .unwrap()
+                .compositor_state
+        }
+        fn commit(&mut self, _surface: &ServerWlSurface) {}
+    }
+    impl ServerBufferHandler for OuterHostNoPrimary {
+        fn buffer_destroyed(
+            &mut self,
+            _buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+        ) {
+        }
+    }
+    impl ServerShmHandler for OuterHostNoPrimary {
+        fn shm_state(&self) -> &ServerShmState {
+            &self.shm_state
+        }
+    }
+    impl ServerOutputHandler for OuterHostNoPrimary {}
+    impl XdgShellHandler for OuterHostNoPrimary {
+        fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+            &mut self.xdg_shell_state
+        }
+        fn new_toplevel(&mut self, surface: ToplevelSurface) {
+            self.toplevel_surfaces.push(surface.wl_surface().clone());
+            surface.send_configure();
+        }
+        fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+        fn grab(&mut self, _surface: PopupSurface, _seat: ServerWlSeat, _serial: ServerSerial) {}
+        fn reposition_request(
+            &mut self,
+            _surface: PopupSurface,
+            _positioner: PositionerState,
+            _token: u32,
+        ) {
+        }
+    }
+    impl ServerSeatHandler for OuterHostNoPrimary {
+        type KeyboardFocus = ServerWlSurface;
+        type PointerFocus = ServerWlSurface;
+        type TouchFocus = ServerWlSurface;
+        fn seat_state(&mut self) -> &mut ServerSeatState<Self> {
+            &mut self.seat_state
+        }
+    }
+    impl PointerConstraintsHandler for OuterHostNoPrimary {}
+    impl ServerSelectionHandler for OuterHostNoPrimary {
+        type SelectionUserData = ();
+    }
+    impl ServerDataDeviceHandler for OuterHostNoPrimary {
+        fn data_device_state(&mut self) -> &mut ServerDataDeviceState {
+            &mut self.data_device_state
+        }
+    }
+    impl WaylandDndGrabHandler for OuterHostNoPrimary {}
+
+    smithay::delegate_dispatch2!(OuterHostNoPrimary);
+
+    let mut inner_display: Display<WprsState> = Display::new().unwrap();
+    let (xwayland, xw_client) = match XWayland::spawn(
+        &inner_display.handle(),
+        None,
+        std::iter::empty::<(&str, &str)>(),
+        [] as [&str; 0],
+        false,
+        Stdio::null(),
+        Stdio::null(),
+        |_| {},
+    ) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("Failed to spawn Xwayland: {err}"),
+    };
+
+    let mut outer_display: Display<OuterHostNoPrimary> = Display::new().unwrap();
+    let mut odh = outer_display.handle();
+    let mut seat_state = ServerSeatState::new();
+    let mut outer_seat: ServerSeat<OuterHostNoPrimary> = seat_state.new_wl_seat(&odh, "outer0");
+    let outer_kb = outer_seat
+        .add_keyboard(Default::default(), 200, 25)
+        .unwrap();
+    let _outer_ptr = outer_seat.add_pointer();
+    let output_manager_state = OutputManagerState::new_with_xdg_output::<OuterHostNoPrimary>(&odh);
+    let output = Output::new(
+        "OUTER-1".to_string(),
+        PhysicalProperties {
+            size: (600, 340).into(),
+            subpixel: Subpixel::HorizontalRgb,
+            make: "Test".to_string(),
+            model: "Outer".to_string(),
+            serial_number: String::new(),
+        },
+    );
+    let mode = OutputMode {
+        size: (1920, 1080).into(),
+        refresh: 60_000,
+    };
+    output.change_current_state(
+        Some(mode),
+        Some(ServerTransform::Normal),
+        Some(OutputScale::Integer(1)),
+        Some((0, 0).into()),
+    );
+    output.set_preferred(mode);
+    let _output_global = output.create_global::<OuterHostNoPrimary>(&odh);
+
+    let mut outer_host = OuterHostNoPrimary {
+        compositor_state: ServerCompositorState::new::<OuterHostNoPrimary>(&odh),
+        shm_state: ServerShmState::new::<OuterHostNoPrimary>(&odh, Vec::new()),
+        xdg_shell_state: XdgShellState::new::<OuterHostNoPrimary>(&odh),
+        seat_state,
+        data_device_state: ServerDataDeviceState::new::<OuterHostNoPrimary>(&odh),
+        _output_manager_state: output_manager_state,
+        _output: output,
+        toplevel_surfaces: Vec::new(),
+    };
+
+    let (outer_srv_sock, outer_cli_sock) = UnixStream::pair().unwrap();
+    let outer_client = odh
+        .insert_client(outer_srv_sock, Arc::new(TestClientData::default()))
+        .unwrap();
+    let outer_conn = Connection::from_socket(outer_cli_sock).unwrap();
+
+    let (globals, mut outer_queue): (_, EventQueue<WprsState>) = std::thread::scope(|s| {
+        let h = s.spawn(|| registry_queue_init::<WprsState>(&outer_conn).unwrap());
+        loop {
+            outer_display.dispatch_clients(&mut outer_host).unwrap();
+            outer_display.flush_clients().unwrap();
+            if h.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        h.join().unwrap()
+    });
+
+    let mut event_loop: EventLoop<WprsState> = EventLoop::try_new().unwrap();
+    let mut state = WprsState::new_for_test(
+        inner_display.handle(),
+        globals,
+        outer_queue.handle(),
+        outer_conn.clone(),
+        event_loop.handle(),
+        DecorationBehavior::Auto,
+    )
+    .unwrap();
+
+    // Outer host omitted `zwp_primary_selection_device_manager_v1`: client
+    // initialization must succeed cleanly with `None`.
+    assert!(
+        state
+            .client_state()
+            .unwrap()
+            .primary_selection_manager_state
+            .is_none(),
+        "primary_selection_manager_state must be None when outer host lacks the global.",
+    );
+
+    let ready_display: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    let ready_cb = Arc::clone(&ready_display);
+    let xw_token = event_loop
+        .handle()
+        .insert_source(xwayland, move |event, _, data| match event {
+            XWaylandEvent::Ready {
+                x11_socket,
+                display_number,
+            } => {
+                let wm = X11Wm::start_wm(
+                    data.event_loop_handle.clone(),
+                    &data.compositor_state.dh,
+                    x11_socket,
+                    xw_client.clone(),
+                )
+                .expect("Failed to attach X11Wm.");
+                data.compositor_state.xwm = Some(wm);
+                data.on_xwayland_ready(display_number);
+                *ready_cb.lock().unwrap() = Some(display_number);
+            },
+            XWaylandEvent::Error => data.on_xwayland_error(),
+        })
+        .unwrap();
+    state.registration_tokens.push(xw_token);
+
+    let inner_token = event_loop
+        .handle()
+        .insert_source(
+            Generic::new(
+                inner_display
+                    .backend()
+                    .poll_fd()
+                    .try_clone_to_owned()
+                    .unwrap(),
+                Interest::READ,
+                Mode::Level,
+            ),
+            move |_, _, data| {
+                inner_display.dispatch_clients(data).unwrap();
+                inner_display.flush_clients().unwrap();
+                Ok(PostAction::Continue)
+            },
+        )
+        .unwrap();
+    state.registration_tokens.push(inner_token);
+
+    fn pump_until(
+        event_loop: &mut EventLoop<'static, WprsState>,
+        outer_display: &mut Display<OuterHostNoPrimary>,
+        outer_host: &mut OuterHostNoPrimary,
+        outer_conn: &Connection,
+        outer_queue: &mut EventQueue<WprsState>,
+        state: &mut WprsState,
+        timeout: Duration,
+        mut pred: impl FnMut(&OuterHostNoPrimary, &WprsState) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let _ = outer_conn.flush();
+            outer_display.dispatch_clients(outer_host).unwrap();
+            outer_display.flush_clients().unwrap();
+            if let Some(guard) = outer_queue.prepare_read() {
+                let _ = guard.read();
+            }
+            outer_queue.dispatch_pending(state).unwrap();
+            let _ = outer_conn.flush();
+            event_loop
+                .dispatch(Some(Duration::from_millis(5)), state)
+                .unwrap();
+            if pred(outer_host, state) {
+                return true;
+            }
+        }
+        false
+    }
+
+    assert!(pump_until(
+        &mut event_loop,
+        &mut outer_display,
+        &mut outer_host,
+        &outer_conn,
+        &mut outer_queue,
+        &mut state,
+        Duration::from_secs(8),
+        |_, s| {
+            ready_display.lock().unwrap().is_some()
+                && !s.compositor_state.outputs.is_empty()
+                && s.client_state()
+                    .is_some_and(|cs| cs.seat_objects.iter().any(|seat| seat.keyboard.is_some()))
+        },
+    ));
+    let display_num = ready_display.lock().unwrap().unwrap();
+    let display_name = format!(":{display_num}");
+    let (x11_conn, screen_num) = x11rb::connect(Some(&display_name)).unwrap();
+    let root = x11_conn.setup().roots[screen_num].root;
+
+    let create_and_map = |x: i16| -> u32 {
+        let win = x11_conn.generate_id().unwrap();
+        x11_conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win,
+                root,
+                x,
+                40,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        x11_conn.map_window(win).unwrap();
+        x11_conn.flush().unwrap();
+        win
+    };
+
+    let win1 = create_and_map(20);
+    let win2 = create_and_map(260);
+    let win3 = create_and_map(500);
+    assert!(pump_until(
+        &mut event_loop,
+        &mut outer_display,
+        &mut outer_host,
+        &outer_conn,
+        &mut outer_queue,
+        &mut state,
+        Duration::from_secs(8),
+        |host, s| {
+            host.toplevel_surfaces.len() >= 3
+                && [win1, win2, win3].iter().all(|&win| {
+                    s.surfaces.values().any(|surf| {
+                        surf.x11_surface
+                            .as_ref()
+                            .is_some_and(|x| x.window_id() == win && x.wl_surface().is_some())
+                            && surf.role.is_some()
+                    })
+                })
+        },
+    ));
+
+    let outer_surface_for_win = |host: &OuterHostNoPrimary, s: &WprsState, win: u32| {
+        let inner_id = s
+            .surfaces
+            .iter()
+            .find_map(|(id, surf)| {
+                surf.x11_surface
+                    .as_ref()
+                    .is_some_and(|x| x.window_id() == win)
+                    .then(|| id.clone())
+            })
+            .expect("X11 window surface missing.");
+        let outer_id = s
+            .surface_bimap
+            .get_by_left(&inner_id)
+            .expect("Outer surface ID missing.")
+            .protocol_id();
+        host.toplevel_surfaces
+            .iter()
+            .find(|surf| surf.id().protocol_id() == outer_id)
+            .cloned()
+            .expect("Outer host WlSurface missing.")
+    };
+
+    let outer_s1 = outer_surface_for_win(&outer_host, &state, win1);
+    let outer_s2 = outer_surface_for_win(&outer_host, &state, win2);
+    let outer_s3 = outer_surface_for_win(&outer_host, &state, win3);
+
+    // 1. Enter `win1` via `KeyboardHandler::enter`.
+    outer_kb.set_focus(
+        &mut outer_host,
+        Some(outer_s1),
+        SERIAL_COUNTER.next_serial(),
+    );
+    assert!(pump_until(
+        &mut event_loop,
+        &mut outer_display,
+        &mut outer_host,
+        &outer_conn,
+        &mut outer_queue,
+        &mut state,
+        Duration::from_secs(5),
+        |_, s| {
+            s.compositor_state
+                .seat
+                .get_keyboard()
+                .and_then(|kbd| kbd.current_focus())
+                .is_some_and(|f| f.window_id() == win1)
+        },
+    ));
+
+    // 2. Missed `Leave` -> send raw `wl_keyboard.enter` on `win2` directly
+    //    without a preceding `wl_keyboard.leave`: focus transitions cleanly to `win2`.
+    let enter_serial = u32::from(SERIAL_COUNTER.next_serial());
+    for kbd in outer_kb.client_keyboards(&outer_client) {
+        kbd.enter(enter_serial, &outer_s2, Vec::new());
+    }
+    assert!(pump_until(
+        &mut event_loop,
+        &mut outer_display,
+        &mut outer_host,
+        &outer_conn,
+        &mut outer_queue,
+        &mut state,
+        Duration::from_secs(5),
+        |_, s| {
+            s.compositor_state
+                .seat
+                .get_keyboard()
+                .and_then(|kbd| kbd.current_focus())
+                .is_some_and(|f| f.window_id() == win2)
+        },
+    ));
+
+    // 3. Unmapping an unrelated unfocused window (`win1`) must NOT clear
+    //    `win2`'s keyboard focus.
+    x11_conn.unmap_window(win1).unwrap();
+    x11_conn.flush().unwrap();
+    assert!(pump_until(
+        &mut event_loop,
+        &mut outer_display,
+        &mut outer_host,
+        &outer_conn,
+        &mut outer_queue,
+        &mut state,
+        Duration::from_secs(5),
+        |_, s| {
+            !s.surfaces.values().any(|surf| {
+                surf.x11_surface
+                    .as_ref()
+                    .is_some_and(|x| x.window_id() == win1)
+            })
+        },
+    ));
+    assert_eq!(
+        state
+            .compositor_state
+            .seat
+            .get_keyboard()
+            .and_then(|kbd| kbd.current_focus())
+            .map(|f| f.window_id()),
+        Some(win2),
+        "Unmapping an unrelated window must preserve focused window.",
+    );
+
+    // 4. Unmapping the focused window (`win2`) triggers `XwmHandler::unmapped_window`,
+    //    clearing keyboard + selection focus, and a subsequent enter on `win3`
+    //    cleanly restores focus.
+    x11_conn.unmap_window(win2).unwrap();
+    x11_conn.flush().unwrap();
+    assert!(pump_until(
+        &mut event_loop,
+        &mut outer_display,
+        &mut outer_host,
+        &outer_conn,
+        &mut outer_queue,
+        &mut state,
+        Duration::from_secs(5),
+        |_, s| {
+            s.compositor_state
+                .seat
+                .get_keyboard()
+                .and_then(|kbd| kbd.current_focus())
+                .is_none()
+        },
+    ));
+
+    outer_kb.set_focus(
+        &mut outer_host,
+        Some(outer_s3),
+        SERIAL_COUNTER.next_serial(),
+    );
+    assert!(pump_until(
+        &mut event_loop,
+        &mut outer_display,
+        &mut outer_host,
+        &outer_conn,
+        &mut outer_queue,
+        &mut state,
+        Duration::from_secs(5),
+        |_, s| {
+            s.compositor_state
+                .seat
+                .get_keyboard()
+                .and_then(|kbd| kbd.current_focus())
+                .is_some_and(|f| f.window_id() == win3)
+        },
+    ));
 }
