@@ -206,11 +206,20 @@ pub(crate) struct XftSettings {
     pub(crate) lcdfilter: Option<&'static str>,
     pub(crate) dpi: f64,
     pub(crate) dpi_1024: i32,
+    pub(crate) gdk_scale: i32,
+    pub(crate) gdk_unscaled_dpi_1024: i32,
 }
 
 impl XftSettings {
     fn from_scale(output_scale: f64, text_scale: f64) -> Self {
-        let dpi = xft_dpi_for_scale(output_scale, text_scale);
+        let clamped_scale = if output_scale.is_finite() {
+            output_scale.clamp(0.25, 8.0)
+        } else {
+            1.0
+        };
+        let gdk_scale = (clamped_scale.floor() as i32).max(1);
+        let dpi = xft_dpi_for_scale(clamped_scale, text_scale);
+        let unscaled_dpi = xft_dpi_for_scale(clamped_scale / f64::from(gdk_scale), text_scale);
         Self {
             antialias: None,
             hinting: None,
@@ -219,6 +228,8 @@ impl XftSettings {
             lcdfilter: None,
             dpi,
             dpi_1024: round_to_i32_half_up(dpi * 1024.0).max(1024),
+            gdk_scale,
+            gdk_unscaled_dpi_1024: round_to_i32_half_up(unscaled_dpi * 1024.0).max(1024),
         }
     }
 
@@ -575,9 +586,10 @@ impl XSettingsPublisher {
     /// and broadcasting `MANAGER` when needed) and merges `Xft.*` into root
     /// `RESOURCE_MANAGER`.
     ///
-    /// Leaves `Gdk/WindowScalingFactor` unset until compositor-side Xwayland
-    /// `client_scale` and `wp_viewporter` downscaling are wired so GTK3 clients
-    /// are not double-scaled.
+    /// Publishes `Gdk/WindowScalingFactor` (`floor(client_scale).max(1)`)
+    /// alongside `Gdk/UnscaledDPI` divided by `Gdk/WindowScalingFactor` so
+    /// GTK3 clients and legacy Xft clients match `client_scale` without
+    /// double-scaling.
     pub(crate) fn publish(&mut self, settings: &XftSettings) -> Result<()> {
         let xsettings_changed = self.store.sync_entries(&[
             (
@@ -610,8 +622,12 @@ impl XSettingsPublisher {
             ),
             ("Xft/DPI", Some(XSettingsValue::Integer(settings.dpi_1024))),
             (
+                "Gdk/WindowScalingFactor",
+                Some(XSettingsValue::Integer(settings.gdk_scale)),
+            ),
+            (
                 "Gdk/UnscaledDPI",
-                Some(XSettingsValue::Integer(settings.dpi_1024)),
+                Some(XSettingsValue::Integer(settings.gdk_unscaled_dpi_1024)),
             ),
         ]);
 

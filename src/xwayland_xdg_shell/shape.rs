@@ -340,15 +340,19 @@ pub(crate) fn masked_retained_buffer(
     })
 }
 
-fn scaled_region_rect(x0: i32, y0: i32, x1: i32, y1: i32, scale: i32) -> Option<RegionRect> {
+fn scaled_region_rect(x0: i32, y0: i32, x1: i32, y1: i32, scale: f64) -> Option<RegionRect> {
     if x0 >= x1 || y0 >= y1 {
         return None;
     }
-    let scale = scale.max(1);
-    let sx0 = x0.div_euclid(scale);
-    let sy0 = y0.div_euclid(scale);
-    let sx1 = (x1 + scale - 1).div_euclid(scale);
-    let sy1 = (y1 + scale - 1).div_euclid(scale);
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let sx0 = (f64::from(x0) / scale).floor() as i32;
+    let sy0 = (f64::from(y0) / scale).floor() as i32;
+    let sx1 = (f64::from(x1) / scale).ceil() as i32;
+    let sy1 = (f64::from(y1) / scale).ceil() as i32;
     let w = sx1 - sx0;
     let h = sy1 - sy0;
     if w <= 0 || h <= 0 {
@@ -369,7 +373,7 @@ fn scaled_region_rect(x0: i32, y0: i32, x1: i32, y1: i32, scale: i32) -> Option<
 pub(crate) fn x11_shape_input_region(
     bounding_rects: Option<&[X11Rectangle]>,
     input_rects: Option<&[X11Rectangle]>,
-    buffer_scale: i32,
+    scale: f64,
 ) -> Option<Region> {
     match (bounding_rects, input_rects) {
         (None, None) => None,
@@ -380,7 +384,7 @@ pub(crate) fn x11_shape_input_region(
                 let y0 = i32::from(r.y);
                 let x1 = x0 + i32::from(r.width);
                 let y1 = y0 + i32::from(r.height);
-                scaled_region_rect(x0, y0, x1, y1, buffer_scale)
+                scaled_region_rect(x0, y0, x1, y1, scale)
             });
             Some(Region::from_rects(region_rects))
         },
@@ -403,7 +407,7 @@ pub(crate) fn x11_shape_input_region(
                         by0.max(iy0),
                         bx1.min(ix1),
                         by1.min(iy1),
-                        buffer_scale,
+                        scale,
                     ) {
                         if intersected.len() >= MAX_SHAPE_RECTS {
                             let fallback = rects_bounding_box(&bounding)
@@ -416,7 +420,7 @@ pub(crate) fn x11_shape_input_region(
                                             .min(i32::from(ib.x) + i32::from(ib.width)),
                                         (i32::from(bb.y) + i32::from(bb.height))
                                             .min(i32::from(ib.y) + i32::from(ib.height)),
-                                        buffer_scale,
+                                        scale,
                                     )
                                 });
                             return Some(Region::from_rects(fallback));

@@ -130,11 +130,12 @@ use crate::xwayland_xdg_shell::classify_x11_surface_role;
 use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::client::XWaylandBuffer;
 use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
-use crate::xwayland_xdg_shell::global_output_scale;
 use crate::xwayland_xdg_shell::input_proxies::DynamicInnerGlobal;
 use crate::xwayland_xdg_shell::is_hidden_dummy_x11_window;
 use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabServerState;
 use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
+use crate::xwayland_xdg_shell::scaling::compute_effective_outer_viewport;
+use crate::xwayland_xdg_shell::scaling::effective_viewport_for_damage;
 use crate::xwayland_xdg_shell::shape::X11ShapeMirror;
 use crate::xwayland_xdg_shell::shape::masked_retained_buffer;
 use crate::xwayland_xdg_shell::shape::x11_shape_input_region;
@@ -566,6 +567,10 @@ pub struct WprsCompositorState {
     pub(crate) relative_pointer_global: DynamicInnerGlobal,
     pub(crate) pointer_warp_global: DynamicInnerGlobal,
     pub(crate) tablet_global: DynamicInnerGlobal,
+    pub(crate) viewporter_global: DynamicInnerGlobal,
+    pub(crate) xwayland_client: Option<Client>,
+    pub(crate) xwayland_client_scale: f64,
+    pub(crate) output_fractional_scales: HashMap<u32, f64>,
     pub primary_selection_state: PrimarySelectionState,
     pub fixes_state: FixesState,
     pub decoration_behavior: DecorationBehavior,
@@ -633,6 +638,10 @@ impl WprsCompositorState {
             relative_pointer_global: DynamicInnerGlobal::default(),
             pointer_warp_global: DynamicInnerGlobal::default(),
             tablet_global: DynamicInnerGlobal::default(),
+            viewporter_global: DynamicInnerGlobal::default(),
+            xwayland_client: None,
+            xwayland_client_scale: 1.0,
+            output_fractional_scales: HashMap::new(),
             data_device_state: DataDeviceState::new::<WprsState>(&dh),
             primary_selection_state: PrimarySelectionState::new::<WprsState>(&dh),
             fixes_state: FixesState::new::<WprsState>(&dh),
@@ -779,6 +788,12 @@ impl WprsCompositorState {
                 return Err(err).with_context(loc!(), || message);
             },
         };
+        if let Some(xw_data) = client.get_data::<XWaylandClientData>() {
+            xw_data
+                .compositor_state
+                .set_client_scale(state.xwayland_client_scale);
+        }
+        state.xwayland_client = Some(client.clone());
 
         let ret = event_loop_handle.insert_source(xwayland, move |event, _, data| match event {
             XWaylandEvent::Ready {
@@ -800,6 +815,8 @@ impl WprsCompositorState {
                     warn!(display_number, "Failed to update WM name: {err:#}");
                 }
 
+                data.client_compositor_state(&client)
+                    .set_client_scale(data.compositor_state.xwayland_client_scale);
                 data.compositor_state.xwm = Some(wm);
                 data.on_xwayland_ready(display_number);
             },
@@ -830,16 +847,13 @@ impl WprsCompositorState {
             .collect()
     }
 
-    pub(crate) fn global_output_scale(&self) -> f64 {
-        global_output_scale(
-            self.outputs
-                .values()
-                .map(|(output, _)| output.current_scale().fractional_scale()),
-        )
+    pub(crate) fn xwayland_client_scale(&self) -> f64 {
+        self.xwayland_client_scale
     }
 
-    pub(crate) fn xwayland_client_scale(&self) -> f64 {
-        1.0
+    #[cfg(test)]
+    pub(crate) fn set_xwayland_client_for_test(&mut self, client: Client) {
+        self.xwayland_client = Some(client);
     }
 
     fn current_output_origin(&self) -> (i32, i32) {
@@ -896,6 +910,7 @@ impl WprsCompositorState {
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn destroy_output_by_id(&mut self, output_id: u32) -> Option<Output> {
         self.raw_outputs.remove(&output_id);
+        self.output_fractional_scales.remove(&output_id);
         if self.randr_primary_output_id == Some(output_id) {
             self.randr_primary_output_id = None;
         }
@@ -1015,6 +1030,7 @@ impl CompositorHandler for WprsState {
         compositor::add_destruction_hook(surface, |state: &mut Self, surface| {
             state.on_compositor_surface_destroyed_keyboard_grabs(&surface.id());
             state.on_compositor_surface_destroyed_pointer_constraints(&surface.id());
+            state.on_compositor_surface_destroyed_viewport(&surface.id());
             state.on_surface_removed_tablet(&surface.id());
             state.remove_surface(&surface.id());
         });
@@ -1618,8 +1634,17 @@ fn associate_x11_surface_inner(
                 .location(loc!())?;
         }
 
-        let shape_input_region =
-            x11_shape_input_region(bounding_rects, input_rects, xwayland_surface.buffer_scale);
+        let client_scale = state.compositor_state.xwayland_client_scale();
+        let shape_input_region = x11_shape_input_region(
+            bounding_rects,
+            input_rects,
+            f64::from(xwayland_surface.buffer_scale.max(1)) * client_scale,
+        );
+        let _ = xwayland_surface.sync_outer_viewport(
+            client_scale,
+            client_state.viewporter.as_ref(),
+            &client_state.qh,
+        );
         xwayland_surface
             .update_x11_surface(
                 x11_surface,
@@ -1664,9 +1689,15 @@ fn associate_x11_surface_inner(
             }
         }
 
+        let _ = xwayland_surface.sync_outer_viewport(
+            client_scale,
+            client_state.viewporter.as_ref(),
+            &client_state.qh,
+        );
         xwayland_surface.parent_id.clone()
     };
 
+    state.attach_outer_fractional_scale_for_surface(&surface.id());
     state.materialize_keyboard_shortcuts_inhibitor_for_surface(&surface.id());
     state.materialize_pointer_constraint_for_surface(&surface.id());
     state.sync_toplevel_icon(&surface.id());
@@ -1758,8 +1789,11 @@ pub fn commit_inner(
 
     let client_transform: SctkTransform =
         SerTransform::from_smithay(surface_attributes.buffer_transform).into_sctk();
-    xwayland_surface
-        .sync_buffer_scale_and_transform(surface_attributes.buffer_scale, client_transform);
+    let client_scale = state.compositor_state.xwayland_client_scale();
+    let committed_vp = xwayland_surface.pending_viewport;
+    xwayland_surface.committed_viewport = committed_vp;
+    let buffer_scale = surface_attributes.buffer_scale.max(1);
+    xwayland_surface.sync_buffer_scale_and_transform(buffer_scale, client_transform);
 
     xwayland_surface.inner_input_region = surface_attributes
         .input_region
@@ -1769,8 +1803,11 @@ pub fn commit_inner(
         .opaque_region
         .as_ref()
         .map(SerRegion::from_smithay);
-    let shape_input_region =
-        x11_shape_input_region(bounding_rects, input_rects, xwayland_surface.buffer_scale);
+    let shape_input_region = x11_shape_input_region(
+        bounding_rects,
+        input_rects,
+        f64::from(xwayland_surface.buffer_scale.max(1)) * client_scale,
+    );
     let outer_compositor_state = state
         .outer
         .as_ref()
@@ -1782,6 +1819,43 @@ pub fn commit_inner(
             outer_compositor_state,
         )
         .location(loc!())?;
+
+    if !committed_vp.is_empty() {
+        let dims_to_check = match &surface_attributes.buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => {
+                compositor_utils::with_buffer_contents(buffer, |_, spec| (spec.width, spec.height))
+                    .ok()
+            },
+            Some(BufferAssignment::Removed) => None,
+            None => xwayland_surface
+                .buffer
+                .as_ref()
+                .map(|b| (b.metadata.width, b.metadata.height))
+                .or_else(|| {
+                    xwayland_surface
+                        .retained_buffer
+                        .as_ref()
+                        .map(|b| (b.metadata.width, b.metadata.height))
+                }),
+        };
+        if let Some((bw, bh)) = dims_to_check
+            && !state.validate_inner_viewport_commit(
+                &surface.id(),
+                &committed_vp,
+                bw,
+                bh,
+                buffer_scale,
+                client_transform,
+            )
+        {
+            return Ok(());
+        }
+    }
+    let has_outer_viewporter = state
+        .outer
+        .as_ref()
+        .is_some_and(|o| o.client_state.viewporter.is_some());
+    let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
 
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
 
@@ -1843,14 +1917,21 @@ pub fn commit_inner(
             let is_ready = xwayland_surface.ready();
             let damage =
                 compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<_> {
-                    // Xwayland surfaces have no viewport (`viewport_state` is `None`),
-                    // while `(spec.width, spec.height)` clamps damage to the buffer
-                    // bounds and inverts rotating/flipping `buffer_transform`s.
+                    let (eff_vp, _) = compute_effective_outer_viewport(
+                        &committed_vp,
+                        Some((spec.width, spec.height)),
+                        buffer_scale,
+                        client_transform,
+                        client_scale,
+                        has_outer_viewporter,
+                    );
+                    let dmg_vp = effective_viewport_for_damage(eff_vp.as_ref());
+                    let dmg_scale = if dmg_vp.is_some() { 1 } else { buffer_scale };
                     let damage = compositor_utils::damage_to_buffer_rects(
                         &surface_attributes.damage,
-                        surface_attributes.buffer_scale,
+                        dmg_scale,
                         surface_attributes.buffer_transform.into(),
-                        None,
+                        dmg_vp.as_ref(),
                         Some((spec.width, spec.height)),
                     );
                     let pool = outer.client_state.pool.as_mut().location(loc!())?;
@@ -1941,6 +2022,11 @@ pub fn commit_inner(
                 outer_committed = true;
             }
         } else {
+            let _ = xwayland_surface.sync_outer_viewport(
+                client_scale,
+                outer.client_state.viewporter.as_ref(),
+                &outer.client_state.qh,
+            );
             if !matches!(xwayland_surface.role, Some(Role::Cursor)) {
                 xwayland_surface.request_frame(&outer.client_state.qh);
             }
@@ -2026,6 +2112,12 @@ impl WprsState {
             xwayland_surface.damage = FrameDamage::Full;
             xwayland_surface.buffer_attached = false;
         }
+        let client_scale = self.compositor_state.xwayland_client_scale();
+        let _ = xwayland_surface.sync_outer_viewport(
+            client_scale,
+            client_state.viewporter.as_ref(),
+            &client_state.qh,
+        );
         if !xwayland_surface.buffer_attached && xwayland_surface.buffer.is_some() {
             xwayland_surface.try_draw_buffer();
             xwayland_surface.commit();

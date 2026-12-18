@@ -229,7 +229,7 @@ fn test_apply_bounding_shape_mask_xrgb_argb_and_clamping() {
 
 #[test]
 fn test_x11_shape_input_region_intersection_and_scaling() {
-    assert_eq!(x11_shape_input_region(None, None, 1), None);
+    assert_eq!(x11_shape_input_region(None, None, 1.0), None);
 
     let bnd = [X11Rectangle {
         x: 10,
@@ -244,7 +244,7 @@ fn test_x11_shape_input_region_intersection_and_scaling() {
         height: 40,
     }];
 
-    let bnd_only = x11_shape_input_region(Some(&bnd), None, 1).unwrap();
+    let bnd_only = x11_shape_input_region(Some(&bnd), None, 1.0).unwrap();
     assert_eq!(
         bnd_only.rects(),
         &[RegionRect {
@@ -254,7 +254,7 @@ fn test_x11_shape_input_region_intersection_and_scaling() {
     );
 
     // Intersection: x in [50, 110) => w=60, y in [30, 70) => h=40.
-    let intersected = x11_shape_input_region(Some(&bnd), Some(&inp), 1).unwrap();
+    let intersected = x11_shape_input_region(Some(&bnd), Some(&inp), 1.0).unwrap();
     assert_eq!(
         intersected.rects(),
         &[RegionRect {
@@ -272,7 +272,7 @@ fn test_x11_shape_input_region_intersection_and_scaling() {
             height: 6,
         }]),
         None,
-        2,
+        2.0,
     )
     .unwrap();
     assert_eq!(
@@ -284,7 +284,7 @@ fn test_x11_shape_input_region_intersection_and_scaling() {
     );
 
     // Empty input shape produces an explicit empty click-through Region.
-    let empty = x11_shape_input_region(Some(&bnd), Some(&[]), 1).unwrap();
+    let empty = x11_shape_input_region(Some(&bnd), Some(&[]), 1.0).unwrap();
     assert!(empty.rects().is_empty());
 }
 
@@ -353,7 +353,7 @@ fn test_shape_rect_count_intersection_and_area_caps() {
             height: 40,
         })
         .collect();
-    let region = x11_shape_input_region(Some(&horiz), Some(&vert), 1).unwrap();
+    let region = x11_shape_input_region(Some(&horiz), Some(&vert), 1.0).unwrap();
     assert_eq!(
         region,
         Region::from_rects([RegionRect {
