@@ -11364,3 +11364,562 @@ fn test_host_protocol_caps_gating_and_decoration_intent_wire() {
     drop((reg, conn, eq, cd));
     let _ = display.dispatch_clients(&mut state);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_initial_fractional_scale_unmapped_outputs_and_parent_inheritance_wire() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use smithay::output::Output;
+    use smithay::output::PhysicalProperties;
+    use smithay::output::Scale;
+    use smithay::output::Subpixel;
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::Connection;
+    use smithay_client_toolkit::reexports::client::Dispatch;
+    use smithay_client_toolkit::reexports::client::EventQueue;
+    use smithay_client_toolkit::reexports::client::Proxy;
+    use smithay_client_toolkit::reexports::client::QueueHandle;
+    use smithay_client_toolkit::reexports::client::delegate_noop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+    use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
+    use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup::XdgPopup;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface::XdgSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::serialization::ClientAttachInfo;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+
+    #[derive(Default)]
+    struct ScaleClient {
+        compositor: Option<WlCompositor>,
+        subcompositor: Option<WlSubcompositor>,
+        xdg_wm_base: Option<XdgWmBase>,
+        fs_mgr: Option<WpFractionalScaleManagerV1>,
+        scales_by_tag: HashMap<&'static str, Vec<u32>>,
+        preferred_buf_scales_by_tag: HashMap<&'static str, Vec<i32>>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ScaleClient {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                    },
+                    "wl_subcompositor" => {
+                        state.subcompositor = Some(reg.bind(name, 1, qh, ()));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                    },
+                    "wp_fractional_scale_manager_v1" => {
+                        state.fs_mgr = Some(reg.bind(name, 1, qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for ScaleClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+    impl Dispatch<ClientWlSurface, &'static str> for ScaleClient {
+        fn event(
+            state: &mut Self,
+            _: &ClientWlSurface,
+            event: wl_surface::Event,
+            tag: &&'static str,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_surface::Event::PreferredBufferScale { factor } = event {
+                state
+                    .preferred_buf_scales_by_tag
+                    .entry(*tag)
+                    .or_default()
+                    .push(factor);
+            }
+        }
+    }
+    impl Dispatch<WpFractionalScaleV1, &'static str> for ScaleClient {
+        fn event(
+            state: &mut Self,
+            _: &WpFractionalScaleV1,
+            event: wp_fractional_scale_v1::Event,
+            tag: &&'static str,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+                state.scales_by_tag.entry(*tag).or_default().push(scale);
+            }
+        }
+    }
+    impl Dispatch<XdgWmBase, ()> for ScaleClient {
+        fn event(
+            _: &mut Self,
+            wm: &XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<XdgSurface, ()> for ScaleClient {
+        fn event(
+            _: &mut Self,
+            surf: &XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                surf.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<XdgToplevel, ()> for ScaleClient {
+        fn event(
+            _: &mut Self,
+            _: &XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<XdgPopup, ()> for ScaleClient {
+        fn event(
+            _: &mut Self,
+            _: &XdgPopup,
+            _: xdg_popup::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    delegate_noop!(ScaleClient: ignore WlCompositor);
+    delegate_noop!(ScaleClient: ignore WlSubcompositor);
+    delegate_noop!(ScaleClient: ignore WlSubsurface);
+    delegate_noop!(ScaleClient: ignore WpFractionalScaleManagerV1);
+    delegate_noop!(ScaleClient: ignore XdgPositioner);
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        Serializer::new_test_server(),
+        false,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    let (conn_id, _rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+
+    // Register a 2.0x output on wprsd.
+    let output = Output::new(
+        "DP-1".to_string(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Test".to_string(),
+            model: "Test".to_string(),
+            serial_number: String::new(),
+        },
+    );
+    output.change_current_state(None, None, Some(Scale::Fractional(2.0)), None);
+    let global_id = output.create_global::<WprsServerState>(&display.handle());
+    state.outputs.insert(1, (output, global_id));
+
+    let (srv, cli) = UnixStream::pair().unwrap();
+    let _server_client = display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::new(state.serializer.writer())))
+        .unwrap();
+    let conn = Connection::from_socket(cli).unwrap();
+    let mut eq: EventQueue<ScaleClient> = conn.new_event_queue();
+    let qh = eq.handle();
+    let mut cd = ScaleClient::default();
+    let reg = conn.display().get_registry(&qh, ());
+
+    let sync = |display: &mut Display<WprsServerState>,
+                state: &mut WprsServerState,
+                conn: &Connection,
+                eq: &mut EventQueue<ScaleClient>,
+                cd: &mut ScaleClient| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        while !done.load(Ordering::Acquire) {
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+        }
+    };
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let compositor = cd.compositor.clone().unwrap();
+    let subcompositor = cd.subcompositor.clone().unwrap();
+    let wm = cd.xdg_wm_base.clone().unwrap();
+    let fs_mgr = cd.fs_mgr.clone().unwrap();
+
+    // 1. Brand-new unmapped toplevel gets best output scale (240 = 2.0x) and
+    //    wl_compositor v6 preferred_buffer_scale(2) instead of 120.
+    let parent_surf = compositor.create_surface(&qh, "parent");
+    let parent_fs = fs_mgr.get_fractional_scale(&parent_surf, &qh, "parent");
+    let parent_xdg = wm.get_xdg_surface(&parent_surf, &qh, ());
+    let parent_tl = parent_xdg.get_toplevel(&qh, ());
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(cd.scales_by_tag.get("parent"), Some(&vec![240]));
+    assert_eq!(cd.preferred_buf_scales_by_tag.get("parent"), Some(&vec![2]));
+
+    // Commit parent so it has a surface_id, then assign host fractional scale 180 (1.5x).
+    parent_surf.commit();
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let parent_sid = state
+        .object_map
+        .iter()
+        .find_map(|(&sid, oid)| {
+            (oid.protocol_id() == parent_surf.id().protocol_id()).then_some(sid)
+        })
+        .unwrap();
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: parent_sid,
+            payload: SurfaceEventPayload::PreferredFractionalScale(180),
+        })),
+    );
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(cd.scales_by_tag.get("parent"), Some(&vec![240, 180]));
+
+    // 2. Uncommitted child subsurface inherits parent's 180 (1.5x) immediately
+    //    before its first commit.
+    let child_surf = compositor.create_surface(&qh, "child");
+    let child_sub = subcompositor.get_subsurface(&child_surf, &parent_surf, &qh, ());
+    let child_fs = fs_mgr.get_fractional_scale(&child_surf, &qh, "child");
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(cd.scales_by_tag.get("child"), Some(&vec![180]));
+
+    // 3. Uncommitted xdg_popup inherits parent's 180 (1.5x) immediately before
+    //    its first commit.
+    let popup_surf = compositor.create_surface(&qh, "popup");
+    let popup_xdg = wm.get_xdg_surface(&popup_surf, &qh, ());
+    let pos = wm.create_positioner(&qh, ());
+    pos.set_size(100, 80);
+    pos.set_anchor_rect(0, 0, 10, 10);
+    let popup = popup_xdg.get_popup(Some(&parent_xdg), &pos, &qh, ());
+    let popup_fs = fs_mgr.get_fractional_scale(&popup_surf, &qh, "popup");
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(cd.scales_by_tag.get("popup"), Some(&vec![180]));
+
+    // 4. Unrelated brand-new unmapped surface inherits the session's last host
+    //    fractional scale (180) instead of falling back to 120.
+    let other_surf = compositor.create_surface(&qh, "other");
+    let other_fs = fs_mgr.get_fractional_scale(&other_surf, &qh, "other");
+    sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(cd.scales_by_tag.get("other"), Some(&vec![180]));
+
+    drop((
+        other_fs,
+        other_surf,
+        popup_fs,
+        popup,
+        pos,
+        popup_xdg,
+        popup_surf,
+        child_fs,
+        child_sub,
+        child_surf,
+        parent_fs,
+        parent_tl,
+        parent_xdg,
+        parent_surf,
+    ));
+    drop((reg, conn, eq, cd));
+    let _ = display.dispatch_clients(&mut state);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_toplevel_paused_propagates_to_subsurfaces_and_idle_frame_wake_wire() {
+    use std::io::Seek;
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    let mut h = AlphaWireHarness::new(true);
+    h.state.frame_interval = Duration::from_millis(50);
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let subcompositor = h.client_data.subcompositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+
+    let path = std::env::temp_dir().join(format!(
+        "wprs_pause_subsurface_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&[0x33; 16]).unwrap();
+    _ = std::fs::remove_file(&path);
+    let pool = shm.create_pool(file.as_fd(), 16, &h.qh, ());
+    let buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &h.qh, ());
+
+    // Create bufferless container parent + desync child subsurface.
+    let parent = compositor.create_surface(&h.qh, ());
+    let child = compositor.create_surface(&h.qh, ());
+    let child_sub = subcompositor.get_subsurface(&child, &parent, &h.qh, ());
+    child_sub.set_desync();
+
+    // 1. Idle-to-active commit on `child` wakes `wl_surface.frame` immediately
+    //    (without waiting for the 50 ms frame_interval timer).
+    child.attach(Some(&buf), 0, 0);
+    let _cb_idle = child.frame(&h.qh, 10);
+    child.commit();
+    parent.commit();
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.frame_callbacks_done,
+        vec![10],
+        "Idle-to-active commit must wake wl_surface.frame immediately.",
+    );
+    h.client_data.frame_callbacks_done.clear();
+
+    // Back-to-back commit within `frame_interval` (50 ms) must stay paced rather
+    // than firing immediately before timers advance.
+    let parent_sid = h.server_surface_id(&parent);
+    let child_sid = h.server_surface_id(&child);
+    let mut ack_seqs = Vec::new();
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(tiles) = msg {
+            ack_seqs.push(tiles.header.frame_seq);
+        }
+    }
+    for seq in ack_seqs {
+        h.ack_frame(seq);
+    }
+
+    file.rewind().unwrap();
+    file.write_all(&[0x44; 16]).unwrap();
+    child.attach(Some(&buf), 0, 0);
+    child.damage_buffer(0, 0, 2, 2);
+    let _cb_paced = child.frame(&h.qh, 11);
+    child.commit();
+    h.roundtrip();
+    assert!(
+        h.client_data.frame_callbacks_done.is_empty(),
+        "Back-to-back commit within frame_interval must stay paced, not fire immediately.",
+    );
+    h.pump_timers_until(Duration::from_secs(1), |h| {
+        h.client_data.frame_callbacks_done == vec![11]
+    });
+    h.client_data.frame_callbacks_done.clear();
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(tiles) = msg {
+            h.ack_frame(tiles.header.frame_seq);
+        }
+    }
+
+    // 2. Paused(true) on parent propagates to child subsurface and bufferless
+    //    container parent: commits are deferred and frame callbacks are held.
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: parent_sid,
+            payload: SurfaceEventPayload::Paused(true),
+        })),
+    );
+    assert!(h.state.is_surface_id_or_ancestor_paused(parent_sid));
+    assert!(h.state.is_surface_id_or_ancestor_paused(child_sid));
+
+    file.rewind().unwrap();
+    file.write_all(&[0x55; 16]).unwrap();
+    child.attach(Some(&buf), 0, 0);
+    child.damage_buffer(0, 0, 2, 2);
+    let _cb_child_paused = child.frame(&h.qh, 20);
+    child.commit();
+    let _cb_parent_paused = parent.frame(&h.qh, 21);
+    parent.commit();
+    h.roundtrip();
+    assert!(
+        h.drain_messages().is_empty(),
+        "Paused parent must suppress child subsurface and bufferless parent commits.",
+    );
+    h.pump_timers(Duration::from_millis(80));
+    assert!(
+        h.client_data.frame_callbacks_done.is_empty(),
+        "Paused parent must hold both child and container parent frame callbacks.",
+    );
+
+    // 3. Paused(false) on parent resumes and flushes child + releases held frame
+    //    callbacks for both child and parent.
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: parent_sid,
+            payload: SurfaceEventPayload::Paused(false),
+        })),
+    );
+    h.roundtrip();
+    let resumed_msgs = h.drain_messages();
+    assert!(
+        resumed_msgs.iter().any(|m| matches!(
+            m,
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(_),
+            })) if surface.surface == child_sid
+        )),
+        "Paused(false) on parent must flush deferred child subsurface commit: {resumed_msgs:?}",
+    );
+    h.pump_timers_until(Duration::from_secs(1), |h| {
+        h.client_data.frame_callbacks_done.contains(&20)
+            && h.client_data.frame_callbacks_done.contains(&21)
+    });
+
+    // 4. Regression: committing an idle-wake frame while an earlier paced
+    //    callback for the same surface is already overdue must not
+    //    self-deadlock by re-entering `compositor::with_states` via
+    //    `flush_due_frame_callbacks` -> `is_surface_or_ancestor_paused`.
+    h.client_data.frame_callbacks_done.clear();
+    for msg in resumed_msgs.into_iter().chain(h.drain_messages()) {
+        if let SendType::RawBuffer(tiles) = msg {
+            h.ack_frame(tiles.header.frame_seq);
+        }
+    }
+    h.state.frame_interval = Duration::from_millis(80);
+    std::thread::sleep(Duration::from_millis(90));
+    file.rewind().unwrap();
+    file.write_all(&[0x66; 16]).unwrap();
+    child.attach(Some(&buf), 0, 0);
+    child.damage_buffer(0, 0, 2, 2);
+    let _cb_seed = child.frame(&h.qh, 30);
+    child.commit();
+    h.roundtrip();
+    h.pump_timers_until(Duration::from_secs(1), |h| {
+        h.client_data.frame_callbacks_done == vec![30]
+    });
+    assert_eq!(h.client_data.frame_callbacks_done, vec![30]);
+    h.client_data.frame_callbacks_done.clear();
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(tiles) = msg {
+            h.ack_frame(tiles.header.frame_seq);
+        }
+    }
+    file.rewind().unwrap();
+    file.write_all(&[0x77; 16]).unwrap();
+    child.attach(Some(&buf), 0, 0);
+    child.damage_buffer(0, 0, 2, 2);
+    let _cb_queued = child.frame(&h.qh, 31);
+    child.commit();
+    h.roundtrip();
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(tiles) = msg {
+            h.ack_frame(tiles.header.frame_seq);
+        }
+    }
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        0
+    );
+    assert!(
+        h.client_data.frame_callbacks_done.is_empty(),
+        "Second commit inside frame_interval must stay queued before sleeping.",
+    );
+    // Sleep past two full intervals so both callback 31's deadline and
+    // `last_frame_callback_at + frame_interval` have elapsed without pumping
+    // the event loop, forcing callback 32 onto the immediate-wake path while
+    // callback 31 for the same surface is still queued and overdue.
+    std::thread::sleep(Duration::from_millis(180));
+    file.rewind().unwrap();
+    file.write_all(&[0x88; 16]).unwrap();
+    child.attach(Some(&buf), 0, 0);
+    child.damage_buffer(0, 0, 2, 2);
+    let _cb_overdue_wake = child.frame(&h.qh, 32);
+    child.commit();
+    h.roundtrip();
+    h.pump_timers_until(Duration::from_secs(2), |h| {
+        h.client_data.frame_callbacks_done == vec![31, 32]
+    });
+    assert_eq!(h.client_data.frame_callbacks_done, vec![31, 32]);
+
+    drop((child_sub, child, parent, buf, pool));
+}

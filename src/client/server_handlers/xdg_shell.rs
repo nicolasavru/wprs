@@ -240,6 +240,7 @@ impl WprsClientState {
         }
         if commit_decoration_destroy && surface.can_commit_surface_extension_update() {
             surface.commit();
+            self.flush_committed_pointer_constraints_for_surface(request.surface);
         }
         Ok(())
     }

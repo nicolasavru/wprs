@@ -1280,6 +1280,18 @@ impl LinkEstimator {
                 < Duration::from_millis(u64::from(self.config.step_down_queue_delay_ms))
     }
 
+    /// Returns whether the link is idle and unthrottled so an idle-to-active
+    /// surface commit can wake `wl_surface.frame` immediately without waiting
+    /// for the next virtual vblank tick.
+    #[inline]
+    pub fn allows_immediate_idle_frame_wake(&self, in_flight: usize) -> bool {
+        in_flight == 0
+            && self.tier_idx == 0
+            && (!self.is_active() || self.target_framerate_hz >= self.base_framerate_hz)
+            && self.last_queue_delay
+                < Duration::from_millis(u64::from(self.config.step_down_queue_delay_ms))
+    }
+
     /// Returns `(frame_period, extra_pace)` for `PresentationPacer`, applying
     /// light saturation pacing only once `in_flight` approaches the BDP-scaled
     /// [`Self::max_in_flight_frames`] limit.

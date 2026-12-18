@@ -431,6 +431,13 @@ struct MockPcSetRegion {
     region: Option<wayland::Region>,
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostPcHintCommitOp {
+    SetCursorPositionHint(u32),
+    SurfaceCommit(u32),
+    LockedDestroy(u32),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct MockPcCursorHint {
     surface_id: u32,
@@ -800,6 +807,7 @@ struct MockHostState {
     pc_creates: Vec<MockPcCreate>,
     pc_set_regions: Vec<MockPcSetRegion>,
     pc_cursor_hints: Vec<MockPcCursorHint>,
+    pc_hint_commit_ops: Vec<HostPcHintCommitOp>,
     pc_lifecycle: Vec<HostPointerConstraintLifecycleReq>,
     ti_global: Option<ServerGlobalId>,
     ti_proxies: Vec<ServerTi>,
@@ -1389,6 +1397,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .xdg_toplevel_drag_lifecycle
                     .push(HostXdgToplevelDragLifecycleReq::WlSurfaceCommit(surface_id));
+                state
+                    .pc_hint_commit_ops
+                    .push(HostPcHintCommitOp::SurfaceCommit(surface_id));
                 if let Some(buf) = state.pending_buffers.remove(&surface_id) {
                     state.committed_buffers.push((
                         surface_id,
@@ -2398,8 +2409,14 @@ impl ServerDispatch<ServerPcLocked, u32> for MockHostState {
                     x: surface_x,
                     y: surface_y,
                 });
+                state
+                    .pc_hint_commit_ops
+                    .push(HostPcHintCommitOp::SetCursorPositionHint(surface_id));
             },
             server_pc_locked::Request::Destroy => {
+                state
+                    .pc_hint_commit_ops
+                    .push(HostPcHintCommitOp::LockedDestroy(surface_id));
                 state
                     .pc_lifecycle
                     .push(HostPointerConstraintLifecycleReq::LockedDestroy(surface_id));
@@ -16770,4 +16787,205 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
     );
 
     drop(pipeline);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_pointer_constraint_cursor_hint_destroy_order_subsurface_and_unconfigured_guard() {
+    use crate::serialization::wayland::PointerConstraintId;
+    use crate::serialization::wayland::PointerConstraintKind;
+    use crate::serialization::wayland::PointerConstraintLifetime;
+    use crate::serialization::wayland::PointerConstraintRequest;
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::SubsurfacePosition;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::wayland::SurfaceState;
+    use crate::serialization::xdg_shell::XdgToplevelState;
+
+    let mut h = ClientDndHarness::new_with_pointer_constraints(Some(2), true);
+    let surf_a = h.create_remote_surface(1, 991);
+    let proto_a = surf_a.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(991),
+    };
+
+    // 1. Wine F8 race: while surface A has a frame decoding (`decoding = true`),
+    //    `SetCursorPositionHint` followed immediately by `Destroy` must defer
+    //    `zwp_locked_pointer_v1.destroy()` until A's host `wl_surface.commit()`
+    //    flushes the hint.
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Create {
+                id: PointerConstraintId(50),
+                surface: cs_a,
+                kind: PointerConstraintKind::Locked,
+                lifetime: PointerConstraintLifetime::Persistent,
+                region: None,
+            },
+        )));
+    h.sync();
+    h.host.pc_hint_commit_ops.clear();
+
+    h.client
+        .remote_display
+        .client(&ClientId(1))
+        .surface(&WlSurfaceId(991))
+        .unwrap()
+        .decoding = true;
+
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::SetCursorPositionHint {
+                id: PointerConstraintId(50),
+                x: 42.5,
+                y: 84.25,
+            },
+        )));
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Destroy {
+                id: PointerConstraintId(50),
+            },
+        )));
+    h.sync();
+    assert_eq!(
+        h.host.pc_hint_commit_ops,
+        vec![HostPcHintCommitOp::SetCursorPositionHint(proto_a)],
+        "Host LockedDestroy must wait until wl_surface.commit flushes the hint.",
+    );
+
+    // Completing decode + committing flushes `SurfaceCommit` strictly before
+    // `LockedDestroy`.
+    h.client
+        .remote_display
+        .client(&ClientId(1))
+        .surface(&WlSurfaceId(991))
+        .unwrap()
+        .decoding = false;
+    let commit_a = SurfaceState::new(ClientId(1), WlSurfaceId(991), None);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_a,
+            payload: SurfaceRequestPayload::Commit(commit_a),
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.pc_hint_commit_ops,
+        vec![
+            HostPcHintCommitOp::SetCursorPositionHint(proto_a),
+            HostPcHintCommitOp::SurfaceCommit(proto_a),
+            HostPcHintCommitOp::LockedDestroy(proto_a),
+        ],
+    );
+
+    // 2. Child subsurface materialization on parent commit: `Create` arrives
+    //    for child C before C exists; parent commit populating C materializes
+    //    C's host pointer constraint immediately.
+    let cs_child = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(992),
+    };
+    h.host.pc_creates.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Create {
+                id: PointerConstraintId(51),
+                surface: cs_child,
+                kind: PointerConstraintKind::Confined,
+                lifetime: PointerConstraintLifetime::Persistent,
+                region: None,
+            },
+        )));
+    h.sync();
+    assert!(
+        h.host.pc_creates.is_empty(),
+        "Constraint for unmaterialized child must wait until child exists."
+    );
+
+    let mut parent_commit = SurfaceState::new(ClientId(1), WlSurfaceId(991), None);
+    parent_commit.z_ordered_children = vec![
+        SubsurfacePosition {
+            id: WlSurfaceId(991),
+            position: (0, 0).into(),
+        },
+        SubsurfacePosition {
+            id: WlSurfaceId(992),
+            position: (10, 20).into(),
+        },
+    ];
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_a,
+            payload: SurfaceRequestPayload::Commit(parent_commit),
+        })));
+    h.sync();
+    let child_proto = h
+        .client
+        .remote_display
+        .client(&ClientId(1))
+        .surface(&WlSurfaceId(992))
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.pc_creates,
+        vec![MockPcCreate {
+            surface_id: child_proto,
+            kind: PointerConstraintKind::Confined,
+            lifetime: PointerConstraintLifetime::Persistent,
+            region: None,
+        }],
+    );
+
+    // 3. Unconfigured xdg_toplevel must NOT receive an early `wl_surface.commit()`
+    //    when `SetCursorPositionHint` arrives before initial host configure.
+    let cs_unconf = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(993),
+    };
+    let mut unconf_state = SurfaceState::new(ClientId(1), WlSurfaceId(993), None);
+    unconf_state.role = Some(Role::XdgToplevel(XdgToplevelState::default()));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_unconf,
+            payload: SurfaceRequestPayload::Commit(unconf_state),
+        })));
+    h.sync();
+    let unconf_proto = h
+        .client
+        .remote_display
+        .client(&ClientId(1))
+        .surface(&WlSurfaceId(993))
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    h.host.pc_hint_commit_ops.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Create {
+                id: PointerConstraintId(52),
+                surface: cs_unconf,
+                kind: PointerConstraintKind::Locked,
+                lifetime: PointerConstraintLifetime::Persistent,
+                region: None,
+            },
+        )));
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::SetCursorPositionHint {
+                id: PointerConstraintId(52),
+                x: 8.0,
+                y: 9.0,
+            },
+        )));
+    h.sync();
+    assert_eq!(
+        h.host.pc_hint_commit_ops,
+        vec![HostPcHintCommitOp::SetCursorPositionHint(unconf_proto)],
+        "Unconfigured xdg_toplevel must not commit early on SetCursorPositionHint.",
+    );
 }

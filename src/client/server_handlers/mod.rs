@@ -417,12 +417,15 @@ impl WprsClientState {
         let surface_id = buffer_stream.header.surface;
         let frame_seq = buffer_stream.header.frame_seq;
 
+        let mut flushed_playout = false;
         let prev_buffer = if let Some(client) = self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
         {
             if !remote_surface.staged_playout.is_empty() {
                 if let Err(err) = remote_surface.flush_staged_playout_frames(&self.qh, None) {
                     Err::<(), _>(err).log_and_ignore(loc!());
+                } else {
+                    flushed_playout = true;
                 }
                 remote_surface.pending_video_timing = None;
                 remote_surface.playout_pacer.clear_pending();
@@ -432,6 +435,12 @@ impl WprsClientState {
         } else {
             None
         };
+        if flushed_playout {
+            self.flush_committed_pointer_constraints_for_surface(ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            });
+        }
 
         let recv_done_us = self.serializer.take_frame_recv_timestamp(frame_seq);
         if let Err(err) = self.decode_pipeline.decode_frame(
@@ -482,6 +491,7 @@ impl WprsClientState {
         let frame_seq = video_frame.frame_seq;
         let is_full_video = video_frame.is_full_surface();
 
+        let mut flushed_playout = false;
         let (prev_buffer, rearm_playout) = if let Some(client) =
             self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
@@ -492,11 +502,15 @@ impl WprsClientState {
                     if remote_surface.staged_playout.len() >= MAX_STAGED_PLAYOUT_FRAMES {
                         match remote_surface.flush_oldest_staged_playout(&self.qh) {
                             Ok(Some(next_deadline)) => {
+                                flushed_playout = true;
                                 let timer_gen =
                                     remote_surface.playout_pacer.arm_next(next_deadline);
                                 rearm = Some((timer_gen, next_deadline));
                             },
-                            Ok(None) => remote_surface.playout_pacer.clear_pending(),
+                            Ok(None) => {
+                                flushed_playout = true;
+                                remote_surface.playout_pacer.clear_pending();
+                            },
                             Err(err) => {
                                 Err::<(), _>(err).log_and_ignore(loc!());
                                 remote_surface.clear_staged_playout();
@@ -509,6 +523,8 @@ impl WprsClientState {
                 } else {
                     if let Err(err) = remote_surface.flush_staged_playout_frames(&self.qh, None) {
                         Err::<(), _>(err).log_and_ignore(loc!());
+                    } else {
+                        flushed_playout = true;
                     }
                     remote_surface.pending_video_timing = None;
                     remote_surface.playout_pacer.clear_pending();
@@ -522,6 +538,12 @@ impl WprsClientState {
         } else {
             (None, None)
         };
+        if flushed_playout {
+            self.flush_committed_pointer_constraints_for_surface(ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            });
+        }
         if let Some((timer_gen, deadline)) = rearm_playout {
             self.arm_playout_timer(client_id, surface_id, timer_gen, deadline, Instant::now());
         }
@@ -937,6 +959,7 @@ impl WprsClientState {
             .map_err(DecodeError::Resync),
             Err(err) => {
                 let mut rearm = None;
+                let mut flushed_playout = false;
                 if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                     && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
                 {
@@ -947,17 +970,27 @@ impl WprsClientState {
                         let now = Instant::now();
                         match remote_surface.flush_staged_playout_frames(&self.qh, Some(now)) {
                             Ok(Some(next_deadline)) => {
+                                flushed_playout = true;
                                 let timer_gen =
                                     remote_surface.playout_pacer.arm_next(next_deadline);
                                 rearm = Some((timer_gen, next_deadline, now));
                             },
-                            Ok(None) => remote_surface.playout_pacer.clear_pending(),
+                            Ok(None) => {
+                                flushed_playout = true;
+                                remote_surface.playout_pacer.clear_pending();
+                            },
                             Err(flush_err) => {
                                 Err::<(), _>(flush_err).log_and_ignore(loc!());
                                 remote_surface.clear_staged_playout();
                             },
                         }
                     }
+                }
+                if flushed_playout {
+                    self.flush_committed_pointer_constraints_for_surface(ClientSurface {
+                        client: client_id,
+                        surface: surface_id,
+                    });
                 }
                 if let Some((timer_gen, deadline, now)) = rearm {
                     self.arm_playout_timer(client_id, surface_id, timer_gen, deadline, now);

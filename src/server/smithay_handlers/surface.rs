@@ -108,7 +108,6 @@ use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::Transform;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
-use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::serialization::wayland::normalize_blur_region;
 use crate::serialization::xdg_shell::FullscreenState;
@@ -141,7 +140,6 @@ use crate::server::encode_worker::EncodeJob;
 use crate::server::encode_worker::EncodeJobKind;
 #[cfg(feature = "av1")]
 use crate::server::encode_worker::VideoOutsideTilesJob;
-use crate::server::fallback_fractional_scale;
 use crate::server::link_estimator::DegradedQuads;
 use crate::server::link_estimator::HybridEncodeParams;
 use crate::server::link_estimator::LinkEstimator;
@@ -325,6 +323,19 @@ impl CompositorHandler for WprsServerState {
                 dmabuf::attach_dmabuf_fence_blocker,
             );
         }
+        if surface.version() >= 6 {
+            let scale_int = self.resolve_initial_fractional_scale(surface).ceil() as i32;
+            if scale_int > 1 {
+                compositor::with_states(surface, |surface_data| {
+                    compositor::send_surface_state(
+                        surface,
+                        surface_data,
+                        scale_int,
+                        SmithayTransform::Normal,
+                    );
+                });
+            }
+        }
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -374,25 +385,24 @@ impl ExtBackgroundEffectHandler for WprsServerState {
 impl FractionalScaleHandler for WprsServerState {
     #[instrument(skip_all, level = "debug")]
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let outputs = &self.outputs;
+        let scale = self.resolve_initial_fractional_scale(&surface);
         let session = self.active_session();
         compositor::with_states(&surface, |surface_data| {
             let surface_id = WlSurfaceId::from_surface_data(surface_data);
-            let scale = session
-                .and_then(|s| s.preferred_fractional_scale(surface_id))
-                .and_then(|scale120| fractional_scale_to_f64(scale120.get()))
-                .unwrap_or_else(|| {
-                    surface_data
-                        .data_map
-                        .get::<LockedSurfaceState>()
-                        .map_or(1.0, |locked| {
-                            let tracked = locked.0.lock().unwrap();
-                            fallback_fractional_scale(&tracked.state.output_ids, outputs)
-                        })
-                });
             fractional_scale::with_fractional_scale(surface_data, |fs| {
                 fs.set_preferred_scale(scale);
             });
+            let scale_int = scale.ceil() as i32;
+            if scale_int > 1
+                && session.is_none_or(|s| s.preferred_buffer_scale(surface_id).is_none())
+            {
+                compositor::send_surface_state(
+                    &surface,
+                    surface_data,
+                    scale_int,
+                    SmithayTransform::Normal,
+                );
+            }
         });
     }
 }
@@ -787,6 +797,9 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     } else {
         SurfacePriorityClass::Interactive
     };
+    let is_paused = state.is_connected()
+        && state.session_ref().initial_sync_dispatched
+        && state.is_surface_or_ancestor_paused(surface, surface_id);
     let res = state
         .insert_surface(surface)
         .location(loc!())
@@ -802,6 +815,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
                     surface_order,
                     children_dirty,
                     priority_class,
+                    is_paused,
                 )
             })
             .location(loc!())
@@ -2669,6 +2683,7 @@ impl WprsServerState {
         let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
         let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
         let priority_class = self.surface_priority_class(&surface);
+        let is_paused = self.is_surface_or_ancestor_paused(&surface, surface_id);
         let drained_dirty = if sync {
             DrainedDirtySync::empty()
         } else if let Some(session) = self.session.as_mut() {
@@ -2723,7 +2738,6 @@ impl WprsServerState {
                 return ReadbackCompletion::StaleOrDisconnected;
             }
 
-            let is_paused = self.session_ref().is_surface_paused(surface_id);
             let encode_class = if matches!(tracked.state.role, Some(Role::Cursor(_))) {
                 SurfacePriorityClass::Cursor
             } else {
@@ -3012,10 +3026,11 @@ impl WprsServerState {
                 if let Some(session) = self.session.as_mut() {
                     session.sync_tree.restore_dirty(drained_dirty);
                 }
-                if self.active_session().is_some_and(|session| {
-                    session.is_surface_paused(surface_id)
-                        && session.is_initial_sync_deferred(surface_id)
-                }) {
+                if self.is_surface_id_or_ancestor_paused(surface_id)
+                    && self
+                        .active_session()
+                        .is_some_and(|session| session.is_initial_sync_deferred(surface_id))
+                {
                     self.flush_paused_initial_sync_surface(surface_id);
                     self.maybe_emit_initial_sync_complete();
                 }
@@ -3164,6 +3179,7 @@ pub(crate) fn commit_impl(
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
     priority_class: SurfacePriorityClass,
+    is_paused: bool,
 ) -> Result<CommitOutcome> {
     let tracked = &mut surface_data
         .data_map
@@ -3177,7 +3193,6 @@ pub(crate) fn commit_impl(
     let was_committed = state
         .active_session()
         .is_some_and(|session| session.is_surface_committed(surface_id));
-    let is_paused = connected && state.session_ref().is_surface_paused(surface_id);
     let was_dirty = tracked.dirty;
     let prev_without_buffer = connected.then(|| tracked.state.clone_without_buffer());
 
@@ -3292,7 +3307,14 @@ pub(crate) fn commit_impl(
             .video_tracker
             .set_content_type(tracked.state.content_type);
     }
-    let frame_ready_at = state.frame_callback_ready_at(commit_now, tracked.state.content_type);
+    let frame_ready_at = state.frame_callback_ready_at(
+        commit_now,
+        tracked.state.content_type,
+        tracked.last_frame_callback_at,
+    );
+    if !frame_callbacks.is_empty() {
+        tracked.last_frame_callback_at = Some(frame_ready_at);
+    }
 
     if matches!(tracked.state.role, Some(Role::XdgToplevel(_)))
         && let Some(next_icon) = tracked.pending_toplevel_icon.take()
@@ -3710,13 +3732,15 @@ pub(crate) fn commit_impl(
                 buffer_removed = true;
             },
             None => {
+                let surface_mapped =
+                    tracked.state.buffer.is_some() || !tracked.state.z_ordered_children.is_empty();
                 let defer_bufferless = connected
                     && (state
                         .session_ref()
                         .frame_backpressure
                         .is_deferred(surface_id)
                         || tracked.dmabuf.readback_in_flight.is_some()
-                        || (is_paused && tracked.state.buffer.is_some()));
+                        || (is_paused && was_committed && surface_mapped));
                 if defer_bufferless {
                     if !surface_attributes.damage.is_empty() {
                         if let Some(BufferAssignment::New(metadata)) = &tracked.state.buffer {
