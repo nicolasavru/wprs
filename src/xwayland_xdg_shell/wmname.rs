@@ -18,6 +18,7 @@
 use std::fmt;
 
 use x11rb::connection::Connection;
+use x11rb::protocol::xfixes;
 use x11rb::protocol::xproto::AtomEnum;
 use x11rb::protocol::xproto::ConnectionExt as XprotoConnectionExt;
 use x11rb::protocol::xproto::PropMode;
@@ -41,6 +42,7 @@ x11rb::atom_manager! {
         _NET_DESKTOP_GEOMETRY,
         _NET_WORKAREA,
         _NET_WM_FULLSCREEN_MONITORS,
+        _NET_WM_ICON,
     }
 }
 
@@ -121,6 +123,7 @@ pub(crate) struct X11AuxConnection {
     conn: RustConnection,
     root: u32,
     atoms: AuxAtoms,
+    has_xfixes_cursor_name: bool,
 }
 
 impl fmt::Debug for X11AuxConnection {
@@ -140,11 +143,57 @@ impl X11AuxConnection {
             .location(loc!())?
             .reply()
             .location(loc!())?;
-        Ok(Self { conn, root, atoms })
+        let has_xfixes_cursor_name = xfixes::query_version(&conn, 2, 0)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.major_version >= 2);
+        Ok(Self {
+            conn,
+            root,
+            atoms,
+            has_xfixes_cursor_name,
+        })
     }
 
     pub(crate) fn atom_fullscreen_monitors(&self) -> u32 {
         self.atoms._NET_WM_FULLSCREEN_MONITORS
+    }
+
+    pub(crate) fn atom_wm_icon(&self) -> u32 {
+        self.atoms._NET_WM_ICON
+    }
+
+    pub(crate) fn read_wm_icon(&self, window: u32) -> Option<Vec<u32>> {
+        // Cap `_NET_WM_ICON` reads to 4 MiB (1M 32-bit words) so a hostile X11
+        // client cannot force an unbounded property fetch.
+        const MAX_WM_ICON_WORDS: u32 = 1_048_576;
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                window,
+                self.atoms._NET_WM_ICON,
+                AtomEnum::CARDINAL,
+                0,
+                MAX_WM_ICON_WORDS,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        let words: Vec<u32> = reply.value32()?.collect();
+        (!words.is_empty()).then_some(words)
+    }
+
+    pub(crate) fn query_cursor_name(&self) -> Option<String> {
+        if !self.has_xfixes_cursor_name {
+            return None;
+        }
+        let reply = xfixes::get_cursor_image_and_name(&self.conn)
+            .ok()?
+            .reply()
+            .ok()?;
+        let name = String::from_utf8(reply.name).ok()?;
+        (!name.is_empty()).then_some(name)
     }
 
     pub(crate) fn read_wm_client_leader(&self, window: u32) -> Option<u32> {

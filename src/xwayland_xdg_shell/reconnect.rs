@@ -1069,10 +1069,15 @@ impl WprsState {
         self.teardown_dnd();
         self.release_inner_dnd_grab_and_buttons();
 
-        // 2. Drop all outer `zwp_keyboard_shortcuts_inhibitor_v1` proxies
-        //    strictly before dropping outer surfaces, seats, and managers,
-        //    while keeping live inner `zwp_xwayland_keyboard_grab_v1` handles.
+        // 2. Drop all outer `zwp_keyboard_shortcuts_inhibitor_v1`,
+        //    pointer-constraint, tablet, touch, per-pointer, and activation
+        //    token proxies strictly before dropping outer surfaces, seats, and
+        //    managers, while keeping live inner handles.
         self.clear_all_outer_keyboard_shortcuts_inhibitors();
+        self.clear_all_outer_pointer_constraints();
+        self.clear_all_outer_tablet_proxies();
+        self.cancel_all_outer_touches();
+        self.clear_outer_client_proxy_caches();
 
         // 3. Release pressed keys/buttons and clear inner focus so X11 apps do
         //    not observe stuck input across disconnect.
@@ -1213,6 +1218,8 @@ impl WprsState {
             // `xdg_dialog_v1` proxy), outer `wl_surface`, and outer `wl_buffer`
             // strictly before dropping the old `SlotPool` and
             // `XwaylandClientState`.
+            xwayland_surface.alpha_modifier = None;
+            xwayland_surface.applied_alpha_multiplier = None;
             xwayland_surface.role = None;
             xwayland_surface.local_surface = None;
             xwayland_surface.buffer = None;
@@ -1234,6 +1241,9 @@ impl WprsState {
             }
             drop(outer);
         }
+        self.sync_dynamic_input_inner_globals();
+        self.sync_dynamic_tablet_inner_global();
+        self.sync_inner_touch_capability();
     }
 
     /// Re-materializes every surviving mapped X11 surface in topological
@@ -1311,6 +1321,8 @@ impl WprsState {
         }
 
         self.materialize_all_outer_keyboard_shortcuts_inhibitors();
+        self.materialize_all_outer_pointer_constraints();
+        self.on_outer_seat_added_tablet();
     }
 
     /// Installs an outer Wayland connection without starting the reconnect
@@ -1361,6 +1373,9 @@ impl WprsState {
             _outer_registry_teardown: outer_registry_teardown,
         });
 
+        self.sync_dynamic_input_inner_globals();
+        self.sync_dynamic_tablet_inner_global();
+        self.sync_inner_touch_capability();
         self.rematerialize_surfaces();
         let _ = conn.flush();
         Ok(())

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
@@ -65,6 +66,7 @@ use smithay_client_toolkit::primary_selection::selection::PrimarySelectionSource
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::backend::ObjectId as ClientObjectId;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
@@ -175,6 +177,13 @@ use crate::xwayland_xdg_shell::dnd::XWaylandDndState;
 use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
 use crate::xwayland_xdg_shell::dnd::should_suppress_leave_button_release;
 use crate::xwayland_xdg_shell::dnd::x11_surface_accepts_input;
+use crate::xwayland_xdg_shell::input_proxies::BoundedSerialMap;
+use crate::xwayland_xdg_shell::input_proxies::OuterPointerConstraintsManager;
+use crate::xwayland_xdg_shell::input_proxies::OuterPointerWarpManager;
+use crate::xwayland_xdg_shell::input_proxies::OuterRelativePointer;
+use crate::xwayland_xdg_shell::input_proxies::OuterRelativePointerManager;
+use crate::xwayland_xdg_shell::input_proxies::OuterTouch;
+use crate::xwayland_xdg_shell::input_proxies::TouchSlotMapper;
 use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitManager;
 use crate::xwayland_xdg_shell::latin1_to_utf8;
 use crate::xwayland_xdg_shell::reconnect::InitialOuterSyncData;
@@ -182,7 +191,14 @@ use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
 use crate::xwayland_xdg_shell::sanitize_wayland_mimes;
 use crate::xwayland_xdg_shell::sanitize_wayland_string;
 use crate::xwayland_xdg_shell::shape::apply_bounding_shape_mask;
+use crate::xwayland_xdg_shell::tablet::OuterTabletManager;
 use crate::xwayland_xdg_shell::truncate_frame_title;
+use crate::xwayland_xdg_shell::window_extras::OuterAlphaModifierManager;
+use crate::xwayland_xdg_shell::window_extras::OuterCursorShapeDevice;
+use crate::xwayland_xdg_shell::window_extras::OuterCursorShapeManager;
+use crate::xwayland_xdg_shell::window_extras::OuterToplevelIcon;
+use crate::xwayland_xdg_shell::window_extras::OuterToplevelIconManager;
+use crate::xwayland_xdg_shell::window_extras::OuterXdgActivation;
 use crate::xwayland_xdg_shell::x11_root_geometry;
 use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
@@ -541,7 +557,19 @@ pub struct XwaylandClientState {
     pub(crate) primary_selection_offer: Option<PrimarySelectionOffer>,
     pub(crate) primary_selection_source: Option<PrimarySelectionSource>,
     pub(crate) primary_selection_source_mimes: Option<HashSet<String>>,
+    // Per-pointer child proxies declared ahead of their manager globals and
+    // `seat_objects` / `seat_state` so they destroy before parents.
+    pub(crate) relative_pointer_proxies: HashMap<ClientObjectId, OuterRelativePointer>,
+    pub(crate) cursor_shape_devices: HashMap<ClientObjectId, OuterCursorShapeDevice>,
     pub(crate) keyboard_shortcuts_inhibit_manager: Option<OuterKeyboardShortcutsInhibitManager>,
+    pub(crate) pointer_constraints_manager: Option<OuterPointerConstraintsManager>,
+    pub(crate) relative_pointer_manager: Option<OuterRelativePointerManager>,
+    pub(crate) pointer_warp_manager: Option<OuterPointerWarpManager>,
+    pub(crate) tablet_manager: Option<OuterTabletManager>,
+    pub(crate) xdg_activation: Option<OuterXdgActivation>,
+    pub(crate) toplevel_icon_manager: Option<OuterToplevelIconManager>,
+    pub(crate) alpha_modifier_manager: Option<OuterAlphaModifierManager>,
+    pub(crate) cursor_shape_manager: Option<OuterCursorShapeManager>,
     pub(crate) xdg_dialog_manager: Option<HostXdgWmDialog>,
     pub registry_state: RegistryState,
     pub seat_state: SeatState,
@@ -566,8 +594,11 @@ pub struct XwaylandClientState {
     pub(crate) last_pointer_surface: Option<ObjectId>,
     pub(crate) last_keyboard_surface: Option<ObjectId>,
     pub(crate) pending_popup_enter: Option<PendingPopupEnter>,
+    pub(crate) touch_slots: TouchSlotMapper<ClientObjectId, ObjectId>,
+    pub(crate) pointer_enter_serials: BoundedSerialMap<ClientObjectId>,
+    pub(crate) entered_outer_pointer: Option<(ClientObjectId, bool)>,
 
-    pub(crate) seat_objects: Vec<SeatObject<ThemedPointer>>,
+    pub(crate) seat_objects: Vec<SeatObject<ThemedPointer, (), (), OuterTouch>>,
     pub(crate) cursor_icon: Option<CursorIcon>,
 }
 
@@ -612,6 +643,14 @@ impl XwaylandClientState {
         };
         let keyboard_shortcuts_inhibit_manager =
             OuterKeyboardShortcutsInhibitManager::bind(globals, &qh);
+        let pointer_constraints_manager = OuterPointerConstraintsManager::bind(globals, &qh);
+        let relative_pointer_manager = OuterRelativePointerManager::bind(globals, &qh);
+        let pointer_warp_manager = OuterPointerWarpManager::bind(globals, &qh);
+        let tablet_manager = OuterTabletManager::bind(globals, &qh);
+        let xdg_activation = OuterXdgActivation::bind(globals, &qh);
+        let toplevel_icon_manager = OuterToplevelIconManager::bind(globals, &qh);
+        let alpha_modifier_manager = OuterAlphaModifierManager::bind(globals, &qh);
+        let cursor_shape_manager = OuterCursorShapeManager::bind(globals, &qh);
         let registry_state = RegistryState::new(globals);
         let seat_state = SeatState::new(globals, &qh);
         let output_state = OutputState::new(globals, &qh);
@@ -629,7 +668,17 @@ impl XwaylandClientState {
             primary_selection_offer: None,
             primary_selection_source: None,
             primary_selection_source_mimes: None,
+            relative_pointer_proxies: HashMap::new(),
+            cursor_shape_devices: HashMap::new(),
             keyboard_shortcuts_inhibit_manager,
+            pointer_constraints_manager,
+            relative_pointer_manager,
+            pointer_warp_manager,
+            tablet_manager,
+            xdg_activation,
+            toplevel_icon_manager,
+            alpha_modifier_manager,
+            cursor_shape_manager,
             xdg_dialog_manager,
             registry_state,
             seat_state,
@@ -653,13 +702,16 @@ impl XwaylandClientState {
             last_pointer_surface: None,
             last_keyboard_surface: None,
             pending_popup_enter: None,
+            touch_slots: TouchSlotMapper::default(),
+            pointer_enter_serials: BoundedSerialMap::default(),
+            entered_outer_pointer: None,
 
             seat_objects: Vec::new(),
             cursor_icon: None,
         })
     }
 
-    pub(crate) fn selection_seat(&self) -> Option<&SeatObject<ThemedPointer>> {
+    pub(crate) fn selection_seat(&self) -> Option<&SeatObject<ThemedPointer, (), (), OuterTouch>> {
         if let Some(target) = &self.last_implicit_grab_seat
             && let Some(seat_obj) = self.seat_objects.iter().find(|s| &s.seat == target)
         {
@@ -816,6 +868,7 @@ impl CompositorHandler for WprsState {
         };
         if flushed_outer {
             let _ = conn.flush();
+            self.on_compositor_surface_committed_pointer_constraints(&compositor_surface_id);
         }
         if let Some(wl_surface) = inner_wl_surface {
             let elapsed_ms = self.compositor_state.start_time.elapsed().as_millis() as u32;
@@ -1008,15 +1061,19 @@ impl WindowHandler for WprsState {
         // the parent surface immediately so synced frame updates, window
         // geometry, and `ack_configure` apply without waiting on an X11 repaint
         // or pinning old frame buffers.
+        let compositor_surface_id = compositor_surface_id.clone();
         if xdg_toplevel.configured {
             if size_unchanged {
                 xdg_toplevel.local_window.wl_surface().commit();
+                self.on_compositor_surface_committed_pointer_constraints(&compositor_surface_id);
             }
             return;
         }
 
         xdg_toplevel.configured = true;
-        xwayland_surface.commit_buffer(&client_state.qh);
+        if xwayland_surface.commit_buffer(&client_state.qh) {
+            self.on_compositor_surface_committed_pointer_constraints(&compositor_surface_id);
+        }
     }
 }
 
@@ -1129,7 +1186,9 @@ impl PopupHandler for WprsState {
             .client_state
             .qh
             .clone();
-        xwayland_surface.commit_buffer(&qh);
+        if xwayland_surface.commit_buffer(&qh) {
+            self.on_compositor_surface_committed_pointer_constraints(&compositor_surface_id);
+        }
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -1169,6 +1228,7 @@ impl SeatHandler for WprsState {
 
     fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: WlSeat) {
         self.materialize_all_outer_keyboard_shortcuts_inhibitors();
+        self.on_outer_seat_added_tablet();
     }
 
     fn new_capability(
@@ -1219,6 +1279,7 @@ impl SeatHandler for WprsState {
             seat_obj.keyboard.replace(keyboard);
         }
 
+        let mut added_pointer = None;
         if capability == Capability::Pointer && seat_obj.pointer.is_none() {
             debug!("Set pointer capability.");
             let themed_pointer = client_state
@@ -1231,9 +1292,23 @@ impl SeatHandler for WprsState {
                     ThemeSpec::default(),
                 )
                 .expect("Failed to create pointer");
+            added_pointer = Some(themed_pointer.pointer().clone());
             seat_obj.pointer.replace(themed_pointer);
         }
 
+        let mut added_touch = false;
+        if capability == Capability::Touch && seat_obj.touch.is_none() {
+            debug!("Set touch capability.");
+            seat_obj.touch = Some(OuterTouch::new(&seat, qh));
+            added_touch = true;
+        }
+
+        if let Some(pointer) = added_pointer {
+            self.on_outer_pointer_added(&pointer);
+        }
+        if added_touch {
+            self.sync_inner_touch_capability();
+        }
         if created_seat_object {
             self.republish_pending_x11_selections(false);
         }
@@ -1246,33 +1321,90 @@ impl SeatHandler for WprsState {
         seat: WlSeat,
         capability: Capability,
     ) {
-        if let Some(seat_obj) = self
-            .expect_client_state_mut()
-            .seat_objects
-            .iter_mut()
-            .find(|s| s.seat == seat)
-        {
-            match capability {
-                Capability::Keyboard if let Some(k) = seat_obj.keyboard.take() => {
-                    if k.version() >= wl_keyboard::REQ_RELEASE_SINCE {
-                        k.release();
-                    }
-                },
-                Capability::Pointer => {
+        match capability {
+            Capability::Keyboard => {
+                if let Some(seat_obj) = self
+                    .expect_client_state_mut()
+                    .seat_objects
+                    .iter_mut()
+                    .find(|s| s.seat == seat)
+                    && let Some(k) = seat_obj.keyboard.take()
+                    && k.version() >= wl_keyboard::REQ_RELEASE_SINCE
+                {
+                    k.release();
+                }
+            },
+            Capability::Pointer => {
+                let pointer_id = self
+                    .expect_client_state()
+                    .seat_objects
+                    .iter()
+                    .find(|s| s.seat == seat)
+                    .and_then(|s| s.pointer.as_ref())
+                    .map(|p| p.pointer().id());
+                if let Some(id) = pointer_id {
+                    self.on_outer_pointer_removed(&id);
+                }
+                if let Some(seat_obj) = self
+                    .expect_client_state_mut()
+                    .seat_objects
+                    .iter_mut()
+                    .find(|s| s.seat == seat)
+                {
                     // `ThemedPointer::drop` already sends `wl_pointer.release`
                     // when `version() >= 3`.
                     let _ = seat_obj.pointer.take();
-                },
-                _ => {},
-            }
+                }
+            },
+            Capability::Touch => {
+                let touch_id = self
+                    .expect_client_state()
+                    .seat_objects
+                    .iter()
+                    .find(|s| s.seat == seat)
+                    .and_then(|s| s.touch.as_ref())
+                    .map(OuterTouch::id);
+                if let Some(id) = touch_id {
+                    self.on_outer_touch_removed(&id);
+                }
+                if let Some(seat_obj) = self
+                    .expect_client_state_mut()
+                    .seat_objects
+                    .iter_mut()
+                    .find(|s| s.seat == seat)
+                {
+                    let _ = seat_obj.touch.take();
+                }
+                self.sync_inner_touch_capability();
+            },
+            _ => {},
         }
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
-        // Destroy outer DnD proxies and `zwp_keyboard_shortcuts_inhibitor_v1`
-        // proxies strictly before releasing `wl_data_device` / `wl_seat`.
+        // Destroy outer DnD, keyboard-shortcut, pointer-constraint,
+        // relative-pointer, cursor-shape, touch, and tablet proxies strictly
+        // before releasing `wl_data_device` / `wl_seat`.
         self.on_dnd_seat_removed(&seat);
         self.on_outer_seat_removed_keyboard_shortcuts_inhibit(&seat.id());
+        let (pointer_id, touch_id) = self
+            .expect_client_state()
+            .seat_objects
+            .iter()
+            .find(|s| s.seat == seat)
+            .map_or((None, None), |s| {
+                (
+                    s.pointer.as_ref().map(|p| p.pointer().id()),
+                    s.touch.as_ref().map(OuterTouch::id),
+                )
+            });
+        if let Some(id) = pointer_id {
+            self.on_outer_pointer_removed(&id);
+        }
+        if let Some(id) = touch_id {
+            self.on_outer_touch_removed(&id);
+        }
+        self.on_outer_seat_removed_tablet(&seat.id());
         let client_state = self.expect_client_state_mut();
         client_state.seat_objects.retain(|s| s.seat != seat);
         if seat.version() >= 5 && seat.is_alive() {
@@ -1289,6 +1421,7 @@ impl SeatHandler for WprsState {
         if client_state.last_implicit_grab_seat.as_ref() == Some(&seat) {
             client_state.last_implicit_grab_seat = None;
         }
+        self.sync_inner_touch_capability();
     }
 }
 
@@ -1650,8 +1783,10 @@ impl KeyboardHandler for WprsState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_x11_pointer_enter(
     state: &mut WprsState,
+    outer_pointer: &WlPointer,
     compositor_pointer: &PointerHandle<WprsState>,
     compositor_surface_id: ObjectId,
     x11_surface: &X11Surface,
@@ -1664,11 +1799,17 @@ fn dispatch_x11_pointer_enter(
     if let Some(xws) = state.surfaces.get_mut(&compositor_surface_id) {
         xws.last_focused_seq = seq;
     }
+    let inner_serial = SERIAL_COUNTER.next_serial();
     {
         let client_state = state.expect_client_state_mut();
         client_state.last_enter_serial = serial;
         client_state.last_pointer_surface = Some(compositor_surface_id);
         client_state.dnd.last_global_pointer_loc = global_loc;
+        let pointer_id = outer_pointer.id();
+        client_state
+            .pointer_enter_serials
+            .record(inner_serial.into(), serial, pointer_id.clone());
+        client_state.entered_outer_pointer = Some((pointer_id, true));
     }
     if should_raise_window_on_enter(
         x11_surface.is_override_redirect(),
@@ -1685,7 +1826,7 @@ fn dispatch_x11_pointer_enter(
         )),
         &MotionEvent {
             location: global_loc,
-            serial: SERIAL_COUNTER.next_serial(),
+            serial: inner_serial,
             time: InputTime::from_millis(0), // unused
         },
     );
@@ -1717,8 +1858,21 @@ impl PointerHandler for WprsState {
                 .get_by_right(&event.surface.id())
                 .cloned()
             else {
-                if matches!(event.kind, PointerEventKind::Enter { .. }) {
-                    self.expect_client_state_mut().pending_popup_enter = None;
+                match event.kind {
+                    PointerEventKind::Enter { .. } => {
+                        let cs = self.expect_client_state_mut();
+                        cs.pending_popup_enter = None;
+                        cs.entered_outer_pointer = Some((pointer.id(), false));
+                    },
+                    PointerEventKind::Leave { .. } => {
+                        let cs = self.expect_client_state_mut();
+                        if cs.entered_outer_pointer.as_ref().map(|(id, _)| id)
+                            == Some(&pointer.id())
+                        {
+                            cs.entered_outer_pointer = None;
+                        }
+                    },
+                    _ => {},
                 }
                 handle_window_frame_pointer_event(self, conn, pointer, event)
                     .log_and_ignore(loc!());
@@ -1753,6 +1907,7 @@ impl PointerHandler for WprsState {
                     handled_xwayland_event = true;
                     dispatch_x11_pointer_enter(
                         self,
+                        pointer,
                         &compositor_pointer,
                         compositor_surface_id,
                         &x11_surface,
@@ -1763,6 +1918,14 @@ impl PointerHandler for WprsState {
                     );
                 },
                 PointerEventKind::Leave { serial: _ } => {
+                    {
+                        let cs = self.expect_client_state_mut();
+                        if cs.entered_outer_pointer.as_ref().map(|(id, _)| id)
+                            == Some(&pointer.id())
+                        {
+                            cs.entered_outer_pointer = None;
+                        }
+                    }
                     let cancelled_pending = {
                         let client_state = self.expect_client_state_mut();
                         if client_state
@@ -1819,6 +1982,10 @@ impl PointerHandler for WprsState {
                     }
                     if !cancelled_pending {
                         handled_xwayland_event = true;
+                        let cs = self.expect_client_state_mut();
+                        let outer_serial = cs.last_enter_serial;
+                        cs.pointer_enter_serials
+                            .record(serial.into(), outer_serial, pointer.id());
                         compositor_pointer.motion(
                             self,
                             None,
@@ -1841,6 +2008,7 @@ impl PointerHandler for WprsState {
                         let enter_global = pointer_global_location(surface_loc, pending.position);
                         dispatch_x11_pointer_enter(
                             self,
+                            pointer,
                             &compositor_pointer,
                             compositor_surface_id,
                             &x11_surface,
@@ -1866,7 +2034,12 @@ impl PointerHandler for WprsState {
                         if compositor_pointer.current_focus().as_ref() == Some(&target_focus) {
                             0.into()
                         } else {
-                            SERIAL_COUNTER.next_serial()
+                            let s = SERIAL_COUNTER.next_serial();
+                            let cs = self.expect_client_state_mut();
+                            let outer_serial = cs.last_enter_serial;
+                            cs.pointer_enter_serials
+                                .record(s.into(), outer_serial, pointer.id());
+                            s
                         };
                     compositor_pointer.motion(
                         self,
@@ -1893,6 +2066,7 @@ impl PointerHandler for WprsState {
                         let enter_global = pointer_global_location(surface_loc, pending.position);
                         dispatch_x11_pointer_enter(
                             self,
+                            pointer,
                             &compositor_pointer,
                             compositor_surface_id.clone(),
                             &x11_surface,
@@ -1952,6 +2126,10 @@ impl PointerHandler for WprsState {
                             != Some(&XWaylandPointerFocus::X11(x11_surface.clone()))
                         && x11_surface_accepts_input(&x11_surface, event.position)
                     {
+                        let cs = self.expect_client_state_mut();
+                        let outer_serial = cs.last_enter_serial;
+                        cs.pointer_enter_serials
+                            .record(serial.into(), outer_serial, pointer.id());
                         compositor_pointer.motion(
                             self,
                             Some((XWaylandPointerFocus::X11(x11_surface), surface_loc.to_f64())),
@@ -2449,6 +2627,7 @@ pub struct XWaylandXdgToplevel {
     // strictly before `xdg_toplevel.destroy` / `wl_surface.destroy`.
     pub(crate) dialog: Option<HostXdgDialog>,
     pub(crate) applied_dialog_hint: DialogHint,
+    pub(crate) icon: Option<OuterToplevelIcon>,
     pub window_frame: Option<AdwaitaFrame<WprsState>>,
     pub local_window: Window,
     pub(crate) frame_size: Option<(NonZeroU32, NonZeroU32)>,
@@ -2925,6 +3104,7 @@ impl XWaylandXdgToplevel {
         let mut new_toplevel = Self {
             dialog: None,
             applied_dialog_hint: DialogHint::None,
+            icon: None,
             window_frame: None,
             local_window,
             frame_size: None,
@@ -3489,6 +3669,14 @@ impl ProvidesRegistryState for WprsState {
         OutputState,
         SeatState,
         OuterKeyboardShortcutsInhibitManager,
+        OuterPointerConstraintsManager,
+        OuterRelativePointerManager,
+        OuterPointerWarpManager,
+        OuterTabletManager,
+        OuterXdgActivation,
+        OuterToplevelIconManager,
+        OuterAlphaModifierManager,
+        OuterCursorShapeManager,
         HostXdgWmDialog,
     ];
 }
