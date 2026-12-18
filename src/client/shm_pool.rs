@@ -1150,7 +1150,6 @@ impl MemfdRawPool {
     ///
     /// The caller must ensure no writer is concurrently mutating
     /// `[offset..offset + len)` during the borrow.
-    #[cfg(test)]
     unsafe fn slice_ref(&self, offset: usize, len: usize) -> Option<&[u8]> {
         let end = offset.checked_add(len)?;
         if end > self.len {
@@ -1573,7 +1572,6 @@ impl ShmSlotPool {
 
     /// Returns a read-only pixel slice for `buf` (regardless of active state)
     /// when `buf` belongs to this pool.
-    #[cfg(test)]
     pub(crate) fn raw_data(&mut self, buf: &ShmBuffer) -> Option<&[u8]> {
         if !self.owns_buffer(buf) {
             return None;
