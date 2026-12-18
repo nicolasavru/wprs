@@ -680,6 +680,10 @@ impl RemoteXdgToplevel {
     }
 
     fn set_title(&mut self, title: Option<String>, force_update: bool) {
+        if title.as_deref().is_some_and(|t| t.contains('\0')) {
+            warn!("Ignoring xdg_toplevel title containing an interior NUL byte.");
+            return;
+        }
         let changed = self.title != title;
         if changed {
             self.title = title;
@@ -725,6 +729,10 @@ impl RemoteXdgToplevel {
     }
 
     fn set_app_id(&mut self, app_id: Option<String>) {
+        if app_id.as_deref().is_some_and(|a| a.contains('\0')) {
+            warn!("Ignoring xdg_toplevel app_id containing an interior NUL byte.");
+            return;
+        }
         if self.app_id != app_id {
             self.app_id = app_id;
             if let Some(app_id) = &self.app_id {

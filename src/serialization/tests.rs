@@ -1231,7 +1231,7 @@ fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
     expected.push(first);
     let small_ptr = serialize_buf.as_ptr();
     let small_cap = serialize_buf.capacity();
-    assert!(small_cap > 0 && small_cap <= MAX_RETAINED_SERIALIZE_BUF_BYTES);
+    assert!(small_cap > 0 && small_cap <= MAX_RETAINED_OBJECT_BUF_BYTES);
 
     for seq in 2..=20u64 {
         let ev = Event::Heartbeat {
@@ -1269,7 +1269,7 @@ fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
     let chunk_ptr = serialize_buf.as_ptr();
     let chunk_cap = serialize_buf.capacity();
     assert!(chunk_cap >= wayland::DATA_TRANSFER_CHUNK_BYTES);
-    assert!(chunk_cap <= MAX_RETAINED_SERIALIZE_BUF_BYTES);
+    assert!(chunk_cap <= MAX_RETAINED_OBJECT_BUF_BYTES);
 
     let chunk_b = Event::Data(wayland::DataEvent::TransferData(
         wayland::TransferId(1),
@@ -1287,11 +1287,11 @@ fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
     assert_eq!(serialize_buf.as_ptr(), chunk_ptr);
     assert_eq!(serialize_buf.capacity(), chunk_cap);
 
-    // 3. Oversized object (> MAX_RETAINED_SERIALIZE_BUF_BYTES) drops the
+    // 3. Oversized object (> MAX_RETAINED_OBJECT_BUF_BYTES) drops the
     //    oversized allocation so idle capacity returns to <= 64 KiB.
     let oversized = Event::Data(wayland::DataEvent::TransferData(
         wayland::TransferId(2),
-        wayland::DataToTransfer::final_chunk(vec![0xA5; MAX_RETAINED_SERIALIZE_BUF_BYTES + 4096]),
+        wayland::DataToTransfer::final_chunk(vec![0xA5; MAX_RETAINED_OBJECT_BUF_BYTES + 4096]),
     ));
     write_serialized_object(
         MessageType::Object,
@@ -1567,14 +1567,16 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         ) = channel::sync_channel(CHANNEL_SIZE);
 
         // 30 x ~3 KiB uncompressed (raw <= 4096 B) objects = ~90 KiB > 64 KiB cap.
-        let mime = "x".repeat(3000);
+        let mimes: Vec<String> = (0..15)
+            .map(|j| format!("text/x-{j:02}-{}", "a".repeat(190)))
+            .collect();
         let burst: Vec<Request> = (0..30u64)
             .map(|i| {
                 Request::Selection(wayland::SelectionMessage::Offer {
                     kind: wayland::SelectionKind::Clipboard,
                     selection_id: wayland::SelectionId(i),
                     serial: None,
-                    mime_types: vec![mime.clone()],
+                    mime_types: mimes.clone(),
                 })
             })
             .collect();
@@ -3129,4 +3131,295 @@ fn test_client_handshake_delivers_tile_cache_resume_and_config_to_server() {
 
     drop((client, server_rx, server));
     _ = std::fs::remove_file(&sock_path);
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` dereferences
+// `RelPtr` outside `&self`'s Stacked Borrows tag; run under Tree Borrows via
+// `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_deserialize_object_rejects_inline_string_bomb_non_finite_floats_and_nul_strings() {
+    // 1. Over-cap `SelectionMessage::Offer.mime_types` (inline 8-byte strings)
+    //    is rejected before deserialization allocates a `Vec<String>`.
+    let bad_offer = Event::Selection(wayland::SelectionMessage::Offer {
+        kind: wayland::SelectionKind::Clipboard,
+        selection_id: wayland::SelectionId(1),
+        serial: None,
+        mime_types: (0..=MAX_MIME_TYPES).map(|i| format!("m/{i:06}")).collect(),
+    });
+    let bytes = rkyv::to_bytes::<RancorError>(&bad_offer).unwrap();
+    assert!(deserialize_object::<Event>(&bytes).is_err());
+
+    // 2. Non-finite `PointerEvent` coordinates & axis scroll are rejected.
+    for bad_ev in [
+        Event::PointerFrame(vec![wayland::PointerEvent {
+            surface_id: wayland::WlSurfaceId(1),
+            position: geometry::Point {
+                x: f64::NAN,
+                y: 1.0,
+            },
+            kind: wayland::PointerEventKind::Motion { time: 1 },
+        }]),
+        Event::PointerFrame(vec![wayland::PointerEvent {
+            surface_id: wayland::WlSurfaceId(1),
+            position: geometry::Point { x: 1.0, y: 2.0 },
+            kind: wayland::PointerEventKind::Axis {
+                time: 1,
+                horizontal: wayland::AxisScroll {
+                    absolute: f64::INFINITY,
+                    ..wayland::AxisScroll::default()
+                },
+                vertical: wayland::AxisScroll::default(),
+                source: None,
+            },
+        }]),
+        Event::Data(wayland::DataEvent::DestinationEvent(
+            wayland::DataDestinationEvent::DnDMotion {
+                offer_id: 1,
+                loc: geometry::Point {
+                    x: f64::NEG_INFINITY,
+                    y: 0.0,
+                },
+            },
+        )),
+    ] {
+        let bytes = rkyv::to_bytes::<RancorError>(&bad_ev).unwrap();
+        assert!(deserialize_object::<Event>(&bytes).is_err());
+    }
+
+    // 3. Invalid `ViewportState` (`NaN`, `Inf`, negative origin, zero width,
+    //    non-positive destination) is rejected before deserialization.
+    for bad_vp in [
+        wayland::ViewportState {
+            src: Some(geometry::Rectangle {
+                loc: geometry::Point {
+                    x: f64::NAN,
+                    y: 0.0,
+                },
+                size: geometry::Size { w: 10.0, h: 10.0 },
+            }),
+            dst: None,
+        },
+        wayland::ViewportState {
+            src: Some(geometry::Rectangle {
+                loc: geometry::Point { x: -1.0, y: 0.0 },
+                size: geometry::Size { w: 10.0, h: 10.0 },
+            }),
+            dst: None,
+        },
+        wayland::ViewportState {
+            src: Some(geometry::Rectangle {
+                loc: geometry::Point { x: 0.0, y: 0.0 },
+                size: geometry::Size { w: 0.0, h: 10.0 },
+            }),
+            dst: None,
+        },
+        wayland::ViewportState {
+            src: None,
+            dst: Some(geometry::Size { w: 0, h: 10 }),
+        },
+    ] {
+        let mut state = wayland::SurfaceState::new(ClientId(1), wayland::WlSurfaceId(1), None);
+        state.viewport_state = Some(bad_vp);
+        let req = Request::Surface(wayland::SurfaceRequest {
+            surface: wayland::ClientSurface {
+                client: ClientId(1),
+                surface: wayland::WlSurfaceId(1),
+            },
+            payload: wayland::SurfaceRequestPayload::Commit(state),
+        });
+        let bytes = rkyv::to_bytes::<RancorError>(&req).unwrap();
+        assert!(deserialize_object::<Request>(&bytes).is_err());
+    }
+
+    // 4. Interior NUL bytes in core Wayland wire strings are rejected.
+    let mut nul_title_state =
+        wayland::SurfaceState::new(ClientId(1), wayland::WlSurfaceId(1), None);
+    nul_title_state.role = Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+        title: Some("bad\0title".to_string()),
+        ..xdg_shell::XdgToplevelState::default()
+    }));
+    let nul_title_req = Request::Surface(wayland::SurfaceRequest {
+        surface: wayland::ClientSurface {
+            client: ClientId(1),
+            surface: wayland::WlSurfaceId(1),
+        },
+        payload: wayland::SurfaceRequestPayload::Commit(nul_title_state),
+    });
+    assert!(
+        deserialize_object::<Request>(&rkyv::to_bytes::<RancorError>(&nul_title_req).unwrap())
+            .is_err()
+    );
+
+    let nul_dnd_req = Request::Data(wayland::DataRequest::DestinationRequest(
+        wayland::DataDestinationRequest::DnDAcceptMimeType {
+            offer_id: 1,
+            mime_type: Some("text/\0plain".to_string()),
+        },
+    ));
+    assert!(
+        deserialize_object::<Request>(&rkyv::to_bytes::<RancorError>(&nul_dnd_req).unwrap())
+            .is_err()
+    );
+
+    let nul_output_ev = Event::Output(wayland::OutputEvent::New(wayland::OutputInfo {
+        id: 1,
+        model: "bad\0model".to_string(),
+        make: "Make".to_string(),
+        location: geometry::Point { x: 0, y: 0 },
+        physical_size: geometry::Size { w: 100, h: 100 },
+        subpixel: wayland::Subpixel::Unknown,
+        transform: wayland::Transform::Normal,
+        scale_factor: 1,
+        mode: wayland::Mode {
+            dimensions: geometry::Size { w: 1920, h: 1080 },
+            refresh_rate: 60_000,
+            current: true,
+            preferred: true,
+        },
+        logical_position: None,
+        logical_size: None,
+        name: Some("DP-1".to_string()),
+        description: None,
+    }));
+    assert!(
+        deserialize_object::<Event>(&rkyv::to_bytes::<RancorError>(&nul_output_ev).unwrap())
+            .is_err()
+    );
+
+    // 5. Valid Request & Event with valid viewport, floats, and strings succeed.
+    let mut valid_state = wayland::SurfaceState::new(ClientId(1), wayland::WlSurfaceId(1), None);
+    valid_state.viewport_state = Some(wayland::ViewportState {
+        src: Some(geometry::Rectangle {
+            loc: geometry::Point { x: 0.0, y: 0.0 },
+            size: geometry::Size { w: 100.0, h: 50.0 },
+        }),
+        dst: Some(geometry::Size { w: 200, h: 100 }),
+    });
+    let valid_req = Request::Surface(wayland::SurfaceRequest {
+        surface: wayland::ClientSurface {
+            client: ClientId(1),
+            surface: wayland::WlSurfaceId(1),
+        },
+        payload: wayland::SurfaceRequestPayload::Commit(valid_state),
+    });
+    let valid_bytes = rkyv::to_bytes::<RancorError>(&valid_req).unwrap();
+    assert_eq!(
+        deserialize_object::<Request>(&valid_bytes).unwrap(),
+        valid_req
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_deserialize_object_zstd_inline_string_bomb_and_8mib_toplevel_icon_shrink() {
+    // 1. Compressed 100,000-element inline-string bomb in `SelectionMessage::Offer`
+    //    is rejected cleanly by `validate_archived` before allocating `Vec<String>`.
+    let bomb = Event::Selection(wayland::SelectionMessage::Offer {
+        kind: wayland::SelectionKind::Clipboard,
+        selection_id: wayland::SelectionId(7),
+        serial: None,
+        mime_types: vec!["text/abc".to_string(); 100_000],
+    });
+    let mut serialize_buf = AlignedVec::new();
+    let mut comp = ObjectCompressor::new(1).unwrap();
+    let mut bomb_wire = Vec::new();
+    let (_, compressed_bytes) = write_serialized_object(
+        MessageType::Object,
+        &bomb,
+        &mut serialize_buf,
+        &mut comp,
+        &mut bomb_wire,
+    )
+    .unwrap();
+    assert!(
+        compressed_bytes < 16 * 1024,
+        "expected tiny compressed inline-string bomb, got {compressed_bytes}"
+    );
+    let mut decomp = ObjectDecompressor::new().unwrap();
+    let mut rdr = bomb_wire.as_slice();
+    assert_eq!(
+        MessageType::framed_read(&mut rdr).unwrap(),
+        MessageType::Object
+    );
+    assert!(
+        decomp
+            .read_framed_with(&mut rdr, deserialize_object::<Event>)
+            .is_err()
+    );
+
+    // 2. Largest valid `MessageType::Object`: 8 MiB `ToplevelIcon` (8 x 512x512x4
+    //    would be 8 MiB; use 4 MiB = 4 x 512x512x4 for fast CI plus verify 8 MiB
+    //    fits under `MAX_OBJECT_UNCOMPRESSED_BYTES`) round-trips cleanly and
+    //    shrinks retained serialization/compression/decompression buffers back
+    //    to `<= MAX_RETAINED_OBJECT_BUF_BYTES`.
+    let icon_buffers: Vec<wayland::ToplevelIconBuffer> = (0..wayland::MAX_TOPLEVEL_ICON_BUFFERS)
+        .map(|i| wayland::ToplevelIconBuffer {
+            size: wayland::MAX_TOPLEVEL_ICON_DIM,
+            scale: 1,
+            format: wayland::BufferFormat::Argb8888,
+            data: vec![i as u8; MAX_WIRE_TOPLEVEL_ICON_BUFFER_BYTES],
+        })
+        .collect();
+    let mut icon_state = wayland::SurfaceState::new(ClientId(1), wayland::WlSurfaceId(2), None);
+    icon_state.role = Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+        title: Some("Icon Window".to_string()),
+        icon: wayland::ToplevelIconUpdate::Set(wayland::ToplevelIcon {
+            name: None,
+            buffers: icon_buffers,
+        }),
+        ..xdg_shell::XdgToplevelState::default()
+    }));
+    let icon_req = Request::Surface(wayland::SurfaceRequest {
+        surface: wayland::ClientSurface {
+            client: ClientId(1),
+            surface: wayland::WlSurfaceId(2),
+        },
+        payload: wayland::SurfaceRequestPayload::Commit(icon_state),
+    });
+    let mut icon_wire = Vec::new();
+    write_serialized_object(
+        MessageType::Object,
+        &icon_req,
+        &mut serialize_buf,
+        &mut comp,
+        &mut icon_wire,
+    )
+    .unwrap();
+    assert!(serialize_buf.capacity() <= MAX_RETAINED_OBJECT_BUF_BYTES);
+
+    let mut icon_rdr = icon_wire.as_slice();
+    assert_eq!(
+        MessageType::framed_read(&mut icon_rdr).unwrap(),
+        MessageType::Object
+    );
+    let decoded_icon = decomp
+        .read_framed_with(&mut icon_rdr, deserialize_object::<Request>)
+        .unwrap();
+    assert_eq!(decoded_icon, icon_req);
+
+    // Subsequent small `HeartbeatAck` keeps all scratch capacities bounded.
+    let ping = Request::HeartbeatAck {
+        seq: 1,
+        uplink_congested: false,
+    };
+    let mut ping_wire = Vec::new();
+    write_serialized_object(
+        MessageType::Object,
+        &ping,
+        &mut serialize_buf,
+        &mut comp,
+        &mut ping_wire,
+    )
+    .unwrap();
+    assert!(serialize_buf.capacity() <= MAX_RETAINED_OBJECT_BUF_BYTES);
+    let mut ping_rdr = ping_wire.as_slice();
+    assert_eq!(
+        MessageType::framed_read(&mut ping_rdr).unwrap(),
+        MessageType::Object
+    );
+    let decoded_ping = decomp
+        .read_framed_with(&mut ping_rdr, deserialize_object::<Request>)
+        .unwrap();
+    assert_eq!(decoded_ping, ping);
 }

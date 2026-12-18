@@ -477,10 +477,12 @@ fn test_commit_sync_children_bottom_up_and_stops_at_desync() {
     ]);
 
     let mut drawn = Vec::new();
+    let mut visited = HashSet::new();
     let outcome_sync = commit_sync_children_in(
         c1,
         false,
         false,
+        &mut visited,
         &mut |id| Ok(tree[&id].clone()),
         &mut |id| {
             drawn.push(id);
@@ -493,10 +495,12 @@ fn test_commit_sync_children_bottom_up_and_stops_at_desync() {
     assert_eq!(drawn, vec![c3, c2, c1]);
 
     drawn.clear();
+    visited.clear();
     let outcome_desync = commit_sync_children_in(
         d1,
         false,
         false,
+        &mut visited,
         &mut |id| Ok(tree[&id].clone()),
         &mut |id| {
             drawn.push(id);
@@ -570,4 +574,62 @@ fn test_subsurface_detach_and_parent_unmap_reset_frame_and_emit_unpause() {
         assert!(surfaces[&id].frame_callback_completed);
         assert!(!surfaces[&id].paused_withheld);
     }
+}
+
+#[test]
+fn test_commit_sync_children_cycle_guard() {
+    let r = WlSurfaceId(1);
+    let a = WlSurfaceId(2);
+    let b = WlSurfaceId(3);
+    let c = WlSurfaceId(4);
+
+    let run = |tree: &HashMap<WlSurfaceId, (bool, bool, Vec<WlSurfaceId>)>,
+               root: WlSurfaceId,
+               child: WlSurfaceId|
+     -> Vec<WlSurfaceId> {
+        let mut visited = HashSet::from([root]);
+        let mut drawn = Vec::new();
+        commit_sync_children_in(
+            child,
+            false,
+            false,
+            &mut visited,
+            &mut |id| Ok(tree[&id].clone()),
+            &mut |id| {
+                drawn.push(id);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        drawn
+    };
+
+    // 1. 2-node cycle involving root: `r -> a -> r` terminates cleanly without
+    // revisiting `r` or overflowing the stack.
+    let tree = HashMap::from([(a, (true, true, vec![a, r]))]);
+    assert_eq!(run(&tree, r, a), vec![a]);
+
+    // 2. 2-node cycle below root: `r -> a -> b -> a` visits each node once
+    // bottom-up (`b` then `a`).
+    let tree = HashMap::from([
+        (a, (true, true, vec![a, b])),
+        (b, (false, true, vec![b, a])),
+    ]);
+    assert_eq!(run(&tree, r, a), vec![b, a]);
+
+    // 3. 3-node cycle involving root: `r -> a -> b -> r`.
+    let tree = HashMap::from([
+        (a, (true, true, vec![a, b])),
+        (b, (false, true, vec![b, r])),
+    ]);
+    assert_eq!(run(&tree, r, a), vec![b, a]);
+
+    // 4. 3-node cycle below root: `r -> a -> b -> c -> a` visits each node once
+    // bottom-up (`c`, `b`, `a`).
+    let tree = HashMap::from([
+        (a, (true, true, vec![a, b])),
+        (b, (false, true, vec![b, c])),
+        (c, (true, true, vec![c, a])),
+    ]);
+    assert_eq!(run(&tree, r, a), vec![c, b, a]);
 }

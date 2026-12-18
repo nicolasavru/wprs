@@ -2011,3 +2011,163 @@ fn test_f7_corrupt_av1_emits_pli_without_clearing_buffer_or_tile_cache() {
             .is_some()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pending_ordered_requests_overflow_disconnects_transport() {
+    use crate::client::decode_worker::MAX_PENDING_ORDERED_FRAMES;
+    use crate::serialization::DisconnectReason;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TileRect;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(42);
+    let surface_id = WlSurfaceId(9);
+    let _surf = h.create_remote_surface(client_id.0, surface_id.0);
+
+    let make_header = |frame_seq| RawBufferHeader {
+        frame_seq,
+        client: client_id,
+        surface: surface_id,
+        metadata: BufferMetadata {
+            width: 16,
+            height: 16,
+            stride: 64,
+            format: BufferFormat::Xrgb8888,
+        },
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        dict_ops: Vec::new(),
+        cache_seq: 0,
+        tile_rects: vec![TileRect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+        }],
+    };
+
+    // Pin `"wprsc-decode"` on Frame 0 so subsequent frames queue behind it.
+    let (tx0, rx0) = crossbeam_channel::bounded(1);
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: make_header(1),
+            tiles: rx0,
+        }));
+    assert!(h.client.decode_pipeline.is_in_flight());
+
+    let mut held_txs = Vec::new();
+    for seq in 2..=(MAX_PENDING_ORDERED_FRAMES as u64 + 1) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        held_txs.push(tx);
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: make_header(seq),
+                tiles: rx,
+            }));
+    }
+    assert!(!h.client.transport_closed);
+    assert_eq!(
+        h.client.decode_pipeline.pending_ordered_len(),
+        MAX_PENDING_ORDERED_FRAMES
+    );
+
+    // `(MAX_PENDING_ORDERED_FRAMES + 1)`th queued frame overflows and
+    // disconnects cleanly, clearing the queue.
+    let (tx_over, rx_over) = crossbeam_channel::bounded(1);
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: make_header(MAX_PENDING_ORDERED_FRAMES as u64 + 2),
+            tiles: rx_over,
+        }));
+    assert!(h.client.transport_closed);
+    assert!(matches!(
+        h.client.last_disconnect_reason,
+        Some(DisconnectReason::TransportError(_))
+    ));
+    assert_eq!(h.client.decode_pipeline.pending_ordered_len(), 0);
+    drop((tx0, tx_over, held_txs));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_client_sinks_reject_invalid_viewport_and_nul_strings() {
+    use crate::serialization::geometry::Point;
+    use crate::serialization::geometry::Rectangle;
+    use crate::serialization::geometry::Size;
+    use crate::serialization::wayland::DataDestinationRequest;
+    use crate::serialization::wayland::DataRequest;
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::wayland::SurfaceState;
+    use crate::serialization::wayland::TransferId;
+    use crate::serialization::wayland::ViewportState;
+    use crate::serialization::xdg_shell::XdgToplevelState;
+
+    let mut h = ClientDndHarness::new();
+    let cid = ClientId(7);
+    let sid = WlSurfaceId(11);
+    let cs = ClientSurface {
+        client: cid,
+        surface: sid,
+    };
+
+    // Initial toplevel commit with valid title & app_id.
+    let mut init_state = SurfaceState::new(cid, sid, None);
+    init_state.role = Some(Role::XdgToplevel(XdgToplevelState {
+        title: Some("Clean Title".to_string()),
+        app_id: Some("clean.app".to_string()),
+        ..XdgToplevelState::default()
+    }));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs,
+            payload: SurfaceRequestPayload::Commit(init_state),
+        })));
+    h.sync();
+
+    // Commit carrying interior NUL title/app_id and NaN/negative viewport
+    // must be ignored cleanly without panicking in Wayland marshallers.
+    let mut bad_state = SurfaceState::new(cid, sid, None);
+    bad_state.role = Some(Role::XdgToplevel(XdgToplevelState {
+        title: Some("bad\0title".to_string()),
+        app_id: Some("bad\0app".to_string()),
+        ..XdgToplevelState::default()
+    }));
+    bad_state.viewport_state = Some(ViewportState {
+        src: Some(Rectangle {
+            loc: Point {
+                x: f64::NAN,
+                y: 0.0,
+            },
+            size: Size { w: 10.0, h: 10.0 },
+        }),
+        dst: None,
+    });
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs,
+            payload: SurfaceRequestPayload::Commit(bad_state),
+        })));
+    h.sync();
+
+    // NUL MIME types on DnDAcceptMimeType / DnDRequestDataTransfer must not panic.
+    h.client.handle_request(RecvType::Object(Request::Data(
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDAcceptMimeType {
+            offer_id: 1,
+            mime_type: Some("text/\0plain".to_string()),
+        }),
+    )));
+    h.client.handle_request(RecvType::Object(Request::Data(
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDRequestDataTransfer {
+            offer_id: 1,
+            mime_type: "text/\0plain".to_string(),
+            transfer_id: TransferId(99),
+        }),
+    )));
+    h.sync();
+}

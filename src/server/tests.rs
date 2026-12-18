@@ -5551,3 +5551,98 @@ fn test_server_capabilities_advertises_xwayland_display() {
         assert_eq!(caps.xwayland_display, expected_display);
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_output_cap_nul_rejection_and_non_finite_pointer_guard() {
+    use crate::serialization::geometry::Point;
+    use crate::serialization::geometry::Size;
+    use crate::serialization::wayland::Mode;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::OutputInfo;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::Subpixel;
+    use crate::serialization::wayland::Transform;
+
+    let mut serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let (conn_id, _rx) = serializer.connect_test_client();
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        None,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+
+    let make_output = |id: u32, name: Option<&str>, make: &str, model: &str| OutputInfo {
+        id,
+        model: model.to_string(),
+        make: make.to_string(),
+        location: Point { x: 0, y: 0 },
+        physical_size: Size { w: 300, h: 200 },
+        subpixel: Subpixel::Unknown,
+        transform: Transform::Normal,
+        scale_factor: 1,
+        mode: Mode {
+            dimensions: Size { w: 1920, h: 1080 },
+            refresh_rate: 60_000,
+            current: true,
+            preferred: true,
+        },
+        logical_position: None,
+        logical_size: None,
+        name: name.map(str::to_string),
+        description: None,
+    };
+
+    // 1. Interior NUL bytes in OutputInfo.{name, make, model} are rejected
+    //    without panicking in Wayland marshallers or inserting into `outputs`.
+    for bad in [
+        make_output(1, Some("DP\0-1"), "Make", "Model"),
+        make_output(2, Some("DP-2"), "Bad\0Make", "Model"),
+        make_output(3, Some("DP-3"), "Make", "Bad\0Model"),
+    ] {
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Output(OutputEvent::New(bad))),
+        );
+    }
+    assert!(state.outputs.is_empty());
+
+    // 2. Output globals are capped at 32 (`MAX_CLIENT_OUTPUTS`).
+    for id in 1..=40u32 {
+        let name = format!("OUT-{id}");
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Output(OutputEvent::New(make_output(
+                id,
+                Some(&name),
+                "Make",
+                "Model",
+            )))),
+        );
+    }
+    assert_eq!(state.outputs.len(), 32);
+
+    // 3. Non-finite `PointerEvent` coordinates are skipped cleanly without
+    //    polluting `last_pointer_pos`.
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: WlSurfaceId(1),
+            position: Point {
+                x: f64::NAN,
+                y: f64::INFINITY,
+            },
+            kind: PointerEventKind::Enter { serial: 1 },
+        }])),
+    );
+    assert!(state.session_ref().last_pointer_pos.is_none());
+}

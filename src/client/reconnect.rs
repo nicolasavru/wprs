@@ -809,6 +809,32 @@ impl WprsClientState {
         action
     }
 
+    /// Disconnects the active transport after a local protocol/backpressure
+    /// violation (such as `DecodePipeline` ordered queue overflow), resetting
+    /// client state and scheduling reconnect if enabled.
+    pub(crate) fn disconnect_transport_with_error(&mut self, msg: String) {
+        let reason = DisconnectReason::TransportError(msg);
+        if let Some(session_id) =
+            self.transport_driver
+                .as_ref()
+                .and_then(|driver| match driver.phase {
+                    TransportPhase::Connected { session_id, .. } => Some(session_id),
+                    _ => None,
+                })
+        {
+            self.serializer.disconnect_with_reason(reason.clone());
+            self.handle_transport_lost(
+                session_id,
+                DisconnectSource::External,
+                reason,
+                BootTime::now(),
+            );
+        } else {
+            self.serializer.disconnect_with_reason(reason.clone());
+            _ = self.reset_for_disconnect(reason);
+        }
+    }
+
     /// Stops the transport driver cleanly for local shutdown (`SIGINT`/`SIGTERM`),
     /// cancelling any active backoff timer or in-flight connect attempt and
     /// closing the active socket with [`DisconnectReason::LocalClose`].

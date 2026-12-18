@@ -22,6 +22,7 @@
 #[cfg(any(feature = "av1", test))]
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::thread;
@@ -48,13 +49,17 @@ use crate::serialization::VideoCodec;
 use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::RawBufferHeader;
-#[cfg(feature = "av1")]
 use crate::serialization::framing::TileRect;
 use crate::serialization::load_recv_timestamp_us;
 use crate::serialization::monotonic_clock_us;
 use crate::serialization::wayland::BufferFormat;
 #[cfg(any(feature = "av1", test))]
 use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::DataRequest;
+use crate::serialization::wayland::Role as WireRole;
+use crate::serialization::wayland::SelectionMessage;
+use crate::serialization::wayland::SurfaceRequestPayload;
+use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
 #[cfg(feature = "av1")]
@@ -848,13 +853,68 @@ fn decode_worker_loop(
     }
 }
 
+/// Maximum number of ordered server requests buffered behind an in-flight
+/// decode before disconnecting the peer.
+pub(crate) const MAX_PENDING_ORDERED_REQUESTS: usize = 1024;
+
+/// Maximum number of `RawBuffer` / `VideoFrame` payloads buffered behind an
+/// in-flight decode before disconnecting the peer.
+pub(crate) const MAX_PENDING_ORDERED_FRAMES: usize = 32;
+
+/// Maximum estimated heap bytes buffered in `pending_ordered_requests` behind
+/// an in-flight decode (`64 MiB`).
+pub(crate) const MAX_PENDING_ORDERED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Outcome of [`DecodePipeline::enqueue_if_in_flight`].
+pub(crate) enum EnqueueOutcome {
+    DispatchNow(RecvType<Request>),
+    Queued,
+    Overflow(String),
+}
+
+fn estimated_request_bytes(req: &RecvType<Request>) -> usize {
+    let base = mem::size_of::<RecvType<Request>>();
+    let extra = match req {
+        RecvType::VideoFrame(frame) => frame.payload.len(),
+        RecvType::RawBuffer(stream) => stream
+            .header
+            .tile_rects
+            .len()
+            .saturating_mul(mem::size_of::<TileRect>()),
+        RecvType::Object(obj) => match obj {
+            Request::Data(DataRequest::TransferData(_, chunk))
+            | Request::Selection(SelectionMessage::Data { chunk, .. }) => chunk.data.len(),
+            Request::ActiveAppSessionKeys(keys) | Request::RemoveAppSessionKeys(keys) => {
+                keys.iter().map(String::len).sum()
+            },
+            Request::Surface(surf) => match &surf.payload {
+                SurfaceRequestPayload::Commit(state) => match &state.role {
+                    Some(WireRole::XdgToplevel(tl)) => match &tl.icon {
+                        ToplevelIconUpdate::Set(icon) => {
+                            icon.buffers.iter().map(|b| b.data.len()).sum()
+                        },
+                        ToplevelIconUpdate::Unchanged | ToplevelIconUpdate::Clear => 0,
+                    },
+                    _ => 0,
+                },
+                SurfaceRequestPayload::Destroyed => 0,
+            },
+            _ => 0,
+        },
+        RecvType::Connected(_) | RecvType::Disconnected => 0,
+    };
+    base.saturating_add(extra)
+}
+
 pub(crate) struct DecodePipeline {
     session_gen: u64,
     in_flight: bool,
     // Declared before `cmd_tx`/`result_rx`/`worker` and cleared first in
     // `Drop` so queued `RawBuffer` tile receivers drop before closing the
     // command channel and joining `"wprsc-decode"`.
-    pending_ordered_requests: VecDeque<RecvType<Request>>,
+    pending_ordered_requests: VecDeque<(RecvType<Request>, usize)>,
+    pending_ordered_bytes: usize,
+    pending_ordered_frames: usize,
     cmd_tx: Option<Sender<DecodeCommand>>,
     result_rx: Option<Channel<DecodeResult>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -879,6 +939,8 @@ impl DecodePipeline {
             session_gen: 1,
             in_flight: false,
             pending_ordered_requests: VecDeque::new(),
+            pending_ordered_bytes: 0,
+            pending_ordered_frames: 0,
             cmd_tx: Some(cmd_tx),
             result_rx: Some(result_rx),
             worker: Some(worker),
@@ -894,43 +956,67 @@ impl DecodePipeline {
     }
 
     pub(crate) fn pending_frame_count(&self) -> u16 {
-        let count = self
-            .pending_ordered_requests
-            .iter()
-            .filter(|req| matches!(req, RecvType::RawBuffer(_) | RecvType::VideoFrame(_)))
-            .count();
-        u16::try_from(count).unwrap_or(u16::MAX)
+        u16::try_from(self.pending_ordered_frames).unwrap_or(u16::MAX)
     }
 
     pub(crate) fn has_pending_ordered_matching(
         &self,
         predicate: impl Fn(&RecvType<Request>) -> bool,
     ) -> bool {
-        self.pending_ordered_requests.iter().any(predicate)
+        self.pending_ordered_requests
+            .iter()
+            .any(|(req, _)| predicate(req))
     }
 
-    /// Queues `request` behind an in-flight decode, or returns `Some(request)`
-    /// when the pipeline is idle so the caller can dispatch it immediately.
-    pub(crate) fn enqueue_if_in_flight(
-        &mut self,
-        request: RecvType<Request>,
-    ) -> Option<RecvType<Request>> {
+    /// Queues `request` behind an in-flight decode, returns
+    /// [`EnqueueOutcome::DispatchNow`] when the pipeline is idle, or returns
+    /// [`EnqueueOutcome::Overflow`] when the peer exceeds bounded queue limits.
+    pub(crate) fn enqueue_if_in_flight(&mut self, request: RecvType<Request>) -> EnqueueOutcome {
         if self.in_flight {
-            self.pending_ordered_requests.push_back(request);
-            return None;
+            let is_frame = matches!(request, RecvType::RawBuffer(_) | RecvType::VideoFrame(_));
+            let est_bytes = estimated_request_bytes(&request);
+            if self.pending_ordered_requests.len() >= MAX_PENDING_ORDERED_REQUESTS {
+                return EnqueueOutcome::Overflow(format!(
+                    "Pending ordered request queue exceeded limit ({MAX_PENDING_ORDERED_REQUESTS} messages)."
+                ));
+            }
+            if is_frame && self.pending_ordered_frames >= MAX_PENDING_ORDERED_FRAMES {
+                return EnqueueOutcome::Overflow(format!(
+                    "Pending ordered frame queue exceeded limit ({MAX_PENDING_ORDERED_FRAMES} frames)."
+                ));
+            }
+            let new_bytes = self.pending_ordered_bytes.saturating_add(est_bytes);
+            if new_bytes > MAX_PENDING_ORDERED_BYTES {
+                return EnqueueOutcome::Overflow(format!(
+                    "Pending ordered request queue exceeded byte limit ({new_bytes} > {MAX_PENDING_ORDERED_BYTES})."
+                ));
+            }
+            self.pending_ordered_bytes = new_bytes;
+            if is_frame {
+                self.pending_ordered_frames += 1;
+            }
+            self.pending_ordered_requests
+                .push_back((request, est_bytes));
+            return EnqueueOutcome::Queued;
         }
         assert!(
             self.pending_ordered_requests.is_empty(),
             "Ordered requests must not remain queued while decode pipeline is idle.",
         );
-        Some(request)
+        EnqueueOutcome::DispatchNow(request)
     }
 
     /// Pops the next queued ordered request when no decode is in flight.
     pub(crate) fn next_ready_ordered_request(&mut self) -> Option<RecvType<Request>> {
-        (!self.in_flight)
-            .then(|| self.pending_ordered_requests.pop_front())
-            .flatten()
+        if self.in_flight {
+            return None;
+        }
+        let (request, est_bytes) = self.pending_ordered_requests.pop_front()?;
+        self.pending_ordered_bytes = self.pending_ordered_bytes.saturating_sub(est_bytes);
+        if matches!(request, RecvType::RawBuffer(_) | RecvType::VideoFrame(_)) {
+            self.pending_ordered_frames = self.pending_ordered_frames.saturating_sub(1);
+        }
+        Some(request)
     }
 
     /// Advances the session generation on transport disconnect so any stale
@@ -940,6 +1026,8 @@ impl DecodePipeline {
     /// video-decoder clear strictly ahead of any future session's decodes.
     pub(crate) fn reset_session(&mut self, preserve_tile_cache: bool) -> Result<()> {
         self.pending_ordered_requests.clear();
+        self.pending_ordered_bytes = 0;
+        self.pending_ordered_frames = 0;
         self.session_gen = self
             .session_gen
             .checked_add(1)
@@ -1164,6 +1252,8 @@ impl Drop for DecodePipeline {
         // Drop queued `RawBuffer` tile receivers before closing the command
         // channel and joining `"wprsc-decode"`.
         self.pending_ordered_requests.clear();
+        self.pending_ordered_bytes = 0;
+        self.pending_ordered_frames = 0;
         drop(self.cmd_tx.take());
         drop(self.result_rx.take());
         if let Some(worker) = self.worker.take() {

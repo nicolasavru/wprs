@@ -535,3 +535,105 @@ fn test_disconnect_reason_should_reconnect_and_display() {
     assert!(default_attach.supported_video_codecs.is_empty());
     assert!(default_attach.local_fd_channel.is_none());
 }
+
+#[test]
+fn test_deadline_reader_enforces_cumulative_timeout() {
+    use std::cell::RefCell;
+
+    struct TrickleMock {
+        bytes: Vec<u8>,
+        pos: usize,
+        timeouts: RefCell<Vec<Option<Duration>>>,
+    }
+
+    impl ReadTimeout for TrickleMock {
+        fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+            self.timeouts.borrow_mut().push(dur);
+            Ok(())
+        }
+    }
+
+    impl Read for TrickleMock {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            buf[0] = self.bytes[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    // 1. Live deadline sets bounded positive `set_read_timeout` before each read
+    //    and reads all bytes cleanly.
+    let mut wire = Vec::new();
+    ClientHandshake::new(
+        true,
+        false,
+        "v-deadline",
+        TileCacheResumeToken::NONE,
+        TileCacheConfig::DISABLED,
+        Vec::new(),
+    )
+    .write_to(&mut wire)
+    .unwrap();
+    let mock = TrickleMock {
+        bytes: wire.clone(),
+        pos: 0,
+        timeouts: RefCell::new(Vec::new()),
+    };
+    let mut reader = DeadlineReader::new(mock, Instant::now() + Duration::from_secs(5));
+    let hs = ClientHandshake::read_from(&mut reader).unwrap();
+    assert_eq!(hs.version, "v-deadline");
+    let timeouts = reader.inner.timeouts.borrow();
+    assert!(!timeouts.is_empty());
+    assert!(
+        timeouts
+            .iter()
+            .all(|t| t.is_some_and(|d| !d.is_zero() && d <= Duration::from_secs(5)))
+    );
+
+    // 2. Expired deadline fails immediately with `TimedOut` without touching `inner`.
+    let expired_mock = TrickleMock {
+        bytes: wire,
+        pos: 0,
+        timeouts: RefCell::new(Vec::new()),
+    };
+    let mut expired = DeadlineReader::new(expired_mock, Instant::now() - Duration::from_millis(1));
+    let mut buf = [0u8; 4];
+    let err = expired.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(expired.inner.pos, 0);
+    assert!(expired.inner.timeouts.borrow().is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_deadline_reader_rejects_slow_trickle_unix_stream() {
+    use std::thread;
+
+    let (mut server_stream, mut client_stream) = UnixStream::pair().unwrap();
+    let trickle = thread::spawn(move || {
+        // Trickle 1 byte every 35 ms: a naive per-read SO_RCVTIMEO of 100 ms
+        // would keep resetting forever, whereas `DeadlineReader` must abort at
+        // the cumulative 100 ms deadline.
+        for &b in b"WPRS\x02\x01\x00\x02v2" {
+            if client_stream.write_all(&[b]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+    });
+
+    let start = Instant::now();
+    let mut reader = DeadlineReader::new(&mut server_stream, start + Duration::from_millis(100));
+    let res = ClientHandshake::read_from(&mut reader);
+    let elapsed = start.elapsed();
+    assert!(res.is_err(), "expected slow-trickle handshake to time out");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "cumulative deadline took too long: {elapsed:?}"
+    );
+    drop(server_stream);
+    trickle.join().unwrap();
+}

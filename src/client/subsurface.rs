@@ -457,6 +457,7 @@ fn commit_sync_children_in<FInspect, FDraw>(
     surface_id: WlSurfaceId,
     parent_is_sync: bool,
     only_dirty: bool,
+    visited: &mut HashSet<WlSurfaceId>,
     inspect: &mut FInspect,
     draw: &mut FDraw,
 ) -> Result<SyncCommitOutcome>
@@ -464,6 +465,9 @@ where
     FInspect: FnMut(WlSurfaceId) -> Result<(bool, bool, Vec<WlSurfaceId>)>,
     FDraw: FnMut(WlSurfaceId) -> Result<bool>,
 {
+    if !visited.insert(surface_id) {
+        return Ok(SyncCommitOutcome::default());
+    }
     let (surface_is_sync, is_dirty, children) = inspect(surface_id)?;
     let is_sync = parent_is_sync || surface_is_sync;
     if !is_sync {
@@ -473,7 +477,8 @@ where
     let mut outcome = SyncCommitOutcome::default();
     for child in children.into_iter().filter(|&id| id != surface_id) {
         outcome.merge(
-            commit_sync_children_in(child, is_sync, only_dirty, inspect, draw).location(loc!())?,
+            commit_sync_children_in(child, is_sync, only_dirty, visited, inspect, draw)
+                .location(loc!())?,
         );
     }
 
@@ -491,12 +496,14 @@ fn commit_sync_children_impl(
     parent_is_sync: bool,
     only_dirty: bool,
     flush_ctx: SurfaceFlushContext<'_>,
+    visited: &mut HashSet<WlSurfaceId>,
 ) -> Result<SyncCommitOutcome> {
     let surfaces_cell = std::cell::RefCell::new(surfaces);
     commit_sync_children_in(
         surface_id,
         parent_is_sync,
         only_dirty,
+        visited,
         &mut |id| {
             let surfaces = surfaces_cell.borrow();
             let remote_surface = surfaces.get(&id).location(loc!())?;
@@ -591,11 +598,17 @@ fn walk_sync_children(
         return Ok(SyncCommitOutcome::default());
     }
 
+    let mut visited = HashSet::from([surface_id]);
     let mut outcome = SyncCommitOutcome::default();
     let children = surface.z_ordered_children.clone();
     for child in children.into_iter().filter(|c| c.id != surface_id) {
         outcome.merge(commit_sync_children_impl(
-            child.id, surfaces, false, only_dirty, flush_ctx,
+            child.id,
+            surfaces,
+            false,
+            only_dirty,
+            flush_ctx,
+            &mut visited,
         )?);
     }
     Ok(outcome)

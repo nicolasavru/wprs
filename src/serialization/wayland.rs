@@ -682,6 +682,27 @@ pub struct PointerEvent {
     pub kind: PointerEventKind,
 }
 
+impl PointerEvent {
+    #[inline]
+    pub const fn has_finite_floats(&self) -> bool {
+        if !self.position.x.is_finite() || !self.position.y.is_finite() {
+            return false;
+        }
+        match self.kind {
+            PointerEventKind::Axis {
+                horizontal,
+                vertical,
+                ..
+            } => horizontal.absolute.is_finite() && vertical.absolute.is_finite(),
+            PointerEventKind::Enter { .. }
+            | PointerEventKind::Leave { .. }
+            | PointerEventKind::Motion { .. }
+            | PointerEventKind::Press { .. }
+            | PointerEventKind::Release { .. } => true,
+        }
+    }
+}
+
 /// Host `wl_touch` capability and multi-touch input events forwarded from
 /// `wprsc` to `wprsd`.
 #[derive(Debug, Copy, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -1068,6 +1089,13 @@ pub const MAX_REGION_RECTS: usize = 256;
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct Region {
     rects: Vec<RegionRect>,
+}
+
+impl ArchivedRegion {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.rects.len()
+    }
 }
 
 fn collapse_region_bounding_box(rects: impl IntoIterator<Item = RegionRect>) -> Option<RegionRect> {
@@ -1973,6 +2001,10 @@ pub struct Mode {
     pub preferred: bool,
 }
 
+/// Maximum byte length of each wire string field on [`OutputInfo`] (`name`,
+/// `make`, `model`, `description`).
+pub const MAX_OUTPUT_STRING_LEN: usize = 1024;
+
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct OutputInfo {
     pub id: u32,
@@ -1988,6 +2020,16 @@ pub struct OutputInfo {
     pub logical_size: Option<Size<i32>>,
     pub name: Option<String>,
     pub description: Option<String>,
+}
+
+impl OutputInfo {
+    pub fn has_valid_wire_strings(&self) -> bool {
+        let valid = |s: &str| s.len() <= MAX_OUTPUT_STRING_LEN && !s.contains('\0');
+        valid(&self.model)
+            && valid(&self.make)
+            && self.name.as_deref().is_none_or(valid)
+            && self.description.as_deref().is_none_or(valid)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -2342,6 +2384,33 @@ pub struct SurfaceEvent {
 pub struct ViewportState {
     pub src: Option<Rectangle<f64>>,
     pub dst: Option<Size<i32>>,
+}
+
+impl ViewportState {
+    /// Returns `true` when `src` and `dst` satisfy `wp_viewport` protocol
+    /// preconditions (finite non-negative source origin, positive source
+    /// dimensions, and positive destination dimensions).
+    #[inline]
+    pub const fn has_valid_bounds(&self) -> bool {
+        let src_ok = match self.src {
+            None => true,
+            Some(r) => {
+                r.loc.x.is_finite()
+                    && r.loc.y.is_finite()
+                    && r.size.w.is_finite()
+                    && r.size.h.is_finite()
+                    && r.loc.x >= 0.0
+                    && r.loc.y >= 0.0
+                    && r.size.w > 0.0
+                    && r.size.h > 0.0
+            },
+        };
+        let dst_ok = match self.dst {
+            None => true,
+            Some(d) => d.w > 0 && d.h > 0,
+        };
+        src_ok && dst_ok
+    }
 }
 
 /// Maximum byte length of an `xdg_activation_v1` token forwarded over the wire.

@@ -17,11 +17,14 @@
 
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::str;
 use std::time::Duration;
+use std::time::Instant;
 
 use bytes::Buf;
 use bytes::BufMut;
@@ -72,6 +75,54 @@ pub(crate) const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on concurrent unvalidated incoming sockets performing a
 /// handshake on `wprsd`.
 pub(crate) const MAX_CONCURRENT_HANDSHAKES: usize = 16;
+
+/// Minimal timeout-configuration surface required by [`DeadlineReader`].
+pub(crate) trait ReadTimeout {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
+}
+
+impl ReadTimeout for UnixStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        Self::set_read_timeout(self, dur)
+    }
+}
+
+impl<T: ReadTimeout + ?Sized> ReadTimeout for &mut T {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        (**self).set_read_timeout(dur)
+    }
+}
+
+/// [`Read`] adapter that enforces a single cumulative [`Instant`] deadline
+/// across all underlying `read(2)` calls by shrinking `SO_RCVTIMEO` before each
+/// read, preventing slow-trickle peers from bypassing per-syscall timeouts.
+pub(crate) struct DeadlineReader<R> {
+    inner: R,
+    deadline: Instant,
+}
+
+impl<R> DeadlineReader<R> {
+    pub(crate) fn new(inner: R, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+}
+
+impl<R: Read + ReadTimeout> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(remaining) = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|dur| !dur.is_zero())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Handshake exceeded cumulative read deadline.",
+            ));
+        };
+        self.inner.set_read_timeout(Some(remaining))?;
+        self.inner.read(buf)
+    }
+}
 
 /// Server-side connection policy options for [`crate::serialization::Serializer`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]

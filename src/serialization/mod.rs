@@ -67,14 +67,21 @@ use rkyv::api::high::HighDeserializer;
 use rkyv::api::high::HighSerializer;
 use rkyv::api::high::HighValidator;
 use rkyv::bytecheck;
+use rkyv::option::ArchivedOption;
 use rkyv::rancor::Error as RancorError;
 use rkyv::ser::allocator::ArenaHandle;
+use rkyv::string::ArchivedString;
 use rkyv::util::AlignedVec;
+use rkyv::util::clear_arena;
+use rkyv::vec::ArchivedVec;
+use static_assertions::const_assert;
 use sysctl::Ctl;
 use sysctl::Sysctl;
 
 use crate::local_shm;
 use crate::prelude::*;
+use crate::selection::MAX_MIME_TYPE_LEN;
+use crate::selection::MAX_MIME_TYPES;
 use crate::utils;
 
 pub mod framing;
@@ -90,10 +97,13 @@ use framing::CompressedTileStream;
 pub use framing::CompressionMode;
 use framing::Framed;
 pub use framing::JpegSubsamp;
+use framing::MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER;
+use framing::MAX_RETAINED_OBJECT_BUF_BYTES;
 use framing::ObjectCompressor;
 use framing::ObjectDecompressor;
 pub use framing::PendingVideoFrame;
 use framing::StreamingCompressedTiles;
+use framing::TILE_STREAM_CHANNEL_CAPACITY;
 pub use framing::TileCacheConfig;
 use framing::TileInterleaveAction;
 use framing::TileStreamMarker;
@@ -106,10 +116,12 @@ use handshake::CLIENT_HANDSHAKE_TIMEOUT;
 pub use handshake::ClientAttachInfo;
 pub use handshake::ClientConnectOptions;
 use handshake::ClientHandshake;
+use handshake::DeadlineReader;
 pub use handshake::DisconnectReason;
 use handshake::HandshakeDecision;
 use handshake::HandshakeStatus;
 use handshake::MAX_CONCURRENT_HANDSHAKES;
+use handshake::MAX_HANDSHAKE_VIDEO_CODECS;
 use handshake::SERVER_CONTROL_WRITE_TIMEOUT;
 use handshake::SERVER_HANDSHAKE_READ_TIMEOUT;
 use handshake::ServerHandshake;
@@ -562,11 +574,832 @@ impl TokenBucketPacer {
     }
 }
 
-/// Maximum number of `High`-priority objects interleaved inside a single
-/// `RawBuffer` tile stream. Keeping this strictly below `CHANNEL_SIZE` ensures
-/// `read_loop` can never block on `output_channel` while `wprsc`'s main thread
-/// is inside `handle_buffer` waiting for the remaining tiles of that frame.
-const MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER: usize = CHANNEL_SIZE / 2;
+// Keeping the interleave cap strictly below `CHANNEL_SIZE` ensures `read_loop`
+// can never block on `output_channel` while `wprsc`'s main thread is inside
+// `handle_buffer` waiting for the remaining tiles of that frame.
+const_assert!(MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER <= CHANNEL_SIZE / 2);
+
+const MAX_WIRE_APP_SESSION_KEYS: usize = 4096;
+const MAX_WIRE_APP_SESSION_KEY_LEN: usize = 512;
+const MAX_WIRE_APP_SESSION_KEYS_BYTES: usize = 1024 * 1024;
+const MAX_WIRE_POINTER_FRAME_EVENTS: usize = 4096;
+const MAX_WIRE_SURFACE_CHILDREN: usize = 4096;
+const MAX_WIRE_DAMAGE_RECTS: usize = 4096;
+const MAX_WIRE_SURFACE_OUTPUT_IDS: usize = 64;
+const MAX_WIRE_OUTPUTS_CHANGED: usize = 64;
+const MAX_WIRE_KEYCODES: usize = 4096;
+const MAX_WIRE_KEYSYMS: usize = 4096;
+const MAX_WIRE_KEYMAP_BYTES: usize = 1024 * 1024;
+const MAX_WIRE_TOPLEVEL_TITLE_LEN: usize = 8192;
+const MAX_WIRE_TOPLEVEL_APP_ID_LEN: usize = 1024;
+const MAX_WIRE_TOPLEVEL_TAG_LEN: usize = 1024;
+const MAX_WIRE_TOPLEVEL_DESCRIPTION_LEN: usize = 4096;
+const MAX_WIRE_TOPLEVEL_ICON_NAME_LEN: usize = 512;
+const MAX_WIRE_TOPLEVEL_ICON_BUFFER_BYTES: usize =
+    (wayland::MAX_TOPLEVEL_ICON_DIM as usize) * (wayland::MAX_TOPLEVEL_ICON_DIM as usize) * 4;
+const MAX_WIRE_TOPLEVEL_ICON_SIZES: usize = 64;
+const MAX_WIRE_DMABUF_TOTAL_TRANCHE_FORMATS: usize = 16_384;
+const MAX_WIRE_TABLET_NAME_LEN: usize = 512;
+const MAX_WIRE_TABLET_PATH_LEN: usize = 512;
+const MAX_WIRE_TABLET_CAPABILITIES: usize = 64;
+const MAX_WIRE_TABLET_BUTTONS: usize = 256;
+const MAX_WIRE_TABLET_FEEDBACK_DESC_LEN: usize = 4096;
+
+fn validate_wire_str(field: &str, value: &str, max_len: usize) -> Result<()> {
+    if value.len() > max_len {
+        bail!(
+            "Wire string {field} length {} exceeds limit {max_len}.",
+            value.len()
+        );
+    }
+    if value.contains('\0') {
+        bail!("Wire string {field} contains an interior NUL byte.");
+    }
+    Ok(())
+}
+
+fn validate_opt_wire_str(
+    field: &str,
+    value: &ArchivedOption<ArchivedString>,
+    max_len: usize,
+) -> Result<()> {
+    if let Some(s) = value.as_ref() {
+        validate_wire_str(field, s.as_str(), max_len)?;
+    }
+    Ok(())
+}
+
+fn validate_finite_f64(field: &str, v: f64) -> Result<()> {
+    if !v.is_finite() {
+        bail!("Wire float {field} is non-finite ({v}).");
+    }
+    Ok(())
+}
+
+fn validate_finite_point(field: &str, p: &geometry::ArchivedPoint<f64>) -> Result<()> {
+    validate_finite_f64(field, p.x.to_native())?;
+    validate_finite_f64(field, p.y.to_native())
+}
+
+fn validate_archived_mime_list(field: &str, mimes: &ArchivedVec<ArchivedString>) -> Result<()> {
+    if mimes.len() > MAX_MIME_TYPES {
+        bail!(
+            "Wire {field} count {} exceeds MAX_MIME_TYPES ({MAX_MIME_TYPES}).",
+            mimes.len()
+        );
+    }
+    for mime in mimes.iter() {
+        validate_wire_str(field, mime.as_str(), MAX_MIME_TYPE_LEN)?;
+    }
+    Ok(())
+}
+
+fn validate_archived_data_transfer(data: &wayland::ArchivedDataToTransfer) -> Result<()> {
+    if data.data.len() > wayland::DATA_TRANSFER_CHUNK_BYTES {
+        bail!(
+            "Wire DataToTransfer chunk length {} exceeds DATA_TRANSFER_CHUNK_BYTES ({}).",
+            data.data.len(),
+            wayland::DATA_TRANSFER_CHUNK_BYTES
+        );
+    }
+    Ok(())
+}
+
+fn validate_archived_selection(msg: &wayland::ArchivedSelectionMessage) -> Result<()> {
+    match msg {
+        wayland::ArchivedSelectionMessage::Offer { mime_types, .. } => {
+            validate_archived_mime_list("SelectionMessage::Offer.mime_types", mime_types)
+        },
+        wayland::ArchivedSelectionMessage::Read { mime_type, .. } => validate_wire_str(
+            "SelectionMessage::Read.mime_type",
+            mime_type.as_str(),
+            MAX_MIME_TYPE_LEN,
+        ),
+        wayland::ArchivedSelectionMessage::Data { chunk, .. } => {
+            validate_archived_data_transfer(chunk)
+        },
+    }
+}
+
+fn validate_archived_region(
+    field: &str,
+    region: &ArchivedOption<wayland::ArchivedRegion>,
+) -> Result<()> {
+    if let Some(r) = region.as_ref()
+        && r.len() > wayland::MAX_REGION_RECTS
+    {
+        bail!(
+            "Wire {field} rect count {} exceeds MAX_REGION_RECTS ({}).",
+            r.len(),
+            wayland::MAX_REGION_RECTS
+        );
+    }
+    Ok(())
+}
+
+fn validate_archived_viewport(viewport: &wayland::ArchivedViewportState) -> Result<()> {
+    if let Some(src) = viewport.src.as_ref() {
+        let x = src.loc.x.to_native();
+        let y = src.loc.y.to_native();
+        let w = src.size.w.to_native();
+        let h = src.size.h.to_native();
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            bail!("Wire ViewportState.src contains non-finite coordinate.");
+        }
+        if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0 {
+            bail!("Wire ViewportState.src has invalid bounds ({x}, {y}, {w}, {h}).");
+        }
+    }
+    if let Some(dst) = viewport.dst.as_ref() {
+        let w = dst.w.to_native();
+        let h = dst.h.to_native();
+        if w <= 0 || h <= 0 {
+            bail!("Wire ViewportState.dst has non-positive size ({w}x{h}).");
+        }
+    }
+    Ok(())
+}
+
+fn validate_archived_toplevel_icon(icon: &wayland::ArchivedToplevelIconUpdate) -> Result<()> {
+    if let wayland::ArchivedToplevelIconUpdate::Set(icon) = icon {
+        validate_opt_wire_str(
+            "ToplevelIcon.name",
+            &icon.name,
+            MAX_WIRE_TOPLEVEL_ICON_NAME_LEN,
+        )?;
+        if icon.buffers.len() > wayland::MAX_TOPLEVEL_ICON_BUFFERS {
+            bail!(
+                "Wire ToplevelIcon buffer count {} exceeds MAX_TOPLEVEL_ICON_BUFFERS ({}).",
+                icon.buffers.len(),
+                wayland::MAX_TOPLEVEL_ICON_BUFFERS
+            );
+        }
+        for buf in icon.buffers.iter() {
+            if buf.data.len() > MAX_WIRE_TOPLEVEL_ICON_BUFFER_BYTES {
+                bail!(
+                    "Wire ToplevelIconBuffer length {} exceeds {MAX_WIRE_TOPLEVEL_ICON_BUFFER_BYTES}.",
+                    buf.data.len()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_archived_surface_state(state: &wayland::ArchivedSurfaceState) -> Result<()> {
+    validate_archived_region("SurfaceState.opaque_region", &state.opaque_region)?;
+    validate_archived_region("SurfaceState.input_region", &state.input_region)?;
+    validate_archived_region("SurfaceState.blur_region", &state.blur_region)?;
+    if state.z_ordered_children.len() > MAX_WIRE_SURFACE_CHILDREN {
+        bail!(
+            "Wire SurfaceState.z_ordered_children length {} exceeds {MAX_WIRE_SURFACE_CHILDREN}.",
+            state.z_ordered_children.len()
+        );
+    }
+    if let Some(damage) = state.damage.as_ref()
+        && damage.len() > MAX_WIRE_DAMAGE_RECTS
+    {
+        bail!(
+            "Wire SurfaceState.damage length {} exceeds {MAX_WIRE_DAMAGE_RECTS}.",
+            damage.len()
+        );
+    }
+    if state.output_ids.len() > MAX_WIRE_SURFACE_OUTPUT_IDS {
+        bail!(
+            "Wire SurfaceState.output_ids length {} exceeds {MAX_WIRE_SURFACE_OUTPUT_IDS}.",
+            state.output_ids.len()
+        );
+    }
+    if let Some(vp) = state.viewport_state.as_ref() {
+        validate_archived_viewport(vp)?;
+    }
+    if let Some(wayland::ArchivedRole::XdgToplevel(tl)) = state.role.as_ref() {
+        validate_opt_wire_str(
+            "XdgToplevelState.title",
+            &tl.title,
+            MAX_WIRE_TOPLEVEL_TITLE_LEN,
+        )?;
+        validate_opt_wire_str(
+            "XdgToplevelState.app_id",
+            &tl.app_id,
+            MAX_WIRE_TOPLEVEL_APP_ID_LEN,
+        )?;
+        validate_opt_wire_str("XdgToplevelState.tag", &tl.tag, MAX_WIRE_TOPLEVEL_TAG_LEN)?;
+        validate_opt_wire_str(
+            "XdgToplevelState.description",
+            &tl.description,
+            MAX_WIRE_TOPLEVEL_DESCRIPTION_LEN,
+        )?;
+        validate_archived_toplevel_icon(&tl.icon)?;
+        if let Some(binding) = tl.session_binding.as_ref() {
+            validate_wire_str(
+                "ToplevelSessionBinding.key",
+                binding.key.as_str(),
+                MAX_WIRE_APP_SESSION_KEY_LEN,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_archived_app_session_keys(
+    field: &str,
+    keys: &ArchivedVec<ArchivedString>,
+) -> Result<()> {
+    if keys.len() > MAX_WIRE_APP_SESSION_KEYS {
+        bail!(
+            "Wire {field} count {} exceeds {MAX_WIRE_APP_SESSION_KEYS}.",
+            keys.len()
+        );
+    }
+    let mut total_bytes = 0usize;
+    for key in keys.iter() {
+        let s = key.as_str();
+        validate_wire_str(field, s, MAX_WIRE_APP_SESSION_KEY_LEN)?;
+        total_bytes = total_bytes.saturating_add(s.len());
+        if total_bytes > MAX_WIRE_APP_SESSION_KEYS_BYTES {
+            bail!(
+                "Wire {field} aggregate string bytes {total_bytes} exceed {MAX_WIRE_APP_SESSION_KEYS_BYTES}."
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_archived_text_input_update(
+    update: &wayland::ArchivedTextInputStateUpdate,
+) -> Result<()> {
+    if let Some(surr) = update.surrounding_text.as_ref() {
+        validate_wire_str(
+            "TextInputSurroundingText.text",
+            surr.text.as_str(),
+            wayland::MAX_TEXT_INPUT_STRING_LEN,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_archived_dmabuf_tranches(
+    field: &str,
+    tranches: &ArchivedVec<wayland::ArchivedLocalDmabufTranche>,
+) -> Result<()> {
+    if tranches.len() > wayland::MAX_LOCAL_DMABUF_TRANCHES {
+        bail!(
+            "Wire {field} tranche count {} exceeds MAX_LOCAL_DMABUF_TRANCHES ({}).",
+            tranches.len(),
+            wayland::MAX_LOCAL_DMABUF_TRANCHES
+        );
+    }
+    let mut total_formats = 0usize;
+    for tranche in tranches.iter() {
+        if tranche.formats.len() > wayland::MAX_LOCAL_DMABUF_FORMATS {
+            bail!(
+                "Wire {field} tranche format count {} exceeds MAX_LOCAL_DMABUF_FORMATS ({}).",
+                tranche.formats.len(),
+                wayland::MAX_LOCAL_DMABUF_FORMATS
+            );
+        }
+        total_formats = total_formats.saturating_add(tranche.formats.len());
+        if total_formats > MAX_WIRE_DMABUF_TOTAL_TRANCHE_FORMATS {
+            bail!(
+                "Wire {field} total tranche format count {total_formats} exceeds {MAX_WIRE_DMABUF_TOTAL_TRANCHE_FORMATS}."
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_archived_output_info(info: &wayland::ArchivedOutputInfo) -> Result<()> {
+    validate_wire_str(
+        "OutputInfo.model",
+        info.model.as_str(),
+        wayland::MAX_OUTPUT_STRING_LEN,
+    )?;
+    validate_wire_str(
+        "OutputInfo.make",
+        info.make.as_str(),
+        wayland::MAX_OUTPUT_STRING_LEN,
+    )?;
+    validate_opt_wire_str(
+        "OutputInfo.name",
+        &info.name,
+        wayland::MAX_OUTPUT_STRING_LEN,
+    )?;
+    validate_opt_wire_str(
+        "OutputInfo.description",
+        &info.description,
+        wayland::MAX_OUTPUT_STRING_LEN,
+    )
+}
+
+fn validate_archived_tablet_event(ev: &tablet::ArchivedTabletEvent) -> Result<()> {
+    match ev {
+        tablet::ArchivedTabletEvent::TabletAdded { descriptor, .. } => {
+            validate_opt_wire_str(
+                "TabletDescriptor.name",
+                &descriptor.name,
+                MAX_WIRE_TABLET_NAME_LEN,
+            )?;
+            if descriptor.paths.len() > tablet::MAX_TABLET_DEVICE_PATHS {
+                bail!(
+                    "Wire TabletDescriptor.paths count {} exceeds MAX_TABLET_DEVICE_PATHS ({}).",
+                    descriptor.paths.len(),
+                    tablet::MAX_TABLET_DEVICE_PATHS
+                );
+            }
+            for path in descriptor.paths.iter() {
+                validate_wire_str(
+                    "TabletDescriptor.paths",
+                    path.as_str(),
+                    MAX_WIRE_TABLET_PATH_LEN,
+                )?;
+            }
+        },
+        tablet::ArchivedTabletEvent::ToolAdded { descriptor, .. } => {
+            if descriptor.capabilities.len() > MAX_WIRE_TABLET_CAPABILITIES {
+                bail!(
+                    "Wire TabletToolDescriptor.capabilities count {} exceeds {MAX_WIRE_TABLET_CAPABILITIES}.",
+                    descriptor.capabilities.len()
+                );
+            }
+        },
+        tablet::ArchivedTabletEvent::PadAdded { descriptor, .. } => {
+            if descriptor.paths.len() > tablet::MAX_TABLET_DEVICE_PATHS {
+                bail!(
+                    "Wire TabletPadDescriptor.paths count {} exceeds MAX_TABLET_DEVICE_PATHS ({}).",
+                    descriptor.paths.len(),
+                    tablet::MAX_TABLET_DEVICE_PATHS
+                );
+            }
+            for path in descriptor.paths.iter() {
+                validate_wire_str(
+                    "TabletPadDescriptor.paths",
+                    path.as_str(),
+                    MAX_WIRE_TABLET_PATH_LEN,
+                )?;
+            }
+            if descriptor.groups.len() > tablet::MAX_TABLET_PAD_GROUPS {
+                bail!(
+                    "Wire TabletPadDescriptor.groups count {} exceeds MAX_TABLET_PAD_GROUPS ({}).",
+                    descriptor.groups.len(),
+                    tablet::MAX_TABLET_PAD_GROUPS
+                );
+            }
+            for group in descriptor.groups.iter() {
+                if group.buttons.len() > MAX_WIRE_TABLET_BUTTONS {
+                    bail!(
+                        "Wire TabletPadGroupDescriptor.buttons count {} exceeds {MAX_WIRE_TABLET_BUTTONS}.",
+                        group.buttons.len()
+                    );
+                }
+            }
+        },
+        tablet::ArchivedTabletEvent::ToolMotion { position, .. } => {
+            validate_finite_point("TabletEvent::ToolMotion.position", position)?;
+        },
+        tablet::ArchivedTabletEvent::ToolTilt { tilt_x, tilt_y, .. } => {
+            validate_finite_f64("TabletEvent::ToolTilt.tilt_x", tilt_x.to_native())?;
+            validate_finite_f64("TabletEvent::ToolTilt.tilt_y", tilt_y.to_native())?;
+        },
+        tablet::ArchivedTabletEvent::ToolRotation { degrees, .. }
+        | tablet::ArchivedTabletEvent::ToolWheel { degrees, .. }
+        | tablet::ArchivedTabletEvent::PadRingAngle { degrees, .. } => {
+            validate_finite_f64("TabletEvent.degrees", degrees.to_native())?;
+        },
+        tablet::ArchivedTabletEvent::PadGroupButtons { buttons, .. } => {
+            if buttons.len() > MAX_WIRE_TABLET_BUTTONS {
+                bail!(
+                    "Wire TabletEvent::PadGroupButtons count {} exceeds {MAX_WIRE_TABLET_BUTTONS}.",
+                    buttons.len()
+                );
+            }
+        },
+        tablet::ArchivedTabletEvent::TabletRemoved(_)
+        | tablet::ArchivedTabletEvent::ToolRemoved(_)
+        | tablet::ArchivedTabletEvent::PadRemoved(_)
+        | tablet::ArchivedTabletEvent::ToolProximityIn { .. }
+        | tablet::ArchivedTabletEvent::ToolProximityOut { .. }
+        | tablet::ArchivedTabletEvent::ToolDown { .. }
+        | tablet::ArchivedTabletEvent::ToolUp { .. }
+        | tablet::ArchivedTabletEvent::ToolPressure { .. }
+        | tablet::ArchivedTabletEvent::ToolDistance { .. }
+        | tablet::ArchivedTabletEvent::ToolSlider { .. }
+        | tablet::ArchivedTabletEvent::ToolButton { .. }
+        | tablet::ArchivedTabletEvent::ToolFrame { .. }
+        | tablet::ArchivedTabletEvent::PadEnter { .. }
+        | tablet::ArchivedTabletEvent::PadLeave { .. }
+        | tablet::ArchivedTabletEvent::PadButton { .. }
+        | tablet::ArchivedTabletEvent::PadGroupModeSwitch { .. }
+        | tablet::ArchivedTabletEvent::PadRingSource { .. }
+        | tablet::ArchivedTabletEvent::PadRingStop { .. }
+        | tablet::ArchivedTabletEvent::PadRingFrame { .. }
+        | tablet::ArchivedTabletEvent::PadStripSource { .. }
+        | tablet::ArchivedTabletEvent::PadStripPosition { .. }
+        | tablet::ArchivedTabletEvent::PadStripStop { .. }
+        | tablet::ArchivedTabletEvent::PadStripFrame { .. }
+        | tablet::ArchivedTabletEvent::PadDialDelta { .. }
+        | tablet::ArchivedTabletEvent::PadDialFrame { .. } => {},
+    }
+    Ok(())
+}
+
+fn validate_archived_request(archived: &ArchivedRequest) -> Result<()> {
+    match archived {
+        ArchivedRequest::Surface(req) => {
+            if let wayland::ArchivedSurfaceRequestPayload::Commit(state) = &req.payload {
+                validate_archived_surface_state(state)?;
+            }
+        },
+        ArchivedRequest::Toplevel(req) => match &req.payload {
+            xdg_shell::ArchivedToplevelRequestPayload::SetTag(tag) => {
+                validate_opt_wire_str("ToplevelRequest::SetTag", tag, MAX_WIRE_TOPLEVEL_TAG_LEN)?;
+            },
+            xdg_shell::ArchivedToplevelRequestPayload::SetDescription(desc) => {
+                validate_opt_wire_str(
+                    "ToplevelRequest::SetDescription",
+                    desc,
+                    MAX_WIRE_TOPLEVEL_DESCRIPTION_LEN,
+                )?;
+            },
+            xdg_shell::ArchivedToplevelRequestPayload::SetSessionBinding(binding) => {
+                if let Some(binding) = binding.as_ref() {
+                    validate_wire_str(
+                        "ToplevelRequest::SetSessionBinding.key",
+                        binding.key.as_str(),
+                        MAX_WIRE_APP_SESSION_KEY_LEN,
+                    )?;
+                }
+            },
+            xdg_shell::ArchivedToplevelRequestPayload::Destroyed
+            | xdg_shell::ArchivedToplevelRequestPayload::SetMaximized
+            | xdg_shell::ArchivedToplevelRequestPayload::UnsetMaximized
+            | xdg_shell::ArchivedToplevelRequestPayload::SetFullscreen(_)
+            | xdg_shell::ArchivedToplevelRequestPayload::UnsetFullscreen
+            | xdg_shell::ArchivedToplevelRequestPayload::SetMinimized
+            | xdg_shell::ArchivedToplevelRequestPayload::Move(_)
+            | xdg_shell::ArchivedToplevelRequestPayload::Resize(_)
+            | xdg_shell::ArchivedToplevelRequestPayload::ShowWindowMenu { .. }
+            | xdg_shell::ArchivedToplevelRequestPayload::SetDialogHint(_)
+            | xdg_shell::ArchivedToplevelRequestPayload::SetParent(_)
+            | xdg_shell::ArchivedToplevelRequestPayload::SetDecorationIntent(_) => {},
+        },
+        ArchivedRequest::Selection(sel) => validate_archived_selection(sel)?,
+        ArchivedRequest::Data(data) => match data {
+            wayland::ArchivedDataRequest::SourceRequest(
+                wayland::ArchivedDataSourceRequest::StartDrag(drag),
+            ) => {
+                validate_archived_mime_list(
+                    "StartDrag.source.mime_types",
+                    &drag.source.mime_types,
+                )?;
+            },
+            wayland::ArchivedDataRequest::DestinationRequest(
+                wayland::ArchivedDataDestinationRequest::DnDAcceptMimeType { mime_type, .. },
+            ) => {
+                validate_opt_wire_str("DnDAcceptMimeType.mime_type", mime_type, MAX_MIME_TYPE_LEN)?;
+            },
+            wayland::ArchivedDataRequest::DestinationRequest(
+                wayland::ArchivedDataDestinationRequest::DnDRequestDataTransfer {
+                    mime_type, ..
+                },
+            ) => {
+                validate_wire_str(
+                    "DnDRequestDataTransfer.mime_type",
+                    mime_type.as_str(),
+                    MAX_MIME_TYPE_LEN,
+                )?;
+            },
+            wayland::ArchivedDataRequest::TransferData(_, chunk) => {
+                validate_archived_data_transfer(chunk)?;
+            },
+            wayland::ArchivedDataRequest::SourceRequest(
+                wayland::ArchivedDataSourceRequest::StartInternalDrag { .. }
+                | wayland::ArchivedDataSourceRequest::CancelDrag(_)
+                | wayland::ArchivedDataSourceRequest::ToplevelDragAttach { .. },
+            )
+            | wayland::ArchivedDataRequest::DestinationRequest(
+                wayland::ArchivedDataDestinationRequest::DnDFinish { .. }
+                | wayland::ArchivedDataDestinationRequest::DnDCancel { .. }
+                | wayland::ArchivedDataDestinationRequest::DnDSetDestinationActions { .. },
+            ) => {},
+        },
+        ArchivedRequest::Activation(act) => match act {
+            wayland::ArchivedActivationRequest::CreateToken { app_id, .. } => {
+                validate_opt_wire_str(
+                    "ActivationRequest::CreateToken.app_id",
+                    app_id,
+                    wayland::MAX_ACTIVATION_APP_ID_LEN,
+                )?;
+            },
+            wayland::ArchivedActivationRequest::Activate { token, .. } => {
+                validate_wire_str(
+                    "ActivationRequest::Activate.token",
+                    token.as_str(),
+                    wayland::MAX_ACTIVATION_TOKEN_LEN,
+                )?;
+            },
+        },
+        ArchivedRequest::PointerConstraint(req) => match req {
+            wayland::ArchivedPointerConstraintRequest::Create { region, .. }
+            | wayland::ArchivedPointerConstraintRequest::SetRegion { region, .. } => {
+                validate_archived_region("PointerConstraintRequest.region", region)?;
+            },
+            wayland::ArchivedPointerConstraintRequest::SetCursorPositionHint { x, y, .. } => {
+                validate_finite_f64("PointerConstraintRequest.x", x.to_native())?;
+                validate_finite_f64("PointerConstraintRequest.y", y.to_native())?;
+            },
+            wayland::ArchivedPointerConstraintRequest::Destroy { .. } => {},
+        },
+        ArchivedRequest::PointerWarp(req) => {
+            validate_finite_point("PointerWarpRequest.position", &req.position)?;
+        },
+        ArchivedRequest::TextInput(req) => {
+            if let wayland::ArchivedTextInputRequest::Commit { action, .. } = req {
+                match action {
+                    wayland::ArchivedTextInputCommitAction::Enable(update)
+                    | wayland::ArchivedTextInputCommitAction::Update(update) => {
+                        validate_archived_text_input_update(update)?;
+                    },
+                    wayland::ArchivedTextInputCommitAction::Disable => {},
+                }
+            }
+        },
+        ArchivedRequest::Tablet(req) => {
+            if let tablet::ArchivedTabletRequest::SetFeedback { description, .. } = req {
+                validate_wire_str(
+                    "TabletRequest::SetFeedback.description",
+                    description.as_str(),
+                    MAX_WIRE_TABLET_FEEDBACK_DESC_LEN,
+                )?;
+            }
+        },
+        ArchivedRequest::Capabilities(caps) => {
+            if caps.supported_video_codecs.len() > MAX_HANDSHAKE_VIDEO_CODECS {
+                bail!(
+                    "Wire Capabilities.supported_video_codecs count {} exceeds MAX_HANDSHAKE_VIDEO_CODECS ({MAX_HANDSHAKE_VIDEO_CODECS}).",
+                    caps.supported_video_codecs.len()
+                );
+            }
+        },
+        ArchivedRequest::RemoveAppSessionKeys(keys) => {
+            validate_archived_app_session_keys("RemoveAppSessionKeys", keys)?;
+        },
+        ArchivedRequest::ActiveAppSessionKeys(keys) => {
+            validate_archived_app_session_keys("ActiveAppSessionKeys", keys)?;
+        },
+        ArchivedRequest::CursorImage(_)
+        | ArchivedRequest::Popup(_)
+        | ArchivedRequest::IdleInhibit(_)
+        | ArchivedRequest::IdleNotify(_)
+        | ArchivedRequest::KeyboardShortcutsInhibit(_)
+        | ArchivedRequest::SystemBell(_)
+        | ArchivedRequest::ClientDisconnected(_)
+        | ArchivedRequest::InitialSyncComplete
+        | ArchivedRequest::LocalShmPoolResize { .. }
+        | ArchivedRequest::LocalDmabufDestroyBuffer { .. }
+        | ArchivedRequest::LocalDmabufDestroyTimeline { .. }
+        | ArchivedRequest::HeartbeatAck { .. } => {},
+    }
+    Ok(())
+}
+
+fn validate_archived_event(archived: &ArchivedEvent) -> Result<()> {
+    match archived {
+        ArchivedEvent::Output(ev) => match ev {
+            wayland::ArchivedOutputEvent::New(info)
+            | wayland::ArchivedOutputEvent::Update(info)
+            | wayland::ArchivedOutputEvent::Destroy(info) => validate_archived_output_info(info)?,
+            wayland::ArchivedOutputEvent::SyncComplete => {},
+        },
+        ArchivedEvent::PointerFrame(events) => {
+            if events.len() > MAX_WIRE_POINTER_FRAME_EVENTS {
+                bail!(
+                    "Wire PointerFrame event count {} exceeds {MAX_WIRE_POINTER_FRAME_EVENTS}.",
+                    events.len()
+                );
+            }
+            for ev in events.iter() {
+                validate_finite_point("PointerEvent.position", &ev.position)?;
+                if let wayland::ArchivedPointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    ..
+                } = &ev.kind
+                {
+                    validate_finite_f64(
+                        "PointerEvent.horizontal.absolute",
+                        horizontal.absolute.to_native(),
+                    )?;
+                    validate_finite_f64(
+                        "PointerEvent.vertical.absolute",
+                        vertical.absolute.to_native(),
+                    )?;
+                }
+            }
+        },
+        ArchivedEvent::PointerRelativeMotion(ev) => {
+            validate_finite_f64("PointerRelativeMotion.dx", ev.dx.to_native())?;
+            validate_finite_f64("PointerRelativeMotion.dy", ev.dy.to_native())?;
+            validate_finite_f64(
+                "PointerRelativeMotion.dx_unaccel",
+                ev.dx_unaccel.to_native(),
+            )?;
+            validate_finite_f64(
+                "PointerRelativeMotion.dy_unaccel",
+                ev.dy_unaccel.to_native(),
+            )?;
+        },
+        ArchivedEvent::PointerGesture(ev) => match &ev.kind {
+            wayland::ArchivedPointerGestureEventKind::SwipeUpdate { dx, dy } => {
+                validate_finite_f64("PointerGesture.dx", dx.to_native())?;
+                validate_finite_f64("PointerGesture.dy", dy.to_native())?;
+            },
+            wayland::ArchivedPointerGestureEventKind::PinchUpdate {
+                dx,
+                dy,
+                scale,
+                rotation,
+            } => {
+                validate_finite_f64("PointerGesture.dx", dx.to_native())?;
+                validate_finite_f64("PointerGesture.dy", dy.to_native())?;
+                validate_finite_f64("PointerGesture.scale", scale.to_native())?;
+                validate_finite_f64("PointerGesture.rotation", rotation.to_native())?;
+            },
+            wayland::ArchivedPointerGestureEventKind::SwipeBegin { .. }
+            | wayland::ArchivedPointerGestureEventKind::SwipeEnd { .. }
+            | wayland::ArchivedPointerGestureEventKind::PinchBegin { .. }
+            | wayland::ArchivedPointerGestureEventKind::PinchEnd { .. }
+            | wayland::ArchivedPointerGestureEventKind::HoldBegin { .. }
+            | wayland::ArchivedPointerGestureEventKind::HoldEnd { .. } => {},
+        },
+        ArchivedEvent::Touch(ev) => match ev {
+            wayland::ArchivedTouchEvent::Down { position, .. }
+            | wayland::ArchivedTouchEvent::Motion { position, .. } => {
+                validate_finite_point("TouchEvent.position", position)?;
+            },
+            wayland::ArchivedTouchEvent::Shape { major, minor, .. } => {
+                validate_finite_f64("TouchEvent::Shape.major", major.to_native())?;
+                validate_finite_f64("TouchEvent::Shape.minor", minor.to_native())?;
+            },
+            wayland::ArchivedTouchEvent::Orientation { orientation, .. } => {
+                validate_finite_f64(
+                    "TouchEvent::Orientation.orientation",
+                    orientation.to_native(),
+                )?;
+            },
+            wayland::ArchivedTouchEvent::Capability(_)
+            | wayland::ArchivedTouchEvent::Up { .. }
+            | wayland::ArchivedTouchEvent::Frame
+            | wayland::ArchivedTouchEvent::Cancel => {},
+        },
+        ArchivedEvent::Tablet(ev) => validate_archived_tablet_event(ev)?,
+        ArchivedEvent::TextInput(ev) => {
+            if let wayland::ArchivedTextInputEvent::Done(done) = ev {
+                if let Some(preedit) = done.preedit.as_ref() {
+                    validate_opt_wire_str(
+                        "TextInputPreedit.text",
+                        &preedit.text,
+                        wayland::MAX_TEXT_INPUT_STRING_LEN,
+                    )?;
+                }
+                if let Some(commit) = done.commit_string.as_ref() {
+                    validate_opt_wire_str(
+                        "TextInputCommitString.0",
+                        &commit.0,
+                        wayland::MAX_TEXT_INPUT_STRING_LEN,
+                    )?;
+                }
+            }
+        },
+        ArchivedEvent::KeyboardEvent(ev) => match ev {
+            wayland::ArchivedKeyboardEvent::Enter {
+                keycodes, keysyms, ..
+            } => {
+                if keycodes.len() > MAX_WIRE_KEYCODES {
+                    bail!(
+                        "Wire KeyboardEvent::Enter keycodes count {} exceeds {MAX_WIRE_KEYCODES}.",
+                        keycodes.len()
+                    );
+                }
+                if keysyms.len() > MAX_WIRE_KEYSYMS {
+                    bail!(
+                        "Wire KeyboardEvent::Enter keysyms count {} exceeds {MAX_WIRE_KEYSYMS}.",
+                        keysyms.len()
+                    );
+                }
+            },
+            wayland::ArchivedKeyboardEvent::Keymap(keymap) => {
+                validate_wire_str(
+                    "KeyboardEvent::Keymap",
+                    keymap.as_str(),
+                    MAX_WIRE_KEYMAP_BYTES,
+                )?;
+            },
+            wayland::ArchivedKeyboardEvent::Leave { .. }
+            | wayland::ArchivedKeyboardEvent::Key(_)
+            | wayland::ArchivedKeyboardEvent::RepeatInfo(_)
+            | wayland::ArchivedKeyboardEvent::Modifiers { .. } => {},
+        },
+        ArchivedEvent::Selection(sel) => validate_archived_selection(sel)?,
+        ArchivedEvent::Data(data) => match data {
+            wayland::ArchivedDataEvent::SourceEvent(src) => match src {
+                wayland::ArchivedDataSourceEvent::DnDMimeTypeAcceptedByDestination {
+                    mime_type,
+                    ..
+                } => {
+                    validate_opt_wire_str(
+                        "DnDMimeTypeAcceptedByDestination.mime_type",
+                        mime_type,
+                        MAX_MIME_TYPE_LEN,
+                    )?;
+                },
+                wayland::ArchivedDataSourceEvent::DnDSendRequested { mime_type, .. } => {
+                    validate_wire_str(
+                        "DnDSendRequested.mime_type",
+                        mime_type.as_str(),
+                        MAX_MIME_TYPE_LEN,
+                    )?;
+                },
+                wayland::ArchivedDataSourceEvent::DnDActionSelected { .. }
+                | wayland::ArchivedDataSourceEvent::DnDDropPerformed { .. }
+                | wayland::ArchivedDataSourceEvent::DnDCancelled { .. }
+                | wayland::ArchivedDataSourceEvent::DnDFinished { .. } => {},
+            },
+            wayland::ArchivedDataEvent::DestinationEvent(dst) => match dst {
+                wayland::ArchivedDataDestinationEvent::DnDEnter(drag) => {
+                    validate_finite_point("DragEnter.loc", &drag.loc)?;
+                    validate_archived_mime_list("DragEnter.mime_types", &drag.mime_types)?;
+                },
+                wayland::ArchivedDataDestinationEvent::DnDMotion { loc, .. }
+                | wayland::ArchivedDataDestinationEvent::InternalDnDEnter { loc, .. }
+                | wayland::ArchivedDataDestinationEvent::InternalDnDMotion { loc } => {
+                    validate_finite_point("DataDestinationEvent.loc", loc)?;
+                },
+                wayland::ArchivedDataDestinationEvent::DnDSourceActions { .. }
+                | wayland::ArchivedDataDestinationEvent::DnDActionSelected { .. }
+                | wayland::ArchivedDataDestinationEvent::DnDLeave { .. }
+                | wayland::ArchivedDataDestinationEvent::DnDDrop { .. }
+                | wayland::ArchivedDataDestinationEvent::InternalDnDDrop
+                | wayland::ArchivedDataDestinationEvent::InternalDnDLeave => {},
+            },
+            wayland::ArchivedDataEvent::TransferData(_, chunk) => {
+                validate_archived_data_transfer(chunk)?;
+            },
+        },
+        ArchivedEvent::Surface(ev) => {
+            if let wayland::ArchivedSurfaceEventPayload::OutputsChanged(outputs) = &ev.payload
+                && outputs.len() > MAX_WIRE_OUTPUTS_CHANGED
+            {
+                bail!(
+                    "Wire SurfaceEvent::OutputsChanged count {} exceeds {MAX_WIRE_OUTPUTS_CHANGED}.",
+                    outputs.len()
+                );
+            }
+        },
+        ArchivedEvent::ToplevelIconSizes(sizes) => {
+            if sizes.len() > MAX_WIRE_TOPLEVEL_ICON_SIZES {
+                bail!(
+                    "Wire ToplevelIconSizes count {} exceeds {MAX_WIRE_TOPLEVEL_ICON_SIZES}.",
+                    sizes.len()
+                );
+            }
+        },
+        ArchivedEvent::ActivationTokenDone { token, .. } => {
+            validate_opt_wire_str(
+                "ActivationTokenDone.token",
+                token,
+                wayland::MAX_ACTIVATION_TOKEN_LEN,
+            )?;
+        },
+        ArchivedEvent::LocalDmabufHostCaps(caps) => {
+            if caps.formats.len() > wayland::MAX_LOCAL_DMABUF_FORMATS {
+                bail!(
+                    "Wire LocalDmabufHostCaps.formats count {} exceeds MAX_LOCAL_DMABUF_FORMATS ({}).",
+                    caps.formats.len(),
+                    wayland::MAX_LOCAL_DMABUF_FORMATS
+                );
+            }
+            validate_archived_dmabuf_tranches("LocalDmabufHostCaps", &caps.tranches)?;
+        },
+        ArchivedEvent::LocalDmabufSurfaceFeedback(fb) => {
+            validate_archived_dmabuf_tranches("LocalDmabufSurfaceFeedback", &fb.tranches)?;
+        },
+        ArchivedEvent::PointerConstraint(_)
+        | ArchivedEvent::IdleNotify(_)
+        | ArchivedEvent::KeyboardShortcutsInhibit(_)
+        | ArchivedEvent::Toplevel(_)
+        | ArchivedEvent::Popup(_)
+        | ArchivedEvent::LocalShmSlotReleased { .. }
+        | ArchivedEvent::LocalDmabufBufferReleased { .. }
+        | ArchivedEvent::FrameAck { .. }
+        | ArchivedEvent::Heartbeat { .. }
+        | ArchivedEvent::SessionLocked(_)
+        | ArchivedEvent::SetCompressionMode(_)
+        | ArchivedEvent::SetTileCacheConfig(_)
+        | ArchivedEvent::HostProtocolCaps(_) => {},
+    }
+    Ok(())
+}
 
 /// Outbound scheduling priority lane for `write_loop`.
 ///
@@ -596,6 +1429,12 @@ pub trait Serializable:
 {
     fn priority(&self) -> OutboundPriority;
 
+    /// Validates an archived wire payload without heap allocation before
+    /// `rkyv::deserialize` materializes any owned collections or strings.
+    fn validate_archived(_archived: &Self::Archived) -> Result<()> {
+        Ok(())
+    }
+
     /// Attempts to coalesce `newer` into `self` in place when both sit
     /// back-to-back in the same outbound priority lane. Returns `Ok(())` if
     /// `newer` was absorbed or `Err(newer)` if `newer` must be queued
@@ -605,7 +1444,24 @@ pub trait Serializable:
     }
 }
 
+/// Zero-copy `rkyv::access` + pre-deserialization structural/float/string
+/// validation followed by `rkyv::deserialize`.
+pub(crate) fn deserialize_object<RT>(buf: &[u8]) -> Result<RT>
+where
+    RT: Serializable,
+    RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    let archived = rkyv::access::<RT::Archived, RancorError>(buf).location(loc!())?;
+    RT::validate_archived(archived).location(loc!())?;
+    rkyv::deserialize::<RT, RancorError>(archived).location(loc!())
+}
+
 impl Serializable for Request {
+    fn validate_archived(archived: &Self::Archived) -> Result<()> {
+        validate_archived_request(archived)
+    }
+
     fn priority(&self) -> OutboundPriority {
         match self {
             Self::HeartbeatAck { .. }
@@ -673,6 +1529,10 @@ fn single_surface_motion_only(events: &[wayland::PointerEvent]) -> Option<waylan
 }
 
 impl Serializable for Event {
+    fn validate_archived(archived: &Self::Archived) -> Result<()> {
+        validate_archived_event(archived)
+    }
+
     fn priority(&self) -> OutboundPriority {
         match self {
             Self::Selection(wayland::SelectionMessage::Data { .. })
@@ -1594,7 +2454,7 @@ where
             }
             let obj = RecvType::Object(
                 debug_span!("deserialize")
-                    .in_scope(|| rkyv::from_bytes(buf))
+                    .in_scope(|| deserialize_object::<RT>(buf))
                     .location(loc!())?,
             );
             debug!("read obj: {obj:?}");
@@ -1683,6 +2543,7 @@ where
                 let recv_done_complete = Arc::clone(&recv_done);
                 match CompressedTileStream::read_from_stream_with_interleave_and_complete(
                     &mut stream,
+                    Some(TILE_STREAM_CHANNEL_CAPACITY),
                     |tile_stream| {
                         recv_timestamps.insert(tile_stream.header.frame_seq, recv_done);
                         let obj = RecvType::RawBuffer(tile_stream);
@@ -1757,12 +2618,6 @@ where
     }
 }
 
-/// High-water capacity cap for `write_loop`'s reusable rkyv serialization
-/// buffer (`256 KiB` retains `<= 64 KiB` clipboard chunks at `128 KiB`
-/// power-of-two capacity without reallocating, while dropping oversized buffers
-/// so idle RSS does not stay inflated).
-const MAX_RETAINED_SERIALIZE_BUF_BYTES: usize = 256 * 1024;
-
 fn write_serialized_object<W, ST, T>(
     tag: T,
     obj: &ST,
@@ -1782,8 +2637,12 @@ where
     let uncompressed_size = buf.len();
     tag.framed_write(stream).location(loc!())?;
     let compressed_size = compressor.write_framed(&buf, stream).location(loc!())?;
-    if buf.capacity() <= MAX_RETAINED_SERIALIZE_BUF_BYTES {
+    if buf.capacity() <= MAX_RETAINED_OBJECT_BUF_BYTES {
         *serialize_buf = buf;
+    } else {
+        // Release any oversized power-of-two `Block` retained by `rkyv`'s
+        // thread-local `THREAD_ARENA` after serializing a large object.
+        clear_arena();
     }
     Ok((uncompressed_size, compressed_size))
 }
@@ -2473,7 +3332,9 @@ fn handle_incoming_handshake(
         debug!("Failed to configure handshake timeouts on incoming socket: {err}");
         return;
     }
-    let handshake = match ClientHandshake::read_from(&mut stream) {
+    let mut deadline_reader =
+        DeadlineReader::new(&mut stream, Instant::now() + SERVER_HANDSHAKE_READ_TIMEOUT);
+    let handshake = match ClientHandshake::read_from(&mut deadline_reader) {
         Ok(hs) => hs,
         Err(err) => {
             debug!("Rejecting incoming connection with invalid handshake: {err:#}");
@@ -3184,7 +4045,9 @@ where
             ))
         })?;
 
-        let reply = ServerHandshake::read_from(&mut stream).map_err(|err| {
+        let mut deadline_reader =
+            DeadlineReader::new(&mut stream, Instant::now() + CLIENT_HANDSHAKE_TIMEOUT);
+        let reply = ServerHandshake::read_from(&mut deadline_reader).map_err(|err| {
             DisconnectReason::TransportError(format!(
                 "Failed to read server handshake from wprsd: {err:#}"
             ))
