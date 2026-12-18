@@ -37,6 +37,7 @@ use smithay_client_toolkit::shell::xdg::window::Window;
 use crate::prelude::*;
 use crate::serialization::geometry::Point;
 use crate::server::proto_conv::FromSmithay;
+use crate::xwayland_xdg_shell::MAX_WAYLAND_METADATA_BYTES;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::client::XwaylandClientState;
@@ -44,6 +45,10 @@ use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::compositor::resolve_toplevel_parent;
 use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
+use crate::xwayland_xdg_shell::sanitize_wayland_mime;
+use crate::xwayland_xdg_shell::sanitize_wayland_string;
+use crate::xwayland_xdg_shell::truncate_frame_title;
+use crate::xwayland_xdg_shell::utf8_to_latin1;
 use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_x11_surface;
 
@@ -181,6 +186,23 @@ fn sync_x11_transient_parent_and_dialog(state: &mut WprsState, window: &X11Surfa
     }
 }
 
+fn resolve_selection_offer_mime(
+    offer_has_mime: impl Fn(&str) -> bool,
+    requested: &str,
+) -> Option<(String, bool)> {
+    if requested == "STRING" && !offer_has_mime("STRING") {
+        if offer_has_mime("text/plain;charset=utf-8") {
+            Some(("text/plain;charset=utf-8".to_string(), true))
+        } else if offer_has_mime("text/plain") {
+            Some(("text/plain".to_string(), true))
+        } else {
+            None
+        }
+    } else {
+        Some((requested.to_string(), false))
+    }
+}
+
 impl XwmHandler for WprsState {
     fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
         self.compositor_state.xwm.as_mut().unwrap()
@@ -248,61 +270,34 @@ impl XwmHandler for WprsState {
     ) {
         let mut geo = window.geometry();
 
-        if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
-            if let Some(role) = &xwayland_surface.role {
-                // toplevel windows are not allowed to move themselves
-                if !matches!(role, Role::XdgToplevel { .. }) {
-                    if let Some(x) = x
-                        && x != 0
-                    {
-                        geo.loc.x = x;
-                    }
-                    if let Some(y) = y
-                        && y != 0
-                    {
-                        geo.loc.y = y;
-                    }
-                }
-
-                // toplevels are also not allowed to resize themselves after they are configured,
-                // or else their frame will desync with their surface
-                if !matches!(role, Role::XdgToplevel(toplevel) if toplevel.configured) {
-                    if let Some(w) = w
-                        && w > 1
-                    {
-                        geo.size.w = w as i32;
-                    }
-                    if let Some(h) = h
-                        && h > 1
-                    {
-                        geo.size.h = h as i32;
-                    }
-                }
-            }
-        } else {
-            // we don't know when we will be assigned a role, so accept any requested
-            // dimensions.
-            if let Some(x) = x
-                && x != 0
-            {
+        let role = xsurface_from_x11_surface(&mut self.surfaces, &window)
+            .and_then(|xwayland_surface| xwayland_surface.role.as_ref());
+        let (allow_move, allow_resize) = match role {
+            Some(Role::XdgToplevel(toplevel)) => (false, !toplevel.configured),
+            Some(Role::Cursor | Role::XdgPopup(_)) | None => (true, true),
+        };
+        if allow_move {
+            if let Some(x) = x {
                 geo.loc.x = x;
             }
-            if let Some(y) = y
-                && y != 0
-            {
+            if let Some(y) = y {
                 geo.loc.y = y;
             }
+        }
+        if allow_resize {
             if let Some(w) = w
-                && w > 1
+                && w >= 1
             {
-                geo.size.w = w as i32;
+                geo.size.w = i32::try_from(w).unwrap_or(i32::MAX);
             }
             if let Some(h) = h
-                && h > 1
+                && h >= 1
             {
-                geo.size.h = h as i32;
+                geo.size.h = i32::try_from(h).unwrap_or(i32::MAX);
             }
         }
+        geo.size.w = geo.size.w.max(1);
+        geo.size.h = geo.size.h.max(1);
 
         if window.is_mapped() {
             // Under Wayland, windows don't get to resize themselves. Many X apps
@@ -313,12 +308,16 @@ impl XwmHandler for WprsState {
             // trigger a redraw by resizing the window by a small amount and then
             // resizing it back to the original size.
             let mut hack_geo = geo;
-            hack_geo.size.w -= 1;
+            hack_geo.size.w = if geo.size.w > 1 {
+                geo.size.w - 1
+            } else {
+                geo.size.w.saturating_add(1)
+            };
 
-            window.configure(hack_geo).unwrap();
-            window.configure(geo).unwrap();
+            window.configure(hack_geo).log_and_ignore(loc!());
+            window.configure(geo).log_and_ignore(loc!());
         } else {
-            window.configure(geo).unwrap();
+            window.configure(geo).log_and_ignore(loc!());
         }
     }
 
@@ -488,6 +487,9 @@ impl XwmHandler for WprsState {
 
     #[instrument(skip(self, _xwm), level = "debug")]
     fn allow_selection_access(&mut self, _xwm: XwmId, selection: SelectionTarget) -> bool {
+        if !self.has_active_x11_keyboard_focus() {
+            return false;
+        }
         self.client_state()
             .is_some_and(|client_state| match selection {
                 SelectionTarget::Clipboard => client_state.selection_offer.is_some(),
@@ -503,30 +505,50 @@ impl XwmHandler for WprsState {
         mime_type: String,
         fd: OwnedFd,
     ) {
+        if !self.has_active_x11_keyboard_focus() {
+            return;
+        }
+        let Some(mime_type) = sanitize_wayland_mime(&mime_type) else {
+            return;
+        };
         let Some(client_state) = self.client_state() else {
             return;
         };
-        let read_pipe = match selection {
+        let (read_pipe, transcode_to_latin1) = match selection {
             SelectionTarget::Primary => {
                 let Some(cur_offer) = client_state.primary_selection_offer.clone() else {
                     warn!("primary_selection_offer was empty");
                     return;
                 };
-
-                cur_offer.receive(mime_type.clone()).ok()
+                let Some((request_mime, transcode)) = cur_offer.with_mime_types(|m| {
+                    resolve_selection_offer_mime(|t| m.iter().any(|s| s == t), &mime_type)
+                }) else {
+                    return;
+                };
+                (cur_offer.receive(request_mime).ok(), transcode)
             },
             SelectionTarget::Clipboard => {
                 let Some(cur_offer) = client_state.selection_offer.clone() else {
                     warn!("selection_offer was empty");
                     return;
                 };
-                cur_offer.receive(mime_type.clone()).ok()
+                let Some((request_mime, transcode)) = cur_offer.with_mime_types(|m| {
+                    resolve_selection_offer_mime(|t| m.iter().any(|s| s == t), &mime_type)
+                }) else {
+                    return;
+                };
+                (cur_offer.receive(request_mime).ok(), transcode)
             },
         };
 
         if let Some(read_pipe) = read_pipe {
-            debug!(%mime_type, "Starting non-blocking XWayland selection pipe relay.");
-            self.pipe_pump.start_relay(OwnedFd::from(read_pipe), fd);
+            if transcode_to_latin1 {
+                debug!(%mime_type, "Starting non-blocking UTF-8 to Latin-1 selection relay.");
+                self.start_transcoded_selection_relay(OwnedFd::from(read_pipe), fd, utf8_to_latin1);
+            } else {
+                debug!(%mime_type, "Starting non-blocking XWayland selection pipe relay.");
+                self.pipe_pump.start_relay(OwnedFd::from(read_pipe), fd);
+            }
         }
     }
 
@@ -568,21 +590,15 @@ impl XwmHandler for WprsState {
 
         match property {
             WmWindowProperty::Title => {
-                let title = window.title();
-                let committed_size = xwayland_surface
-                    .buffer_attached
-                    .then(|| {
-                        xwayland_surface
-                            .buffer
-                            .as_ref()
-                            .map(|b| (b.metadata.width, b.metadata.height))
-                    })
-                    .flatten();
+                let raw_title = window.title();
+                let title = sanitize_wayland_string(&raw_title, MAX_WAYLAND_METADATA_BYTES);
+                let frame_title = truncate_frame_title(&raw_title);
+                let committed_size = xwayland_surface.committed_logical_size();
                 if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
                     toplevel.local_window.set_title(&title);
                     let matches_committed = toplevel.frame_matches_size(committed_size);
                     if let Some(frame) = toplevel.window_frame.as_mut() {
-                        frame.set_title(title);
+                        frame.set_title(frame_title);
                         if toplevel.configured
                             && !frame.is_hidden()
                             && frame.is_dirty()
@@ -596,25 +612,48 @@ impl XwmHandler for WprsState {
             },
             WmWindowProperty::Class => {
                 if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
-                    toplevel.local_window.set_app_id(window.class());
+                    toplevel.local_window.set_app_id(sanitize_wayland_string(
+                        &window.class(),
+                        MAX_WAYLAND_METADATA_BYTES,
+                    ));
                 }
             },
             WmWindowProperty::NormalHints => {
+                let committed_size = xwayland_surface.committed_logical_size();
+                let logical_size = xwayland_surface.logical_buffer_dims();
                 if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
-                    toplevel.sync_size_hints(&window);
+                    toplevel.sync_size_hints(&window, logical_size);
+                    let resize_in_flight = toplevel.frame_size.is_some()
+                        && !toplevel.frame_matches_size(committed_size);
+                    if toplevel.configured && !resize_in_flight {
+                        toplevel.local_window.wl_surface().commit();
+                    }
+                }
+            },
+            WmWindowProperty::FrameExtents => {
+                let committed_size = xwayland_surface.committed_logical_size();
+                let logical_size = xwayland_surface.logical_buffer_dims();
+                if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role
+                    && toplevel.window_frame.is_none()
+                    && toplevel.configured
+                {
+                    let (w, h) = committed_size.or(logical_size).unwrap_or_else(|| {
+                        (
+                            window.last_configure().size.w,
+                            window.last_configure().size.h,
+                        )
+                    });
+                    if w > 0 && h > 0 {
+                        toplevel.apply_undecorated_window_geometry(&window, w, h);
+                        toplevel.sync_size_hints(&window, Some((w, h)));
+                        toplevel.local_window.wl_surface().commit();
+                    }
                 }
             },
             WmWindowProperty::MotifHints => {
                 let policy = MotifDecorationPolicy::for_x11_surface(&window);
-                let committed_size = xwayland_surface
-                    .buffer_attached
-                    .then(|| {
-                        xwayland_surface
-                            .buffer
-                            .as_ref()
-                            .map(|b| (b.metadata.width, b.metadata.height))
-                    })
-                    .flatten();
+                let committed_size = xwayland_surface.committed_logical_size();
+                let logical_buffer_size = xwayland_surface.logical_buffer_dims();
                 if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
                     let mode_changed = toplevel.sync_decoration_mode(policy);
                     if !toplevel.configured {
@@ -635,7 +674,7 @@ impl XwmHandler for WprsState {
                                 .apply_decoration(
                                     &window,
                                     last_configure.as_ref(),
-                                    xwayland_surface.buffer.as_ref().map(|b| &b.metadata),
+                                    logical_buffer_size,
                                     committed_size,
                                     client_state,
                                     |_, _| Point::from_smithay(cur_loc),

@@ -88,8 +88,10 @@ use crate::xwayland_xdg_shell::classify_wayland_window_type;
 use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::client::XwaylandClientState;
 use crate::xwayland_xdg_shell::client::copy_row_bands_or_full;
+use crate::xwayland_xdg_shell::client::normalize_mime_set;
 use crate::xwayland_xdg_shell::compositor::associate_x11_surface;
 use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
+use crate::xwayland_xdg_shell::sanitize_wayland_mimes;
 
 /// Result of establishing a fresh outer Wayland connection and completing
 /// initial `wl_registry` global enumeration.
@@ -623,9 +625,9 @@ impl<D> EventSource for ReconnectableWaylandSource<D> {
         if self.disconnected || self.pending_disconnect.is_some() {
             return;
         }
-        let should_read = events
-            .into_iter()
-            .any(|(readiness, _)| readiness.readable || readiness.error);
+        // `calloop 0.14.5` hardcodes `Readiness::error = false` on all FDs and
+        // maps `EPOLLERR|EPOLLHUP` into `readable`.
+        let should_read = events.into_iter().any(|(readiness, _)| readiness.readable);
         if should_read && let Some(guard) = guard {
             match guard.read() {
                 Ok(_) => {},
@@ -889,21 +891,30 @@ impl WprsState {
             return;
         };
 
-        let mut advertised = Vec::with_capacity(mime_types.len() + 1);
-        advertised.extend(mime_types.iter().map(String::as_str));
-        advertised.push("_xwayland_xdg_shell_marker");
+        let mut advertised = sanitize_wayland_mimes(mime_types.iter().map(String::as_str));
+        let has_string = advertised.iter().any(|m| m == "STRING");
+        let has_plain_text = advertised
+            .iter()
+            .any(|m| m == "text/plain;charset=utf-8" || m == "text/plain");
+        let synthesized_utf8 = has_string && !has_plain_text;
+        if synthesized_utf8 {
+            advertised.push("text/plain;charset=utf-8".to_string());
+        }
+        let own_mime_set = normalize_mime_set(&advertised);
+        let advertised_refs: Vec<&str> = advertised.iter().map(String::as_str).collect();
 
         let published = match selection {
             SelectionTarget::Clipboard => {
                 client_state.selection_offer = None;
                 let source = client_state
                     .data_device_manager_state
-                    .create_copy_paste_source(&client_state.qh, advertised);
+                    .create_copy_paste_source(&client_state.qh, advertised_refs);
                 source.set_selection(
                     &seat_obj.data_device,
                     client_state.last_implicit_grab_serial,
                 );
                 client_state.selection_source = Some(source);
+                client_state.selection_source_mimes = Some(own_mime_set);
                 true
             },
             SelectionTarget::Primary => {
@@ -913,12 +924,13 @@ impl WprsState {
                     &seat_obj.primary_selection_device,
                 ) {
                     let source = primary_selection_manager_state
-                        .create_selection_source(&client_state.qh, advertised);
+                        .create_selection_source(&client_state.qh, advertised_refs);
                     source.set_selection(
                         primary_selection_device,
                         client_state.last_implicit_grab_serial,
                     );
                     client_state.primary_selection_source = Some(source);
+                    client_state.primary_selection_source_mimes = Some(own_mime_set);
                     true
                 } else {
                     false
@@ -926,11 +938,19 @@ impl WprsState {
             },
         };
 
-        if published && clear_pending_on_publish {
-            match selection {
-                SelectionTarget::Clipboard => self.x11_clipboard_pending_republish = false,
-                SelectionTarget::Primary => self.x11_primary_pending_republish = false,
-            }
+        match selection {
+            SelectionTarget::Clipboard => {
+                self.x11_clipboard_synthesized_utf8 = synthesized_utf8;
+                if published && clear_pending_on_publish {
+                    self.x11_clipboard_pending_republish = false;
+                }
+            },
+            SelectionTarget::Primary => {
+                self.x11_primary_synthesized_utf8 = synthesized_utf8;
+                if published && clear_pending_on_publish {
+                    self.x11_primary_pending_republish = false;
+                }
+            },
         }
     }
 
@@ -941,6 +961,7 @@ impl WprsState {
         selection: SelectionTarget,
         mime_types: Vec<String>,
     ) {
+        let mime_types = sanitize_wayland_mimes(mime_types.iter().map(String::as_str));
         match selection {
             SelectionTarget::Clipboard => {
                 self.x11_owned_clipboard_mimes = Some(mime_types);
@@ -960,10 +981,12 @@ impl WprsState {
         match selection {
             SelectionTarget::Clipboard => {
                 self.x11_owned_clipboard_mimes = None;
+                self.x11_clipboard_synthesized_utf8 = false;
                 self.x11_clipboard_pending_republish = false;
             },
             SelectionTarget::Primary => {
                 self.x11_owned_primary_mimes = None;
+                self.x11_primary_synthesized_utf8 = false;
                 self.x11_primary_pending_republish = false;
             },
         }
@@ -973,6 +996,7 @@ impl WprsState {
         let serial = client_state.last_implicit_grab_serial;
         match selection {
             SelectionTarget::Clipboard => {
+                client_state.selection_source_mimes = None;
                 if let Some(source) = client_state.selection_source.take() {
                     if let Some(seat_obj) = client_state.seat_objects.last() {
                         seat_obj.data_device.unset_selection(serial);
@@ -981,6 +1005,7 @@ impl WprsState {
                 }
             },
             SelectionTarget::Primary => {
+                client_state.primary_selection_source_mimes = None;
                 if let Some(source) = client_state.primary_selection_source.take() {
                     if let Some(seat_obj) = client_state.seat_objects.last()
                         && let Some(primary_selection_device) = &seat_obj.primary_selection_device
@@ -1192,6 +1217,7 @@ impl WprsState {
         drop(old_pool);
 
         // 8. Clear the inner<->outer surface bimap and drop the outer session.
+        self.compositor_state.cleanup_outputs();
         self.surface_bimap.clear();
         if let Some(mut outer) = self.outer.take() {
             for token in outer.session_tokens.drain(..) {

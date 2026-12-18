@@ -23,7 +23,7 @@ fn test_xwayland_xdg_shell_config_defaults_and_ron_roundtrip() {
     let default_cfg = XwaylandXdgShellConfig::default();
     assert!(!default_cfg.auto_reconnect);
     assert_eq!(default_cfg.outer_wayland_display, None);
-    assert_eq!(default_cfg.display, 100);
+    assert_eq!(default_cfg.display, None);
     assert_eq!(default_cfg.wayland_display, "xwayland-xdg-shell-0");
 
     let printed =
@@ -61,7 +61,7 @@ fn test_xwayland_xdg_shell_config_reconnect_and_outer_display_ron_and_cli() {
     empty_cli.apply_to(&mut cfg);
     assert!(cfg.auto_reconnect);
     assert_eq!(cfg.outer_wayland_display.as_deref(), Some("wprs-0"));
-    assert_eq!(cfg.display, 105);
+    assert_eq!(cfg.display, Some(105));
 
     // CLI `--no-auto-reconnect` overrides RON `true`.
     let cli_disable = OptionalXwaylandXdgShellConfig::args_parser()
@@ -90,7 +90,7 @@ fn test_xwayland_xdg_shell_config_reconnect_and_outer_display_ron_and_cli() {
         cfg.outer_wayland_display.as_deref(),
         Some("/run/user/1000/wprs-custom")
     );
-    assert_eq!(cfg.display, 108);
+    assert_eq!(cfg.display, Some(108));
 
     // Conflicting `--auto-reconnect` + `--no-auto-reconnect` fails cleanly.
     assert!(

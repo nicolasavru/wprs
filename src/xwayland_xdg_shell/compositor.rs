@@ -16,13 +16,29 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::fs;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::Permissions;
 use std::io;
+use std::io::Read;
+use std::io::Write;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process;
 use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
 
 use calloop::RegistrationToken;
+use nix::unistd;
 use serde_derive::Deserialize;
 use serde_derive::Serialize;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
@@ -88,6 +104,9 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surfac
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
+use x11rb::errors::ConnectError;
+use x11rb::rust_connection::DefaultStream;
+use x11rb::rust_connection::RustConnection;
 
 use crate::client::proto_conv::IntoSctk;
 use crate::client_utils::FrameDamage;
@@ -127,6 +146,140 @@ where
 {
     pub display: Option<u32>,
     pub env: I,
+}
+
+const MIT_MAGIC_COOKIE_1: &[u8] = b"MIT-MAGIC-COOKIE-1";
+const XAUTH_FAMILY_WILD: u16 = 0xFFFF;
+const X11_DYNAMIC_DISPLAY_FALLBACK_START: u32 = 33;
+const X11_DYNAMIC_DISPLAY_FALLBACK_END: u32 = 1024;
+
+/// Encodes a single `FamilyWild` `MIT-MAGIC-COOKIE-1` `.Xauthority` entry in
+/// big-endian `libXau` binary format (matching any local hostname and display
+/// number so the file can be passed to `Xwayland -auth` before dynamic display
+/// allocation finishes).
+pub(crate) fn encode_xauth_cookie_entry(cookie: [u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + 2 + 2 + 2 + MIT_MAGIC_COOKIE_1.len() + 2 + cookie.len());
+    out.extend_from_slice(&XAUTH_FAMILY_WILD.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // empty address
+    out.extend_from_slice(&0u16.to_be_bytes()); // empty display number
+    out.extend_from_slice(&(MIT_MAGIC_COOKIE_1.len() as u16).to_be_bytes());
+    out.extend_from_slice(MIT_MAGIC_COOKIE_1);
+    out.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
+    out.extend_from_slice(&cookie);
+    out
+}
+
+/// Private `0o600` `.Xauthority` file holding a freshly generated 128-bit
+/// `MIT-MAGIC-COOKIE-1` for a single `Xwayland` instance; removed on [`Drop`].
+#[derive(Debug)]
+pub struct XauthorityFile {
+    path: PathBuf,
+    cookie: [u8; 16],
+}
+
+impl XauthorityFile {
+    /// Creates a uniquely named `0o600` `.Xauthority` file inside `dir` seeded
+    /// with 16 random bytes read from `/dev/urandom`.
+    pub fn create_in(dir: &Path) -> io::Result<Self> {
+        let mut urandom = File::open("/dev/urandom")?;
+        let mut cookie = [0u8; 16];
+        urandom.read_exact(&mut cookie)?;
+        let entry = encode_xauth_cookie_entry(cookie);
+        let pid = process::id();
+        for _ in 0..32 {
+            let mut suffix = [0u8; 8];
+            urandom.read_exact(&mut suffix)?;
+            let suffix_u64 = u64::from_ne_bytes(suffix);
+            let path = dir.join(format!("xwayland-xdg-shell-{pid}-{suffix_u64:016x}.xauth"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    if let Err(err) = file
+                        .write_all(&entry)
+                        .and_then(|()| file.set_permissions(Permissions::from_mode(0o600)))
+                    {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(err);
+                    }
+                    return Ok(Self { path, cookie });
+                },
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Failed to allocate a unique Xauthority filename.",
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn cookie(&self) -> [u8; 16] {
+        self.cookie
+    }
+}
+
+impl Drop for XauthorityFile {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_file(&self.path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            warn!(path = %self.path.display(), "Failed to remove Xauthority file: {err}");
+        }
+    }
+}
+
+/// Connects an `x11rb` [`RustConnection`] to `display_number`, passing
+/// `MIT-MAGIC-COOKIE-1` directly when `auth_cookie` is `Some` (without mutating
+/// process-global `XAUTHORITY`).
+pub(crate) fn connect_x11_display(
+    display_number: u32,
+    auth_cookie: Option<[u8; 16]>,
+) -> std::result::Result<(RustConnection, usize), ConnectError> {
+    if let Some(cookie) = auth_cookie {
+        let sock_path = format!("/tmp/.X11-unix/X{display_number}");
+        let unix_stream = UnixStream::connect(&sock_path)?;
+        let (stream, _peer_addr) = DefaultStream::from_unix_stream(unix_stream)?;
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            MIT_MAGIC_COOKIE_1.to_vec(),
+            cookie.to_vec(),
+        )?;
+        Ok((conn, 0))
+    } else {
+        RustConnection::connect(Some(&format!(":{display_number}")))
+    }
+}
+
+/// Restricts `/tmp/.X11-unix/X<display_number>` to owner-only (`0o600`) after
+/// confirming via `lstat` that the entry is a Unix socket owned by the current
+/// effective UID (avoiding symlink following).
+pub(crate) fn tighten_x11_socket_permissions(display_number: u32) {
+    let path = format!("/tmp/.X11-unix/X{display_number}");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            warn!(%path, "Failed to inspect X11 socket permissions: {err}");
+            return;
+        },
+    };
+    let euid = unistd::geteuid().as_raw();
+    if !meta.file_type().is_socket() || meta.uid() != euid {
+        warn!(%path, "Refusing to chmod X11 socket that is not a socket owned by current UID.");
+        return;
+    }
+    if let Err(err) = fs::set_permissions(&path, Permissions::from_mode(0o600)) {
+        warn!(%path, "Failed to restrict X11 socket permissions to 0600: {err}");
+    }
 }
 
 /// Clears keyboard, clipboard, and primary selection focus on `seat`.
@@ -346,6 +499,7 @@ pub struct WprsCompositorState {
 
     pub xwm: Option<X11Wm>,
     pub x11_display_number: Option<u32>,
+    pub(crate) xauthority_file: Option<XauthorityFile>,
     pub(crate) x11_shape_mirror: Option<X11ShapeMirror>,
 }
 
@@ -399,6 +553,7 @@ impl WprsCompositorState {
             pressed_buttons: HashSet::new(),
             xwm: None,
             x11_display_number: None,
+            xauthority_file: None,
             x11_shape_mirror: None,
         })
     }
@@ -409,6 +564,20 @@ impl WprsCompositorState {
         decoration_behavior: DecorationBehavior,
     ) -> Result<Self> {
         Self::new_without_xwayland(dh, decoration_behavior)
+    }
+
+    pub(crate) fn xauthority_path(&self) -> Option<&Path> {
+        self.xauthority_file.as_ref().map(XauthorityFile::path)
+    }
+
+    pub(crate) fn x11_auth_cookie(&self) -> Option<[u8; 16]> {
+        self.xauthority_file.as_ref().map(XauthorityFile::cookie)
+    }
+
+    pub(crate) fn cleanup_outputs(&self) {
+        for (output, _) in self.outputs.values() {
+            output.cleanup();
+        }
     }
 
     pub fn new<K, V, I>(
@@ -423,19 +592,87 @@ impl WprsCompositorState {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        let state = Self::new_without_xwayland(dh.clone(), decoration_behavior).location(loc!())?;
+        Self::new_with_xauth(
+            dh,
+            event_loop_handle,
+            decoration_behavior,
+            xwayland_options,
+            None,
+            registration_tokens,
+        )
+    }
+
+    pub fn new_with_xauth<K, V, I>(
+        dh: DisplayHandle,
+        event_loop_handle: &LoopHandle<'static, WprsState>,
+        decoration_behavior: DecorationBehavior,
+        xwayland_options: XwaylandOptions<K, V, I>,
+        xauth: Option<XauthorityFile>,
+        registration_tokens: &mut Vec<RegistrationToken>,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        let mut state =
+            Self::new_without_xwayland(dh.clone(), decoration_behavior).location(loc!())?;
+        let auth_cookie = xauth.as_ref().map(XauthorityFile::cookie);
+        let mut extra_args: Vec<OsString> = Vec::new();
+        if let Some(auth) = &xauth {
+            extra_args.push(OsString::from("-auth"));
+            extra_args.push(auth.path().as_os_str().to_os_string());
+        }
+        state.xauthority_file = xauth;
 
         let requested_display = xwayland_options.display;
-        let (xwayland, client) = match XWayland::spawn(
-            &dh,
-            requested_display,
-            xwayland_options.env,
-            [] as [&OsStr; 0],
-            false,
-            Stdio::inherit(),
-            Stdio::inherit(),
-            |_| {},
-        ) {
+        let env_pairs: Vec<(OsString, OsString)> = xwayland_options
+            .env
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_os_string(), v.as_ref().to_os_string()))
+            .collect();
+        let spawn_once = |display: Option<u32>| {
+            XWayland::spawn(
+                &dh,
+                display,
+                env_pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_os_str(), v.as_os_str())),
+                extra_args.iter().map(OsString::as_os_str),
+                false,
+                Stdio::inherit(),
+                Stdio::inherit(),
+                |_| {},
+            )
+        };
+        let spawned = match spawn_once(requested_display) {
+            Ok(pair) => Ok(pair),
+            Err(err) if requested_display.is_none() && err.kind() == io::ErrorKind::AddrInUse => {
+                // Smithay's `display = None` probes only `0..=32`; continue
+                // probing higher display numbers before giving up on busy hosts.
+                let mut result = Err(err);
+                for candidate in
+                    X11_DYNAMIC_DISPLAY_FALLBACK_START..=X11_DYNAMIC_DISPLAY_FALLBACK_END
+                {
+                    match spawn_once(Some(candidate)) {
+                        Ok(pair) => {
+                            result = Ok(pair);
+                            break;
+                        },
+                        Err(next_err) if next_err.kind() == io::ErrorKind::AddrInUse => {
+                            result = Err(next_err);
+                        },
+                        Err(next_err) => {
+                            result = Err(next_err);
+                            break;
+                        },
+                    }
+                }
+                result
+            },
+            Err(err) => Err(err),
+        };
+        let (xwayland, client) = match spawned {
             Ok(pair) => pair,
             Err(err) => {
                 let message = format_xwayland_spawn_error(requested_display, &err);
@@ -448,6 +685,7 @@ impl WprsCompositorState {
                 x11_socket,
                 display_number,
             } => {
+                tighten_x11_socket_permissions(display_number);
                 let wm = X11Wm::start_wm(
                     data.event_loop_handle.clone(),
                     &data.compositor_state.dh,
@@ -457,8 +695,10 @@ impl WprsCompositorState {
                 .expect("Failed to attach X11 Window Manager.");
 
                 // Oh Java...
-                wmname::set_wmname(Some(&format!(":{display_number}")), "LG3D")
-                    .expect("Failed to set WM name.");
+                if let Err(err) = wmname::set_wmname_with_auth(display_number, auth_cookie, "LG3D")
+                {
+                    warn!(display_number, "Failed to update WM name: {err:#}");
+                }
 
                 data.compositor_state.xwm = Some(wm);
                 data.on_xwayland_ready(display_number);
@@ -511,6 +751,7 @@ impl WprsCompositorState {
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn destroy_output_by_id(&mut self, output_id: u32) -> Option<Output> {
         if let Some((_, (local_output, global_id))) = self.outputs.remove_entry(&output_id) {
+            local_output.cleanup();
             self.dh.remove_global::<WprsState>(global_id);
             Some(local_output)
         } else {
@@ -555,7 +796,7 @@ impl SelectionHandler for WprsState {
         _seat: Seat<Self>,
         _user_data: &Self::SelectionUserData,
     ) {
-        error!("new_selection called");
+        error!("send_selection called");
     }
 }
 

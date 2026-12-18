@@ -22,6 +22,7 @@ use smithay_client_toolkit::seat::pointer::BTN_RIGHT;
 use smithay_client_toolkit::seat::pointer::PointerData;
 use smithay_client_toolkit::seat::pointer::PointerEvent;
 use smithay_client_toolkit::seat::pointer::PointerEventKind;
+use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::window::DecorationMode;
 use tracing::warn;
 
@@ -176,6 +177,7 @@ pub fn handle_window_frame_pointer_event(
         return Ok(());
     };
 
+    let committed_size = xwayland_surface.committed_logical_size();
     let Some(outer) = state.outer.as_mut() else {
         return Ok(());
     };
@@ -188,6 +190,7 @@ pub fn handle_window_frame_pointer_event(
                 .handle_frame_pointer_event(
                     &mut outer.client_state,
                     &x11_surface,
+                    committed_size,
                     conn,
                     pointer,
                     event,
@@ -329,6 +332,7 @@ impl XWaylandXdgToplevel {
         &mut self,
         client_state: &mut XwaylandClientState,
         x11_surface: &X11Surface,
+        committed_size: Option<(i32, i32)>,
         conn: &Connection,
         pointer: &WlPointer,
         event: &PointerEvent,
@@ -353,11 +357,14 @@ impl XWaylandXdgToplevel {
             }
         }
 
+        let matches_committed = self.frame_matches_size(committed_size);
         if let Some(frame) = self.window_frame.as_mut()
             && !frame.is_hidden()
             && frame.is_dirty()
+            && frame.draw()
+            && matches_committed
         {
-            frame.draw();
+            self.local_window.wl_surface().commit();
         }
 
         Ok(())

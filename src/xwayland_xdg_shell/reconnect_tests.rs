@@ -38,9 +38,7 @@ fn test_retained_buffer_create_partial_damage_resize_and_clear() {
         }
     }
 
-    let ptr1 = frame1.as_ptr();
-    // SAFETY: `frame1` is a live initialized slice of 64 bytes for the duration of `bp1`.
-    let bp1 = unsafe { BufferPointer::new(&ptr1, frame1.len()) };
+    let bp1 = BufferPointer::from_slice(&frame1);
     let mut retained = RetainedBuffer::from_buffer_pointer(meta, bp1).unwrap();
     assert_eq!(retained.metadata, meta);
     assert_eq!(retained.pixels, frame1);
@@ -50,9 +48,7 @@ fn test_retained_buffer_create_partial_damage_resize_and_clear() {
     for byte in 0..16usize {
         frame2[16 + byte] = 0xA0 + byte as u8;
     }
-    let ptr2 = frame2.as_ptr();
-    // SAFETY: `frame2` is a live initialized slice of 64 bytes for the duration of `bp2`.
-    let bp2 = unsafe { BufferPointer::new(&ptr2, frame2.len()) };
+    let bp2 = BufferPointer::from_slice(&frame2);
     retained
         .update_from_buffer_pointer(meta, bp2, &[SerRectangle::new(0, 1, 4, 1)])
         .unwrap();
@@ -68,9 +64,7 @@ fn test_retained_buffer_create_partial_damage_resize_and_clear() {
     // Dimension/format change reallocates and copies the new frame cleanly.
     let meta_small = make_metadata(2, 3, BufferFormat::Xrgb8888);
     let frame3: Vec<u8> = (0u8..24u8).map(|v| v.wrapping_mul(3)).collect();
-    let ptr3 = frame3.as_ptr();
-    // SAFETY: `frame3` is a live initialized slice of 24 bytes for the duration of `bp3`.
-    let bp3 = unsafe { BufferPointer::new(&ptr3, frame3.len()) };
+    let bp3 = BufferPointer::from_slice(&frame3);
     retained
         .update_from_buffer_pointer(meta_small, bp3, &[SerRectangle::new(0, 0, 1, 1)])
         .unwrap();
@@ -93,9 +87,7 @@ fn test_retained_buffer_create_partial_damage_resize_and_clear() {
     assert!(RetainedBuffer::from_slice(invalid_meta, &padded).is_none());
 
     // Short `BufferPointer` fails loudly.
-    let short_ptr = frame3.as_ptr();
-    // SAFETY: `frame3` has 24 initialized bytes, so length 16 is valid.
-    let short_bp = unsafe { BufferPointer::new(&short_ptr, 16) };
+    let short_bp = BufferPointer::from_slice(&frame3[..16]);
     assert!(RetainedBuffer::from_buffer_pointer(meta_small, short_bp).is_err());
     assert!(
         retained
@@ -4266,18 +4258,9 @@ mod wire_tests {
             let snap = server2.snapshot.lock().unwrap();
             assert_eq!(
                 snap.clipboard_selections[0],
-                vec![
-                    "text/plain;charset=utf-8".to_owned(),
-                    "_xwayland_xdg_shell_marker".to_owned(),
-                ],
+                vec!["text/plain;charset=utf-8".to_owned()],
             );
-            assert_eq!(
-                snap.primary_selections[0],
-                vec![
-                    "UTF8_STRING".to_owned(),
-                    "_xwayland_xdg_shell_marker".to_owned(),
-                ],
-            );
+            assert_eq!(snap.primary_selections[0], vec!["UTF8_STRING".to_owned()],);
         }
 
         // An outer clipboard offer supersedes X11's clipboard ownership (while

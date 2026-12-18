@@ -316,6 +316,70 @@ fn test_masked_retained_buffer_promotes_xrgb_to_argb() {
     );
 }
 
+#[test]
+fn test_shape_rect_count_intersection_and_area_caps() {
+    // Empty shape stays empty (distinct from None / unshaped).
+    assert!(cap_shape_rects(Vec::new()).is_empty());
+
+    // Lists larger than MAX_SHAPE_RECTS collapse to a single bounding box.
+    let many: Vec<X11Rectangle> = (0..(MAX_SHAPE_RECTS + 20) as i16)
+        .map(|i| X11Rectangle {
+            x: i * 2,
+            y: i,
+            width: 2,
+            height: 2,
+        })
+        .collect();
+    let capped = cap_shape_rects(many);
+    assert_eq!(capped.len(), 1);
+    assert_eq!(capped[0].x, 0);
+    assert_eq!(capped[0].y, 0);
+
+    // 20 horizontal x 20 vertical stripes produce 400 intersections (> 256),
+    // which must collapse cleanly to a single bounding-box intersection.
+    let horiz: Vec<X11Rectangle> = (0..20i16)
+        .map(|i| X11Rectangle {
+            x: 0,
+            y: i * 2,
+            width: 40,
+            height: 1,
+        })
+        .collect();
+    let vert: Vec<X11Rectangle> = (0..20i16)
+        .map(|i| X11Rectangle {
+            x: i * 2,
+            y: 0,
+            width: 1,
+            height: 40,
+        })
+        .collect();
+    let region = x11_shape_input_region(Some(&horiz), Some(&vert), 1).unwrap();
+    assert_eq!(
+        region,
+        Region::from_rects([RegionRect {
+            kind: RectangleKind::Add,
+            rect: SerRectangle::new(0, 0, 39, 39),
+        }])
+    );
+
+    // Many overlapping full-window rects hit the masked-area cap and still
+    // produce the exact bounding-box mask.
+    let overlapping = vec![
+        X11Rectangle {
+            x: 1,
+            y: 0,
+            width: 3,
+            height: 2,
+        };
+        200
+    ];
+    let src = vec![0x77u8; 4 * 2 * 4];
+    let mut dst = vec![0u8; 4 * 2 * 4];
+    apply_bounding_shape_mask(&src, &mut dst, 4, 2, 16, true, &overlapping);
+    assert_eq!(&dst[0..4], &[0, 0, 0, 0]);
+    assert_eq!(&dst[4..8], &[0x77, 0x77, 0x77, 0xFF]);
+}
+
 #[cfg(not(miri))]
 mod wire_tests {
     use std::collections::HashMap;

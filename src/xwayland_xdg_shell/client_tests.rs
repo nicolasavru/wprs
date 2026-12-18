@@ -24,9 +24,7 @@ fn apply_frame(
     height: i32,
     stride: usize,
 ) -> Option<Option<Vec<RowBand>>> {
-    let ptr = frame.as_ptr();
-    // SAFETY: `frame` outlives `data` within this call.
-    let data = unsafe { BufferPointer::new(&ptr, frame.len()) };
+    let data = BufferPointer::from_slice(frame);
     let mut written = None;
     write_xwayland_swapchain(
         slots,
@@ -433,6 +431,72 @@ fn test_active_selection_source_guard() {
     // Cancelling the active source clears it.
     assert!(clear_if_active_source(&mut active, &2, |v| v));
     assert_eq!(active, None);
+}
+
+#[test]
+fn test_gtk_frame_extents_size_hint_deltas_and_selection_echo_helpers() {
+    // Valid _GTK_FRAME_EXTENTS pass through; negative/overflowing collapse to 0.
+    assert_eq!(
+        validated_gtk_frame_extents(20, 20, 16, 24, 800, 600),
+        (20, 20, 16, 24)
+    );
+    assert_eq!(
+        validated_gtk_frame_extents(-5, 10, 0, 4, 100, 100),
+        (0, 10, 0, 4)
+    );
+    assert_eq!(
+        validated_gtk_frame_extents(400, 400, 0, 0, 800, 600),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        validated_gtk_frame_extents(i32::MAX, 1, 0, 0, 800, 600),
+        (0, 0, 0, 0)
+    );
+
+    // Zero axes stay unconstrained (0); positive axes shift and clamp to >= 1.
+    assert_eq!(
+        adjust_xdg_size_hints_delta(Some((400, 0)), Some((400, 300)), 16, 38),
+        (Some((416, 0)), Some((416, 338)))
+    );
+    assert_eq!(
+        adjust_xdg_size_hints_delta(Some((10, 20)), Some((10, 20)), -50, -5),
+        (Some((1, 15)), Some((1, 15)))
+    );
+
+    // Own-source echo detection requires an active uncancelled source with
+    // matching MIME set (no fake marker MIME needed).
+    let own = normalize_mime_set(&["text/plain;charset=utf-8".to_string()]);
+    assert!(is_own_selection_echo(
+        true,
+        Some(&own),
+        &["text/plain;charset=utf-8".to_string()]
+    ));
+    assert!(!is_own_selection_echo(
+        false,
+        Some(&own),
+        &["text/plain;charset=utf-8".to_string()]
+    ));
+    assert!(!is_own_selection_echo(
+        true,
+        Some(&own),
+        &["text/html".to_string()]
+    ));
+
+    // Legacy STRING is appended when host offers UTF-8/plain text.
+    assert_eq!(
+        outer_offer_mimes_for_x11(&["text/plain;charset=utf-8".to_string()]),
+        vec!["text/plain;charset=utf-8".to_string(), "STRING".to_string()]
+    );
+    assert_eq!(
+        outer_offer_mimes_for_x11(&["image/png".to_string()]),
+        vec!["image/png".to_string()]
+    );
+
+    assert!(should_grab_popup(Some(WmWindowType::PopupMenu)));
+    assert!(should_grab_popup(None));
+    assert!(!should_grab_popup(Some(WmWindowType::Tooltip)));
+    assert!(!should_grab_popup(Some(WmWindowType::Dnd)));
+    assert!(!should_grab_popup(Some(WmWindowType::Notification)));
 }
 
 #[test]

@@ -124,3 +124,79 @@ fn test_classify_dialog_hint() {
         }
     }
 }
+
+#[test]
+fn test_sanitize_wayland_strings_mimes_and_frame_title() {
+    // Interior NUL truncates; control chars are stripped.
+    assert_eq!(
+        sanitize_wayland_string("hello\x07world\x1b[31m\0secret", 64),
+        "helloworld[31m"
+    );
+    assert_eq!(sanitize_wayland_string("\0only-nul", 64), "");
+
+    // Multi-byte UTF-8 truncation never splits a scalar value.
+    let accent = "é".repeat(10); // 20 bytes
+    assert_eq!(sanitize_wayland_string(&accent, 5), "éé");
+    assert_eq!(
+        sanitize_wayland_string(&"a".repeat(5000), MAX_WAYLAND_METADATA_BYTES).len(),
+        MAX_WAYLAND_METADATA_BYTES
+    );
+
+    // Frame title caps at MAX_FRAME_TITLE_CHARS scalar values with ellipsis.
+    let exact = "x".repeat(MAX_FRAME_TITLE_CHARS);
+    assert_eq!(truncate_frame_title(&exact), exact);
+    let long = "é".repeat(MAX_FRAME_TITLE_CHARS + 50);
+    let truncated = truncate_frame_title(&long);
+    assert_eq!(truncated.chars().count(), MAX_FRAME_TITLE_CHARS);
+    assert!(truncated.ends_with('…'));
+    assert_eq!(truncate_frame_title("abc\0def"), "abc");
+
+    // MIME sanitization rejects empty, NUL, ctrl, whitespace, oversized, and
+    // X11 control atoms, while deduplicating and capping count.
+    assert_eq!(sanitize_wayland_mime(""), None);
+    assert_eq!(sanitize_wayland_mime("text/plain\0x"), None);
+    assert_eq!(sanitize_wayland_mime("text/plain\n"), None);
+    assert_eq!(sanitize_wayland_mime("text/ plain"), None);
+    assert_eq!(sanitize_wayland_mime("MULTIPLE"), None);
+    assert_eq!(sanitize_wayland_mime("SAVE_TARGETS"), None);
+    assert_eq!(
+        sanitize_wayland_mime(&"a".repeat(MAX_WAYLAND_MIME_BYTES + 1)),
+        None
+    );
+    assert_eq!(
+        sanitize_wayland_mime("text/plain;charset=utf-8").as_deref(),
+        Some("text/plain;charset=utf-8")
+    );
+
+    let many: Vec<String> = (0..(MAX_WAYLAND_MIME_COUNT + 40))
+        .map(|i| format!("application/x-test-{i}"))
+        .collect();
+    let capped = sanitize_wayland_mimes(many.iter().map(String::as_str));
+    assert_eq!(capped.len(), MAX_WAYLAND_MIME_COUNT);
+    assert_eq!(
+        sanitize_wayland_mimes(["text/plain", "text/plain", "bad\0", "MULTIPLE"]),
+        vec!["text/plain".to_string()]
+    );
+}
+
+#[test]
+fn test_utf8_latin1_selection_transcoding_and_logical_buffer_size() {
+    assert_eq!(utf8_to_latin1("café €!".as_bytes()), b"caf\xe9 ?!");
+    assert_eq!(utf8_to_latin1(&[0xFF, b'a']), b"?a");
+    assert_eq!(latin1_to_utf8(b"caf\xe9!"), "café!".as_bytes());
+    assert_eq!(utf8_to_latin1(b""), b"");
+    assert_eq!(latin1_to_utf8(b""), b"");
+
+    assert_eq!(
+        logical_buffer_size(800, 600, 2, SctkTransform::Normal),
+        (400, 300)
+    );
+    assert_eq!(
+        logical_buffer_size(800, 600, 2, SctkTransform::_90),
+        (300, 400)
+    );
+    assert_eq!(
+        logical_buffer_size(800, 600, 0, SctkTransform::Flipped270),
+        (600, 800)
+    );
+}

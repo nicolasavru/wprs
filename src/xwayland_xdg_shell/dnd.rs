@@ -87,6 +87,8 @@ use crate::pipe_pump;
 use crate::prelude::*;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::client::pointer_global_location;
+use crate::xwayland_xdg_shell::sanitize_wayland_mime;
+use crate::xwayland_xdg_shell::sanitize_wayland_mimes;
 
 const OUTGOING_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const OUTGOING_ACTIONS_FALLBACK_DELAY: Duration = Duration::from_millis(50);
@@ -1181,11 +1183,13 @@ impl WprsState {
             return true;
         };
 
+        let sanitized_mimes =
+            sanitize_wayland_mimes(metadata.mime_types.iter().map(String::as_str));
         let drag_source = client_state
             .data_device_manager_state
             .create_drag_and_drop_source(
                 &client_state.qh,
-                metadata.mime_types.iter().map(String::as_str),
+                sanitized_mimes.iter().map(String::as_str),
                 sctk_actions,
             );
         drag_source.start_drag(
@@ -1359,6 +1363,7 @@ impl WprsState {
             incoming.last_chosen_action,
             first_mime.as_deref(),
         );
+        let mime = mime.and_then(|m| sanitize_wayland_mime(&m));
         if incoming.last_sent_mime.as_ref() == Some(&mime) && incoming.last_sent_action == preferred
         {
             return;
@@ -1509,7 +1514,8 @@ impl WprsState {
             return;
         }
 
-        let first_mime = drag_offer.with_mime_types(|mimes| mimes.first().cloned());
+        let first_mime =
+            drag_offer.with_mime_types(|mimes| mimes.iter().find_map(|m| sanitize_wayland_mime(m)));
         let supported = if drag_offer.source_actions.is_empty() {
             SctkDndAction::Copy
         } else {
@@ -1648,7 +1654,8 @@ impl WprsState {
             return;
         }
 
-        let mime_types = drag_offer.with_mime_types(<[String]>::to_vec);
+        let mime_types = drag_offer
+            .with_mime_types(|mimes| sanitize_wayland_mimes(mimes.iter().map(String::as_str)));
         let metadata = sctk_actions_to_source_metadata(
             mime_types,
             drag_offer.source_actions,

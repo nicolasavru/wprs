@@ -501,10 +501,18 @@ mod wire {
                                 if ptr.is_null() {
                                     return (spec.width, spec.height, pool_len, Vec::new());
                                 }
-                                let byte_len = (spec.height.max(0) as usize)
-                                    .saturating_mul(spec.stride.max(0) as usize);
-                                let start = (spec.offset.max(0) as usize).min(pool_len);
-                                let end = start.saturating_add(byte_len).min(pool_len);
+                                let Some((start, end)) = usize::try_from(spec.offset)
+                                    .ok()
+                                    .zip(usize::try_from(spec.height).ok())
+                                    .zip(usize::try_from(spec.stride).ok())
+                                    .and_then(|((offset, height), stride)| {
+                                        let byte_len = height.checked_mul(stride)?;
+                                        let end = offset.checked_add(byte_len)?;
+                                        (end <= pool_len).then_some((offset, end))
+                                    })
+                                else {
+                                    return (spec.width, spec.height, pool_len, Vec::new());
+                                };
                                 // SAFETY: `ptr` is checked non-null above, `u8`
                                 // has alignment 1, and Smithay's
                                 // `shm::with_buffer_contents` provides a single
