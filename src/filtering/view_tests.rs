@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::mem::MaybeUninit;
 use std::thread;
 
 use super::DisjointImageMut;
+use super::EncodeImage;
 use super::ImagePointer;
+use super::OwnedImagePointer;
 use crate::buffer_pointer::BufferPointer;
+use crate::serialization::framing::TileRect;
 use crate::vec4u8::Vec4u8;
 
 #[test]
@@ -121,7 +125,6 @@ fn disjoint_image_mut_parallel_row_mut_and_readback_provenance() {
 
 #[test]
 fn disjoint_image_mut_in_place_const_buf_and_uninit_provenance() {
-    use std::mem::MaybeUninit;
     use std::ptr;
 
     let mut buf: Vec<u8> = (0..64u8).collect();
@@ -269,4 +272,66 @@ fn image_pointer_rejects_oob_sub_row() {
     let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
     let img = ImagePointer::new(bp, 8, 4, 8);
     let _ = img.sub_row(0, 6, 3);
+}
+
+#[test]
+fn owned_image_pointer_rect_scope_and_rows_in_rect_miri_safe() {
+    const STRIDE: usize = 11;
+    const H: usize = 6;
+    let rect = TileRect {
+        x: 3,
+        y: 2,
+        w: 5,
+        h: 3,
+    };
+    // Leave pixels outside `rect` uninitialized to verify `OwnedImagePointer::from_raw_rect`
+    // and `ImageRows` never form references over or read past sibling uninit regions.
+    let mut shadow = vec![MaybeUninit::<Vec4u8>::uninit(); H * STRIDE];
+    for ry in 0..rect.h as usize {
+        for rx in 0..rect.w as usize {
+            let y = rect.y as usize + ry;
+            let x = rect.x as usize + rx;
+            shadow[y * STRIDE + x].write(Vec4u8(x as u8, y as u8, (ry * 7 + rx) as u8, 0xFF));
+        }
+    }
+    let rect_ptr = shadow
+        .as_ptr()
+        .wrapping_add(rect.y as usize * STRIDE + rect.x as usize)
+        .cast::<Vec4u8>();
+    // SAFETY: Every pixel inside `rect` was initialized above, `shadow` stays
+    // live and unmutated for the scope, and `rect_ptr` is aligned for `Vec4u8`.
+    let owned = unsafe { OwnedImagePointer::from_raw_rect(rect_ptr, rect, STRIDE) };
+    let enc = EncodeImage::Owned(owned);
+    assert_eq!(enc.origin(), (rect.x, rect.y));
+
+    let sub = TileRect {
+        x: 4,
+        y: 3,
+        w: 4,
+        h: 2,
+    };
+    let (local_img, local_rect) = enc.view_rect(sub);
+    assert_eq!(
+        local_rect,
+        TileRect {
+            x: 1,
+            y: 1,
+            w: 4,
+            h: 2
+        }
+    );
+
+    let mut rows = local_img.rows_in_rect(local_rect);
+    assert_eq!(rows.len(), 2);
+    let mut ry = 0usize;
+    while let Some(row) = rows.next() {
+        assert_eq!(rows.len(), 1 - ry);
+        assert_eq!(row.len(), 4);
+        for (rx, px) in (&row).into_iter().enumerate() {
+            assert_eq!(px.0, (sub.x as usize + rx) as u8);
+            assert_eq!(px.1, (sub.y as usize + ry) as u8);
+        }
+        ry += 1;
+    }
+    assert_eq!(ry, 2);
 }

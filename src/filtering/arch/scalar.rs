@@ -747,9 +747,8 @@ impl PaletteKernel for ScalarKernel {
     }
 
     #[inline(always)]
-    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
-        // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
-        unsafe { scan_bimodal_row_scalar(row_ptr, tw) }
+    fn scan_bimodal_row(self, row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
+        scan_bimodal_row_scalar(row)
     }
 
     #[inline(always)]

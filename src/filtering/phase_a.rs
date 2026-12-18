@@ -1597,11 +1597,7 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
         for ry in 0..h {
             if pf_rows && ry + prefetch::COLD_FILL_ROW_LOOKAHEAD < h {
                 let pf_off = (y0 + ry + prefetch::COLD_FILL_ROW_LOOKAHEAD) * stride + x_bytes;
-                // SAFETY: Validated `last_end <= src.len()` above and
-                // `ry + COLD_FILL_ROW_LOOKAHEAD < h`.
-                unsafe {
-                    prefetch::row_nta(src.ptr().add(pf_off), row_bytes);
-                }
+                prefetch::row_nta(src.ptr().wrapping_add(pf_off), row_bytes);
             }
             let row_off = (y0 + ry) * stride + x_bytes;
             // SAFETY: Validated `last_end <= src.len()` above, and caller
@@ -1624,11 +1620,7 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
     for ry in 0..h {
         if pf_rows && ry + prefetch::COLD_FILL_ROW_LOOKAHEAD < h {
             let pf_off = (y0 + ry + prefetch::COLD_FILL_ROW_LOOKAHEAD) * stride + x_bytes;
-            // SAFETY: Validated `last_end <= src.len()` above and
-            // `ry + COLD_FILL_ROW_LOOKAHEAD < h`.
-            unsafe {
-                prefetch::row_nta(src.ptr().add(pf_off), row_bytes);
-            }
+            prefetch::row_nta(src.ptr().wrapping_add(pf_off), row_bytes);
         }
         let row_off = (y0 + ry) * stride + x_bytes;
         if !solid && (!HAS_ALPHA || !all_opaque) {

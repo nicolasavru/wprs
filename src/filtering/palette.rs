@@ -23,6 +23,7 @@
 use std::mem::MaybeUninit;
 use std::slice;
 
+use crate::buffer_pointer::BufferPointer;
 use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
@@ -170,29 +171,27 @@ unsafe fn load_pixel_le(row_ptr: *const Vec4u8, x: usize) -> u32 {
 }
 
 /// Portable scalar reference for [`PaletteKernel::scan_bimodal_row`]: counts
-/// `(smooth_cnt, sharp_cnt, edge_runs)` over the `tw - 1` horizontal adjacent
-/// pixel pairs in `row_ptr[..tw]`, ignoring byte 3 (alpha / padding).
+/// `(smooth_cnt, sharp_cnt, edge_runs)` over the `row.len() - 1` horizontal
+/// adjacent pixel pairs in `row`, ignoring byte 3 (alpha / padding).
 ///
-/// # Safety
-/// `row_ptr` must be valid for `tw` `Vec4u8` reads (`tw >= 2`).
+/// # Panics
+/// Panics if `row.len() < 2`.
 #[inline(always)]
-pub(crate) unsafe fn scan_bimodal_row_scalar(
-    row_ptr: *const Vec4u8,
-    tw: usize,
-) -> (usize, usize, usize) {
-    debug_assert!(tw >= 2);
-    // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
-    let mut prev = unsafe { load_pixel_le(row_ptr, 0) };
+pub(crate) fn scan_bimodal_row_scalar(row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
+    assert!(
+        row.len() >= 2,
+        "scan_bimodal_row requires at least 2 pixels."
+    );
+    let mut iter = (&row).into_iter();
+    let mut prev = iter.next().unwrap();
     let mut smooth = 0usize;
     let mut sharp = 0usize;
     let mut runs = 0usize;
     let mut prev_sharp = false;
-    for x in 1..tw {
-        // SAFETY: `x < tw` and `row_ptr` is valid for `tw` reads.
-        let cur = unsafe { load_pixel_le(row_ptr, x) };
-        let db = (cur as u8).abs_diff(prev as u8);
-        let dg = ((cur >> 8) as u8).abs_diff((prev >> 8) as u8);
-        let dr = ((cur >> 16) as u8).abs_diff((prev >> 16) as u8);
+    for cur in iter {
+        let db = cur.0.abs_diff(prev.0);
+        let dg = cur.1.abs_diff(prev.1);
+        let dr = cur.2.abs_diff(prev.2);
         let d = db.max(dg).max(dr);
         if d <= BIMODAL_SMOOTH_MAX_DELTA {
             smooth += 1;
@@ -228,14 +227,11 @@ pub(crate) fn is_bimodal_text_safe_with<K: PaletteKernel>(
     rect: TileRect,
     min_row_runs: usize,
 ) -> bool {
-    let x0 = rect.x as usize;
-    let y0 = rect.y as usize;
     let tw = rect.w as usize;
     let th = rect.h as usize;
     if tw < 2 || th < BIMODAL_MIN_TEXT_ROWS {
         return false;
     }
-    let _ = img.assert_rect_in_bounds(rect);
 
     let stride_px = img.stride();
     let row_pairs = tw - 1;
@@ -251,41 +247,31 @@ pub(crate) fn is_bimodal_text_safe_with<K: PaletteKernel>(
     let mut scanned_pairs = 0usize;
     let pf_rows = stride_px > tw && stride_px * 4 >= super::prefetch::MIN_PAGE_STRIDE_BYTES;
 
-    // SAFETY: `img.assert_rect_in_bounds(rect)` verified `x0 + tw <= img.width()`
-    // and `y0 + th <= img.height()` above.
-    let mut row_ptr = unsafe { img.row_ptr(y0).add(x0) };
-    for ry in 0..th {
-        if pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-            // SAFETY: `y0 + ry + PHASE_B_ROW_LOOKAHEAD < y0 + th <= img.height()` and `x0 + tw <= img.width()`.
-            unsafe {
-                super::prefetch::row_t0(
-                    row_ptr
-                        .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                        .cast::<u8>(),
-                    tw * 4,
-                );
-            }
+    let mut rows = img.rows_in_rect(rect);
+    while let Some(row) = rows.next() {
+        let rem = rows.len();
+        if pf_rows && rem >= super::prefetch::PHASE_B_ROW_LOOKAHEAD {
+            super::prefetch::row_t0(
+                row.ptr()
+                    .wrapping_add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                    .cast::<u8>(),
+                tw * 4,
+            );
         }
-        // SAFETY: `row_ptr` is valid for `tw >= 2` `Vec4u8` reads.
-        let (row_smooth, row_sharp, row_runs) = unsafe { kernel.scan_bimodal_row(row_ptr, tw) };
-        debug_assert!(row_smooth + row_sharp <= row_pairs);
+        let (row_smooth, row_sharp, row_runs) = kernel.scan_bimodal_row(row);
         smooth_cnt += row_smooth;
         sharp_cnt += row_sharp;
         text_rows += usize::from(row_runs >= min_row_runs);
         scanned_pairs += row_pairs;
 
         // Exact monotonic early bailouts: `non_smooth` and `mid = non_smooth - sharp_cnt`
-        // only grow across rows, and `text_rows` can gain at most `th - 1 - ry`.
+        // only grow across rows, and `text_rows` can gain at most `rem`.
         let non_smooth = scanned_pairs - smooth_cnt;
         if non_smooth > max_non_smooth
             || non_smooth - sharp_cnt > max_mid
-            || text_rows + (th - 1 - ry) < BIMODAL_MIN_TEXT_ROWS
+            || text_rows + rem < BIMODAL_MIN_TEXT_ROWS
         {
             return false;
-        }
-        if ry + 1 < th {
-            // SAFETY: `y0 + ry + 1 < y0 + th <= img.height()`.
-            row_ptr = unsafe { row_ptr.add(stride_px) };
         }
     }
 
@@ -361,33 +347,23 @@ fn has_crisp_edges_with<K: PaletteKernel>(
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
 ) -> bool {
-    let x0 = rect.x as usize;
-    let y0 = rect.y as usize;
     let tw = rect.w as usize;
     let th = rect.h as usize;
     if tw < 4 || th < GUILLOTINE_CRISP_MIN_TEXT_ROWS {
         return false;
     }
-    let _ = img.assert_rect_in_bounds(rect);
-    let stride_px = img.stride();
     let mut sharp = 0usize;
     let mut text_rows = 0usize;
-    // SAFETY: `img.assert_rect_in_bounds(rect)` verified bounds above.
-    let mut row_ptr = unsafe { img.row_ptr(y0).add(x0) };
-    for ry in 0..th {
-        // SAFETY: `row_ptr` is valid for `tw >= 4` `Vec4u8` reads.
-        let (_, row_sharp, row_runs) = unsafe { kernel.scan_bimodal_row(row_ptr, tw) };
+    let mut rows = img.rows_in_rect(rect);
+    while let Some(row) = rows.next() {
+        let (_, row_sharp, row_runs) = kernel.scan_bimodal_row(row);
         sharp += row_sharp;
         text_rows += usize::from(row_runs >= GUILLOTINE_CRISP_MIN_ROW_RUNS);
         if sharp >= GUILLOTINE_CRISP_MIN_SHARP && text_rows >= GUILLOTINE_CRISP_MIN_TEXT_ROWS {
             return true;
         }
-        if text_rows + (th - 1 - ry) < GUILLOTINE_CRISP_MIN_TEXT_ROWS {
+        if text_rows + rows.len() < GUILLOTINE_CRISP_MIN_TEXT_ROWS {
             return false;
-        }
-        if ry + 1 < th {
-            // SAFETY: `y0 + ry + 1 < y0 + th <= img.height()`.
-            row_ptr = unsafe { row_ptr.add(stride_px) };
         }
     }
     false
@@ -896,13 +872,9 @@ pub(crate) unsafe fn has_chroma_bleed_2x2_raw_with<K: PaletteKernel>(
         // SAFETY: `ry + 1 < h2 <= th` by loop condition.
         let r1 = unsafe { r0.add(stride_px) };
         if pf_rows && ry + 4 < h2 {
-            // SAFETY: `ry + 4 < h2 <= th`, so rows `ry + 4` and `ry + 5` are
-            // valid for `tw` `Vec4u8` reads (`tw * 4` bytes).
-            unsafe {
-                let pf0 = r0.add(4 * stride_px);
-                super::prefetch::row_t0(pf0.cast::<u8>(), tw * 4);
-                super::prefetch::row_t0(pf0.add(stride_px).cast::<u8>(), tw * 4);
-            }
+            let pf0 = r0.wrapping_add(4 * stride_px);
+            super::prefetch::row_t0(pf0.cast::<u8>(), tw * 4);
+            super::prefetch::row_t0(pf0.wrapping_add(stride_px).cast::<u8>(), tw * 4);
         }
         // SAFETY: `r0` and `r1` are each valid for `tw` `Vec4u8` reads.
         if unsafe { kernel.has_chroma_bleed_2x2_row_pair(r0, r1, tw) } {
@@ -1082,16 +1054,12 @@ unsafe fn mg_pass1_scalar(suffix: MgSuffix<'_>, threshold: usize, state: &mut Mg
         // row of `rect` lies within `img` at stride `stride_px`.
         let row_ptr = unsafe { suffix.img.as_ptr().add(row_start) };
         if suffix.pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-            // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th`, so the lookahead row
-            // lies inside `rect` within `img`.
-            unsafe {
-                super::prefetch::row_t0(
-                    row_ptr
-                        .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                        .cast::<u8>(),
-                    tw * 4,
-                );
-            }
+            super::prefetch::row_t0(
+                row_ptr
+                    .wrapping_add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                    .cast::<u8>(),
+                tw * 4,
+            );
         }
         let x_start = if ry == suffix.ovf_ry { suffix.ovf_x } else { 0 };
         for x in x_start..tw {
@@ -1140,16 +1108,12 @@ unsafe fn mg_count_suffix_scalar(
         // row of `rect` lies within `img` at stride `stride_px`.
         let row_ptr = unsafe { suffix.img.as_ptr().add(row_start) };
         if suffix.pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-            // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th`, so the lookahead row
-            // lies inside `rect` within `img`.
-            unsafe {
-                super::prefetch::row_t0(
-                    row_ptr
-                        .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                        .cast::<u8>(),
-                    tw * 4,
-                );
-            }
+            super::prefetch::row_t0(
+                row_ptr
+                    .wrapping_add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                    .cast::<u8>(),
+                tw * 4,
+            );
         }
         let x_start = if ry == suffix.ovf_ry { suffix.ovf_x } else { 0 };
         if check1 {
@@ -1398,16 +1362,12 @@ mod mg_avx2 {
             // row of `rect` lies within `img` at stride `stride_px`.
             let row_ptr = unsafe { suffix.img.as_ptr().add(row_start) };
             if suffix.pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-                // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th`, so the lookahead row
-                // lies inside `rect` within `img`.
-                unsafe {
-                    prefetch::row_t0(
-                        row_ptr
-                            .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                            .cast::<u8>(),
-                        tw * 4,
-                    );
-                }
+                prefetch::row_t0(
+                    row_ptr
+                        .wrapping_add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
             }
             let mut x = if ry == suffix.ovf_ry { suffix.ovf_x } else { 0 };
             while x + 16 <= tw {
@@ -1521,15 +1481,12 @@ mod mg_avx2 {
             // SAFETY: Caller guarantees every row of `rect` lies within `img`.
             let row_ptr = unsafe { suffix.img.as_ptr().add(row_start) };
             if suffix.pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-                // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th` keeps the row in bounds.
-                unsafe {
-                    prefetch::row_t0(
-                        row_ptr
-                            .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                            .cast::<u8>(),
-                        tw * 4,
-                    );
-                }
+                prefetch::row_t0(
+                    row_ptr
+                        .wrapping_add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
             }
             let mut x = if ry == suffix.ovf_ry { suffix.ovf_x } else { 0 };
             while x + 16 <= tw {
@@ -1722,7 +1679,7 @@ mod mg_neon {
                 if suffix.pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
                     prefetch::row_t0(
                         row_ptr
-                            .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                            .wrapping_add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
                             .cast::<u8>(),
                         tw * 4,
                     );
@@ -1824,7 +1781,7 @@ mod mg_neon {
                 if suffix.pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
                     prefetch::row_t0(
                         row_ptr
-                            .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                            .wrapping_add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
                             .cast::<u8>(),
                         tw * 4,
                     );
@@ -2502,16 +2459,12 @@ impl ColorTable {
         for ry in ovf_ry..th {
             let row_ptr = img.sub_row(y0 + ry, x0, tw).ptr();
             if pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-                // SAFETY: `img.assert_rect_in_bounds(rect)` verified `x0 + tw <= img.width()`
-                // and `y0 + th <= img.height()` above, and `ry + PHASE_B_ROW_LOOKAHEAD < th`.
-                unsafe {
-                    super::prefetch::row_t0(
-                        row_ptr
-                            .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                            .cast::<u8>(),
-                        tw * 4,
-                    );
-                }
+                super::prefetch::row_t0(
+                    row_ptr
+                        .wrapping_add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
             }
             let mut x = if ry == ovf_ry { ovf_x } else { 0 };
             while x < tw {
@@ -2658,16 +2611,12 @@ impl ColorTable {
 
         for ry in 0..th {
             if pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-                // SAFETY: `img.assert_rect_in_bounds(rect)` verified `x0 + tw <= img.width()`
-                // and `y0 + th <= img.height()` above, and `ry + PHASE_B_ROW_LOOKAHEAD < th`.
-                unsafe {
-                    super::prefetch::row_t0(
-                        row_ptr
-                            .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                            .cast::<u8>(),
-                        tw * 4,
-                    );
-                }
+                super::prefetch::row_t0(
+                    row_ptr
+                        .wrapping_add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
             }
             // SAFETY: `indices_out[..n_px]` bounds-checked `th * tw == n_px` above,
             // so `out_ptr` is valid for `tw` mutable bytes on every row `0..th`.
@@ -2872,16 +2821,12 @@ impl PaletteScratch {
 
         for ry in 0..th {
             if pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-                // SAFETY: `img.assert_rect_in_bounds(rect)` verified `x0 + tw <= img.width()`
-                // and `y0 + th <= img.height()` above, and `ry + PHASE_B_ROW_LOOKAHEAD < th`.
-                unsafe {
-                    super::prefetch::row_t0(
-                        row_ptr
-                            .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                            .cast::<u8>(),
-                        tw * 4,
-                    );
-                }
+                super::prefetch::row_t0(
+                    row_ptr
+                        .wrapping_add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
             }
             // SAFETY: `self.indices[..n_px]` bounds-checked `th * tw == n_px` above,
             // so `out_ptr` is valid for `tw` mutable bytes on every row `0..th`.

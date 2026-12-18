@@ -1110,8 +1110,9 @@ pub(crate) mod x86_aes {
                     if pf_copy && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     } else if pf_read
@@ -1147,8 +1148,9 @@ pub(crate) mod x86_aes {
                     if pf_copy && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     } else if pf_read
@@ -1732,15 +1734,11 @@ pub(crate) mod x86_aes {
         let mut row_ptr = unsafe { base.add(rect.y as usize * stride + rect.x as usize * 4) };
         for ry in 0..th {
             if pf_read && ry + crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-                // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th` stays within `rect`.
-                unsafe {
-                    crate::filtering::prefetch::row_t0(
-                        row_ptr.wrapping_add(
-                            crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD * stride,
-                        ),
-                        row_bytes,
-                    );
-                }
+                crate::filtering::prefetch::row_t0(
+                    row_ptr
+                        .wrapping_add(crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD * stride),
+                    row_bytes,
+                );
             }
             // SAFETY: `row_ptr` is readable for `row_bytes` bytes.
             unsafe {
@@ -2503,8 +2501,9 @@ pub(crate) mod x86_vaes256 {
                     if pf_copy && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     } else if pf_read
@@ -2541,8 +2540,9 @@ pub(crate) mod x86_vaes256 {
                     if pf_copy && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     } else if pf_read
@@ -3150,15 +3150,11 @@ pub(crate) mod x86_vaes256 {
         let mut row_ptr = unsafe { base.add(rect.y as usize * stride + rect.x as usize * 4) };
         for ry in 0..th {
             if pf_read && ry + crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-                // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th` stays within `rect`.
-                unsafe {
-                    crate::filtering::prefetch::row_t0(
-                        row_ptr.wrapping_add(
-                            crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD * stride,
-                        ),
-                        row_bytes,
-                    );
-                }
+                crate::filtering::prefetch::row_t0(
+                    row_ptr
+                        .wrapping_add(crate::filtering::prefetch::PHASE_B_ROW_LOOKAHEAD * stride),
+                    row_bytes,
+                );
             }
             // SAFETY: `row_ptr` is readable for `full64 + rem` bytes.
             unsafe {
@@ -4010,8 +4006,9 @@ pub(crate) mod aarch64_aes {
                     if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }
@@ -4040,8 +4037,9 @@ pub(crate) mod aarch64_aes {
                     if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
                     {
                         crate::filtering::prefetch::row_nta(
-                            src_ptr
-                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            src_ptr.wrapping_add(
+                                crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride,
+                            ),
                             row_bytes,
                         );
                     }

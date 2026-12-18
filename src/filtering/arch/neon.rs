@@ -230,9 +230,9 @@ use crate::vec4u8::Vec4u8;
 /// pixel slots inside a 16-byte NEON vector.
 const LAST3_TBL: [u8; 16] = [9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 9];
 
-/// Max bytes accumulated in a `uint8x16_t` capped-SAD accumulator before
-/// folding via `vpaddlq_u8` + `vaddvq_u16` (`31 * ROW_COST_CAP = 248 <= 255`).
-const COST_CHUNK_BYTES: usize = ((u8::MAX / ROW_COST_CAP) as usize) * 16;
+/// Max 16-byte vectors accumulated in a `uint8x16_t` capped-SAD accumulator
+/// before folding via `vpaddlq_u8` + `vaddvq_u16` (`31 * ROW_COST_CAP = 248 <= 255`).
+const COST_CHUNK_VECS: usize = (u8::MAX / ROW_COST_CAP) as usize;
 
 #[inline]
 #[target_feature(enable = "neon")]
@@ -519,6 +519,7 @@ impl RowDiffKernel for Kernel {
     fn fence_stream(self) {}
 }
 
+#[target_feature(enable = "neon")]
 #[inline]
 fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
     src: BufferPointer<Vec4u8>,
@@ -532,46 +533,49 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
 
     let lim = (tw / 16) * 16;
     let mut x = 0usize;
-    // SAFETY: NEON is mandatory on AArch64; `x + 16 <= tw` in the main loop
-    // and `x + 8 <= tw` in the 8-pixel tail, so all structure loads/stores
-    // stay strictly in bounds.
-    unsafe {
-        let src_base = src.ptr().cast::<u8>();
-        let sb16 = vdupq_n_u8(sub_sg[0]);
-        let sg16 = vdupq_n_u8(sub_sg[1]);
-        let sr16 = vdupq_n_u8(sub_sg[2]);
-        while x < lim {
-            let px = vld4q_u8(src_base.add(x * 4));
-            let mut b = vsubq_u8(px.0, px.1);
-            let mut g = px.1;
-            let mut r = vsubq_u8(px.2, px.1);
-            if SUB_BG {
-                b = vsubq_u8(b, sb16);
-                g = vsubq_u8(g, sg16);
-                r = vsubq_u8(r, sr16);
-            }
+    let src_base = src.ptr().cast::<u8>();
+    let sb16 = vdupq_n_u8(sub_sg[0]);
+    let sg16 = vdupq_n_u8(sub_sg[1]);
+    let sr16 = vdupq_n_u8(sub_sg[2]);
+    while x < lim {
+        // SAFETY: `x + 16 <= lim <= tw == src.len()`.
+        let px = unsafe { vld4q_u8(src_base.add(x * 4)) };
+        let mut b = vsubq_u8(px.0, px.1);
+        let mut g = px.1;
+        let mut r = vsubq_u8(px.2, px.1);
+        if SUB_BG {
+            b = vsubq_u8(b, sb16);
+            g = vsubq_u8(g, sg16);
+            r = vsubq_u8(r, sr16);
+        }
+        // SAFETY: `x + 16 <= tw` so `(x + 16) * 3 <= dst_bgr.len()`, and `dst_alpha.len() == tw` when `HAS_ALPHA`.
+        unsafe {
             vst3q_u8(dst_bgr.as_mut_ptr().add(x * 3), uint8x16x3_t(b, g, r));
             if HAS_ALPHA {
                 vst1q_u8(dst_alpha.as_mut_ptr().add(x), px.3);
             }
-            x += 16;
         }
-        if x + 8 <= tw {
-            let px = vld4_u8(src_base.add(x * 4));
-            let mut b = vsub_u8(px.0, px.1);
-            let mut g = px.1;
-            let mut r = vsub_u8(px.2, px.1);
-            if SUB_BG {
-                b = vsub_u8(b, vdup_n_u8(sub_sg[0]));
-                g = vsub_u8(g, vdup_n_u8(sub_sg[1]));
-                r = vsub_u8(r, vdup_n_u8(sub_sg[2]));
-            }
+        x += 16;
+    }
+    if x + 8 <= tw {
+        // SAFETY: `x + 8 <= tw == src.len()`.
+        let px = unsafe { vld4_u8(src_base.add(x * 4)) };
+        let mut b = vsub_u8(px.0, px.1);
+        let mut g = px.1;
+        let mut r = vsub_u8(px.2, px.1);
+        if SUB_BG {
+            b = vsub_u8(b, vdup_n_u8(sub_sg[0]));
+            g = vsub_u8(g, vdup_n_u8(sub_sg[1]));
+            r = vsub_u8(r, vdup_n_u8(sub_sg[2]));
+        }
+        // SAFETY: `x + 8 <= tw` so `(x + 8) * 3 <= dst_bgr.len()`, and `dst_alpha.len() == tw` when `HAS_ALPHA`.
+        unsafe {
             vst3_u8(dst_bgr.as_mut_ptr().add(x * 3), uint8x8x3_t(b, g, r));
             if HAS_ALPHA {
                 vst1_u8(dst_alpha.as_mut_ptr().add(x), px.3);
             }
-            x += 8;
         }
+        x += 8;
     }
     for (off, (px_chunk, bgr)) in src
         .split_at(x)
@@ -599,12 +603,9 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
     }
 }
 
+#[target_feature(enable = "neon")]
 #[inline]
-unsafe fn subgreen_bgr3_to_bgra_impl<
-    const STREAM: bool,
-    const CONST_ALPHA: bool,
-    const ADD_BG: bool,
->(
+fn subgreen_bgr3_to_bgra_impl<const CONST_ALPHA: bool, const ADD_BG: bool>(
     src_bgr: &[u8],
     alpha_row: &[u8],
     const_alpha: u8,
@@ -617,55 +618,56 @@ unsafe fn subgreen_bgr3_to_bgra_impl<
 
     let lim = (tw / 16) * 16;
     let mut x = 0usize;
-    // SAFETY: NEON is mandatory on AArch64; `x + 16 <= tw` in the main loop
-    // and `x + 8 <= tw` in the 8-pixel tail, so all structure loads/stores
-    // stay strictly in bounds.
-    unsafe {
-        let const_a = vdupq_n_u8(const_alpha);
-        let ab16 = vdupq_n_u8(add_sg[0]);
-        let ag16 = vdupq_n_u8(add_sg[1]);
-        let ar16 = vdupq_n_u8(add_sg[2]);
-        let dst_base = dst.as_mut_ptr().cast::<u8>();
-        while x < lim {
-            let bgr = vld3q_u8(src_bgr.as_ptr().add(x * 3));
-            let mut db = bgr.0;
-            let mut g = bgr.1;
-            let mut dr = bgr.2;
-            if ADD_BG {
-                db = vaddq_u8(db, ab16);
-                g = vaddq_u8(g, ag16);
-                dr = vaddq_u8(dr, ar16);
-            }
-            let b = vaddq_u8(db, g);
-            let r = vaddq_u8(dr, g);
-            let a = if CONST_ALPHA {
-                const_a
-            } else {
-                vld1q_u8(alpha_row.as_ptr().add(x))
-            };
-            vst4q_u8(dst_base.add(x * 4), uint8x16x4_t(b, g, r, a));
-            x += 16;
+    let const_a = vdupq_n_u8(const_alpha);
+    let ab16 = vdupq_n_u8(add_sg[0]);
+    let ag16 = vdupq_n_u8(add_sg[1]);
+    let ar16 = vdupq_n_u8(add_sg[2]);
+    let dst_base = dst.as_mut_ptr().cast::<u8>();
+    while x < lim {
+        // SAFETY: `x + 16 <= lim <= tw` guarantees `(x + 16) * 3 <= src_bgr.len()`.
+        let bgr = unsafe { vld3q_u8(src_bgr.as_ptr().add(x * 3)) };
+        let mut db = bgr.0;
+        let mut g = bgr.1;
+        let mut dr = bgr.2;
+        if ADD_BG {
+            db = vaddq_u8(db, ab16);
+            g = vaddq_u8(g, ag16);
+            dr = vaddq_u8(dr, ar16);
         }
-        if x + 8 <= tw {
-            let bgr = vld3_u8(src_bgr.as_ptr().add(x * 3));
-            let mut db = bgr.0;
-            let mut g = bgr.1;
-            let mut dr = bgr.2;
-            if ADD_BG {
-                db = vadd_u8(db, vdup_n_u8(add_sg[0]));
-                g = vadd_u8(g, vdup_n_u8(add_sg[1]));
-                dr = vadd_u8(dr, vdup_n_u8(add_sg[2]));
-            }
-            let b = vadd_u8(db, g);
-            let r = vadd_u8(dr, g);
-            let a = if CONST_ALPHA {
-                vdup_n_u8(const_alpha)
-            } else {
-                vld1_u8(alpha_row.as_ptr().add(x))
-            };
-            vst4_u8(dst_base.add(x * 4), uint8x8x4_t(b, g, r, a));
-            x += 8;
+        let b = vaddq_u8(db, g);
+        let r = vaddq_u8(dr, g);
+        let a = if CONST_ALPHA {
+            const_a
+        } else {
+            // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 16 <= tw`.
+            unsafe { vld1q_u8(alpha_row.as_ptr().add(x)) }
+        };
+        // SAFETY: `x + 16 <= tw == dst.len()`.
+        unsafe { vst4q_u8(dst_base.add(x * 4), uint8x16x4_t(b, g, r, a)) };
+        x += 16;
+    }
+    if x + 8 <= tw {
+        // SAFETY: `x + 8 <= tw` guarantees `(x + 8) * 3 <= src_bgr.len()`.
+        let bgr = unsafe { vld3_u8(src_bgr.as_ptr().add(x * 3)) };
+        let mut db = bgr.0;
+        let mut g = bgr.1;
+        let mut dr = bgr.2;
+        if ADD_BG {
+            db = vadd_u8(db, vdup_n_u8(add_sg[0]));
+            g = vadd_u8(g, vdup_n_u8(add_sg[1]));
+            dr = vadd_u8(dr, vdup_n_u8(add_sg[2]));
         }
+        let b = vadd_u8(db, g);
+        let r = vadd_u8(dr, g);
+        let a = if CONST_ALPHA {
+            vdup_n_u8(const_alpha)
+        } else {
+            // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 8 <= tw`.
+            unsafe { vld1_u8(alpha_row.as_ptr().add(x)) }
+        };
+        // SAFETY: `x + 8 <= tw == dst.len()`.
+        unsafe { vst4_u8(dst_base.add(x * 4), uint8x8x4_t(b, g, r, a)) };
+        x += 8;
     }
     let bgr_tail = src_bgr[x * 3..].as_chunks::<3>().0;
     if CONST_ALPHA {
@@ -702,6 +704,590 @@ unsafe fn subgreen_bgr3_to_bgra_impl<
     }
 }
 
+#[target_feature(enable = "neon")]
+#[inline]
+fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+    let len = cur.len().min(dst.len());
+    let cur = &cur[..len];
+    let dst = &mut dst[..len];
+    let v_cap = vdupq_n_u8(ROW_COST_CAP);
+    let zero = vdupq_n_u8(0);
+    let mut s_none = 0u64;
+    let mut s_sub = 0u64;
+    let mut prev = zero;
+    let lim = {
+        let cur_chunks = cur.as_chunks::<16>().0;
+        let dst_chunks = dst.as_chunks_mut::<16>().0;
+        let n_vecs = cur_chunks.len();
+        let mut vi = 0usize;
+        while vi < n_vecs {
+            let end = (vi + COST_CHUNK_VECS).min(n_vecs);
+            let mut acc_none = zero;
+            let mut acc_sub = zero;
+            for (src_chunk, dst_chunk) in cur_chunks[vi..end].iter().zip(&mut dst_chunks[vi..end]) {
+                let c: uint8x16_t = bytemuck::cast(*src_chunk);
+                let shifted = vextq_u8::<13>(prev, c);
+                let sub = vsubq_u8(c, shifted);
+                prev = c;
+                *dst_chunk = bytemuck::cast(sub);
+                acc_none = vaddq_u8(acc_none, vminq_u8(abs_signed_u8(c), v_cap));
+                acc_sub = vaddq_u8(acc_sub, vminq_u8(abs_signed_u8(sub), v_cap));
+            }
+            s_none += u64::from(vaddvq_u16(vpaddlq_u8(acc_none)));
+            s_sub += u64::from(vaddvq_u16(vpaddlq_u8(acc_sub)));
+            vi = end;
+        }
+        n_vecs * 16
+    };
+    for j in lim..len {
+        let c = cur[j];
+        let p = if j >= 3 { cur[j - 3] } else { 0 };
+        let sub = c.wrapping_sub(p);
+        dst[j] = sub;
+        s_none += capped_sad_byte(c);
+        s_sub += capped_sad_byte(sub);
+    }
+    (s_none, s_sub)
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+    let len = cur.len().min(prev.len()).min(dst_up.len());
+    let cur = &cur[..len];
+    let prev = &prev[..len];
+    let dst_up = &mut dst_up[..len];
+    let v_cap = vdupq_n_u8(ROW_COST_CAP);
+    let zero = vdupq_n_u8(0);
+    let mut sums = [0u64; 4];
+    let mut prev_c = zero;
+    let mut prev_up = zero;
+    let lim = {
+        let cur_chunks = cur.as_chunks::<16>().0;
+        let prev_chunks = prev.as_chunks::<16>().0;
+        let dst_chunks = dst_up.as_chunks_mut::<16>().0;
+        let n_vecs = cur_chunks.len();
+        let mut vi = 0usize;
+        while vi < n_vecs {
+            let end = (vi + COST_CHUNK_VECS).min(n_vecs);
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            let mut acc2 = zero;
+            let mut acc3 = zero;
+            for ((cur_chunk, prev_chunk), dst_chunk) in cur_chunks[vi..end]
+                .iter()
+                .zip(&prev_chunks[vi..end])
+                .zip(&mut dst_chunks[vi..end])
+            {
+                let c: uint8x16_t = bytemuck::cast(*cur_chunk);
+                let u: uint8x16_t = bytemuck::cast(*prev_chunk);
+                let up = vsubq_u8(c, u);
+                *dst_chunk = bytemuck::cast(up);
+                let sub = vsubq_u8(c, vextq_u8::<13>(prev_c, c));
+                let su = vsubq_u8(up, vextq_u8::<13>(prev_up, up));
+                prev_c = c;
+                prev_up = up;
+                acc0 = vaddq_u8(acc0, vminq_u8(abs_signed_u8(c), v_cap));
+                acc1 = vaddq_u8(acc1, vminq_u8(abs_signed_u8(sub), v_cap));
+                acc2 = vaddq_u8(acc2, vminq_u8(abs_signed_u8(up), v_cap));
+                acc3 = vaddq_u8(acc3, vminq_u8(abs_signed_u8(su), v_cap));
+            }
+            sums[0] += u64::from(vaddvq_u16(vpaddlq_u8(acc0)));
+            sums[1] += u64::from(vaddvq_u16(vpaddlq_u8(acc1)));
+            sums[2] += u64::from(vaddvq_u16(vpaddlq_u8(acc2)));
+            sums[3] += u64::from(vaddvq_u16(vpaddlq_u8(acc3)));
+            vi = end;
+        }
+        n_vecs * 16
+    };
+    for j in lim..len {
+        let c = cur[j];
+        let up = c.wrapping_sub(prev[j]);
+        dst_up[j] = up;
+        let (pc, pu) = if j >= 3 {
+            (cur[j - 3], cur[j - 3].wrapping_sub(prev[j - 3]))
+        } else {
+            (0, 0)
+        };
+        let sub = c.wrapping_sub(pc);
+        let su = up.wrapping_sub(pu);
+        sums[0] += capped_sad_byte(c);
+        sums[1] += capped_sad_byte(sub);
+        sums[2] += capped_sad_byte(up);
+        sums[3] += capped_sad_byte(su);
+    }
+    sums
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(dst.len());
+    let src = &src[..len];
+    let dst = &mut dst[..len];
+    let mut prev = vdupq_n_u8(0);
+    let lim = {
+        let src_chunks = src.as_chunks::<16>().0;
+        let dst_chunks = dst.as_chunks_mut::<16>().0;
+        for (src_chunk, dst_chunk) in src_chunks.iter().zip(dst_chunks) {
+            let v: uint8x16_t = bytemuck::cast(*src_chunk);
+            let shifted = vextq_u8::<13>(prev, v);
+            *dst_chunk = bytemuck::cast(vsubq_u8(v, shifted));
+            prev = v;
+        }
+        src_chunks.len() * 16
+    };
+    for j in lim..len {
+        let p = if j >= 3 { src[j - 3] } else { 0 };
+        dst[j] = src[j].wrapping_sub(p);
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
+    let mut rem = buf;
+    while rem.len() >= 19 {
+        let n = rem.len();
+        let v: uint8x16_t = bytemuck::cast(*rem[n - 16..n].as_array::<16>().unwrap());
+        let sh: uint8x16_t = bytemuck::cast(*rem[n - 19..n - 3].as_array::<16>().unwrap());
+        *rem[n - 16..n].as_mut_array::<16>().unwrap() = bytemuck::cast(vsubq_u8(v, sh));
+        rem = &mut rem[..n - 16];
+    }
+    if rem.len() >= 16 {
+        if rem.len() == 18 {
+            rem[17] = rem[17].wrapping_sub(rem[14]);
+        }
+        if rem.len() >= 17 {
+            rem[16] = rem[16].wrapping_sub(rem[13]);
+        }
+        let head = rem.first_chunk_mut::<16>().unwrap();
+        let v0: uint8x16_t = bytemuck::cast(*head);
+        let sh0 = vextq_u8::<13>(vdupq_n_u8(0), v0);
+        *head = bytemuck::cast(vsubq_u8(v0, sh0));
+        return;
+    }
+    while rem.len() > 3 {
+        let n = rem.len();
+        rem[n - 1] = rem[n - 1].wrapping_sub(rem[n - 4]);
+        rem = &mut rem[..n - 1];
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
+    let len = src.len();
+    assert_eq!(dst.len(), len);
+    // Two parallel 12-byte lanes (24 B = 8 px) compute intra-lane prefix sums
+    // off the carry critical path, reducing the loop-carried recurrence to a
+    // single 16-byte add per 24 B (breaking the serial `add -> add -> tbl`
+    // chain) while keeping overlapping 16 B loads/stores in bounds (`rem >= 28`).
+    let mut src = src;
+    let mut dst = dst;
+    let zero = vdupq_n_u8(0);
+    let tbl: uint8x16_t = bytemuck::cast(LAST3_TBL);
+    let mut carry = zero;
+    while let (Some(s28), Some(d28)) = (src.first_chunk::<28>(), dst.first_chunk_mut::<28>()) {
+        let mut p0: uint8x16_t = bytemuck::cast(*s28[0..16].as_array::<16>().unwrap());
+        let mut p1: uint8x16_t = bytemuck::cast(*s28[12..28].as_array::<16>().unwrap());
+        p0 = vaddq_u8(p0, vextq_u8::<13>(zero, p0));
+        p1 = vaddq_u8(p1, vextq_u8::<13>(zero, p1));
+        p0 = vaddq_u8(p0, vextq_u8::<10>(zero, p0));
+        p1 = vaddq_u8(p1, vextq_u8::<10>(zero, p1));
+        let b0 = vqtbl1q_u8(p0, tbl);
+        let b01 = vqtbl1q_u8(vaddq_u8(p0, p1), tbl);
+        let c0 = carry;
+        let c1 = vaddq_u8(carry, b0);
+        carry = vaddq_u8(carry, b01);
+        *d28[0..16].as_mut_array::<16>().unwrap() = bytemuck::cast(vaddq_u8(p0, c0));
+        *d28[12..28].as_mut_array::<16>().unwrap() = bytemuck::cast(vaddq_u8(p1, c1));
+        src = &src[24..];
+        dst = &mut dst[24..];
+    }
+    if let (Some(s16), Some(d16)) = (src.first_chunk::<16>(), dst.first_chunk_mut::<16>()) {
+        let mut v: uint8x16_t = bytemuck::cast(*s16);
+        v = vaddq_u8(v, vextq_u8::<13>(zero, v));
+        v = vaddq_u8(v, vextq_u8::<10>(zero, v));
+        v = vaddq_u8(v, carry);
+        carry = vqtbl1q_u8(v, tbl);
+        *d16 = bytemuck::cast(v);
+        src = &src[12..];
+        dst = &mut dst[12..];
+    }
+    if !src.is_empty() {
+        let c: [u8; 16] = bytemuck::cast(carry);
+        let mut acc = [c[0], c[1], c[2]];
+        let (src_px, src_rem) = src.as_chunks::<3>();
+        let (dst_px, dst_rem) = dst.as_chunks_mut::<3>();
+        for (s, d) in src_px.iter().zip(dst_px) {
+            acc[0] = acc[0].wrapping_add(s[0]);
+            d[0] = acc[0];
+            acc[1] = acc[1].wrapping_add(s[1]);
+            d[1] = acc[1];
+            acc[2] = acc[2].wrapping_add(s[2]);
+            d[2] = acc[2];
+        }
+        for ((slot, &s), d) in acc.iter_mut().zip(src_rem).zip(dst_rem) {
+            *slot = slot.wrapping_add(s);
+            *d = *slot;
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(prev.len()).min(dst.len());
+    assert_eq!(src.len(), len);
+    assert_eq!(prev.len(), len);
+    assert_eq!(dst.len(), len);
+    assert!(len.is_multiple_of(3));
+    let mut src = src;
+    let mut prev = prev;
+    let mut dst = dst;
+    let zero = vdupq_n_u8(0);
+    let tbl: uint8x16_t = bytemuck::cast(LAST3_TBL);
+    let mut carry = zero;
+    while let (Some(s28), Some(p28), Some(d28)) = (
+        src.first_chunk::<28>(),
+        prev.first_chunk::<28>(),
+        dst.first_chunk_mut::<28>(),
+    ) {
+        let mut p0: uint8x16_t = bytemuck::cast(*s28[0..16].as_array::<16>().unwrap());
+        let mut p1: uint8x16_t = bytemuck::cast(*s28[12..28].as_array::<16>().unwrap());
+        p0 = vaddq_u8(p0, vextq_u8::<13>(zero, p0));
+        p1 = vaddq_u8(p1, vextq_u8::<13>(zero, p1));
+        p0 = vaddq_u8(p0, vextq_u8::<10>(zero, p0));
+        p1 = vaddq_u8(p1, vextq_u8::<10>(zero, p1));
+        let b0 = vqtbl1q_u8(p0, tbl);
+        let b01 = vqtbl1q_u8(vaddq_u8(p0, p1), tbl);
+        let c0 = carry;
+        let c1 = vaddq_u8(carry, b0);
+        carry = vaddq_u8(carry, b01);
+        let u0: uint8x16_t = bytemuck::cast(*p28[0..16].as_array::<16>().unwrap());
+        let u1: uint8x16_t = bytemuck::cast(*p28[12..28].as_array::<16>().unwrap());
+        *d28[0..16].as_mut_array::<16>().unwrap() = bytemuck::cast(vaddq_u8(vaddq_u8(p0, u0), c0));
+        *d28[12..28].as_mut_array::<16>().unwrap() = bytemuck::cast(vaddq_u8(vaddq_u8(p1, u1), c1));
+        src = &src[24..];
+        prev = &prev[24..];
+        dst = &mut dst[24..];
+    }
+    if let (Some(s16), Some(p16), Some(d16)) = (
+        src.first_chunk::<16>(),
+        prev.first_chunk::<16>(),
+        dst.first_chunk_mut::<16>(),
+    ) {
+        let mut v: uint8x16_t = bytemuck::cast(*s16);
+        v = vaddq_u8(v, vextq_u8::<13>(zero, v));
+        v = vaddq_u8(v, vextq_u8::<10>(zero, v));
+        v = vaddq_u8(v, carry);
+        carry = vqtbl1q_u8(v, tbl);
+        let u: uint8x16_t = bytemuck::cast(*p16);
+        *d16 = bytemuck::cast(vaddq_u8(v, u));
+        src = &src[12..];
+        prev = &prev[12..];
+        dst = &mut dst[12..];
+    }
+    if !src.is_empty() {
+        let c: [u8; 16] = bytemuck::cast(carry);
+        let mut acc = [c[0], c[1], c[2]];
+        let src_px = src.as_chunks::<3>().0;
+        let prev_px = prev.as_chunks::<3>().0;
+        let dst_px = dst.as_chunks_mut::<3>().0;
+        for ((s, p), d) in src_px.iter().zip(prev_px).zip(dst_px) {
+            acc[0] = acc[0].wrapping_add(s[0]);
+            d[0] = acc[0].wrapping_add(p[0]);
+            acc[1] = acc[1].wrapping_add(s[1]);
+            d[1] = acc[1].wrapping_add(p[1]);
+            acc[2] = acc[2].wrapping_add(s[2]);
+            d[2] = acc[2].wrapping_add(p[2]);
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn row_up_subgreen_bgr3_to_bgra_impl<const CONST_ALPHA: bool, const WRITE_DEC: bool>(
+    filt_bgr: &[u8],
+    prev_bgr: &[u8],
+    cur_dec: &mut [u8],
+    alpha_row: &[u8],
+    const_alpha: u8,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    let row_b = tw * 3;
+    assert_eq!(filt_bgr.len(), row_b);
+    assert_eq!(prev_bgr.len(), row_b);
+    assert!(!WRITE_DEC || cur_dec.len() == row_b);
+    assert!(CONST_ALPHA || alpha_row.len() == tw);
+
+    let lim = (tw / 16) * 16;
+    let mut x = 0usize;
+    let const_a = vdupq_n_u8(const_alpha);
+    let filt_p = filt_bgr.as_ptr();
+    let prev_p = prev_bgr.as_ptr();
+    let dec_p = cur_dec.as_mut_ptr();
+    let alpha_p = alpha_row.as_ptr();
+    let dst_base = dst.as_mut_ptr().cast::<u8>();
+    while x < lim {
+        // SAFETY: `x + 16 <= lim <= tw` guarantees `(x + 16) * 3 <= row_b`.
+        let (f, u) = unsafe { (vld3q_u8(filt_p.add(x * 3)), vld3q_u8(prev_p.add(x * 3))) };
+        let db = vaddq_u8(f.0, u.0);
+        let dg = vaddq_u8(f.1, u.1);
+        let dr = vaddq_u8(f.2, u.2);
+        if WRITE_DEC {
+            // SAFETY: `WRITE_DEC` asserted `cur_dec.len() == row_b` and `(x + 16) * 3 <= row_b`.
+            unsafe { vst3q_u8(dec_p.add(x * 3), uint8x16x3_t(db, dg, dr)) };
+        }
+        let b = vaddq_u8(db, dg);
+        let r = vaddq_u8(dr, dg);
+        let a = if CONST_ALPHA {
+            const_a
+        } else {
+            // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 16 <= tw`.
+            unsafe { vld1q_u8(alpha_p.add(x)) }
+        };
+        // SAFETY: `x + 16 <= tw == dst.len()`.
+        unsafe { vst4q_u8(dst_base.add(x * 4), uint8x16x4_t(b, dg, r, a)) };
+        x += 16;
+    }
+    if x + 8 <= tw {
+        // SAFETY: `x + 8 <= tw` guarantees `(x + 8) * 3 <= row_b`.
+        let (f, u) = unsafe { (vld3_u8(filt_p.add(x * 3)), vld3_u8(prev_p.add(x * 3))) };
+        let db = vadd_u8(f.0, u.0);
+        let dg = vadd_u8(f.1, u.1);
+        let dr = vadd_u8(f.2, u.2);
+        if WRITE_DEC {
+            // SAFETY: `WRITE_DEC` asserted `cur_dec.len() == row_b` and `(x + 8) * 3 <= row_b`.
+            unsafe { vst3_u8(dec_p.add(x * 3), uint8x8x3_t(db, dg, dr)) };
+        }
+        let b = vadd_u8(db, dg);
+        let r = vadd_u8(dr, dg);
+        let a = if CONST_ALPHA {
+            vdup_n_u8(const_alpha)
+        } else {
+            // SAFETY: `!CONST_ALPHA` asserted `alpha_row.len() == tw` and `x + 8 <= tw`.
+            unsafe { vld1_u8(alpha_p.add(x)) }
+        };
+        // SAFETY: `x + 8 <= tw == dst.len()`.
+        unsafe { vst4_u8(dst_base.add(x * 4), uint8x8x4_t(b, dg, r, a)) };
+        x += 8;
+    }
+    let filt_tail = filt_bgr[x * 3..].as_chunks::<3>().0;
+    let prev_tail = prev_bgr[x * 3..].as_chunks::<3>().0;
+    let write_px = |out: &mut MaybeUninit<Vec4u8>,
+                    f: [u8; 3],
+                    p: [u8; 3],
+                    dec: Option<&mut [u8; 3]>,
+                    a: u8| {
+        let db = f[0].wrapping_add(p[0]);
+        let dg = f[1].wrapping_add(p[1]);
+        let dr = f[2].wrapping_add(p[2]);
+        if let Some(d) = dec {
+            *d = [db, dg, dr];
+        }
+        out.write(Vec4u8(db.wrapping_add(dg), dg, dr.wrapping_add(dg), a));
+    };
+    if WRITE_DEC {
+        let dec_tail = cur_dec[x * 3..].as_chunks_mut::<3>().0;
+        if CONST_ALPHA {
+            for (((out, &f), &p), dec) in dst[x..]
+                .iter_mut()
+                .zip(filt_tail)
+                .zip(prev_tail)
+                .zip(dec_tail)
+            {
+                write_px(out, f, p, Some(dec), const_alpha);
+            }
+        } else {
+            for ((((out, &f), &p), dec), &a) in dst[x..]
+                .iter_mut()
+                .zip(filt_tail)
+                .zip(prev_tail)
+                .zip(dec_tail)
+                .zip(&alpha_row[x..])
+            {
+                write_px(out, f, p, Some(dec), a);
+            }
+        }
+    } else if CONST_ALPHA {
+        for ((out, &f), &p) in dst[x..].iter_mut().zip(filt_tail).zip(prev_tail) {
+            write_px(out, f, p, None, const_alpha);
+        }
+    } else {
+        for (((out, &f), &p), &a) in dst[x..]
+            .iter_mut()
+            .zip(filt_tail)
+            .zip(prev_tail)
+            .zip(&alpha_row[x..])
+        {
+            write_px(out, f, p, None, a);
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
+    assert_eq!(dst.len(), src.len());
+    let (src_chunks, src_rem) = src.as_chunks::<16>();
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<16>();
+    let zero = vdupq_n_u8(0);
+    let mut carry = zero;
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let mut v: uint8x16_t = bytemuck::cast(*s);
+        v = vaddq_u8(v, vextq_u8::<15>(zero, v));
+        v = vaddq_u8(v, vextq_u8::<14>(zero, v));
+        v = vaddq_u8(v, vextq_u8::<12>(zero, v));
+        v = vaddq_u8(v, vextq_u8::<8>(zero, v));
+        v = vaddq_u8(v, carry);
+        carry = vdupq_laneq_u8::<15>(v);
+        *d = bytemuck::cast(v);
+    }
+    let mut acc = dst_chunks.last().map_or(0, |c| c[15]);
+    for (&s, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        acc = acc.wrapping_add(s);
+        *d = acc;
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn merge_bgrx_alpha_row_impl<const CONST_ALPHA: bool>(
+    src: &[Vec4u8],
+    alpha_row: &[u8],
+    const_alpha: u8,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    assert_eq!(src.len(), tw);
+    assert!(CONST_ALPHA || alpha_row.len() == tw);
+
+    if CONST_ALPHA {
+        // Contiguous `ldp/ldp + 4x (bic + orr) + stp/stp` avoids both 4-way
+        // `ld4`/`st4` deinterleave/reinterleave uOps and LLVM's 2-register
+        // `tbl` lowering of constant-mask `vbslq_u8`.
+        let alpha_mask = vdupq_n_u32(0xFF00_0000);
+        let const_a4 = vdupq_n_u32(u32::from(const_alpha) << 24);
+        let (src16, src_rem16) = src.as_chunks::<16>();
+        let (dst16, dst_rem16) = dst.as_chunks_mut::<16>();
+        for (s_chunk, d_chunk) in src16.iter().zip(dst16.iter_mut()) {
+            let [v0, v1, v2, v3]: [uint32x4_t; 4] = bytemuck::cast(*s_chunk);
+            let o0 = vorrq_u32(vbicq_u32(v0, alpha_mask), const_a4);
+            let o1 = vorrq_u32(vbicq_u32(v1, alpha_mask), const_a4);
+            let o2 = vorrq_u32(vbicq_u32(v2, alpha_mask), const_a4);
+            let o3 = vorrq_u32(vbicq_u32(v3, alpha_mask), const_a4);
+            d_chunk.write_copy_of_slice(&bytemuck::cast::<[uint32x4_t; 4], [Vec4u8; 16]>([
+                o0, o1, o2, o3,
+            ]));
+        }
+        let (src4, src_tail) = src_rem16.as_chunks::<4>();
+        let (dst4, dst_tail) = dst_rem16.as_chunks_mut::<4>();
+        for (s_chunk, d_chunk) in src4.iter().zip(dst4.iter_mut()) {
+            let v: uint32x4_t = bytemuck::cast(*s_chunk);
+            let out = vorrq_u32(vbicq_u32(v, alpha_mask), const_a4);
+            d_chunk.write_copy_of_slice(&bytemuck::cast::<uint32x4_t, [Vec4u8; 4]>(out));
+        }
+        for (&px, d) in src_tail.iter().zip(dst_tail.iter_mut()) {
+            d.write(Vec4u8(px.0, px.1, px.2, const_alpha));
+        }
+    } else {
+        let src_b = src.as_ptr().cast::<u8>();
+        let dst_b = dst.as_mut_ptr().cast::<u8>();
+        let alpha_p = alpha_row.as_ptr();
+        let lim16 = tw & !15;
+        let lim8 = tw & !7;
+        let mut x = 0usize;
+        while x < lim16 {
+            // SAFETY: `x + 16 <= lim16 <= tw`, matching `src`, `alpha_row`, and `dst`.
+            unsafe {
+                let mut px = vld4q_u8(src_b.add(x * 4));
+                px.3 = vld1q_u8(alpha_p.add(x));
+                vst4q_u8(dst_b.add(x * 4), px);
+            }
+            x += 16;
+        }
+        if x < lim8 {
+            // SAFETY: `x + 8 <= lim8 <= tw`, matching `src`, `alpha_row`, and `dst`.
+            unsafe {
+                let mut px = vld4_u8(src_b.add(x * 4));
+                px.3 = vld1_u8(alpha_p.add(x));
+                vst4_u8(dst_b.add(x * 4), px);
+            }
+            x += 8;
+        }
+        for ((&px, d), &a) in src[x..]
+            .iter()
+            .zip(dst[x..].iter_mut())
+            .zip(&alpha_row[x..])
+        {
+            d.write(Vec4u8(px.0, px.1, px.2, a));
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn merge_bgrx_alpha_row_in_place_impl<const CONST_ALPHA: bool>(
+    pixels: &mut [Vec4u8],
+    alpha_row: &[u8],
+    const_alpha: u8,
+) {
+    let tw = pixels.len();
+    assert!(CONST_ALPHA || alpha_row.len() == tw);
+
+    if CONST_ALPHA {
+        let alpha_mask = vdupq_n_u32(0xFF00_0000);
+        let const_a4 = vdupq_n_u32(u32::from(const_alpha) << 24);
+        let (px16, px_rem16) = pixels.as_chunks_mut::<16>();
+        for chunk in px16.iter_mut() {
+            let [v0, v1, v2, v3]: [uint32x4_t; 4] = bytemuck::cast(*chunk);
+            let o0 = vorrq_u32(vbicq_u32(v0, alpha_mask), const_a4);
+            let o1 = vorrq_u32(vbicq_u32(v1, alpha_mask), const_a4);
+            let o2 = vorrq_u32(vbicq_u32(v2, alpha_mask), const_a4);
+            let o3 = vorrq_u32(vbicq_u32(v3, alpha_mask), const_a4);
+            *chunk = bytemuck::cast([o0, o1, o2, o3]);
+        }
+        let (px4, px_tail) = px_rem16.as_chunks_mut::<4>();
+        for chunk in px4.iter_mut() {
+            let v: uint32x4_t = bytemuck::cast(*chunk);
+            *chunk = bytemuck::cast(vorrq_u32(vbicq_u32(v, alpha_mask), const_a4));
+        }
+        for px in px_tail.iter_mut() {
+            px.3 = const_alpha;
+        }
+    } else {
+        let ptr_b = pixels.as_mut_ptr().cast::<u8>();
+        let alpha_p = alpha_row.as_ptr();
+        let lim16 = tw & !15;
+        let lim8 = tw & !7;
+        let mut x = 0usize;
+        while x < lim16 {
+            // SAFETY: `x + 16 <= lim16 <= tw`, matching `pixels` and `alpha_row`.
+            unsafe {
+                let mut px = vld4q_u8(ptr_b.add(x * 4));
+                px.3 = vld1q_u8(alpha_p.add(x));
+                vst4q_u8(ptr_b.add(x * 4), px);
+            }
+            x += 16;
+        }
+        if x < lim8 {
+            // SAFETY: `x + 8 <= lim8 <= tw`, matching `pixels` and `alpha_row`.
+            unsafe {
+                let mut px = vld4_u8(ptr_b.add(x * 4));
+                px.3 = vld1_u8(alpha_p.add(x));
+                vst4_u8(ptr_b.add(x * 4), px);
+            }
+            x += 8;
+        }
+        for (px, &a) in pixels[x..].iter_mut().zip(&alpha_row[x..]) {
+            px.3 = a;
+        }
+    }
+}
+
 impl AosKernel for Kernel {
     #[inline(always)]
     fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
@@ -710,214 +1296,38 @@ impl AosKernel for Kernel {
         dst_bgr: &mut [u8],
         dst_alpha: &mut [u8],
     ) {
-        bgra_to_subgreen_bgr3_impl::<HAS_ALPHA, false>(src, dst_bgr, dst_alpha, [0; 3]);
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { bgra_to_subgreen_bgr3_impl::<HAS_ALPHA, false>(src, dst_bgr, dst_alpha, [0; 3]) };
     }
 
     #[inline(always)]
     fn row_sub3_forward_and_costs(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
-        let len = cur.len().min(dst.len());
-        debug_assert_eq!(cur.len(), dst.len());
-        let lim = (len / 16) * 16;
-        let mut s_none = 0u64;
-        let mut s_sub = 0u64;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
-        unsafe {
-            let v_cap = vdupq_n_u8(ROW_COST_CAP);
-            let mut prev = vdupq_n_u8(0);
-            let mut i = 0usize;
-            while i < lim {
-                let chunk_end = (i + COST_CHUNK_BYTES).min(lim);
-                let mut acc_none = vdupq_n_u8(0);
-                let mut acc_sub = vdupq_n_u8(0);
-                while i < chunk_end {
-                    let c = vld1q_u8(cur.as_ptr().add(i));
-                    let shifted = vextq_u8::<13>(prev, c);
-                    let sub = vsubq_u8(c, shifted);
-                    prev = c;
-                    vst1q_u8(dst.as_mut_ptr().add(i), sub);
-                    acc_none = vaddq_u8(acc_none, vminq_u8(abs_signed_u8(c), v_cap));
-                    acc_sub = vaddq_u8(acc_sub, vminq_u8(abs_signed_u8(sub), v_cap));
-                    i += 16;
-                }
-                s_none += u64::from(vaddvq_u16(vpaddlq_u8(acc_none)));
-                s_sub += u64::from(vaddvq_u16(vpaddlq_u8(acc_sub)));
-            }
-        }
-        for j in lim..len {
-            let c = cur[j];
-            let p = if j >= 3 { cur[j - 3] } else { 0 };
-            let sub = c.wrapping_sub(p);
-            dst[j] = sub;
-            s_none += capped_sad_byte(c);
-            s_sub += capped_sad_byte(sub);
-        }
-        (s_none, s_sub)
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { row_sub3_forward_and_costs_impl(cur, dst) }
     }
 
     #[inline(always)]
     fn row_up_forward_and_costs_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
-        let len = cur.len().min(prev.len()).min(dst_up.len());
-        debug_assert_eq!(prev.len(), cur.len());
-        debug_assert_eq!(dst_up.len(), cur.len());
-        let lim = (len / 16) * 16;
-        let mut s_none = 0u64;
-        let mut s_sub = 0u64;
-        let mut s_up = 0u64;
-        let mut s_su = 0u64;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
-        unsafe {
-            let v_cap = vdupq_n_u8(ROW_COST_CAP);
-            let mut prev_c = vdupq_n_u8(0);
-            let mut prev_up = vdupq_n_u8(0);
-            let mut i = 0usize;
-            while i < lim {
-                let chunk_end = (i + COST_CHUNK_BYTES).min(lim);
-                let mut acc0 = vdupq_n_u8(0);
-                let mut acc1 = vdupq_n_u8(0);
-                let mut acc2 = vdupq_n_u8(0);
-                let mut acc3 = vdupq_n_u8(0);
-                while i < chunk_end {
-                    let c = vld1q_u8(cur.as_ptr().add(i));
-                    let u = vld1q_u8(prev.as_ptr().add(i));
-                    let up = vsubq_u8(c, u);
-                    vst1q_u8(dst_up.as_mut_ptr().add(i), up);
-                    let sub = vsubq_u8(c, vextq_u8::<13>(prev_c, c));
-                    let su = vsubq_u8(up, vextq_u8::<13>(prev_up, up));
-                    prev_c = c;
-                    prev_up = up;
-                    acc0 = vaddq_u8(acc0, vminq_u8(abs_signed_u8(c), v_cap));
-                    acc1 = vaddq_u8(acc1, vminq_u8(abs_signed_u8(sub), v_cap));
-                    acc2 = vaddq_u8(acc2, vminq_u8(abs_signed_u8(up), v_cap));
-                    acc3 = vaddq_u8(acc3, vminq_u8(abs_signed_u8(su), v_cap));
-                    i += 16;
-                }
-                s_none += u64::from(vaddvq_u16(vpaddlq_u8(acc0)));
-                s_sub += u64::from(vaddvq_u16(vpaddlq_u8(acc1)));
-                s_up += u64::from(vaddvq_u16(vpaddlq_u8(acc2)));
-                s_su += u64::from(vaddvq_u16(vpaddlq_u8(acc3)));
-            }
-        }
-        for j in lim..len {
-            let c = cur[j];
-            let up = c.wrapping_sub(prev[j]);
-            dst_up[j] = up;
-            let (pc, pu) = if j >= 3 {
-                (cur[j - 3], cur[j - 3].wrapping_sub(prev[j - 3]))
-            } else {
-                (0, 0)
-            };
-            let sub = c.wrapping_sub(pc);
-            let su = up.wrapping_sub(pu);
-            s_none += capped_sad_byte(c);
-            s_sub += capped_sad_byte(sub);
-            s_up += capped_sad_byte(up);
-            s_su += capped_sad_byte(su);
-        }
-        [s_none, s_sub, s_up, s_su]
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { row_up_forward_and_costs_all4_impl(cur, prev, dst_up) }
     }
 
     #[inline(always)]
     fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]) {
-        let len = src.len().min(dst.len());
-        debug_assert_eq!(src.len(), dst.len());
-        let lim = (len / 16) * 16;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
-        unsafe {
-            let mut prev = vdupq_n_u8(0);
-            let mut i = 0usize;
-            while i < lim {
-                let v = vld1q_u8(src.as_ptr().add(i));
-                let shifted = vextq_u8::<13>(prev, v);
-                vst1q_u8(dst.as_mut_ptr().add(i), vsubq_u8(v, shifted));
-                prev = v;
-                i += 16;
-            }
-        }
-        for j in lim..len {
-            let p = if j >= 3 { src[j - 3] } else { 0 };
-            dst[j] = src[j].wrapping_sub(p);
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { row_sub3_forward_impl(src, dst) };
     }
 
     #[inline(always)]
     fn row_sub3_forward_in_place(self, buf: &mut [u8]) {
-        let len = buf.len();
-        let mut i = len;
-        // SAFETY: NEON is mandatory on AArch64; backwards 16-byte steps write
-        // `i..i + 16` strictly above all subsequent reads `..i`.
-        unsafe {
-            let p = buf.as_mut_ptr();
-            while i >= 19 {
-                i -= 16;
-                let v = vld1q_u8(p.add(i));
-                let sh = vld1q_u8(p.add(i - 3));
-                vst1q_u8(p.add(i), vsubq_u8(v, sh));
-            }
-            if i >= 16 {
-                if i == 18 {
-                    *p.add(17) = (*p.add(17)).wrapping_sub(*p.add(14));
-                }
-                if i >= 17 {
-                    *p.add(16) = (*p.add(16)).wrapping_sub(*p.add(13));
-                }
-                let v0 = vld1q_u8(p);
-                let sh0 = vextq_u8::<13>(vdupq_n_u8(0), v0);
-                vst1q_u8(p, vsubq_u8(v0, sh0));
-                return;
-            }
-            for j in (3..i).rev() {
-                *p.add(j) = (*p.add(j)).wrapping_sub(*p.add(j - 3));
-            }
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { row_sub3_forward_in_place_impl(buf) };
     }
 
-    #[inline]
+    #[inline(always)]
     fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]) {
-        let len = src.len();
-        assert_eq!(dst.len(), len);
-        // Two parallel 12-byte lanes (24 B = 8 px) compute intra-lane prefix sums
-        // off the carry critical path, reducing the loop-carried recurrence to a
-        // single 16-byte add per 24 B (breaking the serial `add -> add -> tbl`
-        // chain) while keeping overlapping 16 B loads/stores in bounds (`i + 28 <= len`).
-        let lim24 = if len >= 28 { ((len - 4) / 24) * 24 } else { 0 };
-        let mut i = 0usize;
-        // SAFETY: NEON is mandatory on AArch64; `i + 28 <= len` in the 24 B loop
-        // and `i + 16 <= len` in the single 12 B tail step.
-        unsafe {
-            let zero = vdupq_n_u8(0);
-            let tbl = vld1q_u8(LAST3_TBL.as_ptr());
-            let src_p = src.as_ptr();
-            let dst_p = dst.as_mut_ptr();
-            let mut carry = zero;
-            while i < lim24 {
-                let mut p0 = vld1q_u8(src_p.add(i));
-                let mut p1 = vld1q_u8(src_p.add(i + 12));
-                p0 = vaddq_u8(p0, vextq_u8::<13>(zero, p0));
-                p1 = vaddq_u8(p1, vextq_u8::<13>(zero, p1));
-                p0 = vaddq_u8(p0, vextq_u8::<10>(zero, p0));
-                p1 = vaddq_u8(p1, vextq_u8::<10>(zero, p1));
-                let b0 = vqtbl1q_u8(p0, tbl);
-                let b01 = vqtbl1q_u8(vaddq_u8(p0, p1), tbl);
-                let c0 = carry;
-                let c1 = vaddq_u8(carry, b0);
-                carry = vaddq_u8(carry, b01);
-                vst1q_u8(dst_p.add(i), vaddq_u8(p0, c0));
-                vst1q_u8(dst_p.add(i + 12), vaddq_u8(p1, c1));
-                i += 24;
-            }
-            if i + 16 <= len {
-                let mut v = vld1q_u8(src_p.add(i));
-                v = vaddq_u8(v, vextq_u8::<13>(zero, v));
-                v = vaddq_u8(v, vextq_u8::<10>(zero, v));
-                v = vaddq_u8(v, carry);
-                vst1q_u8(dst_p.add(i), v);
-                i += 12;
-            }
-        }
-        for j in i..len {
-            let p = if j >= 3 { dst[j - 3] } else { 0 };
-            dst[j] = src[j].wrapping_add(p);
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { row_sub3_inverse_impl(src, dst) };
     }
 
     #[inline(always)]
@@ -926,63 +1336,10 @@ impl AosKernel for Kernel {
         unsafe { simd_bytes::row_up_inverse::<NeonBytes>(src, prev, dst) };
     }
 
-    #[inline]
+    #[inline(always)]
     fn row_subup3_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
-        let len = src.len().min(prev.len()).min(dst.len());
-        assert_eq!(src.len(), len);
-        assert_eq!(prev.len(), len);
-        assert_eq!(dst.len(), len);
-        assert!(len.is_multiple_of(3));
-        let lim24 = if len >= 28 { ((len - 4) / 24) * 24 } else { 0 };
-        let mut i = 0usize;
-        // SAFETY: NEON is mandatory on AArch64; `i + 28 <= len` in the 24 B loop
-        // and `i + 16 <= len` in the single 12 B tail step.
-        unsafe {
-            let zero = vdupq_n_u8(0);
-            let tbl = vld1q_u8(LAST3_TBL.as_ptr());
-            let src_p = src.as_ptr();
-            let prev_p = prev.as_ptr();
-            let dst_p = dst.as_mut_ptr();
-            let mut carry = zero;
-            while i < lim24 {
-                let mut p0 = vld1q_u8(src_p.add(i));
-                let mut p1 = vld1q_u8(src_p.add(i + 12));
-                p0 = vaddq_u8(p0, vextq_u8::<13>(zero, p0));
-                p1 = vaddq_u8(p1, vextq_u8::<13>(zero, p1));
-                p0 = vaddq_u8(p0, vextq_u8::<10>(zero, p0));
-                p1 = vaddq_u8(p1, vextq_u8::<10>(zero, p1));
-                let b0 = vqtbl1q_u8(p0, tbl);
-                let b01 = vqtbl1q_u8(vaddq_u8(p0, p1), tbl);
-                let c0 = carry;
-                let c1 = vaddq_u8(carry, b0);
-                carry = vaddq_u8(carry, b01);
-                let u0 = vld1q_u8(prev_p.add(i));
-                let u1 = vld1q_u8(prev_p.add(i + 12));
-                vst1q_u8(dst_p.add(i), vaddq_u8(vaddq_u8(p0, u0), c0));
-                vst1q_u8(dst_p.add(i + 12), vaddq_u8(vaddq_u8(p1, u1), c1));
-                i += 24;
-            }
-            if i + 16 <= len {
-                let mut v = vld1q_u8(src_p.add(i));
-                v = vaddq_u8(v, vextq_u8::<13>(zero, v));
-                v = vaddq_u8(v, vextq_u8::<10>(zero, v));
-                v = vaddq_u8(v, carry);
-                let u = vld1q_u8(prev_p.add(i));
-                vst1q_u8(dst_p.add(i), vaddq_u8(v, u));
-                i += 12;
-            }
-        }
-        let src = &src[..len];
-        let prev = &prev[..len];
-        let dst = &mut dst[..len];
-        for j in i..len {
-            let prev_up = if j >= 3 {
-                dst[j - 3].wrapping_sub(prev[j - 3])
-            } else {
-                0
-            };
-            dst[j] = prev_up.wrapping_add(src[j]).wrapping_add(prev[j]);
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { row_subup3_inverse_impl(src, prev, dst) };
     }
 
     #[inline(always)]
@@ -993,9 +1350,9 @@ impl AosKernel for Kernel {
         const_alpha: u8,
         dst: &mut [MaybeUninit<Vec4u8>],
     ) {
-        // SAFETY: Caller upholds all `subgreen_bgr3_to_bgra` preconditions.
+        // SAFETY: NEON is architecturally mandatory on AArch64.
         unsafe {
-            subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA, false>(
+            subgreen_bgr3_to_bgra_impl::<CONST_ALPHA, false>(
                 src_bgr,
                 alpha_row,
                 const_alpha,
@@ -1019,113 +1376,16 @@ impl AosKernel for Kernel {
         const_alpha: u8,
         dst: &mut [MaybeUninit<Vec4u8>],
     ) {
-        let tw = dst.len();
-        let row_b = tw * 3;
-        assert_eq!(filt_bgr.len(), row_b);
-        assert_eq!(prev_bgr.len(), row_b);
-        assert!(!WRITE_DEC || cur_dec.len() == row_b);
-        assert!(CONST_ALPHA || alpha_row.len() == tw);
-
-        let lim = (tw / 16) * 16;
-        let mut x = 0usize;
-        // SAFETY: `x + 16 <= tw` in the main loop and `x + 8 <= tw` in the
-        // 8-pixel tail, so all structure loads/stores stay strictly in bounds.
+        // SAFETY: NEON is architecturally mandatory on AArch64.
         unsafe {
-            let const_a = vdupq_n_u8(const_alpha);
-            let filt_p = filt_bgr.as_ptr();
-            let prev_p = prev_bgr.as_ptr();
-            let dec_p = cur_dec.as_mut_ptr();
-            let alpha_p = alpha_row.as_ptr();
-            let dst_base = dst.as_mut_ptr().cast::<u8>();
-            while x < lim {
-                let f = vld3q_u8(filt_p.add(x * 3));
-                let u = vld3q_u8(prev_p.add(x * 3));
-                let db = vaddq_u8(f.0, u.0);
-                let dg = vaddq_u8(f.1, u.1);
-                let dr = vaddq_u8(f.2, u.2);
-                if WRITE_DEC {
-                    vst3q_u8(dec_p.add(x * 3), uint8x16x3_t(db, dg, dr));
-                }
-                let b = vaddq_u8(db, dg);
-                let r = vaddq_u8(dr, dg);
-                let a = if CONST_ALPHA {
-                    const_a
-                } else {
-                    vld1q_u8(alpha_p.add(x))
-                };
-                vst4q_u8(dst_base.add(x * 4), uint8x16x4_t(b, dg, r, a));
-                x += 16;
-            }
-            if x + 8 <= tw {
-                let f = vld3_u8(filt_p.add(x * 3));
-                let u = vld3_u8(prev_p.add(x * 3));
-                let db = vadd_u8(f.0, u.0);
-                let dg = vadd_u8(f.1, u.1);
-                let dr = vadd_u8(f.2, u.2);
-                if WRITE_DEC {
-                    vst3_u8(dec_p.add(x * 3), uint8x8x3_t(db, dg, dr));
-                }
-                let b = vadd_u8(db, dg);
-                let r = vadd_u8(dr, dg);
-                let a = if CONST_ALPHA {
-                    vdup_n_u8(const_alpha)
-                } else {
-                    vld1_u8(alpha_p.add(x))
-                };
-                vst4_u8(dst_base.add(x * 4), uint8x8x4_t(b, dg, r, a));
-                x += 8;
-            }
-        }
-        let filt_tail = filt_bgr[x * 3..].as_chunks::<3>().0;
-        let prev_tail = prev_bgr[x * 3..].as_chunks::<3>().0;
-        let write_px = |out: &mut MaybeUninit<Vec4u8>,
-                        f: [u8; 3],
-                        p: [u8; 3],
-                        dec: Option<&mut [u8; 3]>,
-                        a: u8| {
-            let db = f[0].wrapping_add(p[0]);
-            let dg = f[1].wrapping_add(p[1]);
-            let dr = f[2].wrapping_add(p[2]);
-            if let Some(d) = dec {
-                *d = [db, dg, dr];
-            }
-            out.write(Vec4u8(db.wrapping_add(dg), dg, dr.wrapping_add(dg), a));
-        };
-        if WRITE_DEC {
-            let dec_tail = cur_dec[x * 3..].as_chunks_mut::<3>().0;
-            if CONST_ALPHA {
-                for (((out, &f), &p), dec) in dst[x..]
-                    .iter_mut()
-                    .zip(filt_tail)
-                    .zip(prev_tail)
-                    .zip(dec_tail)
-                {
-                    write_px(out, f, p, Some(dec), const_alpha);
-                }
-            } else {
-                for ((((out, &f), &p), dec), &a) in dst[x..]
-                    .iter_mut()
-                    .zip(filt_tail)
-                    .zip(prev_tail)
-                    .zip(dec_tail)
-                    .zip(&alpha_row[x..])
-                {
-                    write_px(out, f, p, Some(dec), a);
-                }
-            }
-        } else if CONST_ALPHA {
-            for ((out, &f), &p) in dst[x..].iter_mut().zip(filt_tail).zip(prev_tail) {
-                write_px(out, f, p, None, const_alpha);
-            }
-        } else {
-            for (((out, &f), &p), &a) in dst[x..]
-                .iter_mut()
-                .zip(filt_tail)
-                .zip(prev_tail)
-                .zip(&alpha_row[x..])
-            {
-                write_px(out, f, p, None, a);
-            }
+            row_up_subgreen_bgr3_to_bgra_impl::<CONST_ALPHA, WRITE_DEC>(
+                filt_bgr,
+                prev_bgr,
+                cur_dec,
+                alpha_row,
+                const_alpha,
+                dst,
+            );
         }
     }
 
@@ -1137,20 +1397,8 @@ impl AosKernel for Kernel {
         const_alpha: u8,
         dst: &mut [MaybeUninit<Vec4u8>],
     ) {
-        let tw = dst.len();
-        assert_eq!(src.len(), tw);
-        assert!(CONST_ALPHA || alpha_row.len() == tw);
-        // SAFETY: NEON is mandatory on AArch64; `src` and `dst` have `tw` pixels
-        // and `alpha_row` has `tw` bytes when `!CONST_ALPHA`.
-        unsafe {
-            merge_bgrx_alpha_row_ptr::<CONST_ALPHA>(
-                src.as_ptr(),
-                alpha_row.as_ptr(),
-                const_alpha,
-                dst.as_mut_ptr(),
-                tw,
-            );
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { merge_bgrx_alpha_row_impl::<CONST_ALPHA>(src, alpha_row, const_alpha, dst) };
     }
 
     #[inline(always)]
@@ -1160,22 +1408,10 @@ impl AosKernel for Kernel {
         alpha_row: &[u8],
         const_alpha: u8,
     ) {
-        let tw = pixels.len();
-        assert!(CONST_ALPHA || alpha_row.len() == tw);
-        let ptr = pixels.as_mut_ptr();
-        // SAFETY: NEON is mandatory on AArch64; both `src` and `dst` derive
-        // from the single mutable pointer `ptr`, and `merge_bgrx_alpha_row_ptr`
-        // loads each chunk completely before writing back to the exact same
-        // pixels.
+        // SAFETY: NEON is architecturally mandatory on AArch64.
         unsafe {
-            merge_bgrx_alpha_row_ptr::<CONST_ALPHA>(
-                ptr.cast_const(),
-                alpha_row.as_ptr(),
-                const_alpha,
-                ptr.cast::<MaybeUninit<Vec4u8>>(),
-                tw,
-            );
-        }
+            merge_bgrx_alpha_row_in_place_impl::<CONST_ALPHA>(pixels, alpha_row, const_alpha)
+        };
     }
 
     #[inline(always)]
@@ -1196,33 +1432,256 @@ impl AosKernel for Kernel {
         unsafe { simd_bytes::row_up_forward::<NeonBytes>(cur, prev, dst) };
     }
 
-    #[inline]
+    #[inline(always)]
     fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]) {
-        let len = src.len();
-        assert_eq!(dst.len(), len);
-        let lim = (len / 16) * 16;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
-        unsafe {
-            let zero = vdupq_n_u8(0);
-            let mut carry = zero;
-            let mut i = 0usize;
-            while i < lim {
-                let mut v = vld1q_u8(src.as_ptr().add(i));
-                v = vaddq_u8(v, vextq_u8::<15>(zero, v));
-                v = vaddq_u8(v, vextq_u8::<14>(zero, v));
-                v = vaddq_u8(v, vextq_u8::<12>(zero, v));
-                v = vaddq_u8(v, vextq_u8::<8>(zero, v));
-                v = vaddq_u8(v, carry);
-                carry = vdupq_laneq_u8::<15>(v);
-                vst1q_u8(dst.as_mut_ptr().add(i), v);
-                i += 16;
-            }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { row_sub1_inverse_impl(src, dst) };
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+    const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let n = indices.len();
+    let out_len = packed_palette_indices_len(n, n_colors);
+    assert!(packed.len() >= out_len);
+    if n_colors <= 1 {
+        return 0;
+    }
+    if n_colors <= 2 {
+        // Pairwise-add tree packs 64 pixels -> 8 bytes per iteration
+        // with zero horizontal `addv` SIMD->GPR stalls.
+        let (in_chunks, in_rem) = indices.as_chunks::<64>();
+        let (out_head, out_rem) = packed.split_at_mut(in_chunks.len() * 8);
+        let ones = vdupq_n_u8(1);
+        let weights: uint8x16_t = bytemuck::cast(BIT_WEIGHTS);
+        for (src_chunk, dst_chunk) in in_chunks.iter().zip(out_head.as_chunks_mut::<8>().0) {
+            let [v0, v1, v2, v3]: [uint8x16_t; 4] = bytemuck::cast(*src_chunk);
+            let w0 = vandq_u8(vtstq_u8(v0, ones), weights);
+            let w1 = vandq_u8(vtstq_u8(v1, ones), weights);
+            let w2 = vandq_u8(vtstq_u8(v2, ones), weights);
+            let w3 = vandq_u8(vtstq_u8(v3, ones), weights);
+            let p01 = vpaddq_u8(w0, w1);
+            let p23 = vpaddq_u8(w2, w3);
+            let q = vpaddq_u8(p01, p23);
+            *dst_chunk = bytemuck::cast(vpadd_u8(vget_low_u8(q), vget_high_u8(q)));
         }
-        let mut acc = if lim > 0 { dst[lim - 1] } else { 0 };
-        for j in lim..len {
-            acc = acc.wrapping_add(src[j]);
-            dst[j] = acc;
+        if !in_rem.is_empty() {
+            pack_palette_indices_scalar(in_rem, 2, out_rem);
         }
+    } else if n_colors <= 4 {
+        let (in_chunks, in_rem) = indices.as_chunks::<64>();
+        let (out_head, out_rem) = packed.split_at_mut(in_chunks.len() * 16);
+        let m3 = vdupq_n_u8(3);
+        for (src_chunk, dst_chunk) in in_chunks.iter().zip(out_head.as_chunks_mut::<16>().0) {
+            // SAFETY: `src_chunk` is a valid `[u8; 64]`.
+            let q = unsafe { vld4q_u8(src_chunk.as_ptr()) };
+            let lo = vorrq_u8(vandq_u8(q.0, m3), vshlq_n_u8::<2>(vandq_u8(q.1, m3)));
+            let hi = vorrq_u8(vshlq_n_u8::<4>(vandq_u8(q.2, m3)), vshlq_n_u8::<6>(q.3));
+            *dst_chunk = bytemuck::cast(vorrq_u8(lo, hi));
+        }
+        if !in_rem.is_empty() {
+            pack_palette_indices_scalar(in_rem, 4, out_rem);
+        }
+    } else if n_colors <= 16 {
+        let (in_chunks, in_rem) = indices.as_chunks::<32>();
+        let (out_head, out_rem) = packed.split_at_mut(in_chunks.len() * 16);
+        let m0f = vdupq_n_u8(0x0F);
+        for (src_chunk, dst_chunk) in in_chunks.iter().zip(out_head.as_chunks_mut::<16>().0) {
+            // SAFETY: `src_chunk` is a valid `[u8; 32]`.
+            let q = unsafe { vld2q_u8(src_chunk.as_ptr()) };
+            *dst_chunk = bytemuck::cast(vorrq_u8(vandq_u8(q.0, m0f), vshlq_n_u8::<4>(q.1)));
+        }
+        if !in_rem.is_empty() {
+            pack_palette_indices_scalar(in_rem, 16, out_rem);
+        }
+    } else {
+        packed[..n].copy_from_slice(indices);
+    }
+    out_len
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn decode_palette_1bpp_row_impl(
+    c0: Vec4u8,
+    c1: Vec4u8,
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    const BITS_LO: [u32; 4] = [1, 2, 4, 8];
+    const BITS_HI: [u32; 4] = [16, 32, 64, 128];
+    let tw = dst.len();
+    assert!(
+        idx_pos
+            .checked_add(tw)
+            .is_some_and(|end| packed.len() >= end.div_ceil(8))
+    );
+    let head = ((8 - (idx_pos & 7)) & 7).min(tw);
+    if head != 0 {
+        decode_palette_1bpp_scalar(c0, c1, packed, idx_pos, &mut dst[..head]);
+    }
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 8 <= tw {
+        let bi = pos >> 3;
+        let n_bytes = (tw - x) / 8;
+        let end = x + n_bytes * 8;
+        let vc0 = vdupq_n_u32(u32::from_ne_bytes([c0.0, c0.1, c0.2, c0.3]));
+        let vc1 = vdupq_n_u32(u32::from_ne_bytes([c1.0, c1.1, c1.2, c1.3]));
+        let bits_lo: uint32x4_t = bytemuck::cast(BITS_LO);
+        let bits_hi: uint32x4_t = bytemuck::cast(BITS_HI);
+        for (&byte, out_chunk) in packed[bi..bi + n_bytes]
+            .iter()
+            .zip(dst[x..end].as_chunks_mut::<8>().0)
+        {
+            let v = vdupq_n_u32(u32::from(byte));
+            let p0 = vbslq_u32(vtstq_u32(v, bits_lo), vc1, vc0);
+            let p1 = vbslq_u32(vtstq_u32(v, bits_hi), vc1, vc0);
+            out_chunk
+                .write_copy_of_slice(&bytemuck::cast::<[uint32x4_t; 2], [Vec4u8; 8]>([p0, p1]));
+        }
+        x = end;
+        pos = (bi + n_bytes) << 3;
+    }
+    if x < tw {
+        decode_palette_1bpp_scalar(c0, c1, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn decode_palette_2bpp_row_impl(
+    lut: &[Vec4u8; 4],
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    assert!(
+        idx_pos
+            .checked_add(tw)
+            .is_some_and(|end| packed.len() >= end.div_ceil(4))
+    );
+    let head = ((4 - (idx_pos & 3)) & 3).min(tw);
+    if head != 0 {
+        decode_palette_2bpp_scalar(lut, packed, idx_pos, &mut dst[..head]);
+    }
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 16 <= tw {
+        let bi = pos >> 2;
+        let n_chunks = (tw - x) / 16;
+        let end = x + n_chunks * 16;
+        let b_lut: uint8x16_t = bytemuck::cast([
+            lut[0].0, lut[1].0, lut[2].0, lut[3].0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        let g_lut: uint8x16_t = bytemuck::cast([
+            lut[0].1, lut[1].1, lut[2].1, lut[3].1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        let r_lut: uint8x16_t = bytemuck::cast([
+            lut[0].2, lut[1].2, lut[2].2, lut[3].2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        let a_lut: uint8x16_t = bytemuck::cast([
+            lut[0].3, lut[1].3, lut[2].3, lut[3].3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        let m3 = vdupq_n_u8(3);
+        for (&src_chunk, out_chunk) in packed[bi..bi + n_chunks * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst[x..end].as_chunks_mut::<16>().0)
+        {
+            let w = u32::from_le_bytes(src_chunk);
+            let v = vreinterpretq_u8_u32(vdupq_n_u32(w));
+            let p0 = vandq_u8(v, m3);
+            let p1 = vandq_u8(vshrq_n_u8::<2>(v), m3);
+            let p2 = vandq_u8(vshrq_n_u8::<4>(v), m3);
+            let p3 = vshrq_n_u8::<6>(v);
+            let lo01 = vzip1q_u8(p0, p1);
+            let lo23 = vzip1q_u8(p2, p3);
+            let idx = vreinterpretq_u8_u16(vzip1q_u16(
+                vreinterpretq_u16_u8(lo01),
+                vreinterpretq_u16_u8(lo23),
+            ));
+            let b = vqtbl1q_u8(b_lut, idx);
+            let g = vqtbl1q_u8(g_lut, idx);
+            let r = vqtbl1q_u8(r_lut, idx);
+            let a = vqtbl1q_u8(a_lut, idx);
+            // SAFETY: `out_chunk` is a writable `[MaybeUninit<Vec4u8>; 16]` (`64 B`).
+            unsafe {
+                vst4q_u8(
+                    out_chunk.as_mut_ptr().cast::<u8>(),
+                    uint8x16x4_t(b, g, r, a),
+                )
+            };
+        }
+        x = end;
+        pos = (bi + n_chunks * 4) << 2;
+    }
+    if x < tw {
+        decode_palette_2bpp_scalar(lut, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn decode_palette_4bpp_row_impl(
+    lut: &PaletteLut4,
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    assert!(
+        idx_pos
+            .checked_add(tw)
+            .is_some_and(|end| packed.len() >= end.div_ceil(2))
+    );
+    let head = (idx_pos & 1).min(tw);
+    if head != 0 {
+        decode_palette_4bpp_scalar(&lut.colors, packed, idx_pos, &mut dst[..head]);
+    }
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 16 <= tw {
+        let bi = pos >> 1;
+        let n_chunks = (tw - x) / 16;
+        let end = x + n_chunks * 16;
+        let b_lut: uint8x16_t = bytemuck::cast(lut.b);
+        let g_lut: uint8x16_t = bytemuck::cast(lut.g);
+        let r_lut: uint8x16_t = bytemuck::cast(lut.r);
+        let a_lut: uint8x16_t = bytemuck::cast(lut.a);
+        let mask_0f = vdup_n_u8(0x0F);
+        for (&src_chunk, out_chunk) in packed[bi..bi + n_chunks * 8]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(dst[x..end].as_chunks_mut::<16>().0)
+        {
+            let raw: uint8x8_t = bytemuck::cast(src_chunk);
+            let lo = vand_u8(raw, mask_0f);
+            let hi = vshr_n_u8::<4>(raw);
+            let idx = vzip1q_u8(vcombine_u8(lo, lo), vcombine_u8(hi, hi));
+            let b = vqtbl1q_u8(b_lut, idx);
+            let g = vqtbl1q_u8(g_lut, idx);
+            let r = vqtbl1q_u8(r_lut, idx);
+            let a = vqtbl1q_u8(a_lut, idx);
+            // SAFETY: `out_chunk` is a writable `[MaybeUninit<Vec4u8>; 16]` (`64 B`).
+            unsafe {
+                vst4q_u8(
+                    out_chunk.as_mut_ptr().cast::<u8>(),
+                    uint8x16x4_t(b, g, r, a),
+                )
+            };
+        }
+        x = end;
+        pos = (bi + n_chunks * 8) << 1;
+    }
+    if x < tw {
+        decode_palette_4bpp_scalar(&lut.colors, packed, pos, &mut dst[x..]);
     }
 }
 
@@ -1235,77 +1694,8 @@ impl PaletteKernel for Kernel {
 
     #[inline(always)]
     fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
-        const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        let n = indices.len();
-        let out_len = packed_palette_indices_len(n, n_colors);
-        assert!(packed.len() >= out_len);
-        if n_colors <= 1 {
-            return 0;
-        }
-        // SAFETY: NEON is mandatory on AArch64 and `packed.len() >= out_len`
-        // was asserted above.
-        unsafe {
-            let src = indices.as_ptr();
-            let dst = packed.as_mut_ptr();
-            if n_colors <= 2 {
-                // Pairwise-add tree packs 64 pixels -> 8 bytes per iteration
-                // with zero horizontal `addv` SIMD->GPR stalls.
-                let lim = (n / 64) * 64;
-                let ones = vdupq_n_u8(1);
-                let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
-                let mut i = 0usize;
-                let mut oi = 0usize;
-                while i < lim {
-                    let w0 = vandq_u8(vtstq_u8(vld1q_u8(src.add(i)), ones), weights);
-                    let w1 = vandq_u8(vtstq_u8(vld1q_u8(src.add(i + 16)), ones), weights);
-                    let w2 = vandq_u8(vtstq_u8(vld1q_u8(src.add(i + 32)), ones), weights);
-                    let w3 = vandq_u8(vtstq_u8(vld1q_u8(src.add(i + 48)), ones), weights);
-                    let p01 = vpaddq_u8(w0, w1);
-                    let p23 = vpaddq_u8(w2, w3);
-                    let q = vpaddq_u8(p01, p23);
-                    vst1_u8(dst.add(oi), vpadd_u8(vget_low_u8(q), vget_high_u8(q)));
-                    i += 64;
-                    oi += 8;
-                }
-                if lim < n {
-                    pack_palette_indices_scalar(&indices[lim..], 2, &mut packed[oi..]);
-                }
-            } else if n_colors <= 4 {
-                let lim = (n / 64) * 64;
-                let m3 = vdupq_n_u8(3);
-                let mut i = 0usize;
-                let mut oi = 0usize;
-                while i < lim {
-                    let q = vld4q_u8(src.add(i));
-                    let lo = vorrq_u8(vandq_u8(q.0, m3), vshlq_n_u8::<2>(vandq_u8(q.1, m3)));
-                    let hi = vorrq_u8(vshlq_n_u8::<4>(vandq_u8(q.2, m3)), vshlq_n_u8::<6>(q.3));
-                    vst1q_u8(dst.add(oi), vorrq_u8(lo, hi));
-                    i += 64;
-                    oi += 16;
-                }
-                if lim < n {
-                    pack_palette_indices_scalar(&indices[lim..], 4, &mut packed[oi..]);
-                }
-            } else if n_colors <= 16 {
-                let lim = (n / 32) * 32;
-                let m0f = vdupq_n_u8(0x0F);
-                let mut i = 0usize;
-                let mut oi = 0usize;
-                while i < lim {
-                    let q = vld2q_u8(src.add(i));
-                    let pk = vorrq_u8(vandq_u8(q.0, m0f), vshlq_n_u8::<4>(q.1));
-                    vst1q_u8(dst.add(oi), pk);
-                    i += 32;
-                    oi += 16;
-                }
-                if lim < n {
-                    pack_palette_indices_scalar(&indices[lim..], 16, &mut packed[oi..]);
-                }
-            } else {
-                packed[..n].copy_from_slice(indices);
-            }
-        }
-        out_len
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { pack_palette_indices_impl(indices, n_colors, packed) }
     }
 
     #[inline(always)]
@@ -1317,48 +1707,8 @@ impl PaletteKernel for Kernel {
         idx_pos: usize,
         dst: &mut [MaybeUninit<Vec4u8>],
     ) {
-        const BITS_LO: [u32; 4] = [1, 2, 4, 8];
-        const BITS_HI: [u32; 4] = [16, 32, 64, 128];
-        let tw = dst.len();
-        assert!(
-            idx_pos
-                .checked_add(tw)
-                .is_some_and(|end| packed.len() >= end.div_ceil(8))
-        );
-        let head = ((8 - (idx_pos & 7)) & 7).min(tw);
-        if head != 0 {
-            decode_palette_1bpp_scalar(c0, c1, packed, idx_pos, &mut dst[..head]);
-        }
-        let mut x = head;
-        let mut pos = idx_pos + head;
-        if x + 8 <= tw {
-            debug_assert_eq!(pos & 7, 0);
-            let mut bi = pos >> 3;
-            let end = x + ((tw - x) / 8) * 8;
-            // SAFETY: NEON is mandatory on AArch64 and `packed` bounds were
-            // asserted above.
-            unsafe {
-                let vc0 = vdupq_n_u32(u32::from_ne_bytes([c0.0, c0.1, c0.2, c0.3]));
-                let vc1 = vdupq_n_u32(u32::from_ne_bytes([c1.0, c1.1, c1.2, c1.3]));
-                let bits_lo = vld1q_u32(BITS_LO.as_ptr());
-                let bits_hi = vld1q_u32(BITS_HI.as_ptr());
-                let src = packed.as_ptr();
-                let base = dst.as_mut_ptr().cast::<u8>();
-                while x < end {
-                    let v = vdupq_n_u32(u32::from(*src.add(bi)));
-                    let p0 = vbslq_u32(vtstq_u32(v, bits_lo), vc1, vc0);
-                    let p1 = vbslq_u32(vtstq_u32(v, bits_hi), vc1, vc0);
-                    vst1q_u8(base.add(x * 4), vreinterpretq_u8_u32(p0));
-                    vst1q_u8(base.add((x + 4) * 4), vreinterpretq_u8_u32(p1));
-                    x += 8;
-                    bi += 1;
-                }
-            }
-            pos = bi << 3;
-        }
-        if x < tw {
-            decode_palette_1bpp_scalar(c0, c1, packed, pos, &mut dst[x..]);
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { decode_palette_1bpp_row_impl(c0, c1, packed, idx_pos, dst) };
     }
 
     #[inline(always)]
@@ -1369,71 +1719,8 @@ impl PaletteKernel for Kernel {
         idx_pos: usize,
         dst: &mut [MaybeUninit<Vec4u8>],
     ) {
-        let tw = dst.len();
-        assert!(
-            idx_pos
-                .checked_add(tw)
-                .is_some_and(|end| packed.len() >= end.div_ceil(4))
-        );
-        let head = ((4 - (idx_pos & 3)) & 3).min(tw);
-        if head != 0 {
-            decode_palette_2bpp_scalar(lut, packed, idx_pos, &mut dst[..head]);
-        }
-        let mut x = head;
-        let mut pos = idx_pos + head;
-        if x + 16 <= tw {
-            debug_assert_eq!(pos & 3, 0);
-            let mut bi = pos >> 2;
-            let end = x + ((tw - x) / 16) * 16;
-            let b_arr = [
-                lut[0].0, lut[1].0, lut[2].0, lut[3].0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            let g_arr = [
-                lut[0].1, lut[1].1, lut[2].1, lut[3].1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            let r_arr = [
-                lut[0].2, lut[1].2, lut[2].2, lut[3].2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            let a_arr = [
-                lut[0].3, lut[1].3, lut[2].3, lut[3].3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            // SAFETY: NEON is mandatory on AArch64 and `packed` bounds were
-            // asserted above.
-            unsafe {
-                let b_lut = vld1q_u8(b_arr.as_ptr());
-                let g_lut = vld1q_u8(g_arr.as_ptr());
-                let r_lut = vld1q_u8(r_arr.as_ptr());
-                let a_lut = vld1q_u8(a_arr.as_ptr());
-                let m3 = vdupq_n_u8(3);
-                let src = packed.as_ptr();
-                let base = dst.as_mut_ptr().cast::<u8>();
-                while x < end {
-                    let w = u32::from_le(src.add(bi).cast::<u32>().read_unaligned());
-                    let v = vreinterpretq_u8_u32(vdupq_n_u32(w));
-                    let p0 = vandq_u8(v, m3);
-                    let p1 = vandq_u8(vshrq_n_u8::<2>(v), m3);
-                    let p2 = vandq_u8(vshrq_n_u8::<4>(v), m3);
-                    let p3 = vshrq_n_u8::<6>(v);
-                    let lo01 = vzip1q_u8(p0, p1);
-                    let lo23 = vzip1q_u8(p2, p3);
-                    let idx = vreinterpretq_u8_u16(vzip1q_u16(
-                        vreinterpretq_u16_u8(lo01),
-                        vreinterpretq_u16_u8(lo23),
-                    ));
-                    let b = vqtbl1q_u8(b_lut, idx);
-                    let g = vqtbl1q_u8(g_lut, idx);
-                    let r = vqtbl1q_u8(r_lut, idx);
-                    let a = vqtbl1q_u8(a_lut, idx);
-                    vst4q_u8(base.add(x * 4), uint8x16x4_t(b, g, r, a));
-                    x += 16;
-                    bi += 4;
-                }
-            }
-            pos = bi << 2;
-        }
-        if x < tw {
-            decode_palette_2bpp_scalar(lut, packed, pos, &mut dst[x..]);
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { decode_palette_2bpp_row_impl(lut, packed, idx_pos, dst) };
     }
 
     #[inline(always)]
@@ -1444,51 +1731,8 @@ impl PaletteKernel for Kernel {
         idx_pos: usize,
         dst: &mut [MaybeUninit<Vec4u8>],
     ) {
-        let tw = dst.len();
-        assert!(
-            idx_pos
-                .checked_add(tw)
-                .is_some_and(|end| packed.len() >= end.div_ceil(2))
-        );
-        let head = (idx_pos & 1).min(tw);
-        if head != 0 {
-            decode_palette_4bpp_scalar(&lut.colors, packed, idx_pos, &mut dst[..head]);
-        }
-        let mut x = head;
-        let mut pos = idx_pos + head;
-        if x + 16 <= tw {
-            debug_assert_eq!(pos & 1, 0);
-            let mut bi = pos >> 1;
-            let end = x + ((tw - x) / 16) * 16;
-            // SAFETY: NEON is mandatory on AArch64 and `packed` bounds were
-            // asserted above.
-            unsafe {
-                let b_lut = vld1q_u8(lut.b.as_ptr());
-                let g_lut = vld1q_u8(lut.g.as_ptr());
-                let r_lut = vld1q_u8(lut.r.as_ptr());
-                let a_lut = vld1q_u8(lut.a.as_ptr());
-                let mask_0f = vdup_n_u8(0x0F);
-                let src = packed.as_ptr();
-                let base = dst.as_mut_ptr().cast::<u8>();
-                while x < end {
-                    let raw = vld1_u8(src.add(bi));
-                    let lo = vand_u8(raw, mask_0f);
-                    let hi = vshr_n_u8::<4>(raw);
-                    let idx = vzip1q_u8(vcombine_u8(lo, lo), vcombine_u8(hi, hi));
-                    let b = vqtbl1q_u8(b_lut, idx);
-                    let g = vqtbl1q_u8(g_lut, idx);
-                    let r = vqtbl1q_u8(r_lut, idx);
-                    let a = vqtbl1q_u8(a_lut, idx);
-                    vst4q_u8(base.add(x * 4), uint8x16x4_t(b, g, r, a));
-                    x += 16;
-                    bi += 8;
-                }
-            }
-            pos = bi << 1;
-        }
-        if x < tw {
-            decode_palette_4bpp_scalar(&lut.colors, packed, pos, &mut dst[x..]);
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { decode_palette_4bpp_row_impl(lut, packed, idx_pos, dst) };
     }
 
     #[inline(always)]
@@ -1518,13 +1762,16 @@ impl PaletteKernel for Kernel {
     }
 
     #[inline(always)]
-    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+    fn scan_bimodal_row(self, row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
+        let tw = row.len();
+        assert!(tw >= 2, "scan_bimodal_row requires at least 2 pixels.");
         if tw < 5 {
-            // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
-            return unsafe { scan_bimodal_row_scalar(row_ptr, tw) };
+            return scan_bimodal_row_scalar(row);
         }
-        // SAFETY: NEON is mandatory on AArch64; `tw >= 5` guarantees every
-        // 4-pixel (`16 B`) load at `x - 1` and `x` (`1 <= x <= tw - 4`) stays
+        let row_ptr = row.ptr();
+        // SAFETY: NEON is enabled via module `cfg`; `row` is valid for `tw >= 5`
+        // pixels so every 4-pixel (`16 B`) load at `x - 1` and `x`
+        // (`1 <= x <= tw - 4`) and tail loads at `tw - 5` and `tw - 4` stay
         // strictly inside `[0..tw)`.
         unsafe {
             // Folding `0xFF` into alpha byte 3 makes `vqsubq_u8(alpha_diff, 0xFF)`
@@ -2123,7 +2370,8 @@ impl BandRepRowKernel for Kernel {
         dst_bgr: &mut [u8],
         sub_sg: [u8; 3],
     ) {
-        bgra_to_subgreen_bgr3_impl::<false, true>(src, dst_bgr, &mut [], sub_sg);
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { bgra_to_subgreen_bgr3_impl::<false, true>(src, dst_bgr, &mut [], sub_sg) };
     }
 
     #[inline(always)]
@@ -2133,9 +2381,9 @@ impl BandRepRowKernel for Kernel {
         add_sg: [u8; 3],
         dst: &mut [MaybeUninit<Vec4u8>],
     ) {
-        // SAFETY: Caller upholds all `subgreen_bgr3_addbg_to_bgra` preconditions.
+        // SAFETY: NEON is architecturally mandatory on AArch64.
         unsafe {
-            subgreen_bgr3_to_bgra_impl::<STREAM, true, true>(src_bgr, &[], 0xFF, add_sg, dst);
+            subgreen_bgr3_to_bgra_impl::<true, true>(src_bgr, &[], 0xFF, add_sg, dst);
         }
     }
 
@@ -2418,102 +2666,6 @@ impl BandRepRowKernel for Kernel {
         }
 
         in_pos
-    }
-}
-
-#[inline(always)]
-unsafe fn merge_bgrx_alpha_row_ptr<const CONST_ALPHA: bool>(
-    src: *const Vec4u8,
-    alpha_p: *const u8,
-    const_alpha: u8,
-    dst: *mut MaybeUninit<Vec4u8>,
-    tw: usize,
-) {
-    // SAFETY: NEON is mandatory on AArch64; caller guarantees `src` readable and
-    // `dst` writable for `tw` pixels (identical pointers allowed) and `alpha_p`
-    // readable for `tw` bytes when `!CONST_ALPHA`.
-    unsafe {
-        let src_b = src.cast::<u8>();
-        let dst_b = dst.cast::<u8>();
-        let mut x = 0usize;
-        if CONST_ALPHA {
-            // Contiguous `ldp/ldp + 4x (bic + orr) + stp/stp` avoids both 4-way
-            // `ld4`/`st4` deinterleave/reinterleave uOps and LLVM's 2-register
-            // `tbl` lowering of constant-mask `vbslq_u8`.
-            let alpha_mask = vdupq_n_u32(0xFF00_0000);
-            let const_a4 = vdupq_n_u32(u32::from(const_alpha) << 24);
-            let lim16 = tw & !15;
-            while x < lim16 {
-                let off = x * 4;
-                let v0 = vorrq_u32(
-                    vbicq_u32(vreinterpretq_u32_u8(vld1q_u8(src_b.add(off))), alpha_mask),
-                    const_a4,
-                );
-                let v1 = vorrq_u32(
-                    vbicq_u32(
-                        vreinterpretq_u32_u8(vld1q_u8(src_b.add(off + 16))),
-                        alpha_mask,
-                    ),
-                    const_a4,
-                );
-                let v2 = vorrq_u32(
-                    vbicq_u32(
-                        vreinterpretq_u32_u8(vld1q_u8(src_b.add(off + 32))),
-                        alpha_mask,
-                    ),
-                    const_a4,
-                );
-                let v3 = vorrq_u32(
-                    vbicq_u32(
-                        vreinterpretq_u32_u8(vld1q_u8(src_b.add(off + 48))),
-                        alpha_mask,
-                    ),
-                    const_a4,
-                );
-                vst1q_u8(dst_b.add(off), vreinterpretq_u8_u32(v0));
-                vst1q_u8(dst_b.add(off + 16), vreinterpretq_u8_u32(v1));
-                vst1q_u8(dst_b.add(off + 32), vreinterpretq_u8_u32(v2));
-                vst1q_u8(dst_b.add(off + 48), vreinterpretq_u8_u32(v3));
-                x += 16;
-            }
-            while x + 4 <= tw {
-                let off = x * 4;
-                let v = vorrq_u32(
-                    vbicq_u32(vreinterpretq_u32_u8(vld1q_u8(src_b.add(off))), alpha_mask),
-                    const_a4,
-                );
-                vst1q_u8(dst_b.add(off), vreinterpretq_u8_u32(v));
-                x += 4;
-            }
-        } else {
-            let lim16 = tw & !15;
-            let lim8 = tw & !7;
-            while x < lim16 {
-                let mut px = vld4q_u8(src_b.add(x * 4));
-                px.3 = vld1q_u8(alpha_p.add(x));
-                vst4q_u8(dst_b.add(x * 4), px);
-                x += 16;
-            }
-            if x < lim8 {
-                let mut px = vld4_u8(src_b.add(x * 4));
-                px.3 = vld1_u8(alpha_p.add(x));
-                vst4_u8(dst_b.add(x * 4), px);
-                x += 8;
-            }
-        }
-        let const_a_hi = u32::from(const_alpha) << 24;
-        while x < tw {
-            let w = u32::from_le(src.add(x).cast::<u32>().read_unaligned());
-            let a_hi = if CONST_ALPHA {
-                const_a_hi
-            } else {
-                u32::from(*alpha_p.add(x)) << 24
-            };
-            dst.add(x)
-                .cast::<u32>()
-                .write_unaligned(((w & 0x00FF_FFFF) | a_hi).to_le());
-            x += 1;
-        }
     }
 }
 
