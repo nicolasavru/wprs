@@ -1749,7 +1749,9 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(app.fractional_scales.get(&pid_before), Some(&vec![180]));
 
-    // 3. Fallback integer output scale when host never sends `PreferredFractionalScale`:
+    // 3. Fallback integer output scale when host never sends `PreferredFractionalScale`
+    //    for this surface: brand-new unmapped surface inherits the session's
+    //    last host fractional scale (`180`) instead of `120`, then
     //    `OutputsChanged` (2x) -> `240`, `OutputEvent::Update` (3x) -> `360`,
     //    `OutputEvent::Destroy` -> `120`.
     let surf_fallback = app.compositor.as_ref().unwrap().create_surface(&qh, ());
@@ -1758,7 +1760,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     surf_fallback.commit();
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     let wid_fallback = server_surface_id(&state, &surf_fallback);
-    assert_eq!(app.fractional_scales.get(&pid_fallback), Some(&vec![120]));
+    assert_eq!(app.fractional_scales.get(&pid_fallback), Some(&vec![180]));
 
     state.handle_event(
         conn_id,
@@ -1778,7 +1780,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(
         app.fractional_scales.get(&pid_fallback),
-        Some(&vec![120, 240, 360, 120])
+        Some(&vec![180, 240, 360, 120])
     );
 
     // 4. Client disconnect clears `ClientSession` (no stale host scale lingers),

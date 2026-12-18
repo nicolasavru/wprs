@@ -402,12 +402,17 @@ impl CompositorHandler for WprsClientState {
         if is_detached {
             return;
         }
+        let mut committed = false;
         match &surface.role {
             Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
             _ if surface.has_dirty_buffer() || committed_sync_children => {
                 surface.draw_buffer_send_frame(qh).log_and_ignore(loc!());
+                committed = true;
             },
             _ => {},
+        }
+        if committed {
+            self.flush_committed_pointer_constraints_for_tree(client_id, surface_id);
         }
         if let Some(paused) = pause_transition {
             self.send_surface_paused(surface_id, paused);
@@ -575,6 +580,7 @@ impl WindowHandler for WprsClientState {
         let pause_transition = surface.pause_tracker.on_suspended(is_suspended);
         if !was_configured {
             commit_children_and_draw(client, surface_id, qh);
+            self.flush_committed_pointer_constraints_for_tree(client_id, surface_id);
         }
 
         // Send `Paused(true)` before `Configure(Suspended)` so `wprsd` is
@@ -627,6 +633,7 @@ impl popup::PopupHandler for WprsClientState {
         };
         if !std::mem::replace(&mut remote_popup.configured, true) {
             commit_children_and_draw(client, surface_id, qh);
+            self.flush_committed_pointer_constraints_for_tree(client_id, surface_id);
         }
 
         self.serializer

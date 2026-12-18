@@ -2754,10 +2754,12 @@ impl WprsServerState {
         let CompressionMode::Hybrid { .. } = tier0_mode else {
             return;
         };
+        if self.is_surface_id_or_ancestor_paused(surface_id) {
+            return;
+        }
         let (synced_meta, now_tick, optimize_coding, is_wan, budget, avg_bpp, pointer_pos) = {
             let session = self.session_ref();
             if session.session_locked
-                || session.is_surface_paused(surface_id)
                 || session.frame_backpressure.is_deferred(surface_id)
                 || session
                     .frame_backpressure
@@ -3036,10 +3038,12 @@ impl WprsServerState {
         {
             return;
         }
+        if self.is_surface_id_or_ancestor_paused(surface_id) {
+            return;
+        }
         let (synced_meta, pending_refresh) = {
             let session = self.session_ref();
             if session.session_locked
-                || session.is_surface_paused(surface_id)
                 || session.frame_backpressure.is_deferred(surface_id)
                 || session
                     .frame_backpressure
@@ -3492,7 +3496,11 @@ impl WprsServerState {
         if !self.is_connected() {
             return;
         }
-        let paused = self.session_ref().paused_initial_sync_deferred_surfaces();
+        let pending = self.session_ref().initial_sync_deferred_surfaces();
+        let paused: Vec<WlSurfaceId> = pending
+            .into_iter()
+            .filter(|&surface_id| self.is_surface_id_or_ancestor_paused(surface_id))
+            .collect();
         if paused.is_empty() {
             return;
         }
@@ -3512,7 +3520,7 @@ impl WprsServerState {
             let Some(surface_id) = self.pop_next_deferred_surface() else {
                 break;
             };
-            if self.session_ref().is_surface_paused(surface_id) {
+            if self.is_surface_id_or_ancestor_paused(surface_id) {
                 if self.session_ref().is_initial_sync_deferred(surface_id) {
                     self.flush_paused_initial_sync_surface(surface_id);
                 }
@@ -3622,6 +3630,8 @@ impl WprsServerState {
                 committed_subsurface_location(WlSurfaceId::from_surface(surface), parent.as_ref());
             let z_ordered_children = get_surface_z_order(surface);
             let priority_class = self.surface_priority_class(surface);
+            let is_paused =
+                self.is_surface_or_ancestor_paused(surface, WlSurfaceId::from_surface(surface));
             compositor::with_states(surface, |surface_data| {
                 let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                     return;
@@ -3652,7 +3662,6 @@ impl WprsServerState {
 
                 let surface_id = surface_state.id;
                 let mut surface_state_to_send = surface_state.clone_without_buffer();
-                let is_paused = self.session_ref().is_surface_paused(surface_id);
 
                 if is_paused {
                     if tracked.state.buffer.is_some() {
@@ -4551,14 +4560,15 @@ impl WprsServerState {
                                 let tracked = locked.0.lock().unwrap();
                                 tracked.has_committed
                                     && tracked.dirty
-                                    && tracked.state.buffer.is_some()
+                                    && (tracked.state.buffer.is_some()
+                                        || !tracked.state.z_ordered_children.is_empty())
                             })
                     })
             })
     }
 
     fn resume_surface_if_unpaused(&mut self, surface_id: WlSurfaceId) -> bool {
-        if self.session_ref().is_surface_paused(surface_id)
+        if self.is_surface_id_or_ancestor_paused(surface_id)
             || self.has_dmabuf_readback_in_flight(surface_id)
         {
             return false;
@@ -4696,16 +4706,23 @@ impl WprsServerState {
             SurfaceEventPayload::Paused(paused) => {
                 let surface_id = surface_event.surface_id;
                 let was_paused = self.session_mut().set_surface_paused(surface_id, paused);
+                let subtree_ids = self.collect_surface_subtree_ids(surface_id);
                 if paused {
-                    self.session_mut().drop_surface_video_encoder(surface_id);
-                    if let Some(in_flight) = &mut self.encode_in_flight
-                        && in_flight.surface_id == surface_id
-                    {
-                        in_flight.mark_discard_video_encoder();
+                    for id in subtree_ids {
+                        self.session_mut().drop_surface_video_encoder(id);
+                        if let Some(in_flight) = &mut self.encode_in_flight
+                            && in_flight.surface_id == id
+                        {
+                            in_flight.mark_discard_video_encoder();
+                        }
                     }
                     self.flush_paused_initial_sync_surfaces();
                 } else if was_paused {
-                    if self.resume_surface_if_unpaused(surface_id) {
+                    let mut any_deferred = false;
+                    for id in subtree_ids {
+                        any_deferred |= self.resume_surface_if_unpaused(id);
+                    }
+                    if any_deferred {
                         self.flush_deferred_surfaces();
                     }
                     self.maybe_schedule_or_run_idle_refresh(Instant::now());

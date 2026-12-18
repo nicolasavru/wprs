@@ -52,6 +52,7 @@ use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::dmabuf::DmabufFeedback;
 use smithay::wayland::dmabuf::DmabufGlobal;
@@ -65,6 +66,7 @@ use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::PopupSurface;
 use smithay::wayland::shell::xdg::ToplevelSurface;
+use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
@@ -110,6 +112,7 @@ use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::ToplevelIcon;
 use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::SurfaceStateExt;
 use crate::server::proto_conv::WlSurfaceIdExt;
@@ -288,6 +291,9 @@ pub(crate) struct TrackedSurfaceState {
     /// deferred backpressure flushes, released when replaced, detached, or
     /// destroyed.
     pub(crate) committed_wl_buffer: Option<WlBuffer>,
+    /// Most recent `wl_surface.frame` wake-up instant scheduled or fired for
+    /// this surface, used to allow immediate wake-up on idle-to-active commits.
+    pub(crate) last_frame_callback_at: Option<Instant>,
     /// Per-surface DMA-BUF CPU backing, generation counter, and unread pending
     /// dmabuf commit state.
     pub(crate) dmabuf: SurfaceDmabufState,
@@ -1069,6 +1075,10 @@ pub(crate) struct ClientSession {
     /// Whether `wprsc` has delivered [`Event::HostProtocolCaps`] for this
     /// session.
     pub(crate) host_protocol_caps_received: bool,
+    /// Most recently observed host `wp_fractional_scale_v1.preferred_scale`
+    /// numerator across any surface in this session, used as a fallback hint
+    /// for newly created unmapped surfaces before host scale arrives.
+    pub(crate) last_preferred_fractional_scale: Option<NonZeroU32>,
     pub(crate) peer_supports_av1: bool,
     /// Per-session frame compression mode negotiated via
     /// [`Event::SetCompressionMode`]; resets to [`CompressionMode::Lossless`]
@@ -1129,6 +1139,7 @@ impl ClientSession {
             pressed_buttons: HashSet::new(),
             session_locked: false,
             host_protocol_caps_received: false,
+            last_preferred_fractional_scale: None,
             peer_supports_av1,
             compression_mode: base_mode,
             local_fd_channel: shared_fd_channel,
@@ -1258,20 +1269,16 @@ impl ClientSession {
         }
     }
 
-    pub(crate) fn paused_initial_sync_deferred_surfaces(&self) -> Vec<WlSurfaceId> {
+    pub(crate) fn initial_sync_deferred_surfaces(&self) -> Vec<WlSurfaceId> {
         let pending = match &self.initial_sync {
             InitialSyncState::Building(pending) | InitialSyncState::WaitingDeferred(pending) => {
                 pending
             },
             InitialSyncState::Complete => return Vec::new(),
         };
-        let mut paused: Vec<WlSurfaceId> = pending
-            .iter()
-            .copied()
-            .filter(|&surface_id| self.is_surface_paused(surface_id))
-            .collect();
-        paused.sort_unstable_by_key(|id| id.0);
-        paused
+        let mut ids: Vec<WlSurfaceId> = pending.iter().copied().collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids
     }
 
     pub(crate) fn record_initial_sync_deferred(&mut self, surface_id: WlSurfaceId) {
@@ -1488,10 +1495,18 @@ impl ClientSession {
         surface_id: WlSurfaceId,
         scale120: NonZeroU32,
     ) {
+        self.last_preferred_fractional_scale = Some(scale120);
         self.surfaces
             .entry(surface_id)
             .or_default()
             .preferred_fractional_scale = Some(scale120);
+    }
+
+    #[inline]
+    pub(crate) fn preferred_buffer_scale(&self, surface_id: WlSurfaceId) -> Option<i32> {
+        self.surfaces
+            .get(&surface_id)
+            .and_then(|s| s.preferred_buffer_scale)
     }
 
     pub(crate) fn set_preferred_buffer_scale(
@@ -1571,6 +1586,28 @@ pub(crate) fn fallback_fractional_scale(
         .map(|(output, _)| output.current_scale().fractional_scale())
         .filter(|scale| scale.is_finite())
         .fold(1.0_f64, f64::max)
+}
+
+/// Computes the maximum finite scale (`>= 1.0`) across all known server
+/// outputs for newly created surfaces that have not yet entered any output.
+pub(crate) fn best_output_fractional_scale(outputs: &HashMap<u32, (Output, GlobalId)>) -> f64 {
+    outputs
+        .values()
+        .map(|(output, _)| output.current_scale().fractional_scale())
+        .filter(|scale| scale.is_finite())
+        .fold(1.0_f64, f64::max)
+}
+
+fn parent_surface_for_scale(surface: &WlSurface) -> Option<WlSurface> {
+    if let Some(parent) = compositor::get_parent(surface) {
+        return Some(parent);
+    }
+    compositor::with_states(surface, |surface_data| {
+        surface_data
+            .data_map
+            .get::<XdgPopupSurfaceData>()
+            .and_then(|data| data.lock().unwrap().parent.clone())
+    })
 }
 
 fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface) {
@@ -3197,10 +3234,149 @@ impl WprsServerState {
         }
     }
 
+    /// Resolves the best initial fractional scale for `surface` outside any
+    /// `compositor::with_states` lock: own scale -> nearest subsurface/popup
+    /// ancestor scale -> focused surface scale -> last session host scale ->
+    /// maximum known output scale -> `1.0`.
+    pub(crate) fn resolve_initial_fractional_scale(&self, surface: &WlSurface) -> f64 {
+        const MAX_ANCESTOR_DEPTH: usize = 64;
+        let session = self.active_session();
+        let surface_scale = |candidate: &WlSurface| -> Option<f64> {
+            compositor::with_states(candidate, |surface_data| {
+                let id = WlSurfaceId::from_surface_data(surface_data);
+                if let Some(scale) = session
+                    .and_then(|s| s.preferred_fractional_scale(id))
+                    .and_then(|scale120| fractional_scale_to_f64(scale120.get()))
+                {
+                    return Some(scale);
+                }
+                surface_data
+                    .data_map
+                    .get::<LockedSurfaceState>()
+                    .and_then(|locked| {
+                        let tracked = locked.0.lock().unwrap();
+                        (!tracked.state.output_ids.is_empty()).then(|| {
+                            fallback_fractional_scale(&tracked.state.output_ids, &self.outputs)
+                        })
+                    })
+            })
+        };
+
+        let mut cur = Some(surface.clone());
+        let mut depth = 0usize;
+        while let Some(candidate) = cur {
+            if let Some(scale) = surface_scale(&candidate) {
+                return scale;
+            }
+            if depth >= MAX_ANCESTOR_DEPTH {
+                break;
+            }
+            depth += 1;
+            cur = parent_surface_for_scale(&candidate).filter(Resource::is_alive);
+        }
+
+        if let Some(focused) = self
+            .seat
+            .get_keyboard()
+            .and_then(|kbd| kbd.current_focus())
+            .filter(Resource::is_alive)
+            && let Some(scale) = surface_scale(&focused)
+        {
+            return scale;
+        }
+        if let Some(focused) = self
+            .seat
+            .get_pointer()
+            .and_then(|ptr| ptr.current_focus())
+            .filter(Resource::is_alive)
+            && let Some(scale) = surface_scale(&focused)
+        {
+            return scale;
+        }
+        if let Some(scale) = session
+            .and_then(|s| s.last_preferred_fractional_scale)
+            .and_then(|scale120| fractional_scale_to_f64(scale120.get()))
+        {
+            return scale;
+        }
+        best_output_fractional_scale(&self.outputs)
+    }
+
+    /// Returns whether `surface` or any `wl_subsurface` ancestor is paused in
+    /// the active session (including global `session_locked`). Must be called
+    /// outside `compositor::with_states`.
+    pub(crate) fn is_surface_or_ancestor_paused(
+        &self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+    ) -> bool {
+        const MAX_ANCESTOR_DEPTH: usize = 64;
+        let Some(session) = self.active_session() else {
+            return false;
+        };
+        if session.is_surface_paused(surface_id) {
+            return true;
+        }
+        let mut cur = compositor::get_parent(surface);
+        let mut depth = 0usize;
+        while let Some(parent) = cur {
+            if depth >= MAX_ANCESTOR_DEPTH {
+                break;
+            }
+            depth += 1;
+            let parent_id = WlSurfaceId::from_surface(&parent);
+            if session.is_surface_paused(parent_id) {
+                return true;
+            }
+            cur = compositor::get_parent(&parent);
+        }
+        false
+    }
+
+    /// Resolves `surface_id` to check whether it or any `wl_subsurface`
+    /// ancestor is paused in the active session. Must be called outside
+    /// `compositor::with_states`.
+    pub(crate) fn is_surface_id_or_ancestor_paused(&self, surface_id: WlSurfaceId) -> bool {
+        let Some(session) = self.active_session() else {
+            return false;
+        };
+        if session.is_surface_paused(surface_id) {
+            return true;
+        }
+        let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
+            return false;
+        };
+        surface.is_alive() && self.is_surface_or_ancestor_paused(&surface, surface_id)
+    }
+
+    /// Collects `root_id` and all live descendant `wl_subsurface` IDs in
+    /// pre-order. Must be called outside `compositor::with_states`.
+    pub(crate) fn collect_surface_subtree_ids(&self, root_id: WlSurfaceId) -> Vec<WlSurfaceId> {
+        let Ok((_, _, root)) = self.object_client_surface_from_id(&root_id) else {
+            return vec![root_id];
+        };
+        if !root.is_alive() {
+            return vec![root_id];
+        }
+        let mut ids = Vec::new();
+        compositor::with_surface_tree_downward(
+            &root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |_, surface_data, _| ids.push(WlSurfaceId::from_surface_data(surface_data)),
+            |_, _, _| true,
+        );
+        if ids.is_empty() {
+            ids.push(root_id);
+        }
+        ids
+    }
+
     pub(crate) fn frame_callback_ready_at(
         &self,
         now: Instant,
         content_type: ContentType,
+        last_frame_callback_at: Option<Instant>,
     ) -> Instant {
         if content_type == ContentType::Game
             && self.active_session().is_none_or(|session| {
@@ -3214,14 +3390,26 @@ impl WprsServerState {
         // "The server should give some time for the client to draw and commit
         // after sending the frame callback events to let it hit the next output
         // refresh."
-        let (period, extra_pace) = if let Some(session) = self.active_session() {
-            session.link_estimator.frame_callback_pacing(
-                self.frame_interval,
-                session.frame_backpressure.in_flight_count(),
-            )
+        let (period, extra_pace, allow_idle_wake) = if let Some(session) = self.active_session() {
+            let in_flight = session.frame_backpressure.in_flight_count();
+            let (period, extra_pace) = session
+                .link_estimator
+                .frame_callback_pacing(self.frame_interval, in_flight);
+            let allow_idle_wake = session
+                .link_estimator
+                .allows_immediate_idle_frame_wake(in_flight);
+            (period, extra_pace, allow_idle_wake)
         } else {
-            (self.frame_interval, Duration::ZERO)
+            (self.frame_interval, Duration::ZERO, true)
         };
+        if allow_idle_wake
+            && extra_pace.is_zero()
+            && !period.is_zero()
+            && last_frame_callback_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= period)
+        {
+            return now;
+        }
         self.presentation_pacer
             .next_frame_wake(now, period, extra_pace)
     }
@@ -3270,10 +3458,11 @@ impl WprsServerState {
                 if !surface.is_alive() {
                     continue;
                 }
-                if self.active_session().is_some_and(|session| {
-                    session.frame_backpressure.is_deferred(surface_id)
-                        || session.is_surface_paused(surface_id)
-                }) || self.has_dmabuf_readback_in_flight(surface_id)
+                if self
+                    .active_session()
+                    .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id))
+                    || self.is_surface_or_ancestor_paused(&surface, surface_id)
+                    || self.has_dmabuf_readback_in_flight(surface_id)
                 {
                     self.hold_frame_callbacks(&surface, surface_id, callbacks, now);
                 } else {
@@ -3310,6 +3499,13 @@ impl WprsServerState {
             .expect("timer registration should never fail");
     }
 
+    /// Schedules `callbacks` for delivery at `ready_at`, or fires them
+    /// immediately when already due and no earlier callback is queued.
+    ///
+    /// Safe to call while holding `compositor::with_states`: when earlier
+    /// callbacks are already queued, this only arms the timer so
+    /// [`Self::flush_due_frame_callbacks`] runs outside any Smithay surface
+    /// lock and cannot self-deadlock on [`Self::is_surface_or_ancestor_paused`].
     pub(crate) fn schedule_or_fire_frame_callbacks(
         &mut self,
         surface: WlSurface,
@@ -3329,11 +3525,7 @@ impl WprsServerState {
             .entry(ready_at)
             .or_default()
             .push((surface, surface_id, callbacks));
-        if ready_at <= now {
-            self.flush_due_frame_callbacks(now);
-        } else {
-            self.arm_next_frame_callback_timer(now);
-        }
+        self.arm_next_frame_callback_timer(now);
     }
 
     pub(crate) fn release_held_frame_callbacks(&mut self, surface_id: WlSurfaceId) {
@@ -3608,6 +3800,7 @@ impl WprsServerState {
                     pending_toplevel_icon: None,
                     toplevel_icon: None,
                     committed_wl_buffer: None,
+                    last_frame_callback_at: None,
                     dmabuf: SurfaceDmabufState::default(),
                 }))
             })

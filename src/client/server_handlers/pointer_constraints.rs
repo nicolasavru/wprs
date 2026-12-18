@@ -85,8 +85,9 @@ impl WprsClientState {
                 }
             },
             PointerConstraintRequest::Destroy { id } => {
+                let surface = self.input.pointer_constraints.get(id).map(|c| c.surface);
                 let _ = self.input.pointer_constraints.destroy(id);
-                self.destroy_host_constraint_proxies_and_pending(id);
+                self.destroy_or_defer_host_constraint_proxies(id, surface);
             },
         }
         Ok(())

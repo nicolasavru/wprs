@@ -1488,3 +1488,22 @@ fn test_degraded_quads_per_quad_epoch_wrap_copy_and_focus_order() {
         vec![q(0, 0)]
     );
 }
+
+#[test]
+fn test_allows_immediate_idle_frame_wake_gates_on_in_flight_and_congestion() {
+    let mut now = Instant::now();
+    let mut est = LinkEstimator::new(
+        AdaptiveHybridConfig::default(),
+        CompressionMode::hybrid_default(),
+        4,
+        60,
+        3,
+    );
+    assert!(est.allows_immediate_idle_frame_wake(0));
+    assert!(!est.allows_immediate_idle_frame_wake(1));
+
+    // Stepping down under backpressure saturation disables immediate idle wake.
+    now += Duration::from_millis(300);
+    est.on_backpressure_saturation(now, Duration::from_millis(60));
+    assert!(!est.allows_immediate_idle_frame_wake(0));
+}

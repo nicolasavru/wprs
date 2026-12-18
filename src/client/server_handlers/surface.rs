@@ -715,13 +715,16 @@ impl WprsClientState {
         let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
         let video_timing = remote_surface.pending_video_timing.take();
         let mut playout_timer_to_arm = None;
+        let mut committed_host_tree = false;
         match &remote_surface.role {
             Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
             Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
                 toplevel.commit();
+                committed_host_tree = true;
             },
             Some(Role::XdgPopup(popup)) if !popup.configured => {
                 popup.commit();
+                committed_host_tree = true;
             },
             _ => {
                 let commit_now = Instant::now();
@@ -751,6 +754,7 @@ impl WprsClientState {
                         remote_surface
                             .flush_oldest_staged_playout(&self.qh)
                             .location(loc!())?;
+                        committed_host_tree = true;
                     }
                     if let Some(front) = remote_surface.staged_playout.front() {
                         let next_deadline = front.deadline;
@@ -768,6 +772,7 @@ impl WprsClientState {
                     remote_surface
                         .draw_buffer_send_frame(&self.qh)
                         .location(loc!())?;
+                    committed_host_tree = true;
                 }
             },
         }
@@ -790,6 +795,9 @@ impl WprsClientState {
             });
         if let Some((timer_gen, deadline, now)) = playout_timer_to_arm {
             self.arm_playout_timer(client_id, surface_id, timer_gen, deadline, now);
+        }
+        if committed_host_tree {
+            self.flush_committed_pointer_constraints_for_tree(client_id, surface_id);
         }
         if let Some(session_key) = registered_session_key {
             self.record_host_session_key(session_key);
@@ -850,7 +858,9 @@ impl WprsClientState {
         self.materialize_pointer_constraint_for_surface(target);
         self.materialize_idle_inhibitor_for_surface(target);
         self.materialize_keyboard_shortcuts_inhibitor_for_surface(target);
-        if (!self.idle_inhibit.is_empty() || !self.keyboard_shortcuts_inhibit.is_empty())
+        if (!self.input.pointer_constraints.is_empty()
+            || !self.idle_inhibit.is_empty()
+            || !self.keyboard_shortcuts_inhibit.is_empty())
             && let Some(children) = self
                 .remote_display
                 .clients
@@ -869,6 +879,7 @@ impl WprsClientState {
                     client: client_id,
                     surface: child_id,
                 };
+                self.materialize_pointer_constraint_for_surface(child);
                 self.materialize_idle_inhibitor_for_surface(child);
                 self.materialize_keyboard_shortcuts_inhibitor_for_surface(child);
             }
