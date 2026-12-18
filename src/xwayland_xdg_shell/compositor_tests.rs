@@ -823,7 +823,7 @@ fn test_normalize_output_origin_desktop_bounds_and_resource_manager_merge() {
     let dual = [(1, rect(0, 0, 1920, 1080)), (2, rect(1920, 0, 2560, 1440))];
     assert_eq!(desktop_bounding_size(&dual), Some((4480, 1440)));
 
-    let merged = crate::xwayland_xdg_shell::wmname::merge_resource_manager(
+    let merged = crate::xwayland_xdg_shell::xsettings::merge_resource_manager(
         "! comment\nXTerm*background:\tblack\nXft.dpi:\t96\nXft.dpi:\t144\n",
         &[
             ("Xft.dpi", "120"),

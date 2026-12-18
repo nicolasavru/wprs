@@ -247,6 +247,7 @@ pub fn main() -> Result<()> {
     )
     .location(loc!())?;
     state.set_systemd_notifier(notifier.clone());
+    state.start_portal_settings_watcher();
 
     init_wayland_listener(display, &event_loop, state.registration_tokens.as_mut())
         .location(loc!())?;
