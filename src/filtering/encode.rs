@@ -3142,7 +3142,7 @@ const fn alpha_channel_wire_len(alpha: &AlphaChannel) -> u64 {
 }
 
 #[inline]
-const fn leaf_payload_wire_body_bytes(leaf: &LeafPayload) -> u64 {
+pub(crate) const fn leaf_payload_wire_body_bytes(leaf: &LeafPayload) -> u64 {
     match leaf {
         LeafPayload::Solid(px) => {
             if px[3] == 0xFF {

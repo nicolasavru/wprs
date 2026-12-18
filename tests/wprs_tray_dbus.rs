@@ -300,6 +300,7 @@ impl MockControlState {
             }),
             debug_overlay: false,
             adaptive_hybrid_override: None,
+            wire_record: None,
         };
         Self {
             info,
@@ -514,7 +515,9 @@ mod tests {
                             server: Some(next_levels),
                         })?)
                     },
-                    WprscControlRequest::Caps => Ok("null".to_string()),
+                    WprscControlRequest::Caps
+                    | WprscControlRequest::StartWireRecord { .. }
+                    | WprscControlRequest::StopWireRecord => Ok("null".to_string()),
                 }
             })
             .expect("start mock wprsc control server")

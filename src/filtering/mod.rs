@@ -174,6 +174,7 @@ use std::mem::MaybeUninit;
 
 #[cfg(test)]
 pub(crate) use arch::ScalarKernel;
+pub use decode::TileDecodeCapture;
 pub use decode::TileOverlayKind;
 pub use decode::TileOverlaySpan;
 pub use decode::ValidatedTileStream;
@@ -181,9 +182,12 @@ pub use decode::decompress_and_unfilter;
 pub use decode::decompress_and_unfilter_streaming;
 pub use decode::decompress_and_unfilter_streaming_with_stride;
 pub use decode::decompress_and_unfilter_streaming_with_stride_and_overlay;
+pub use decode::decompress_and_unfilter_streaming_with_stride_observed;
+pub use decode::decompress_and_unfilter_tiles_with_stride;
 pub use decode::decompress_cache_puts_only;
 pub use decode::padded_shm_stride;
 pub use decode::padded_stride_bytes;
+pub use decode::validate_raw_buffer_header;
 pub use encode::EncodeFrameStats;
 pub use encode::IncrementalFrameResult;
 pub use encode::encode_prepared_frame;
@@ -193,6 +197,7 @@ pub use encode::filter_and_compress_full_streaming;
 pub use encode::filter_and_compress_incremental_streaming;
 pub use encode::filter_and_compress_incremental_streaming_with_hints;
 pub use encode::header_wire_bytes;
+pub(crate) use encode::leaf_payload_wire_body_bytes;
 pub use encode::tile_wire_bytes;
 pub use phase_a::FullSnapshot;
 pub use phase_a::IncrementalSnapshot;

@@ -2229,3 +2229,183 @@ fn test_on_system_resumed_probes_heartbeat_and_detects_long_sleep_stall() {
     assert_eq!(h.client.reconnect_attempts(), 1);
     h.client.stop_for_shutdown();
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wire_record_zero_surfaces_resyncs_sentinel_and_restarts_warm_dial() {
+    use std::fs;
+    use std::os::unix::net::UnixListener;
+
+    use crossbeam_channel::bounded;
+
+    use crate::client::ClientControlCommand;
+    use crate::client::ReconnectConfig;
+    use crate::constants;
+    use crate::control_server::control_reply_channel;
+    use crate::serialization::ClientConnectOptions;
+    use crate::serialization::framing::CachePut;
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::LeafPayload;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TileCacheConfig;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::framing::TileRect;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+    use crate::time::BootTime;
+
+    let mut h = ClientDndHarness::new();
+    let (serializer, rx, _read_tx) = Serializer::new_test_client_with_reader();
+    h.client.serializer = serializer;
+
+    // Warm the decode pipeline's L2 tile cache while keeping zero open surfaces
+    // in `remote_display`.
+    let cache_cfg = TileCacheConfig::DEFAULT;
+    let meta = BufferMetadata {
+        width: 8,
+        height: 8,
+        stride: 32,
+        format: BufferFormat::Xrgb8888,
+    };
+    let (tx, tile_rx) = bounded(1);
+    tx.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::small(1)),
+        payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0xFF])),
+    }))
+    .unwrap();
+    drop(tx);
+    h.client
+        .decode_pipeline
+        .decode_frame(
+            ClientId(1),
+            WlSurfaceId(99),
+            1,
+            CompressedTileStream {
+                header: RawBufferHeader {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(99),
+                    frame_seq: 1,
+                    metadata: meta,
+                    incremental: false,
+                    cache_seq: 1,
+                    reset_tile_cache: Some(cache_cfg),
+                    dict_ops: Vec::new(),
+                    copy_rects: Vec::new(),
+                    tile_rects: vec![TileRect {
+                        x: 0,
+                        y: 0,
+                        w: 8,
+                        h: 8,
+                    }],
+                },
+                tiles: tile_rx,
+            },
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    let decoded = h.client.decode_pipeline.recv_result_for_test().unwrap();
+    assert!(
+        h.client
+            .decode_pipeline
+            .finish_in_flight(decoded.session_gen)
+    );
+    let _ = decoded.outcome.unwrap();
+
+    // Part 1: Connected with 0 open surfaces and warm tile cache -> must emit
+    // sentinel `WlSurfaceId(0)` `BufferResyncRequested` (never `SetTileCacheConfig`).
+    let trace_a =
+        std::env::temp_dir().join(format!("wprs_r6_trace6b_a_{}.wprst", std::process::id()));
+    let _ = fs::remove_file(&trace_a);
+    let _ = drain_receiver(&rx);
+    let (reply_tx, reply_rx) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::StartWireRecord {
+            path: trace_a.to_string_lossy().into_owned(),
+            reply_tx,
+        });
+    let status = reply_rx.try_recv().unwrap().unwrap();
+    assert!(status.active);
+    assert!(status.awaiting_sync);
+    let events = drain_receiver(&rx);
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            Event::Surface(SurfaceEvent {
+                surface_id,
+                payload: SurfaceEventPayload::BufferResyncRequested,
+            }) if *surface_id == WlSurfaceId(0)
+        )),
+        "StartWireRecord with 0 surfaces + warm cache must emit WlSurfaceId(0) BufferResyncRequested: {events:?}",
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, Event::SetTileCacheConfig(_))),
+        "StartWireRecord with 0 surfaces must not emit no-op SetTileCacheConfig: {events:?}",
+    );
+    let (stop_tx, stop_rx) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::StopWireRecord { reply_tx: stop_tx });
+    let _ = stop_rx.try_recv().unwrap().unwrap();
+    let _ = fs::remove_file(&trace_a);
+
+    // Part 2: Disconnected with an in-flight warm `cache_resume` dial ->
+    // `StartWireRecord` must zero resume tokens and restart the dial cold.
+    let sock_path =
+        std::env::temp_dir().join(format!("wprs_r6_trace6b_stall_{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock_path);
+    let _listener = UnixListener::bind(&sock_path).unwrap();
+
+    let t0 = BootTime::from_duration(Duration::from_secs(2_000));
+    h.client.heartbeat.reset(t0);
+    h.client.tile_cache_session_id = [0x42; 16];
+    h.client.last_applied_cache_seq = 7;
+    h.client.last_applied_cache_digest = 0xDEAD_BEEF;
+    let cfg = ReconnectConfig::new(sock_path.clone(), ClientConnectOptions::default(), true);
+    h.client
+        .start_connected_transport(cfg, None, t0)
+        .expect("start_connected_transport");
+    let t_wake = t0 + constants::STALL_TIMEOUT + Duration::from_secs(5);
+    h.client.on_system_resumed(t_wake);
+    assert!(h.client.is_transport_closed());
+    // Kick off dial #1 while warm resume token is populated; it blocks in the
+    // server handshake against `_listener`.
+    h.client.on_system_resumed(t_wake + Duration::from_secs(1));
+    assert_eq!(h.client.reconnect_attempts(), 1);
+    assert!(!h.client.tile_cache_resume_token().is_none());
+
+    let trace_b =
+        std::env::temp_dir().join(format!("wprs_r6_trace6b_b_{}.wprst", std::process::id()));
+    let _ = fs::remove_file(&trace_b);
+    let (reply_tx2, reply_rx2) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::StartWireRecord {
+            path: trace_b.to_string_lossy().into_owned(),
+            reply_tx: reply_tx2,
+        });
+    let status2 = reply_rx2.try_recv().unwrap().unwrap();
+    assert!(status2.active);
+    assert!(status2.awaiting_sync);
+    assert_eq!(h.client.last_applied_cache_seq, 0);
+    assert_eq!(h.client.last_applied_cache_digest, 0);
+    assert!(h.client.tile_cache_resume_token().is_none());
+    assert_eq!(
+        h.client.reconnect_attempts(),
+        2,
+        "StartWireRecord must cancel warm in-flight dial and spawn cold attempt #2",
+    );
+
+    let (stop_tx2, stop_rx2) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::StopWireRecord { reply_tx: stop_tx2 });
+    let _ = stop_rx2.try_recv().unwrap().unwrap();
+    h.client.stop_for_shutdown();
+    let _ = fs::remove_file(&trace_b);
+    let _ = fs::remove_file(&sock_path);
+}

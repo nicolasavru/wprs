@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
@@ -126,6 +127,7 @@ use crate::control_server::MAX_SERVER_INFO_JSON_BYTES;
 use crate::control_server::SetDebugOverlayResponse;
 use crate::control_server::SetLogLevelResponse;
 use crate::control_server::SurfaceIdMapping;
+use crate::control_server::WireRecordStatus;
 use crate::control_server::WprscControlRequest;
 use crate::control_server::WprscInfo;
 use crate::control_server::WprsdInfo;
@@ -230,6 +232,7 @@ use crate::time::BootTime;
 use crate::utils;
 use crate::utils::LogReloader;
 use crate::vec4u8::Vec4u8;
+use crate::wire_trace;
 
 mod alpha_modifier;
 mod background_effect;
@@ -447,6 +450,7 @@ pub struct ClientOptions {
     pub open_url_command: Option<String>,
     pub allow_file_dnd: bool,
     pub debug_overlay: bool,
+    pub record_wire: Option<PathBuf>,
 }
 
 impl Default for ClientOptions {
@@ -466,6 +470,7 @@ impl Default for ClientOptions {
             open_url_command: None,
             allow_file_dnd: false,
             debug_overlay: false,
+            record_wire: None,
         }
     }
 }
@@ -2173,6 +2178,13 @@ pub enum ClientControlCommand {
         action: DebugOverlayAction,
         reply_tx: ControlReplySender<SetDebugOverlayResponse>,
     },
+    StartWireRecord {
+        path: String,
+        reply_tx: ControlReplySender<WireRecordStatus>,
+    },
+    StopWireRecord {
+        reply_tx: ControlReplySender<WireRecordStatus>,
+    },
 }
 
 /// Parses a single JSON line from `wprsc`'s control socket and executes or
@@ -2240,6 +2252,24 @@ pub fn handle_wprsc_control_line(
             let response = reply_rx.recv_timeout(timeout)?;
             serde_json::to_string(&response)
                 .context(loc!(), "Failed to serialize debug-overlay response.")
+        },
+        WprscControlRequest::StartWireRecord { path } => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ClientControlCommand::StartWireRecord { path, reply_tx })
+                .map_err(|_| anyhow!("wprsc is shutting down."))?;
+            let status = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&status)
+                .context(loc!(), "Failed to serialize wire-record status.")
+        },
+        WprscControlRequest::StopWireRecord => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ClientControlCommand::StopWireRecord { reply_tx })
+                .map_err(|_| anyhow!("wprsc is shutting down."))?;
+            let status = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&status)
+                .context(loc!(), "Failed to serialize wire-record status.")
         },
     }
 }
@@ -2425,9 +2455,14 @@ impl WprsClientState {
             options.tile_cache_l1_bytes,
             options.tile_cache_l2,
         );
-        let decode_pipeline =
-            DecodePipeline::new(pool, decompressor, tile_cache, options.debug_overlay)
-                .location(loc!())?;
+        let decode_pipeline = DecodePipeline::new(
+            pool,
+            decompressor,
+            tile_cache,
+            options.debug_overlay,
+            options.record_wire.as_deref(),
+        )
+        .location(loc!())?;
         let local_fd_channel = serializer.take_local_fd_channel().map(LocalFdChannel::new);
         let local_shm = LocalShmClientState::new();
         let local_dmabuf = LocalDmabufClientState::new();
@@ -2665,6 +2700,7 @@ impl WprsClientState {
             log_levels: self.current_log_levels(),
             debug_overlay: self.debug_overlay,
             adaptive_hybrid_override: self.adaptive_hybrid_override,
+            wire_record: self.decode_pipeline.wire_record_status(),
         }
     }
 
@@ -2909,6 +2945,75 @@ impl WprsClientState {
                     self.pending_debug_overlay_refresh = true;
                 }
                 reply_tx.send(Ok(SetDebugOverlayResponse { enabled }));
+            },
+            ClientControlCommand::StartWireRecord { path, reply_tx } => {
+                if let Err(err) = wire_trace::validate_record_wire_path(Path::new(&path)) {
+                    reply_tx.send(Err(err));
+                    return;
+                }
+                let status = match self.decode_pipeline.start_wire_record(PathBuf::from(&path)) {
+                    Ok(status) => status,
+                    Err(err) => {
+                        reply_tx.send(Err(err));
+                        return;
+                    },
+                };
+                info!(
+                    path = %path,
+                    awaiting_sync = status.awaiting_sync,
+                    "Control socket started wire recording.",
+                );
+                if self.is_serializer_connected() {
+                    let mut surface_ids: Vec<WlSurfaceId> = self
+                        .remote_display
+                        .clients
+                        .values()
+                        .flat_map(|client| client.surfaces.keys().copied())
+                        .collect();
+                    surface_ids.sort_unstable_by_key(|id| id.0);
+                    let writer = self.serializer.writer();
+                    for &surface_id in &surface_ids {
+                        // Request a clean full frame + in-band tile-cache reset
+                        // without dropping wprsc's local `RemoteBuffer` so the
+                        // user sees zero flicker.
+                        writer.send(SendType::Object(Event::Surface(SurfaceEvent {
+                            surface_id,
+                            payload: SurfaceEventPayload::BufferResyncRequested,
+                        })));
+                    }
+                    if surface_ids.is_empty() && status.awaiting_sync {
+                        // Emit a sentinel `BufferResyncRequested` (`WlSurfaceId(0)`)
+                        // instead of `SetTileCacheConfig` (which is a no-op when the
+                        // config is unchanged) so `wprsd` unconditionally resets its
+                        // tile cache before the first post-sync frame arrives.
+                        writer.send(SendType::Object(Event::Surface(SurfaceEvent {
+                            surface_id: WlSurfaceId(0),
+                            payload: SurfaceEventPayload::BufferResyncRequested,
+                        })));
+                    }
+                } else if status.awaiting_sync {
+                    // Disable warm reconnect cache resume so the next session
+                    // opens with a fresh in-band `reset_tile_cache`, and cancel
+                    // any in-flight dial that already snapshotted a warm token.
+                    self.last_applied_cache_seq = 0;
+                    self.last_applied_cache_digest = 0;
+                    self.restart_in_flight_warm_dial();
+                }
+                reply_tx.send(Ok(status));
+            },
+            ClientControlCommand::StopWireRecord { reply_tx } => {
+                let res = self.decode_pipeline.stop_wire_record();
+                if let Ok(status) = &res {
+                    info!(
+                        path = status.path.as_deref().unwrap_or(""),
+                        frames = status.frames_recorded,
+                        video_frames = status.video_frames_recorded,
+                        bytes = status.bytes_written,
+                        dropped = status.dropped_frames,
+                        "Control socket stopped wire recording.",
+                    );
+                }
+                reply_tx.send(res);
             },
         }
     }
@@ -7964,7 +8069,11 @@ impl RemoteSurface {
         qh: &QueueHandle<WprsClientState>,
         decode_pipeline: &DecodePipeline,
     ) -> Result<()> {
-        self.buffer = None;
+        if self.buffer.take().is_some() {
+            decode_pipeline
+                .drop_video_decoder(self.client, self.id)
+                .log_and_ignore(loc!());
+        }
         self.local_shm_buffer = None;
         self.local_dmabuf_buffer = None;
         self.syncobj_surface = None;
