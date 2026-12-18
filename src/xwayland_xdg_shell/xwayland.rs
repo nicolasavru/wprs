@@ -553,6 +553,47 @@ impl XwmHandler for WprsState {
         }
     }
 
+    fn demands_attention_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        let Some(surface_id) = self.surfaces.iter().find_map(|(id, xws)| {
+            xws.x11_surface
+                .as_ref()
+                .is_some_and(|s| s == &window)
+                .then(|| id.clone())
+        }) else {
+            return;
+        };
+        if let Some(xws) = self.surfaces.get_mut(&surface_id) {
+            xws.was_urgent = true;
+        }
+        self.request_surface_activation(&surface_id, window.pid(), Some(window.class()), false);
+    }
+
+    fn undemands_attention_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(xws) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
+            xws.was_urgent = false;
+        }
+    }
+
+    fn active_window_request(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        _timestamp: u32,
+        _currently_active_window: Option<X11Surface>,
+    ) {
+        let Some(surface_id) = self.surfaces.iter().find_map(|(id, xws)| {
+            xws.x11_surface
+                .as_ref()
+                .is_some_and(|s| s == &window)
+                .then(|| id.clone())
+        }) else {
+            return;
+        };
+        // Gate serial attachment strictly on our own seat's keyboard focus PID
+        // rather than trusting the client-supplied `currently_active_window`.
+        self.request_surface_activation(&surface_id, window.pid(), Some(window.class()), true);
+    }
+
     fn resize_request(
         &mut self,
         _xwm: XwmId,
@@ -709,25 +750,58 @@ impl XwmHandler for WprsState {
                 return;
             },
             WmWindowProperty::Opacity => {
-                let promote = self.surfaces.iter().find_map(|(id, xws)| {
-                    (xws.hidden_dummy && xws.x11_surface.as_ref().is_some_and(|s| s == &window))
+                let surface_entry = self.surfaces.iter().find_map(|(id, xws)| {
+                    xws.x11_surface
+                        .as_ref()
+                        .is_some_and(|s| s == &window)
+                        .then(|| (id.clone(), xws.hidden_dummy))
+                });
+                if let Some((surface_id, is_hidden_dummy)) = surface_entry {
+                    if is_hidden_dummy {
+                        let size = x11_root_geometry(&window).size;
+                        let has_empty_shape = self
+                            .compositor_state
+                            .x11_shape_mirror
+                            .as_ref()
+                            .and_then(|m| m.window_shape(window.window_id()))
+                            .is_some_and(|(b, _)| b.is_some_and(<[_]>::is_empty));
+                        if !is_hidden_dummy_x11_window(
+                            (size.w, size.h),
+                            window.opacity(),
+                            has_empty_shape,
+                        ) && let Some(inner_surface) =
+                            self.compositor_surface_from_id(&surface_id)
+                        {
+                            associate_x11_surface(self, &inner_surface, window)
+                                .log_and_ignore(loc!());
+                        }
+                    } else {
+                        self.sync_surface_opacity(&surface_id, true);
+                    }
+                }
+                return;
+            },
+            WmWindowProperty::Hints => {
+                let urgent = window.hints().is_some_and(|h| h.urgent);
+                let surface_id = self.surfaces.iter().find_map(|(id, xws)| {
+                    xws.x11_surface
+                        .as_ref()
+                        .is_some_and(|s| s == &window)
                         .then(|| id.clone())
                 });
-                if let Some(surface_id) = promote {
-                    let size = x11_root_geometry(&window).size;
-                    let has_empty_shape = self
-                        .compositor_state
-                        .x11_shape_mirror
-                        .as_ref()
-                        .and_then(|m| m.window_shape(window.window_id()))
-                        .is_some_and(|(b, _)| b.is_some_and(<[_]>::is_empty));
-                    if !is_hidden_dummy_x11_window(
-                        (size.w, size.h),
-                        window.opacity(),
-                        has_empty_shape,
-                    ) && let Some(inner_surface) = self.compositor_surface_from_id(&surface_id)
-                    {
-                        associate_x11_surface(self, &inner_surface, window).log_and_ignore(loc!());
+                if let Some(surface_id) = surface_id {
+                    let triggered = self.surfaces.get_mut(&surface_id).is_some_and(|xws| {
+                        let was = xws.was_urgent;
+                        xws.was_urgent = urgent;
+                        urgent && !was
+                    });
+                    if triggered {
+                        self.request_surface_activation(
+                            &surface_id,
+                            window.pid(),
+                            Some(window.class()),
+                            false,
+                        );
                     }
                 }
                 return;
@@ -749,6 +823,19 @@ impl XwmHandler for WprsState {
                         toplevel.local_window.set_fullscreen(target_output.as_ref());
                         let _ = outer.client_state.conn.flush();
                     }
+                } else if self
+                    .compositor_state
+                    .x11_aux
+                    .as_ref()
+                    .is_some_and(|aux| aux.atom_wm_icon() == atom)
+                    && let Some(surface_id) = self.surfaces.iter().find_map(|(id, xws)| {
+                        xws.x11_surface
+                            .as_ref()
+                            .is_some_and(|s| s == &window)
+                            .then(|| id.clone())
+                    })
+                {
+                    self.sync_toplevel_icon(&surface_id);
                 }
                 return;
             },

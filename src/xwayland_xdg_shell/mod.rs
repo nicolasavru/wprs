@@ -14,10 +14,12 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::time::Duration;
+use std::time::Instant;
 
 use bimap::BiMap;
 use calloop::PostAction;
@@ -35,6 +37,7 @@ use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId as CompositorObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as CompositorWlSurface;
 use smithay::utils::IsAlive;
@@ -87,12 +90,17 @@ pub mod dnd;
 #[cfg(test)]
 #[path = "fixes_tests.rs"]
 mod fixes_tests;
+pub(crate) mod input_proxies;
 pub(crate) mod keyboard_grab;
+#[cfg(all(test, not(miri)))]
+pub(crate) mod proxy_test_harness;
 pub mod reconnect;
 pub(crate) mod shape;
+pub(crate) mod tablet;
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+pub(crate) mod window_extras;
 pub mod wmname;
 pub(crate) mod xsettings;
 pub mod xwayland;
@@ -109,6 +117,8 @@ use compositor::XauthorityFile;
 use compositor::XwaylandOptions;
 use decoration::effective_mwm_decorations;
 use decoration::effective_mwm_functions;
+use input_proxies::PointerConstraintsBridge;
+use input_proxies::RelativePointerBridge;
 use keyboard_grab::OuterKeyboardShortcutsInhibitor;
 use keyboard_grab::XWaylandKeyboardGrabBridge;
 use reconnect::OuterReconnectDriver;
@@ -116,6 +126,9 @@ use reconnect::RetainedBuffer;
 use shape::X11ShapeMirror;
 use shape::masked_retained_buffer;
 use shape::x11_shape_input_region;
+use tablet::TabletBridge;
+use window_extras::OuterAlphaModifierSurface;
+use window_extras::sync_surface_alpha_modifier;
 use wmname::X11AuxConnection;
 #[cfg(any(feature = "dbus", test))]
 use xsettings::PortalFontSettings;
@@ -551,6 +564,12 @@ pub struct XWaylandSurface {
     pub(crate) inner_opaque_region: Option<Region>,
     pub(crate) input_region: Option<Region>,
     pub(crate) opaque_region: Option<Region>,
+    // Declared ahead of `local_surface` and `role` so per-surface outer
+    // protocol extensions destroy strictly before the outer `wl_surface`.
+    pub(crate) alpha_modifier: Option<OuterAlphaModifierSurface>,
+    pub(crate) applied_alpha_multiplier: Option<u32>,
+    pub(crate) startup_id_activated: bool,
+    pub(crate) was_urgent: bool,
     // None when the surface is owned by a role object (e.g., a Window).
     pub(crate) local_surface: Option<Surface>,
     pub(crate) role: Option<Role>,
@@ -578,6 +597,10 @@ impl Default for XWaylandSurface {
             inner_opaque_region: None,
             input_region: None,
             opaque_region: None,
+            alpha_modifier: None,
+            applied_alpha_multiplier: None,
+            startup_id_activated: false,
+            was_urgent: false,
             local_surface: None,
             role: None,
             parent_id: None,
@@ -804,11 +827,14 @@ impl XWaylandSurface {
         }
     }
 
-    fn commit_buffer(&mut self, qh: &QueueHandle<WprsState>) {
+    fn commit_buffer(&mut self, qh: &QueueHandle<WprsState>) -> bool {
         if !self.buffer_attached && self.buffer.is_some() {
             self.try_draw_buffer();
             self.request_frame(qh);
             self.commit();
+            true
+        } else {
+            false
         }
     }
 
@@ -836,6 +862,18 @@ impl XWaylandSurface {
             Some(client_state.compositor_state.as_ref()),
         )
         .log_and_ignore(loc!());
+        if self.has_client_surface() {
+            let desired_opacity = self.x11_surface.as_ref().and_then(X11Surface::opacity);
+            let wl_surface = self.wl_surface().clone();
+            let _ = sync_surface_alpha_modifier(
+                &mut self.alpha_modifier,
+                &mut self.applied_alpha_multiplier,
+                desired_opacity,
+                &wl_surface,
+                client_state.alpha_modifier_manager.as_ref(),
+                &client_state.qh,
+            );
+        }
 
         match role_target {
             X11RoleTarget::Toplevel {
@@ -915,6 +953,14 @@ pub struct WprsState {
         ClientObjectId,
         OuterKeyboardShortcutsInhibitor,
     >,
+    // Declared ahead of `surfaces` and `outer` so outer pointer-constraint and
+    // tablet proxies drop strictly before outer `wl_surface`s, seats, managers,
+    // and `HostRegistryTeardown`.
+    pub(crate) pointer_constraints_bridge: PointerConstraintsBridge,
+    pub(crate) relative_pointer_bridge: RelativePointerBridge,
+    pub(crate) tablet_bridge: TabletBridge,
+    retired_inner_globals: VecDeque<(GlobalId, Instant)>,
+    retired_globals_timer_armed: bool,
     // Declared ahead of `outer` so outer roles, `wl_surface`s, and `wl_buffer`s
     // drop strictly before `XwaylandClientState` (`SlotPool`, seats, managers) and
     // `HostRegistryTeardown`.
@@ -963,6 +1009,11 @@ impl WprsState {
             pipe_pump: PipePump::new(event_loop_handle),
             surface_bimap: BiMap::new(),
             keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge::new(),
+            pointer_constraints_bridge: PointerConstraintsBridge::new(),
+            relative_pointer_bridge: RelativePointerBridge::new(),
+            tablet_bridge: TabletBridge::new(),
+            retired_inner_globals: VecDeque::new(),
+            retired_globals_timer_armed: false,
             surfaces: HashMap::new(),
             outer: None,
             outer_reconnect_driver: None,
@@ -1037,6 +1088,11 @@ impl WprsState {
             pipe_pump: PipePump::new(event_loop_handle),
             surface_bimap: BiMap::new(),
             keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge::new(),
+            pointer_constraints_bridge: PointerConstraintsBridge::new(),
+            relative_pointer_bridge: RelativePointerBridge::new(),
+            tablet_bridge: TabletBridge::new(),
+            retired_inner_globals: VecDeque::new(),
+            retired_globals_timer_armed: false,
             surfaces: HashMap::new(),
             outer: None,
             outer_reconnect_driver: None,
@@ -1684,13 +1740,84 @@ impl WprsState {
         }
     }
 
+    fn schedule_retired_globals_cleanup(&mut self) {
+        if self.retired_globals_timer_armed {
+            return;
+        }
+        let Some(&(_, deadline)) = self.retired_inner_globals.front() else {
+            return;
+        };
+        let delay = deadline.saturating_duration_since(Instant::now());
+        self.retired_globals_timer_armed = true;
+        if let Err(err) = self.event_loop_handle.insert_source(
+            Timer::from_duration(delay),
+            |_, _, state: &mut Self| {
+                state.retired_globals_timer_armed = false;
+                state.drain_expired_retired_inner_globals();
+                TimeoutAction::Drop
+            },
+        ) {
+            self.retired_globals_timer_armed = false;
+            warn!("Failed to schedule retired inner global removal: {err}");
+        }
+    }
+
+    fn drain_expired_retired_inner_globals(&mut self) {
+        let now = Instant::now();
+        while let Some(&(_, deadline)) = self.retired_inner_globals.front() {
+            if deadline > now {
+                break;
+            }
+            if let Some((id, _)) = self.retired_inner_globals.pop_front() {
+                self.compositor_state.dh.remove_global::<Self>(id);
+            }
+        }
+        if !self.retired_inner_globals.is_empty() {
+            self.schedule_retired_globals_cleanup();
+        }
+    }
+
+    fn drain_all_retired_inner_globals(&mut self) {
+        while let Some((id, _)) = self.retired_inner_globals.pop_front() {
+            self.compositor_state.dh.remove_global::<Self>(id);
+        }
+    }
+
+    /// Disables an inner Wayland global immediately and defers `remove_global`
+    /// by 5 seconds so in-flight `wl_registry.bind` requests from `Xwayland` do
+    /// not trigger a fatal invalid-global error.
+    pub(crate) fn retire_inner_global(&mut self, id: GlobalId) {
+        const RETIRE_DELAY: Duration = Duration::from_secs(5);
+        self.compositor_state.dh.disable_global::<Self>(id.clone());
+        self.retired_inner_globals
+            .push_back((id, Instant::now() + RETIRE_DELAY));
+        self.schedule_retired_globals_cleanup();
+    }
+
+    pub(crate) fn clear_outer_client_proxy_caches(&mut self) {
+        if let Some(cs) = self.client_state_mut() {
+            cs.relative_pointer_proxies.clear();
+            cs.cursor_shape_devices.clear();
+            if let Some(act) = cs.xdg_activation.as_mut() {
+                act.clear_pending();
+            }
+            cs.pointer_enter_serials.clear();
+            cs.entered_outer_pointer = None;
+        }
+    }
+
     fn teardown_outer_session_for_drop(&mut self) {
-        // Destroy all outer DnD (`wl_data_source` / `wl_data_offer`) and
-        // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly BEFORE outer
-        // surfaces, manager `destroy()`, outer `wl_data_device.release()`,
-        // outer `wl_seat.release()`, and `HostRegistryTeardown`.
+        // Destroy all outer DnD (`wl_data_source` / `wl_data_offer`),
+        // `zwp_keyboard_shortcuts_inhibitor_v1`, pointer-constraint, tablet,
+        // and per-pointer/activation proxies strictly BEFORE outer surfaces,
+        // manager `destroy()`, outer `wl_data_device.release()`, outer
+        // `wl_seat.release()`, and `HostRegistryTeardown`.
         self.teardown_dnd();
         self.clear_all_outer_keyboard_shortcuts_inhibitors();
+        self.clear_all_outer_pointer_constraints();
+        self.clear_all_outer_tablet_proxies();
+        self.cancel_all_outer_touches();
+        self.clear_outer_client_proxy_caches();
         // Destroy outer surfaces strictly deepest-children-first (nested
         // `xdg_popup`s deepest-first before parent popups and toplevels, and
         // every toplevel's `HostXdgDialog` drops strictly before its
@@ -1739,6 +1866,8 @@ impl WprsState {
 
         self.on_dnd_surface_removed(surface_id);
         self.drop_outer_keyboard_shortcuts_inhibitors_for_surface(surface_id);
+        self.drop_outer_pointer_constraints_for_surface(surface_id);
+        self.on_surface_removed_tablet(surface_id);
 
         let retained_snapshot = self.surfaces.get(surface_id).and_then(|xws| {
             let buffer = xws.buffer.as_ref()?;
@@ -1751,6 +1880,8 @@ impl WprsState {
             if xws.retained_buffer.is_none() {
                 xws.retained_buffer = retained_snapshot;
             }
+            xws.alpha_modifier = None;
+            xws.applied_alpha_multiplier = None;
             xws.role = None;
             xws.local_surface = None;
             xws.buffer = None;
@@ -1849,6 +1980,8 @@ impl WprsState {
         // outer `wl_surface`).
         self.on_dnd_surface_removed(surface_id);
         self.drop_outer_keyboard_shortcuts_inhibitors_for_surface(surface_id);
+        self.drop_outer_pointer_constraints_for_surface(surface_id);
+        self.on_surface_removed_tablet(surface_id);
 
         let inner_surface = self.compositor_surface_from_id(surface_id);
         let removed = self.surfaces.remove(surface_id);
@@ -2143,6 +2276,7 @@ impl Drop for WprsState {
         self.stop_outer_reconnect_driver();
         self.stop_x11_shape_mirror();
         self.teardown_outer_session_for_drop();
+        self.drain_all_retired_inner_globals();
         for token in self.registration_tokens.drain(..) {
             self.event_loop_handle.remove(token);
         }

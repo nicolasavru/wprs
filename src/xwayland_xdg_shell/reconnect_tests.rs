@@ -4048,6 +4048,7 @@ mod wire_tests {
                     role: Some(Role::XdgToplevel(XWaylandXdgToplevel {
                         dialog: None,
                         applied_dialog_hint: DialogHint::None,
+                        icon: None,
                         local_window: window,
                         window_frame: None,
                         frame_size: None,
