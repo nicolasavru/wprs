@@ -50,9 +50,7 @@ use crate::utils::OwnedSocketPath;
 /// or response line (including the trailing `\n`).
 pub const MAX_CONTROL_LINE_BYTES: usize = 256 * 1024;
 
-/// Maximum permitted byte length of a `Request::ServerInfo` JSON payload
-/// accepted by `wprsc` from `wprsd`.
-pub const MAX_SERVER_INFO_JSON_BYTES: usize = 128 * 1024;
+pub use crate::constants::MAX_SERVER_INFO_JSON_BYTES;
 
 /// Maximum number of concurrent control socket client handler threads.
 const MAX_CONCURRENT_CONTROL_CLIENTS: usize = 32;

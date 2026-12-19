@@ -12,12 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::panic;
+use std::panic::AssertUnwindSafe;
+use std::ptr;
+use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::*;
+use crate::prelude::Result;
+use crate::prelude::bail;
 
 #[cfg(feature = "encode")]
 #[test]

@@ -28,12 +28,17 @@
 )]
 
 pub mod buffer_pointer;
+#[cfg(target_arch = "wasm32")]
+pub mod channel;
 pub mod codec;
 pub mod filtering;
 pub mod format;
 pub(crate) mod prelude;
+#[cfg(feature = "pure-rust-decode")]
+mod pure_rust_decode;
 pub mod sharding_compression;
 pub mod vec4u8;
+pub mod zstd_alloc;
 
 #[cfg(feature = "decode")]
 pub use codec::Decoder;
@@ -71,5 +76,6 @@ pub use format::TileRect;
 pub use format::TileStreamMarker;
 pub use format::TileStreamReadOutcome;
 pub use format::TileStreamWriteOutcome;
+pub use format::ValidatedHeader;
 pub use sharding_compression::WorkerPool;
 pub use sharding_compression::default_worker_count;

@@ -21,7 +21,10 @@ use std::io::Read;
 use std::io::Write;
 #[cfg(any(feature = "encode", feature = "decode"))]
 use std::num::NonZeroUsize;
-#[cfg(any(feature = "encode", feature = "decode"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "encode", feature = "decode")
+))]
 use std::thread;
 
 #[cfg(feature = "encode")]
@@ -344,6 +347,16 @@ impl Decoder {
         })
     }
 
+    /// Creates a decoder backed by C `libzstd` (16-byte-aligned on `wasm32`)
+    /// and pure-Rust `zune-jpeg` decoding with tile caching disabled.
+    #[cfg(feature = "pure-rust-decode")]
+    pub fn new_pure_rust(workers: NonZeroUsize) -> Result<Self> {
+        Ok(Self {
+            decompressor: ShardingDecompressor::new_pure_rust(workers).location(loc!())?,
+            tile_cache: None,
+        })
+    }
+
     /// Creates a decoder with `workers` decompression threads and an L1/L2
     /// [`ClientTileCache`].
     pub fn with_tile_cache(
@@ -359,6 +372,26 @@ impl Decoder {
         };
         Ok(Self {
             decompressor: ShardingDecompressor::new(workers).location(loc!())?,
+            tile_cache,
+        })
+    }
+
+    /// Creates a decoder backed by C `libzstd` and pure-Rust `zune-jpeg`
+    /// decoding with an L1/L2 [`ClientTileCache`].
+    #[cfg(feature = "pure-rust-decode")]
+    pub fn with_pure_rust_tile_cache(
+        workers: NonZeroUsize,
+        l1_budget_bytes: usize,
+        l2_config: TileCacheConfig,
+    ) -> Result<Self> {
+        l2_config.validate().location(loc!())?;
+        let tile_cache = if l2_config.is_enabled() {
+            Some(ClientTileCache::with_budgets(l1_budget_bytes, l2_config))
+        } else {
+            None
+        };
+        Ok(Self {
+            decompressor: ShardingDecompressor::new_pure_rust(workers).location(loc!())?,
             tile_cache,
         })
     }
@@ -383,8 +416,8 @@ impl Decoder {
         let decompressor = &mut self.decompressor;
         let tile_cache = &mut self.tile_cache;
 
-        thread::scope(|scope| {
-            let mut join_handle: Option<thread::ScopedJoinHandle<'_, Result<DecodeResult>>> = None;
+        #[cfg(target_arch = "wasm32")]
+        {
             let read_res = CompressedTileStream::read_from_stream(reader, |stream| {
                 let validated = ValidatedTileStream::new(stream).location(loc!())?;
                 let header = validated.header().clone();
@@ -410,49 +443,111 @@ impl Decoder {
                 let tiles_decoded = header.tile_rects.len();
                 let copy_rects_applied = header.copy_rects.len();
 
-                join_handle = Some(scope.spawn(move || {
-                    if !header.copy_rects.is_empty() {
-                        apply_copy_rects_in_place_parallel(
-                            dst,
-                            dst_stride,
-                            &header.copy_rects,
-                            decompressor,
-                        );
-                    }
-                    decompress_and_unfilter_streaming_with_stride(
-                        validated,
-                        decompressor,
+                if !header.copy_rects.is_empty() {
+                    apply_copy_rects_in_place_parallel(
                         dst,
                         dst_stride,
-                        tile_cache.as_mut(),
-                    )
-                    .location(loc!())?;
-                    Ok(DecodeResult {
-                        header,
-                        tiles_decoded,
-                        copy_rects_applied,
-                    })
+                        &header.copy_rects,
+                        decompressor,
+                    );
+                }
+                decompress_and_unfilter_streaming_with_stride(
+                    validated,
+                    decompressor,
+                    dst,
+                    dst_stride,
+                    tile_cache.as_mut(),
+                )
+                .location(loc!())?;
+                decode_outcome = Some(Ok(DecodeResult {
+                    header,
+                    tiles_decoded,
+                    copy_rects_applied,
                 }));
                 Ok(())
             });
-
-            if let Some(handle) = join_handle {
-                let worker_res = handle
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow!("speshka decode worker thread panicked")));
-                decode_outcome = Some(match (read_res, worker_res) {
-                    (Ok(()), Ok(res)) => Ok(res),
-                    (Err(read_err), _) => Err(read_err),
-                    (Ok(()), Err(worker_err)) => Err(worker_err),
-                });
-            } else {
-                decode_outcome = Some(Err(
-                    read_res.expect_err("read_from_stream returned Ok without invoking callback")
-                ));
+            match (read_res, decode_outcome) {
+                (Ok(()), Some(res)) => res,
+                (Err(err), _) => Err(err),
+                (Ok(()), None) => {
+                    unreachable!("read_from_stream returned Ok without invoking callback")
+                },
             }
-        });
+        }
 
-        decode_outcome.expect("decode_outcome must be set")
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            thread::scope(|scope| {
+                let mut join_handle: Option<thread::ScopedJoinHandle<'_, Result<DecodeResult>>> =
+                    None;
+                let read_res = CompressedTileStream::read_from_stream(reader, |stream| {
+                    let validated = ValidatedTileStream::new(stream).location(loc!())?;
+                    let header = validated.header().clone();
+                    let width = header.metadata.width as usize;
+                    let height = header.metadata.height as usize;
+                    let min_stride = width
+                        .checked_mul(4)
+                        .context(loc!(), "output row width overflow")?;
+                    if !dst_stride.is_multiple_of(4) || dst_stride < min_stride {
+                        bail!(
+                            "invalid dst_stride {dst_stride}: expected 4-byte multiple >= {min_stride}"
+                        );
+                    }
+                    let needed = height
+                        .checked_mul(dst_stride)
+                        .context(loc!(), "output buffer size overflow")?;
+                    if dst.len() < needed {
+                        bail!(
+                            "output buffer too short: got {} bytes, need at least {needed} bytes for {width}x{height} (stride {dst_stride})",
+                            dst.len(),
+                        );
+                    }
+                    let tiles_decoded = header.tile_rects.len();
+                    let copy_rects_applied = header.copy_rects.len();
+
+                    join_handle = Some(scope.spawn(move || {
+                        if !header.copy_rects.is_empty() {
+                            apply_copy_rects_in_place_parallel(
+                                dst,
+                                dst_stride,
+                                &header.copy_rects,
+                                decompressor,
+                            );
+                        }
+                        decompress_and_unfilter_streaming_with_stride(
+                            validated,
+                            decompressor,
+                            dst,
+                            dst_stride,
+                            tile_cache.as_mut(),
+                        )
+                        .location(loc!())?;
+                        Ok(DecodeResult {
+                            header,
+                            tiles_decoded,
+                            copy_rects_applied,
+                        })
+                    }));
+                    Ok(())
+                });
+
+                if let Some(handle) = join_handle {
+                    let worker_res = handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow!("speshka decode worker thread panicked")));
+                    decode_outcome = Some(match (read_res, worker_res) {
+                        (Ok(()), Ok(res)) => Ok(res),
+                        (Err(read_err), _) => Err(read_err),
+                        (Ok(()), Err(worker_err)) => Err(worker_err),
+                    });
+                } else {
+                    decode_outcome = Some(Err(read_res
+                        .expect_err("read_from_stream returned Ok without invoking callback")));
+                }
+            });
+
+            decode_outcome.expect("decode_outcome must be set")
+        }
     }
 
     /// Decodes one framed `speshka` byte buffer directly into `dst` with row

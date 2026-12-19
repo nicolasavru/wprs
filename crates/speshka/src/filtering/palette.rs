@@ -61,7 +61,7 @@ pub(crate) struct PaletteLut4 {
 impl PaletteLut4 {
     #[inline]
     pub(crate) fn from_bytes(pal_has_alpha: bool, palette_bytes: &[u8], n_colors: usize) -> Self {
-        debug_assert!((5..=16).contains(&n_colors));
+        assert!((5..=16).contains(&n_colors));
         let mut lut = Self {
             colors: [Vec4u8(0, 0, 0, 0xFF); 16],
             b: [0; 16],
@@ -2089,10 +2089,50 @@ pub(crate) fn decode_palette_1bpp_scalar(
     idx_pos: usize,
     dst: &mut [MaybeUninit<Vec4u8>],
 ) {
-    let lut = [c0, c1];
-    for (pos, out) in (idx_pos..).zip(dst.iter_mut()) {
-        let b = packed[pos >> 3];
-        out.write(lut[usize::from((b >> (pos & 7)) & 1)]);
+    if dst.is_empty() {
+        return;
+    }
+    let first_byte = idx_pos >> 3;
+    let last_byte = (idx_pos + dst.len() - 1) >> 3;
+    let row_bytes = &packed[first_byte..=last_byte];
+    let mut bit_off = idx_pos & 7;
+    let mut byte_idx = 0usize;
+    let mut cur_byte = row_bytes[0];
+    let mut out_idx = 0usize;
+    if bit_off != 0 {
+        while bit_off < 8 && out_idx < dst.len() {
+            dst[out_idx].write(if ((cur_byte >> bit_off) & 1) != 0 {
+                c1
+            } else {
+                c0
+            });
+            bit_off += 1;
+            out_idx += 1;
+        }
+        byte_idx = 1;
+    }
+    let full_bytes = (dst.len() - out_idx) >> 3;
+    for &b in &row_bytes[byte_idx..byte_idx + full_bytes] {
+        let out_chunk = &mut dst[out_idx..out_idx + 8];
+        out_chunk[0].write(if (b & 0x01) != 0 { c1 } else { c0 });
+        out_chunk[1].write(if (b & 0x02) != 0 { c1 } else { c0 });
+        out_chunk[2].write(if (b & 0x04) != 0 { c1 } else { c0 });
+        out_chunk[3].write(if (b & 0x08) != 0 { c1 } else { c0 });
+        out_chunk[4].write(if (b & 0x10) != 0 { c1 } else { c0 });
+        out_chunk[5].write(if (b & 0x20) != 0 { c1 } else { c0 });
+        out_chunk[6].write(if (b & 0x40) != 0 { c1 } else { c0 });
+        out_chunk[7].write(if (b & 0x80) != 0 { c1 } else { c0 });
+        out_idx += 8;
+    }
+    byte_idx += full_bytes;
+    if out_idx < dst.len() {
+        cur_byte = row_bytes[byte_idx];
+        let mut bit = 0u32;
+        while out_idx < dst.len() {
+            dst[out_idx].write(if ((cur_byte >> bit) & 1) != 0 { c1 } else { c0 });
+            bit += 1;
+            out_idx += 1;
+        }
     }
 }
 
@@ -2103,9 +2143,42 @@ pub(crate) fn decode_palette_2bpp_scalar(
     idx_pos: usize,
     dst: &mut [MaybeUninit<Vec4u8>],
 ) {
-    for (pos, out) in (idx_pos..).zip(dst.iter_mut()) {
-        let b = packed[pos >> 2];
-        out.write(lut[usize::from((b >> ((pos & 3) * 2)) & 3)]);
+    if dst.is_empty() {
+        return;
+    }
+    let first_byte = idx_pos >> 2;
+    let last_byte = (idx_pos + dst.len() - 1) >> 2;
+    let row_bytes = &packed[first_byte..=last_byte];
+    let mut lane = idx_pos & 3;
+    let mut byte_idx = 0usize;
+    let mut out_idx = 0usize;
+    if lane != 0 {
+        let b = row_bytes[0];
+        while lane < 4 && out_idx < dst.len() {
+            dst[out_idx].write(lut[usize::from((b >> (lane * 2)) & 3)]);
+            lane += 1;
+            out_idx += 1;
+        }
+        byte_idx = 1;
+    }
+    let full_bytes = (dst.len() - out_idx) >> 2;
+    for &b in &row_bytes[byte_idx..byte_idx + full_bytes] {
+        let out_chunk = &mut dst[out_idx..out_idx + 4];
+        out_chunk[0].write(lut[usize::from(b & 3)]);
+        out_chunk[1].write(lut[usize::from((b >> 2) & 3)]);
+        out_chunk[2].write(lut[usize::from((b >> 4) & 3)]);
+        out_chunk[3].write(lut[usize::from(b >> 6)]);
+        out_idx += 4;
+    }
+    byte_idx += full_bytes;
+    if out_idx < dst.len() {
+        let b = row_bytes[byte_idx];
+        let mut l = 0usize;
+        while out_idx < dst.len() {
+            dst[out_idx].write(lut[usize::from((b >> (l * 2)) & 3)]);
+            l += 1;
+            out_idx += 1;
+        }
     }
 }
 
@@ -2116,10 +2189,29 @@ pub(crate) fn decode_palette_4bpp_scalar(
     idx_pos: usize,
     dst: &mut [MaybeUninit<Vec4u8>],
 ) {
-    for (pos, out) in (idx_pos..).zip(dst.iter_mut()) {
-        let b = packed[pos >> 1];
-        let v = usize::from(if (pos & 1) == 0 { b & 0x0F } else { b >> 4 });
-        out.write(lut[v]);
+    if dst.is_empty() {
+        return;
+    }
+    let first_byte = idx_pos >> 1;
+    let last_byte = (idx_pos + dst.len() - 1) >> 1;
+    let row_bytes = &packed[first_byte..=last_byte];
+    let mut byte_idx = 0usize;
+    let mut out_idx = 0usize;
+    if (idx_pos & 1) != 0 {
+        dst[0].write(lut[usize::from(row_bytes[0] >> 4)]);
+        byte_idx = 1;
+        out_idx = 1;
+    }
+    let full_bytes = (dst.len() - out_idx) >> 1;
+    for &b in &row_bytes[byte_idx..byte_idx + full_bytes] {
+        let out_chunk = &mut dst[out_idx..out_idx + 2];
+        out_chunk[0].write(lut[usize::from(b & 0x0F)]);
+        out_chunk[1].write(lut[usize::from(b >> 4)]);
+        out_idx += 2;
+    }
+    byte_idx += full_bytes;
+    if out_idx < dst.len() {
+        dst[out_idx].write(lut[usize::from(row_bytes[byte_idx] & 0x0F)]);
     }
 }
 
@@ -2914,7 +3006,7 @@ impl PaletteScratch {
         rect: TileRect,
     ) -> HybridScan {
         let n_px = rect.w as usize * rect.h as usize;
-        debug_assert!(n_px > 0 && n_px <= TILE_PIXELS);
+        assert!(n_px > 0 && n_px <= TILE_PIXELS);
         self.table.scan_hybrid::<TRACK_ALPHA>(
             img,
             rect,
@@ -2938,7 +3030,7 @@ impl PaletteScratch {
         rect: TileRect,
     ) -> HybridScan {
         let n_px = rect.w as usize * rect.h as usize;
-        debug_assert!(q < 4 && n_px > 0 && n_px <= SUBTILE_PIXELS);
+        assert!(q < 4 && n_px > 0 && n_px <= SUBTILE_PIXELS);
         let quad_pals = self
             .quad_palettes
             .get_or_insert_with(|| Box::new([[0u32; MAX_PALETTE_COLORS]; 4]));
@@ -3135,28 +3227,37 @@ fn read_palette_entry(pal_has_alpha: bool, palette_bytes: &[u8], idx: usize) -> 
 }
 
 #[inline(always)]
-fn build_palette_lut8(
+fn init_palette_lut8<'a>(
     pal_has_alpha: bool,
     palette_bytes: &[u8],
     n_colors: usize,
-) -> [u32; MAX_PALETTE_COLORS] {
-    let mut lut = [0u32; MAX_PALETTE_COLORS];
+    lut: &'a mut [MaybeUninit<u32>; MAX_PALETTE_COLORS],
+) -> &'a [u32; MAX_PALETTE_COLORS] {
     if pal_has_alpha {
         for (dst, chunk) in lut[..n_colors]
             .iter_mut()
             .zip(palette_bytes.as_chunks::<4>().0)
         {
-            *dst = u32::from_ne_bytes(*chunk);
+            dst.write(u32::from_ne_bytes(*chunk));
         }
     } else {
         for (dst, chunk) in lut[..n_colors]
             .iter_mut()
             .zip(palette_bytes.as_chunks::<3>().0)
         {
-            *dst = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], 0xFF]);
+            dst.write(u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], 0xFF]));
         }
     }
-    lut
+    // Zero only the unused tail so `&[u32; MAX_PALETTE_COLORS]` is fully
+    // initialized without zero-filling `0..n_colors` or copying 1 KiB by value.
+    for slot in &mut lut[n_colors..] {
+        slot.write(0);
+    }
+    // SAFETY: `0..n_colors` were written from `palette_bytes` (whose length was
+    // validated by `parse_palette_header` to be `n_colors * entry_bytes`) and
+    // `n_colors..MAX_PALETTE_COLORS` were written with `0`, so all 256 elements
+    // of `lut` are initialized.
+    unsafe { &*(lut.as_ptr().cast::<[u32; MAX_PALETTE_COLORS]>()) }
 }
 
 /// Validates all palette indices up front (leaving `dst` untouched on error)
@@ -3251,14 +3352,15 @@ pub(crate) fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
             }
         }
     } else {
-        let lut = build_palette_lut8(pal_has_alpha, palette_bytes, n_colors);
+        let mut lut_storage = [MaybeUninit::<u32>::uninit(); MAX_PALETTE_COLORS];
+        let lut = init_palette_lut8(pal_has_alpha, palette_bytes, n_colors, &mut lut_storage);
         if stream_rows {
             for ry in 0..th {
                 let dst_row = dst.row_mut(ry);
                 // SAFETY: `stream_rows` verified `STREAM_ALIGN` and `tw % 16 == 0`.
                 unsafe {
                     kernel.decode_palette_8bpp_row::<true>(
-                        &lut,
+                        lut,
                         &packed[idx_pos..idx_pos + tw],
                         dst_row,
                     );
@@ -3271,7 +3373,7 @@ pub(crate) fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
                 // SAFETY: `STREAM = false` requires no extra alignment.
                 unsafe {
                     kernel.decode_palette_8bpp_row::<false>(
-                        &lut,
+                        lut,
                         &packed[idx_pos..idx_pos + tw],
                         dst_row,
                     );

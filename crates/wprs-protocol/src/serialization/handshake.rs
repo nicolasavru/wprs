@@ -17,13 +17,17 @@
 
 use std::error::Error;
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io;
 use std::io::Read;
 use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
 use std::os::fd::OwnedFd;
+#[cfg(not(target_arch = "wasm32"))]
 use std::os::unix::net::UnixStream;
 use std::str;
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use bytes::Buf;
@@ -34,7 +38,9 @@ use num_enum::TryFromPrimitive;
 use crate::prelude::*;
 use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::wayland::VideoCodec;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::StreamReadHalf;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::TransportStream;
 
 pub const HANDSHAKE_MAGIC: [u8; 4] = *b"WPRS";
@@ -65,42 +71,51 @@ pub const MAX_HANDSHAKE_VERSION_BYTES: usize = 256;
 
 /// Maximum time `wprsd` waits for an accepted socket to finish sending
 /// [`ClientHandshake`] before closing only that incoming socket.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const SERVER_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum time `wprsd` waits to flush a handshake reply or a `Displaced`
 /// notice to a peer before force-closing the socket.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const SERVER_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Maximum time `wprsc` waits for the initial handshake with `wprsd` to finish.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound on concurrent unvalidated incoming sockets performing a
 /// handshake on `wprsd`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const MAX_CONCURRENT_HANDSHAKES: usize = 16;
 
 /// Minimal timeout-configuration surface required by [`DeadlineReader`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) trait ReadTimeout {
     fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()>;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ReadTimeout for UnixStream {
     fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
         Self::set_read_timeout(self, dur)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ReadTimeout for TransportStream {
     fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
         Self::set_read_timeout(self, dur)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ReadTimeout for Box<dyn StreamReadHalf> {
     fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
         (**self).set_read_timeout(dur)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T: ReadTimeout + ?Sized> ReadTimeout for &mut T {
     fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
         (**self).set_read_timeout(dur)
@@ -110,17 +125,20 @@ impl<T: ReadTimeout + ?Sized> ReadTimeout for &mut T {
 /// [`Read`] adapter that enforces a single cumulative [`Instant`] deadline
 /// across all underlying `read(2)` calls by shrinking `SO_RCVTIMEO` before each
 /// read, preventing slow-trickle peers from bypassing per-syscall timeouts.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct DeadlineReader<R> {
     inner: R,
     deadline: Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<R> DeadlineReader<R> {
     pub(crate) fn new(inner: R, deadline: Instant) -> Self {
         Self { inner, deadline }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<R: Read + ReadTimeout> Read for DeadlineReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let Some(remaining) = self
@@ -239,6 +257,7 @@ pub struct ClientAttachInfo {
     /// Dedicated non-blocking `SOCK_SEQPACKET` descriptor side-channel for
     /// same-kernel `SCM_RIGHTS` transfers, present only when the handshake
     /// probe succeeded.
+    #[cfg(not(target_arch = "wasm32"))]
     pub local_fd_channel: Option<OwnedFd>,
     /// `true` when the peer connected over `AF_VSOCK` (used to enable
     /// `LinkEstimator::set_force_fast_link` immediately without warmup).
@@ -251,6 +270,7 @@ impl Default for ClientAttachInfo {
             cache_resume: TileCacheResumeToken::NONE,
             tile_cache_l2: TileCacheConfig::DISABLED,
             supported_video_codecs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             local_fd_channel: None,
             is_vsock: false,
         }
@@ -564,6 +584,7 @@ impl ServerHandshake {
         Self::accepted_with_local_shm_probe(server_version, false)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn accepted_with_local_shm_probe(
         server_version: impl Into<String>,
         local_shm_probe: bool,
@@ -575,6 +596,7 @@ impl ServerHandshake {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn already_connected(server_version: impl Into<String>) -> Self {
         Self {
             status: HandshakeStatus::AlreadyConnected,
@@ -583,6 +605,7 @@ impl ServerHandshake {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn version_mismatch(server_version: impl Into<String>) -> Self {
         Self {
             status: HandshakeStatus::VersionMismatch,
@@ -629,6 +652,7 @@ impl ServerHandshake {
 }
 
 /// Pure server-side decision for a validated incoming [`ClientHandshake`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum HandshakeDecision {
     /// Accept the incoming client immediately (no peer is currently connected).
@@ -646,6 +670,7 @@ pub enum HandshakeDecision {
 /// Evaluates whether an incoming validated client handshake should attach,
 /// displace an existing client, or be rejected.
 #[inline]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn decide_handshake(
     client_version: &str,
     server_version: &str,

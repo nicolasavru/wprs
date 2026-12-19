@@ -20,6 +20,7 @@ use std::num::NonZeroU8;
 
 use bytes::Buf;
 use bytes::BufMut;
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::Receiver;
 use rkyv::Archive;
 use rkyv::Deserialize;
@@ -27,6 +28,8 @@ use rkyv::Serialize;
 use rkyv::bytecheck;
 use rkyv::rancor;
 use rkyv::util::AlignedVec;
+#[cfg(target_arch = "wasm32")]
+use speshka::channel::Receiver;
 pub use speshka::format::AlphaChannel;
 pub use speshka::format::BandDictKind;
 pub use speshka::format::BandDictMeta;
@@ -93,21 +96,22 @@ pub use speshka::format::TileStreamReadOutcome;
 pub use speshka::format::TileStreamWriteOutcome;
 use speshka::format::decode_tag;
 pub use speshka::format::packed_palette_indices_len;
+pub use speshka::format::peek_compressed_tile_len;
+pub use speshka::format::peek_raw_buffer_header_len;
 use speshka::format::read_exact_vec_capped;
 use speshka::format::read_fixed;
 pub use speshka::format::validate_copy_rects;
 use speshka::format::write_fixed;
 use static_assertions::const_assert;
 use static_assertions::const_assert_eq;
-use zstd::bulk::Compressor;
-use zstd::bulk::Decompressor;
-use zstd::zstd_safe;
 
 use crate::prelude::*;
 use crate::serialization::ClientId;
 pub use crate::serialization::wayland::VideoCodec;
 pub use crate::serialization::wayland::VideoColorSpace;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::zstd_codec::ObjectCompressorBackend;
+use crate::zstd_codec::ObjectDecompressorBackend;
 
 const_assert!(mem::size_of::<usize>() >= mem::size_of::<u32>());
 
@@ -508,14 +512,14 @@ fn trim_scratch_vec(buf: &mut Vec<u8>) {
 }
 
 pub struct ObjectCompressor {
-    compressor: Compressor<'static>,
+    compressor: ObjectCompressorBackend,
     zstd_scratch: Vec<u8>,
 }
 
 impl ObjectCompressor {
     pub fn new(compression_level: i32) -> Result<Self> {
         Ok(Self {
-            compressor: Compressor::new(compression_level).location(loc!())?,
+            compressor: ObjectCompressorBackend::new(compression_level).location(loc!())?,
             zstd_scratch: Vec::new(),
         })
     }
@@ -529,13 +533,10 @@ impl ObjectCompressor {
         }
         let uncompressed_len = data.len() as u32;
         if data.len() > MAX_RAW_OBJECT_BYTES {
-            let bound = zstd_safe::compress_bound(data.len());
-            self.zstd_scratch.clear();
-            self.zstd_scratch.reserve(bound);
             let res = (|| -> Result<usize> {
                 let compressed_len = self
                     .compressor
-                    .compress_to_buffer(data, &mut self.zstd_scratch)
+                    .compress(data, &mut self.zstd_scratch)
                     .location(loc!())?;
                 if compressed_len > MAX_OBJECT_COMPRESSED_BYTES {
                     bail!(
@@ -568,6 +569,48 @@ impl ObjectCompressor {
     }
 }
 
+/// Returns the exact byte length of a framed `MessageType::Object` or
+/// `TileStreamMarker::InterleavedObject` payload starting at `buf[0]` without
+/// allocating, or `Ok(None)` when `buf` is incomplete. Rejects invalid
+/// compression tags and size bounds immediately.
+pub fn peek_object_payload_len(buf: &[u8]) -> Result<Option<usize>> {
+    let Some(prefix) = buf.first_chunk::<5>() else {
+        return Ok(None);
+    };
+    let uncompressed_size =
+        u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+    let tag: CompressionTag = decode_tag(prefix[4], "object compression")?;
+    match tag {
+        CompressionTag::Uncompressed => {
+            if uncompressed_size > MAX_RAW_OBJECT_BYTES {
+                bail!(
+                    "uncompressed object length {uncompressed_size} exceeds MAX_RAW_OBJECT_BYTES ({MAX_RAW_OBJECT_BYTES})"
+                );
+            }
+            let total = 5 + uncompressed_size;
+            Ok((buf.len() >= total).then_some(total))
+        },
+        CompressionTag::Zstd => {
+            if uncompressed_size > MAX_OBJECT_UNCOMPRESSED_BYTES {
+                bail!(
+                    "Compressed object uncompressed length {uncompressed_size} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES})."
+                );
+            }
+            let Some(len_bytes) = buf.get(5..).and_then(|s| s.first_chunk::<4>()) else {
+                return Ok(None);
+            };
+            let compressed_len = u32::from_be_bytes(*len_bytes) as usize;
+            if compressed_len > MAX_OBJECT_COMPRESSED_BYTES {
+                bail!(
+                    "Compressed object length {compressed_len} exceeds MAX_OBJECT_COMPRESSED_BYTES ({MAX_OBJECT_COMPRESSED_BYTES})."
+                );
+            }
+            let total = 9 + compressed_len;
+            Ok((buf.len() >= total).then_some(total))
+        },
+    }
+}
+
 /// Resizes `buf` only when `len` exceeds the high-water mark (`AlignedVec::resize`
 /// zero-fills newly grown bytes) so messages within the high-water mark slice
 /// `&mut buf[..len]` without re-zeroing. Callers must validate `len` before
@@ -586,7 +629,7 @@ fn trim_aligned_output(buf: &mut AlignedVec) {
 }
 
 pub struct ObjectDecompressor {
-    decompressor: Decompressor<'static>,
+    decompressor: ObjectDecompressorBackend,
     compressed_scratch: Vec<u8>,
     output_buf: AlignedVec,
 }
@@ -594,7 +637,7 @@ pub struct ObjectDecompressor {
 impl ObjectDecompressor {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            decompressor: Decompressor::new().location(loc!())?,
+            decompressor: ObjectDecompressorBackend::new().location(loc!())?,
             compressed_scratch: Vec::new(),
             output_buf: AlignedVec::with_capacity(INITIAL_OBJECT_OUTPUT_BUF_BYTES),
         })
@@ -637,18 +680,18 @@ impl ObjectDecompressor {
                             "unexpected EOF reading compressed object: expected {compressed_len} bytes, got {read}"
                         );
                     }
-                    let frame_size = zstd_safe::get_frame_content_size(&self.compressed_scratch)
-                        .ok()
-                        .flatten();
+                    let frame_size = self
+                        .decompressor
+                        .frame_content_size(&self.compressed_scratch);
                     if frame_size != Some(uncompressed_size as u64) {
                         bail!(
                             "zstd frame content size {frame_size:?} does not match header uncompressed_size {uncompressed_size}"
                         );
                     }
                     let out = grow_output(&mut self.output_buf, uncompressed_size);
-                    // zstd enforces decoded length == `frameContentSize` (validated above).
+                    // Backend enforces decoded length == `frameContentSize` (validated above).
                     self.decompressor
-                        .decompress_to_buffer(&self.compressed_scratch, out)
+                        .decompress_exact(&self.compressed_scratch, out)
                         .location(loc!())?;
                     out
                 },

@@ -32,16 +32,19 @@ use crate::filtering::TileOverlaySpan;
 use crate::filtering::ValidatedTileStream;
 use crate::filtering::apply_copy_rects_in_place_parallel;
 use crate::filtering::arch;
+use crate::filtering::decode::TileDecodeMode;
 use crate::filtering::decode::unfilter_tiles_parallel_with_tier;
 use crate::filtering::decompress_and_unfilter;
 use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::decompress_and_unfilter_streaming_with_stride;
 use crate::filtering::decompress_and_unfilter_streaming_with_stride_and_overlay;
+use crate::filtering::decompress_cache_puts_only_tiles;
 use crate::filtering::filter_and_compress;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
 use crate::filtering::padded_shm_stride;
 use crate::filtering::padded_stride_bytes;
+use crate::filtering::resolve_cache_hits_and_commit_with_stride;
 use crate::format::AlphaChannel;
 use crate::format::BufferFormat;
 use crate::format::BufferMetadata;
@@ -58,6 +61,7 @@ use crate::format::RawBufferHeader;
 use crate::format::SubTile;
 use crate::format::TilePayload;
 use crate::format::TileRect;
+use crate::format::ValidatedHeader;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::vec4u8::Vec4u8;
@@ -880,21 +884,18 @@ fn test_palette_streaming_roundtrip_and_malformed_unfilter_all_tiers() {
                 payload: TilePayload::Leaf(payload.clone()),
             };
             let emitted = AtomicBool::new(false);
-            // SAFETY: `tile_rects` is validated within `meta` and `canvas` has exact frame byte length.
-            let res = unsafe {
-                unfilter_tiles_parallel_with_tier(
-                    tier,
-                    &mut decomp,
-                    meta,
-                    meta.stride as usize,
-                    None,
-                    &[],
-                    &tile_rects,
-                    Some(&mut canvas),
-                    None,
-                    || (!emitted.swap(true, Ordering::Relaxed)).then(|| Ok(Cow::Borrowed(&tile))),
-                )
-            };
+            let validated = ValidatedHeader::from_tile_layout(meta, &tile_rects).unwrap();
+            let res = unfilter_tiles_parallel_with_tier(
+                tier,
+                &mut decomp,
+                validated,
+                meta.stride as usize,
+                TileDecodeMode::Full {
+                    output_buf: &mut canvas,
+                    tile_cache: None,
+                },
+                || (!emitted.swap(true, Ordering::Relaxed)).then(|| Ok(Cow::Borrowed(&tile))),
+            );
             assert!(
                 res.is_err(),
                 "tier={tier:?} accepted malformed palette case {name}"
@@ -1025,25 +1026,22 @@ fn test_aos_mixed_predictor_transitions_across_tiers() {
                         payload: TilePayload::Leaf(payload.clone()),
                     };
                     let emitted = AtomicBool::new(false);
-                    // SAFETY: `tile_rects` is validated within `meta` and `canvas` has exact frame byte length.
-                    unsafe {
-                        unfilter_tiles_parallel_with_tier(
-                            tier,
-                            &mut decomp,
-                            meta,
-                            meta.stride as usize,
-                            None,
-                            &[],
-                            &tile_rects,
-                            Some(&mut canvas),
-                            use_cache.then_some(&mut cache),
-                            || {
-                                (!emitted.swap(true, Ordering::Relaxed))
-                                    .then(|| Ok(Cow::Borrowed(&tile)))
-                            },
-                        )
-                        .unwrap();
-                    }
+                    let validated = ValidatedHeader::from_tile_layout(meta, &tile_rects).unwrap();
+                    unfilter_tiles_parallel_with_tier(
+                        tier,
+                        &mut decomp,
+                        validated,
+                        meta.stride as usize,
+                        TileDecodeMode::Full {
+                            output_buf: &mut canvas,
+                            tile_cache: use_cache.then_some(&mut cache),
+                        },
+                        || {
+                            (!emitted.swap(true, Ordering::Relaxed))
+                                .then(|| Ok(Cow::Borrowed(&tile)))
+                        },
+                    )
+                    .unwrap();
                     assert_eq!(
                         canvas.as_slice(),
                         expected_bytes,
@@ -2018,4 +2016,114 @@ fn streaming_decode_observed_captures_tiles_pre_normalization_and_replays_identi
     )
     .unwrap();
     assert_eq!(replay_out, live_out);
+}
+
+#[test]
+fn test_resolve_cache_hits_and_puts_only_tiles_lockstep() {
+    use crate::format::CacheHitRef;
+    use crate::format::CacheHitRegion;
+    use crate::format::TileCacheConfig;
+
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    let meta = BufferMetadata {
+        width: 16,
+        height: 8,
+        stride: 16 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let rect0 = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let rect1 = TileRect {
+        x: 8,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let cfg = TileCacheConfig::new(1024 * 1024, 64).unwrap();
+    let header0 = RawBufferHeader {
+        client: 1,
+        surface: 1,
+        frame_seq: 1,
+        metadata: meta,
+        incremental: false,
+        cache_seq: 1,
+        reset_tile_cache: Some(cfg),
+        dict_ops: Vec::new(),
+        copy_rects: Vec::new(),
+        tile_rects: vec![rect0, rect1],
+    };
+    let tiles0 = vec![
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: Some(CachePut::small(0)),
+            payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0xFF])),
+        },
+        CompressedTile {
+            tile_idx: 1,
+            cache_put: Some(CachePut::small(1)),
+            payload: TilePayload::Leaf(LeafPayload::Solid([40, 50, 60, 0xFF])),
+        },
+    ];
+
+    // PutsOnly admits both slots without requiring any surface pixel buffer.
+    let mut puts_cache = ClientTileCache::new();
+    decompress_cache_puts_only_tiles(&header0, &tiles0, &mut decomp, &mut puts_cache).unwrap();
+    assert_eq!(puts_cache.occupied_slots(), 2);
+
+    // CacheHitsAndPutsOnly skips decoding non-hit tile 1 (leaving sentinel
+    // bytes untouched as if an external worker decoded it), while resolving
+    // CacheHit tile 0 from slot 0 into `out`.
+    let header1 = RawBufferHeader {
+        client: 1,
+        surface: 1,
+        frame_seq: 2,
+        metadata: meta,
+        incremental: false,
+        cache_seq: 2,
+        reset_tile_cache: None,
+        dict_ops: Vec::new(),
+        copy_rects: Vec::new(),
+        tile_rects: vec![rect0, rect1],
+    };
+    let tiles1 = vec![
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::CacheHit(CacheHitRef {
+                slot_id: 0,
+                region: CacheHitRegion::Full,
+            }),
+        },
+        CompressedTile {
+            tile_idx: 1,
+            cache_put: Some(CachePut::small(2)),
+            payload: TilePayload::Leaf(LeafPayload::Solid([70, 80, 90, 0xFF])),
+        },
+    ];
+    let mut out = vec![0xEEu8; 16 * 8 * 4];
+    resolve_cache_hits_and_commit_with_stride(
+        &header1,
+        &tiles1,
+        &mut decomp,
+        &mut out,
+        meta.stride as usize,
+        &mut puts_cache,
+    )
+    .unwrap();
+    assert_eq!(puts_cache.occupied_slots(), 3);
+
+    for y in 0..8 {
+        for x in 0..8 {
+            let off = (y * 16 + x) * 4;
+            assert_eq!(&out[off..off + 4], &[10, 20, 30, 0xFF]);
+        }
+        for x in 8..16 {
+            let off = (y * 16 + x) * 4;
+            assert_eq!(&out[off..off + 4], &[0xEE, 0xEE, 0xEE, 0xEE]);
+        }
+    }
 }

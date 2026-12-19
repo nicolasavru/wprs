@@ -2610,36 +2610,25 @@ fn decompress_and_unfilter_with_tier(
     decompressor: &mut ShardingDecompressor,
     output_buf: &mut [u8],
 ) -> Result<()> {
-    let total_pixels = tiles.metadata.validate().location(loc!())?;
-    total_pixels
-        .checked_mul(4)
-        .context(loc!(), "pixel count overflow")?;
-    validate_tile_rects(
-        &tiles.tile_rects,
-        tiles.metadata.width as u32,
-        tiles.metadata.height as u32,
-    )
-    .location(loc!())?;
+    let validated =
+        crate::format::ValidatedHeader::from_tile_layout(tiles.metadata, &tiles.tile_rects)
+            .location(loc!())?;
     let n_tiles = tiles.tiles.len();
     let next_idx = AtomicUsize::new(0);
-    // SAFETY: Validated `tiles.metadata` and `tiles.tile_rects` above.
-    unsafe {
-        unfilter_tiles_parallel_with_tier(
-            tier,
-            decompressor,
-            tiles.metadata,
-            tiles.metadata.stride as usize,
-            None,
-            &[],
-            &tiles.tile_rects,
-            Some(output_buf),
-            None,
-            || {
-                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles.tiles[i])))
-            },
-        )
-    }
+    unfilter_tiles_parallel_with_tier(
+        tier,
+        decompressor,
+        validated,
+        tiles.metadata.stride as usize,
+        crate::filtering::decode::TileDecodeMode::Full {
+            output_buf,
+            tile_cache: None,
+        },
+        || {
+            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+            (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles.tiles[i])))
+        },
+    )
 }
 
 /// Exercises cross-tier encode -> decode interoperability (every compiled,

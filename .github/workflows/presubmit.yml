@@ -47,6 +47,7 @@ jobs:
           cargo test -p speshka --locked --no-default-features --features decode
           cargo test -p speshka --locked --no-default-features --features encode,jpeg
           cargo test -p speshka --locked --no-default-features --features decode,jpeg
+          cargo test -p speshka --locked --no-default-features --features decode,pure-rust-decode
       - run: cargo test --manifest-path fidofwd/Cargo.toml --locked
       - run: cargo test --manifest-path audiofwd/Cargo.toml --locked
       - run: cargo test --manifest-path audiofwd/Cargo.toml --locked --all-features
@@ -203,6 +204,7 @@ jobs:
               cargo +nightly miri test -p speshka --locked --target ${{ matrix.cfg.target }} --lib -- --skip filtering::
               cargo +nightly miri test -p wprs-protocol --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-replay --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprs-web-proxy --locked --target ${{ matrix.cfg.target }} --lib
               ;;
             core-wayland)
               cargo +nightly miri test -p wprsd --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
@@ -233,6 +235,7 @@ jobs:
               cargo +nightly miri test -p speshka --locked --target ${{ matrix.cfg.target }} --lib -- --skip filtering::
               cargo +nightly miri test -p wprs-protocol --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-replay --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprs-web-proxy --locked --target ${{ matrix.cfg.target }} --lib
               ;;
             core-wayland)
               cargo +nightly miri test -p wprsd --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
@@ -396,6 +399,33 @@ jobs:
       - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets --all-features -- -D warnings
       - run: cargo +nightly clippy --manifest-path shellfwd/Cargo.toml --locked --all-targets -- -D warnings
+
+  wasm32-web:
+    name: wasm32-unknown-unknown (speshka & wprs-protocol)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    env:
+      CC_wasm32_unknown_unknown: clang
+      AR_wasm32_unknown_unknown: llvm-ar
+      CFLAGS_wasm32_unknown_unknown: "-O3 -msimd128 -mbulk-memory -msign-ext -mnontrapping-fptoint"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install toolchain and wasm32 target
+        run: |
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+          rustup target add wasm32-unknown-unknown
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y cmake nasm clang llvm
+      - name: Check and build speshka and wprs-protocol for wasm32
+        run: |
+          cargo check -p speshka --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p speshka --target wasm32-unknown-unknown --no-default-features --features wasm --locked
+          cargo check -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --locked
+          cargo build -p speshka --target wasm32-unknown-unknown --no-default-features --features wasm --profile wasm-release --locked
+          cargo build -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --profile wasm-release --locked
+          cargo clippy -p speshka -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --locked -- -D warnings
 
   deny:
     name: cargo deny --workspace --locked --all-features check licenses bans sources
