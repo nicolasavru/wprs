@@ -508,9 +508,9 @@ impl OutputHandler for WprsClientState {
         };
         self.serializer
             .writer()
-            .send(SendType::Object(Event::Output(OutputEvent::New(
+            .send(SendType::Object(Event::Output(Box::new(OutputEvent::New(
                 output_info,
-            ))));
+            )))));
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -525,8 +525,8 @@ impl OutputHandler for WprsClientState {
         };
         self.serializer
             .writer()
-            .send(SendType::Object(Event::Output(OutputEvent::Update(
-                output_info,
+            .send(SendType::Object(Event::Output(Box::new(
+                OutputEvent::Update(output_info),
             ))));
     }
 
@@ -541,8 +541,8 @@ impl OutputHandler for WprsClientState {
         };
         self.serializer
             .writer()
-            .send(SendType::Object(Event::Output(OutputEvent::Destroy(
-                output_info,
+            .send(SendType::Object(Event::Output(Box::new(
+                OutputEvent::Destroy(output_info),
             ))));
     }
 }
@@ -2321,7 +2321,9 @@ impl Dispatch<WlCallback, InitialOutputSyncData> for WprsClientState {
             state
                 .serializer
                 .writer()
-                .send(SendType::Object(Event::Output(OutputEvent::SyncComplete)));
+                .send(SendType::Object(Event::Output(Box::new(
+                    OutputEvent::SyncComplete,
+                ))));
         }
     }
 }

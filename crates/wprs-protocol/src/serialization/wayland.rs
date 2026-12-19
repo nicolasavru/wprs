@@ -1993,7 +1993,7 @@ impl OutputInfo {
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub enum SurfaceRequestPayload {
-    Commit(SurfaceState),
+    Commit(Box<SurfaceState>),
     Destroyed,
 }
 

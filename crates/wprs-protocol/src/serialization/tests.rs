@@ -761,26 +761,28 @@ fn test_request_and_event_priority_classification() {
         OutboundPriority::Bulk
     );
     assert_eq!(
-        Event::Output(wayland::OutputEvent::Destroy(wayland::OutputInfo {
-            id: 1,
-            model: String::new(),
-            make: String::new(),
-            location: (0, 0).into(),
-            physical_size: (0, 0).into(),
-            subpixel: wayland::Subpixel::Unknown,
-            transform: wayland::Transform::Normal,
-            scale_factor: 1,
-            mode: wayland::Mode {
-                dimensions: (1920, 1080).into(),
-                refresh_rate: 60_000,
-                current: true,
-                preferred: true,
+        Event::Output(Box::new(wayland::OutputEvent::Destroy(
+            wayland::OutputInfo {
+                id: 1,
+                model: String::new(),
+                make: String::new(),
+                location: (0, 0).into(),
+                physical_size: (0, 0).into(),
+                subpixel: wayland::Subpixel::Unknown,
+                transform: wayland::Transform::Normal,
+                scale_factor: 1,
+                mode: wayland::Mode {
+                    dimensions: (1920, 1080).into(),
+                    refresh_rate: 60_000,
+                    current: true,
+                    preferred: true,
+                },
+                logical_position: None,
+                logical_size: None,
+                name: None,
+                description: None,
             },
-            logical_position: None,
-            logical_size: None,
-            name: None,
-            description: None,
-        }))
+        )))
         .priority(),
         OutboundPriority::Normal
     );
@@ -3574,7 +3576,7 @@ fn test_deserialize_object_rejects_inline_string_bomb_non_finite_floats_and_nul_
                 client: ClientId(1),
                 surface: wayland::WlSurfaceId(1),
             },
-            payload: wayland::SurfaceRequestPayload::Commit(state),
+            payload: wayland::SurfaceRequestPayload::Commit(Box::new(state)),
         });
         let bytes = rkyv::to_bytes::<RancorError>(&req).unwrap();
         assert!(deserialize_object::<Request>(&bytes).is_err());
@@ -3592,7 +3594,7 @@ fn test_deserialize_object_rejects_inline_string_bomb_non_finite_floats_and_nul_
             client: ClientId(1),
             surface: wayland::WlSurfaceId(1),
         },
-        payload: wayland::SurfaceRequestPayload::Commit(nul_title_state),
+        payload: wayland::SurfaceRequestPayload::Commit(Box::new(nul_title_state)),
     });
     assert!(
         deserialize_object::<Request>(&rkyv::to_bytes::<RancorError>(&nul_title_req).unwrap())
@@ -3610,7 +3612,7 @@ fn test_deserialize_object_rejects_inline_string_bomb_non_finite_floats_and_nul_
             .is_err()
     );
 
-    let nul_output_ev = Event::Output(wayland::OutputEvent::New(wayland::OutputInfo {
+    let nul_output_ev = Event::Output(Box::new(wayland::OutputEvent::New(wayland::OutputInfo {
         id: 1,
         model: "bad\0model".to_string(),
         make: "Make".to_string(),
@@ -3629,7 +3631,7 @@ fn test_deserialize_object_rejects_inline_string_bomb_non_finite_floats_and_nul_
         logical_size: None,
         name: Some("DP-1".to_string()),
         description: None,
-    }));
+    })));
     assert!(
         deserialize_object::<Event>(&rkyv::to_bytes::<RancorError>(&nul_output_ev).unwrap())
             .is_err()
@@ -3649,7 +3651,7 @@ fn test_deserialize_object_rejects_inline_string_bomb_non_finite_floats_and_nul_
             client: ClientId(1),
             surface: wayland::WlSurfaceId(1),
         },
-        payload: wayland::SurfaceRequestPayload::Commit(valid_state),
+        payload: wayland::SurfaceRequestPayload::Commit(Box::new(valid_state)),
     });
     let valid_bytes = rkyv::to_bytes::<RancorError>(&valid_req).unwrap();
     assert_eq!(
@@ -3723,7 +3725,7 @@ fn test_deserialize_object_zstd_inline_string_bomb_and_8mib_toplevel_icon_shrink
             client: ClientId(1),
             surface: wayland::WlSurfaceId(2),
         },
-        payload: wayland::SurfaceRequestPayload::Commit(icon_state),
+        payload: wayland::SurfaceRequestPayload::Commit(Box::new(icon_state)),
     });
     let mut icon_wire = Vec::new();
     write_serialized_object(
@@ -4894,4 +4896,25 @@ fn test_r5_and_p3_transport_lane_assignments() {
             "expected Interactive lane for {req:?}"
         );
     }
+}
+
+#[test]
+fn test_request_and_event_enum_size_bounds() {
+    use std::mem::size_of;
+
+    assert!(
+        size_of::<Request>() <= 128,
+        "Request grew beyond 128 B ({} B)",
+        size_of::<Request>()
+    );
+    assert!(
+        size_of::<Event>() <= 128,
+        "Event grew beyond 128 B ({} B)",
+        size_of::<Event>()
+    );
+    assert!(
+        size_of::<wayland::SurfaceRequestPayload>() <= 16,
+        "SurfaceRequestPayload grew beyond 16 B ({} B)",
+        size_of::<wayland::SurfaceRequestPayload>()
+    );
 }

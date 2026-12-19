@@ -4331,7 +4331,7 @@ impl WprsServerState {
                             client: client_id,
                             surface: child_id,
                         },
-                        payload: SurfaceRequestPayload::Commit(surface_state),
+                        payload: SurfaceRequestPayload::Commit(Box::new(surface_state)),
                     })));
             }
         }

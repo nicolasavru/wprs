@@ -2968,7 +2968,9 @@ impl WprsServerState {
                                 .writer()
                                 .send(SendType::Object(Request::Surface(SurfaceRequest {
                                     surface: client_surface,
-                                    payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                                    payload: SurfaceRequestPayload::Commit(Box::new(
+                                        surface_state_to_send,
+                                    )),
                                 })));
                             self.mark_surface_committed_and_flush_activations(surface_id);
                             self.session_mut().clear_toplevel_icon_dirty(surface_id);
@@ -3107,7 +3109,7 @@ impl WprsServerState {
                 .writer()
                 .send(SendType::Object(Request::Surface(SurfaceRequest {
                     surface: client_surface,
-                    payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                    payload: SurfaceRequestPayload::Commit(Box::new(surface_state_to_send)),
                 })));
             self.mark_surface_committed_and_flush_activations(surface_id);
             self.session_mut().clear_toplevel_icon_dirty(surface_id);
@@ -4163,7 +4165,7 @@ pub(crate) fn commit_impl(
         .writer()
         .send(SendType::Object(Request::Surface(SurfaceRequest {
             surface,
-            payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+            payload: SurfaceRequestPayload::Commit(Box::new(surface_state_to_send)),
         })));
     if state.is_connected() {
         state.mark_surface_committed_and_flush_activations(surface_id);

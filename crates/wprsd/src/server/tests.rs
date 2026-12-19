@@ -227,9 +227,9 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     state.handle_event(
         c1,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     assert!(state.is_connected());
@@ -264,9 +264,9 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     state.handle_event(
         c2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     assert!(state.is_connected());
@@ -333,9 +333,9 @@ fn test_set_compression_mode_and_connect_reset() {
     state.handle_event(
         conn1,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     assert_eq!(
@@ -389,9 +389,9 @@ fn test_set_compression_mode_and_connect_reset() {
     state.handle_event(
         conn2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     assert_eq!(
@@ -1641,9 +1641,9 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -1743,7 +1743,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     // Output updates must NOT clobber a host-provided fractional scale.
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(OutputEvent::New(make_output(1, 2)))),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::New(make_output(1, 2))))),
     );
     state.handle_event(
         conn_id,
@@ -1777,11 +1777,15 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     );
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(OutputEvent::Update(make_output(1, 3)))),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::Update(make_output(
+            1, 3,
+        ))))),
     );
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(OutputEvent::Destroy(make_output(1, 3)))),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::Destroy(make_output(
+            1, 3,
+        ))))),
     );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(
@@ -1800,9 +1804,9 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     state.handle_event(
         conn_id2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     assert_eq!(
@@ -1814,7 +1818,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     );
     state.handle_event(
         conn_id2,
-        RecvType::Object(Event::Output(OutputEvent::New(make_output(2, 1)))),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::New(make_output(2, 1))))),
     );
     state.handle_event(
         conn_id2,
@@ -1869,9 +1873,9 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -1967,9 +1971,9 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     state.handle_event(
         conn_id2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     let reconnect_cursors = drain_cursors(&rx2);
@@ -2016,9 +2020,9 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -2402,9 +2406,9 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -3337,9 +3341,9 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     test_state.handle_event(
         test_cid,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     while test_rx.try_recv().is_ok() {}
@@ -3655,9 +3659,9 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
     state.handle_event(
         conn1,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     let mut caps1 = None;
@@ -3682,9 +3686,9 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
     state.handle_event(
         conn2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     let mut caps2 = None;
@@ -3748,9 +3752,9 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
     state.handle_event(
         conn1,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     assert_eq!(
@@ -3772,9 +3776,9 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
     state.handle_event(
         conn2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     assert_eq!(
@@ -3902,9 +3906,9 @@ fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfa
     state.handle_event(
         conn1,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -3987,9 +3991,9 @@ fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfa
     state.handle_event(
         conn2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     let mut caps2 = None;
@@ -4096,7 +4100,7 @@ fn test_r1_paused_or_locked_deferred_initial_sync_emits_metadata_commit_and_comp
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn1,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
     let deferred_sid = if state.session_ref().is_initial_sync_deferred(wid2) {
         wid2
@@ -4180,7 +4184,7 @@ fn test_r1_paused_or_locked_deferred_initial_sync_emits_metadata_commit_and_comp
     state.handle_event(conn2, RecvType::Object(Event::SessionLocked(true)));
     state.handle_event(
         conn2,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
     let mut locked_msgs = Vec::new();
     while let Ok(msg) = rx2.try_recv() {
@@ -4335,7 +4339,7 @@ fn test_r2_initial_sync_deferred_until_output_sync_complete_preserves_mode_lock_
     state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
     state.handle_event(
         conn1,
-        RecvType::Object(Event::Output(OutputEvent::New(make_output(2)))),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::New(make_output(2))))),
     );
     assert!(
         rx1.try_recv().is_err(),
@@ -4343,7 +4347,7 @@ fn test_r2_initial_sync_deferred_until_output_sync_complete_preserves_mode_lock_
     );
     state.handle_event(
         conn1,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
     state.drain_pending_encode(&mut event_loop);
 
@@ -4380,7 +4384,7 @@ fn test_r2_initial_sync_deferred_until_output_sync_complete_preserves_mode_lock_
     state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn2,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
     state.drain_pending_encode(&mut event_loop);
     let mut missing_out_msgs = Vec::new();
@@ -4436,7 +4440,7 @@ fn test_r4_session_lock_releases_held_keys_buttons_clears_focus_and_guards_input
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn1,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4606,7 +4610,7 @@ fn test_r15_end_session_sends_detached_fallback_configures_only_on_genuine_detac
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn1,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4988,9 +4992,9 @@ fn test_wl_compositor_v6_preferred_buffer_scale_and_transform_wire() {
     state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(
+        RecvType::Object(Event::Output(Box::new(
             wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-        )),
+        ))),
     );
     let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
     display
@@ -5238,9 +5242,9 @@ fn test_pointer_leave_enter_timestamps_motion_serial_and_kbd_v10_repeat_wire() {
     state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(
+        RecvType::Object(Event::Output(Box::new(
             wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-        )),
+        ))),
     );
 
     let sync = |display: &mut Display<WprsServerState>,
@@ -5633,7 +5637,7 @@ fn test_server_output_cap_nul_rejection_and_non_finite_pointer_guard() {
     ] {
         state.handle_event(
             conn_id,
-            RecvType::Object(Event::Output(OutputEvent::New(bad))),
+            RecvType::Object(Event::Output(Box::new(OutputEvent::New(bad)))),
         );
     }
     assert!(state.outputs.is_empty());
@@ -5643,12 +5647,12 @@ fn test_server_output_cap_nul_rejection_and_non_finite_pointer_guard() {
         let name = format!("OUT-{id}");
         state.handle_event(
             conn_id,
-            RecvType::Object(Event::Output(OutputEvent::New(make_output(
+            RecvType::Object(Event::Output(Box::new(OutputEvent::New(make_output(
                 id,
                 Some(&name),
                 "Make",
                 "Model",
-            )))),
+            ))))),
         );
     }
     assert_eq!(state.outputs.len(), 32);

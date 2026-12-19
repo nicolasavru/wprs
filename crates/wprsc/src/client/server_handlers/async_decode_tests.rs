@@ -216,7 +216,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
                 client: client_id,
                 surface,
             },
-            payload: SurfaceRequestPayload::Commit(st),
+            payload: SurfaceRequestPayload::Commit(Box::new(st)),
         }))
     };
 
@@ -804,7 +804,7 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
                 client: client_id,
                 surface: parent_id,
             },
-            payload: SurfaceRequestPayload::Commit(commit1),
+            payload: SurfaceRequestPayload::Commit(Box::new(commit1)),
         })));
     h.client
         .handle_request(RecvType::RawBuffer(CompressedTileStream {
@@ -830,7 +830,7 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
                 client: client_id,
                 surface: parent_id,
             },
-            payload: SurfaceRequestPayload::Commit(commit2),
+            payload: SurfaceRequestPayload::Commit(Box::new(commit2)),
         })));
 
     assert!(h.client.decode_pipeline.is_in_flight());
@@ -887,7 +887,7 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
                 client: client_id,
                 surface: parent_id,
             },
-            payload: SurfaceRequestPayload::Commit(init_parent),
+            payload: SurfaceRequestPayload::Commit(Box::new(init_parent)),
         })));
     h.sync();
     h.fire_frame_callbacks();
@@ -937,7 +937,7 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
                 client: client_id,
                 surface: child_id,
             },
-            payload: SurfaceRequestPayload::Commit(child_commit),
+            payload: SurfaceRequestPayload::Commit(Box::new(child_commit)),
         })));
     h.client
         .handle_request(RecvType::RawBuffer(CompressedTileStream {
@@ -964,7 +964,7 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
                 client: client_id,
                 surface: parent_id,
             },
-            payload: SurfaceRequestPayload::Commit(parent_commit),
+            payload: SurfaceRequestPayload::Commit(Box::new(parent_commit)),
         })));
 
     tx_sub
@@ -1233,7 +1233,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
                 client: client_id,
                 surface: sid_missing,
             },
-            payload: SurfaceRequestPayload::Commit(missing_commit),
+            payload: SurfaceRequestPayload::Commit(Box::new(missing_commit)),
         })));
     h.client
         .handle_request(RecvType::RawBuffer(CompressedTileStream {
@@ -1259,7 +1259,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
                 client: client_id,
                 surface: sid_ok,
             },
-            payload: SurfaceRequestPayload::Commit(ok_commit),
+            payload: SurfaceRequestPayload::Commit(Box::new(ok_commit)),
         })));
 
     tx_err
@@ -1858,7 +1858,7 @@ fn test_f1_commit_decoupled_from_frame_callback_and_single_frame_in_flight() {
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
                 surface: cs,
-                payload: SurfaceRequestPayload::Commit(st),
+                payload: SurfaceRequestPayload::Commit(Box::new(st)),
             })));
         h.sync();
     };
@@ -2124,7 +2124,7 @@ fn test_client_sinks_reject_invalid_viewport_and_nul_strings() {
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
             surface: cs,
-            payload: SurfaceRequestPayload::Commit(init_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(init_state)),
         })));
     h.sync();
 
@@ -2149,7 +2149,7 @@ fn test_client_sinks_reject_invalid_viewport_and_nul_strings() {
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
             surface: cs,
-            payload: SurfaceRequestPayload::Commit(bad_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(bad_state)),
         })));
     h.sync();
 
