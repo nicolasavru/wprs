@@ -22,10 +22,13 @@ use std::mem;
 
 use bytemuck::Pod;
 use bytemuck::Zeroable;
+use speshka::filtering;
 use speshka::format::CopyRect;
+use speshka::format::TileRect;
 use static_assertions::const_assert_eq;
 use wprs_protocol::prelude::*;
 use wprs_protocol::serialization::geometry::Rectangle;
+use wprs_protocol::serialization::wayland::BufferMetadata;
 
 use crate::server::dmabuf::DmabufReadRect;
 
@@ -752,6 +755,270 @@ pub fn plan_dirty_quad_patches(
     }
     patches.sort_unstable_by_key(|p| (p.quad_y, p.quad_x));
     Ok(patches)
+}
+
+/// Converts GPU-validated [`VulkanDirtyPatch`] descriptors into pairwise-disjoint
+/// [`TileRect`] entries for direct `speshka::filtering::prepare_shadow_refresh_frame`
+/// ingestion without full-width `RowBand` expansion (`68.2.A`).
+///
+/// Mirrors `speshka`'s `CROP_MAX_AREA_PCT` (`45%`) on the CPU side, widening
+/// heavy partial quadrants to full `quad_w x quad_h` (using already-synced
+/// shadow pixels at zero extra PCIe readback cost) so they remain cacheable and
+/// coalesce cleanly into `256x256` (or edge-clipped) tiles, while preserving
+/// exact tight X/Y cropped bounds for small `<= 45%` dirty quadrants.
+pub fn plan_speshka_tile_rects_from_vulkan_patches(
+    patches: &[VulkanDirtyPatch],
+    width: u32,
+    height: u32,
+) -> Vec<TileRect> {
+    const CROP_MAX_AREA_PCT: u64 = 45;
+    if patches.is_empty() || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let tile_w = QUAD_W * 2;
+    let tile_h = QUAD_H * 2;
+    let mut groups: HashMap<(u32, u32), Vec<(&VulkanDirtyPatch, bool)>> =
+        HashMap::with_capacity(patches.len());
+    for patch in patches {
+        let quad_area = u64::from(patch.quad_w) * u64::from(patch.quad_h);
+        let crop_area = u64::from(patch.rect.w as u32) * u64::from(patch.rect.h as u32);
+        let promote_full = crop_area * 100 > quad_area * CROP_MAX_AREA_PCT;
+        groups
+            .entry((patch.quad_x / 2, patch.quad_y / 2))
+            .or_default()
+            .push((patch, promote_full));
+    }
+
+    let mut out = Vec::with_capacity(patches.len());
+    for ((tx, ty), group) in groups {
+        let tx0 = tx * tile_w;
+        let ty0 = ty * tile_h;
+        let tw = (width - tx0).min(tile_w);
+        let th = (height - ty0).min(tile_h);
+        let expected_quads = (if tw > QUAD_W { 2 } else { 1 }) * (if th > QUAD_H { 2 } else { 1 });
+
+        let can_coalesce =
+            group.len() == expected_quads && group.iter().all(|(_, promote_full)| *promote_full);
+
+        if can_coalesce {
+            out.push(TileRect {
+                x: tx0,
+                y: ty0,
+                w: tw,
+                h: th,
+            });
+        } else {
+            for (p, promote_full) in group {
+                if promote_full {
+                    out.push(TileRect {
+                        x: p.quad_x * QUAD_W,
+                        y: p.quad_y * QUAD_H,
+                        w: p.quad_w,
+                        h: p.quad_h,
+                    });
+                } else {
+                    out.push(TileRect {
+                        x: p.rect.x as u32,
+                        y: p.rect.y as u32,
+                        w: p.rect.w as u32,
+                        h: p.rect.h as u32,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_unstable_by_key(|r| (r.y, r.x));
+    out
+}
+
+/// Splices a single validated [`VulkanDirtyPatch`] into tightly packed BGRA8/BGRX8
+/// destination `dst_pixels`, returning the number of pixels written.
+pub fn splice_vulkan_patch_into_buffer(
+    dst_pixels: &mut [u8],
+    metadata: BufferMetadata,
+    patch: &VulkanDirtyPatch,
+    packed_pixels: &[u8],
+) -> Result<usize> {
+    let rect = patch.rect;
+    let end_x = rect
+        .x
+        .checked_add(rect.w)
+        .context(loc!(), "Vulkan dirty patch x + w overflow.")?;
+    let end_y = rect
+        .y
+        .checked_add(rect.h)
+        .context(loc!(), "Vulkan dirty patch y + h overflow.")?;
+    if rect.x < 0
+        || rect.y < 0
+        || rect.w <= 0
+        || rect.h <= 0
+        || end_x > metadata.width
+        || end_y > metadata.height
+    {
+        bail!(
+            "Vulkan dirty patch rect {rect:?} exceeds buffer bounds {}x{}.",
+            metadata.width,
+            metadata.height
+        );
+    }
+
+    let dst_stride = metadata.stride as usize;
+    let row_bytes = (rect.w as usize) * 4;
+    let x_byte_offset = (rect.x as usize) * 4;
+
+    if let Some(mut solid_px) = patch.solid_px {
+        if patch.staging_len != 0 {
+            bail!(
+                "Solid Vulkan dirty patch must have staging_len 0 (got {}).",
+                patch.staging_len
+            );
+        }
+        if !metadata.format.has_alpha() {
+            solid_px[3] = 0xFF;
+        }
+        for row in 0..(rect.h as usize) {
+            let dst_start = ((rect.y as usize) + row) * dst_stride + x_byte_offset;
+            let dst_row = &mut dst_pixels[dst_start..dst_start + row_bytes];
+            for px in dst_row.as_chunks_mut::<4>().0 {
+                *px = solid_px;
+            }
+        }
+        return Ok((rect.w as usize) * (rect.h as usize));
+    }
+
+    let expected_len = rect
+        .byte_len()
+        .context(loc!(), "Vulkan dirty patch byte length overflow.")?;
+    if patch.staging_len != expected_len {
+        bail!(
+            "Vulkan dirty patch staging_len {} != expected {expected_len}.",
+            patch.staging_len
+        );
+    }
+    let staging_end = patch
+        .staging_offset
+        .checked_add(patch.staging_len)
+        .context(loc!(), "Vulkan dirty patch staging range overflow.")?;
+    if staging_end > packed_pixels.len() {
+        bail!(
+            "Vulkan dirty patch range {}..{staging_end} exceeds packed staging len {}.",
+            patch.staging_offset,
+            packed_pixels.len()
+        );
+    }
+
+    let patch_bytes = &packed_pixels[patch.staging_offset..staging_end];
+    for row in 0..(rect.h as usize) {
+        let src_start = row * row_bytes;
+        let dst_start = ((rect.y as usize) + row) * dst_stride + x_byte_offset;
+        dst_pixels[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&patch_bytes[src_start..src_start + row_bytes]);
+    }
+    Ok((rect.w as usize) * (rect.h as usize))
+}
+
+/// Builds a fresh tightly packed full-frame BGRA8/BGRX8 pixel buffer from a
+/// full-coverage [`VulkanDirtyFrame`], failing loudly if `copy_rect` is set or
+/// pixel coverage is incomplete.
+pub fn build_pixels_from_vulkan_patches(
+    metadata: BufferMetadata,
+    frame: &VulkanDirtyFrame,
+) -> Result<Vec<u8>> {
+    if frame.copy_rect.is_some() {
+        bail!("Full-frame Vulkan pixel reconstruction cannot carry an incremental CopyRect.");
+    }
+    let total_pixels = metadata.validate().location(loc!())?;
+    let expected_stride = metadata
+        .width
+        .checked_mul(4)
+        .context(loc!(), "Vulkan pixel buffer stride overflow.")?;
+    if metadata.stride != expected_stride {
+        bail!(
+            "Vulkan pixel buffer requires tightly packed stride {} (got {}).",
+            expected_stride,
+            metadata.stride
+        );
+    }
+    let expected_len = total_pixels
+        .checked_mul(4)
+        .context(loc!(), "Vulkan pixel buffer byte length overflow.")?;
+    let mut pixels = vec![0u8; expected_len];
+    let mut covered_pixels = 0usize;
+    for patch in &frame.patches {
+        let written =
+            splice_vulkan_patch_into_buffer(&mut pixels, metadata, patch, &frame.packed_pixels)?;
+        covered_pixels = covered_pixels
+            .checked_add(written)
+            .context(loc!(), "Vulkan full-frame pixel coverage overflow.")?;
+    }
+    if covered_pixels != total_pixels {
+        bail!(
+            "Full-frame Vulkan readback covered {covered_pixels} pixels (expected {total_pixels})."
+        );
+    }
+    Ok(pixels)
+}
+
+/// Applies `frame.copy_rect` (when present) and splices all `frame.patches` in
+/// place into an existing tightly packed BGRA8/BGRX8 buffer matching `metadata`.
+pub fn apply_vulkan_frame_in_place(
+    dst_pixels: &mut [u8],
+    metadata: BufferMetadata,
+    frame: &VulkanDirtyFrame,
+) -> Result<()> {
+    let total_pixels = metadata.validate().location(loc!())?;
+    let expected_len = total_pixels
+        .checked_mul(4)
+        .context(loc!(), "Vulkan target buffer byte length overflow.")?;
+    if dst_pixels.len() < expected_len {
+        bail!(
+            "Vulkan target buffer length {} < expected {expected_len}.",
+            dst_pixels.len()
+        );
+    }
+    if let Some(cr) = frame.copy_rect {
+        cr.validate_in_bounds(metadata.width as u32, metadata.height as u32)
+            .location(loc!())?;
+        filtering::apply_copy_rects_in_place(
+            &mut dst_pixels[..expected_len],
+            metadata.stride as usize,
+            &[cr],
+        );
+    }
+    for patch in &frame.patches {
+        splice_vulkan_patch_into_buffer(
+            &mut dst_pixels[..expected_len],
+            metadata,
+            patch,
+            &frame.packed_pixels,
+        )?;
+    }
+    Ok(())
+}
+
+/// Returns whether `frame` carries complete full-frame pixel coverage (no
+/// `copy_rect` and non-overlapping per-quadrant patches summing to `width * height`).
+pub fn is_full_coverage_vulkan_frame(metadata: BufferMetadata, frame: &VulkanDirtyFrame) -> bool {
+    if frame.copy_rect.is_some() {
+        return false;
+    }
+    let Ok(total_pixels) = metadata.validate() else {
+        return false;
+    };
+    let mut covered = 0usize;
+    for patch in &frame.patches {
+        if patch.rect.w <= 0 || patch.rect.h <= 0 {
+            return false;
+        }
+        let Some(area) = (patch.rect.w as usize).checked_mul(patch.rect.h as usize) else {
+            return false;
+        };
+        let Some(next) = covered.checked_add(area) else {
+            return false;
+        };
+        covered = next;
+    }
+    covered == total_pixels
 }
 
 /// Matches Vulkan `VK_EXT_physical_device_drm` primary/render major/minor
