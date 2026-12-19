@@ -41,9 +41,32 @@ fn embedded_bundle_and_security_headers() {
     assert_eq!(root.content_type, "text/html; charset=utf-8");
     assert_eq!(root.body, index.body);
     assert!(!root.body.is_empty());
-    let css = bundle.resolve("/index.css").unwrap();
-    assert_eq!(css.content_type, "text/css; charset=utf-8");
-    assert!(!css.body.is_empty());
+    if HAS_WEB_CLIENT_BUNDLE {
+        let main_js = bundle.resolve("/main.js").unwrap();
+        assert_eq!(
+            main_js.content_type,
+            "application/javascript; charset=utf-8"
+        );
+        assert!(!main_js.body.is_empty());
+
+        let worker_js = bundle.resolve("/tile_worker.js").unwrap();
+        assert_eq!(
+            worker_js.content_type,
+            "application/javascript; charset=utf-8"
+        );
+
+        let css = bundle.resolve("/style.css").unwrap();
+        assert_eq!(css.content_type, "text/css; charset=utf-8");
+        assert!(!css.body.is_empty());
+
+        let wasm = bundle.resolve("/wprsc_web.wasm").unwrap();
+        assert_eq!(wasm.content_type, "application/wasm");
+        assert!(wasm.body.starts_with(b"\0asm"));
+    } else {
+        let css = bundle.resolve("/index.css").unwrap();
+        assert_eq!(css.content_type, "text/css; charset=utf-8");
+        assert!(!css.body.is_empty());
+    }
     assert!(bundle.resolve("/missing.js").is_none());
 
     assert_eq!(content_type_for_path("/wprsc.wasm"), "application/wasm");

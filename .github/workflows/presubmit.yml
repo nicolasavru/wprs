@@ -205,6 +205,7 @@ jobs:
               cargo +nightly miri test -p wprs-protocol --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-replay --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-web-proxy --locked --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprsc-web --locked --target ${{ matrix.cfg.target }} --lib
               ;;
             core-wayland)
               cargo +nightly miri test -p wprsd --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
@@ -236,6 +237,7 @@ jobs:
               cargo +nightly miri test -p wprs-protocol --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-replay --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-web-proxy --locked --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprsc-web --locked --target ${{ matrix.cfg.target }} --lib
               ;;
             core-wayland)
               cargo +nightly miri test -p wprsd --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
@@ -401,7 +403,7 @@ jobs:
       - run: cargo +nightly clippy --manifest-path shellfwd/Cargo.toml --locked --all-targets -- -D warnings
 
   wasm32-web:
-    name: wasm32-unknown-unknown (speshka & wprs-protocol)
+    name: wasm32-unknown-unknown (speshka, wprs-protocol, wprsc-web & embedded proxy)
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     env:
@@ -416,24 +418,29 @@ jobs:
           rustup target add wasm32-unknown-unknown
           rustup component add clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y cmake nasm clang llvm
-      - name: Check and build speshka and wprs-protocol for wasm32 (scalar)
+      - run: sudo apt-get update && sudo apt-get install -y cmake nasm clang llvm binaryen nodejs npm
+      - name: Check and build speshka, wprs-protocol, and wprsc-web for wasm32 (scalar)
         run: |
           cargo check -p speshka --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p speshka --target wasm32-unknown-unknown --no-default-features --features wasm --locked
           cargo check -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --locked
+          cargo check -p wprsc-web --target wasm32-unknown-unknown --locked
           cargo clippy -p speshka -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --locked -- -D warnings
-      - name: Check, build, and lint speshka and wprs-protocol for wasm32 (+simd128)
-        env:
-          RUSTFLAGS: "-C target-feature=+simd128"
+          cargo clippy -p wprsc-web --target wasm32-unknown-unknown --locked -- -D warnings
+      - name: Build wprsc-web bundle (+simd128), type-check TypeScript, and verify embedded wprs-web-proxy
         run: |
-          cargo check -p speshka --target wasm32-unknown-unknown --no-default-features --locked
-          cargo check -p speshka --target wasm32-unknown-unknown --no-default-features --features wasm --locked
-          cargo check -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --locked
-          cargo build -p speshka --target wasm32-unknown-unknown --no-default-features --features wasm --profile wasm-release --locked
-          cargo build -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --profile wasm-release --locked
-          cargo clippy -p speshka -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --locked -- -D warnings
+          RUSTFLAGS="-C target-feature=+simd128" cargo clippy -p speshka -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --locked -- -D warnings
+          RUSTFLAGS="-C target-feature=+simd128" cargo clippy -p wprsc-web --target wasm32-unknown-unknown --locked -- -D warnings
+          npm ci --prefix crates/wprsc-web/web --ignore-scripts --no-audit --no-fund
+          TSC="${PWD}/crates/wprsc-web/web/node_modules/.bin/tsc"
+          "${TSC}" -p crates/wprsc-web/web/tsconfig.json --noEmit
+          ./crates/wprsc-web/build_web.sh "${RUNNER_TEMP}/wprsc-web-dist"
+          WPRS_WEB_DIST_DIR="${RUNNER_TEMP}/wprsc-web-dist" cargo test -p wprs-web-proxy --locked
+          cargo test -p wprsc-web --locked
+          "${TSC}" -p crates/wprsc-web/web/tsconfig.tests.json --outDir "${RUNNER_TEMP}/wprsc-web-tests"
+          printf '{"type":"module"}\n' > "${RUNNER_TEMP}/wprsc-web-tests/package.json"
+          node --test "${RUNNER_TEMP}/wprsc-web-tests/tests/"*.test.js
 
   deny:
     name: cargo deny --workspace --locked --all-features check licenses bans sources

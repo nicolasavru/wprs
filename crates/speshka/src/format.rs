@@ -892,7 +892,7 @@ impl BandDictOp {
         }
     }
 
-    fn write_framed<W: Write>(&self, stream: &mut W) -> Result<()> {
+    pub fn write_framed<W: Write>(&self, stream: &mut W) -> Result<()> {
         self.validate().location(loc!())?;
         match self {
             Self::Define {
@@ -923,7 +923,7 @@ impl BandDictOp {
         }
     }
 
-    fn read_framed<R: Read>(stream: &mut R) -> Result<Self> {
+    pub fn read_framed<R: Read>(stream: &mut R) -> Result<Self> {
         let tag: BandDictOpTag = read_tag(stream, "BandDictOp").location(loc!())?;
         match tag {
             BandDictOpTag::DefineRaw | BandDictOpTag::DefineFull => {
@@ -3285,6 +3285,41 @@ impl TilePayload {
             },
             Self::CacheHit(_) => bail!("CacheHit payload cannot also carry cache_put"),
         }
+    }
+
+    /// Writes a non-`CacheHit` [`TilePayload`] directly for external worker
+    /// decoding without cloning `LeafPayload` buffers or emitting `tile_idx` /
+    /// `CachePut` metadata. `Split` sub-tile rects are written relative to
+    /// `rect`'s origin `(rect.x, rect.y)`.
+    pub fn write_worker_framed<W: Write>(
+        &self,
+        rect: TileRect,
+        has_alpha: bool,
+        stream: &mut W,
+    ) -> Result<()> {
+        if matches!(self, Self::CacheHit(_)) {
+            bail!("CacheHit payload cannot be framed as a worker decode job.");
+        }
+        let pixels = rect.checked_pixels().location(loc!())?;
+        self.write_framed(rect, pixels, has_alpha, None, stream)
+    }
+
+    /// Reads a non-`CacheHit`, non-`CachePut` [`TilePayload`] framed by
+    /// [`Self::write_worker_framed`] into coordinates relative to `rect`.
+    pub fn read_worker_framed<R: Read>(
+        rect: TileRect,
+        has_alpha: bool,
+        stream: &mut R,
+    ) -> Result<Self> {
+        let pixels = rect.checked_pixels().location(loc!())?;
+        let (cache_put, payload) = Self::read_framed(rect, pixels, has_alpha, stream)?;
+        if cache_put.is_some() {
+            bail!("Worker decode job payload must not carry CachePut metadata.");
+        }
+        if matches!(payload, Self::CacheHit(_)) {
+            bail!("Worker decode job payload must not be CacheHit.");
+        }
+        Ok(payload)
     }
 
     fn write_framed<W: Write>(

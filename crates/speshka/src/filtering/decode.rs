@@ -2403,6 +2403,234 @@ fn unfilter_tile_slice(
     })
 }
 
+/// Lock-free owned-tile queue yielding each [`CompressedTile`] at most once via
+/// `AtomicUsize::fetch_add(1)` so `CachePut` tiles move directly into
+/// [`ClientTileCache`] L2 without cloning.
+struct SyncOwnedTiles {
+    slots: Vec<UnsafeCell<Option<CompressedTile>>>,
+    next: AtomicUsize,
+}
+
+// SAFETY: Each index `i < slots.len()` is claimed at most once via
+// `next.fetch_add(1, Ordering::Relaxed)`, granting exclusive mutable access to
+// `slots[i]` before any thread touches it.
+unsafe impl Sync for SyncOwnedTiles {}
+
+impl SyncOwnedTiles {
+    fn new(tiles: Vec<CompressedTile>) -> Self {
+        Self {
+            slots: tiles
+                .into_iter()
+                .map(|tile| UnsafeCell::new(Some(tile)))
+                .collect(),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn take_next(&self) -> Option<CompressedTile> {
+        let i = self.next.fetch_add(1, Ordering::Relaxed);
+        if i >= self.slots.len() {
+            return None;
+        }
+        // SAFETY: `fetch_add(1)` returns each `i < self.slots.len()` at most
+        // once, so no other thread accesses `self.slots[i]`.
+        unsafe { (*self.slots[i].get()).take() }
+    }
+}
+
+fn unfilter_owned_tile_vec(
+    decompressor: &mut ShardingDecompressor,
+    validated: ValidatedHeader<'_>,
+    tiles: Vec<CompressedTile>,
+    output_stride: usize,
+    mode: TileDecodeMode<'_, '_>,
+) -> Result<()> {
+    if tiles.len() != validated.tile_rects().len() {
+        bail!(
+            "tiles len {} != tile_rects len {}",
+            tiles.len(),
+            validated.tile_rects().len(),
+        );
+    }
+    let owned = SyncOwnedTiles::new(tiles);
+    unfilter_tiles_parallel(decompressor, validated, output_stride, mode, || {
+        owned.take_next().map(|tile| Ok(Cow::Owned(tile)))
+    })
+}
+
+struct UnfilterSingleTile<'a, const HAS_ALPHA: bool> {
+    tier: arch::Tier,
+    rect: TileRect,
+    payload: &'a TilePayload,
+    band_dicts: BandDictLookup<'a>,
+    dst: TileViewMut<'a, MaybeUninit<Vec4u8>>,
+    state: &'a mut DecompressorWorkerState,
+}
+
+impl<const HAS_ALPHA: bool> WithRowKernel for UnfilterSingleTile<'_, HAS_ALPHA> {
+    type Output = Result<()>;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> Result<()> {
+        let streamed = unfilter_tile::<K, HAS_ALPHA>(
+            kernel,
+            self.tier,
+            self.rect,
+            false,
+            self.payload,
+            self.band_dicts,
+            self.dst,
+            self.state,
+        )?;
+        if streamed {
+            kernel.fence_stream();
+        }
+        Ok(())
+    }
+}
+
+/// Decodes a single non-`CacheHit` [`TilePayload`] directly into `output_buf`
+/// (row stride `output_stride` bytes) at destination origin
+/// `(dst_origin_x, dst_origin_y)` without constructing `CompressedTiles` or
+/// per-frame validation buffers.
+///
+/// `Split` sub-tile rects in `payload` must use `rect`'s coordinate origin
+/// (`(0, 0)` for worker-normalized payloads or `(rect.x, rect.y)` for frame
+/// payloads).
+#[instrument(skip_all, level = "debug")]
+pub fn unfilter_single_tile_with_stride(
+    rect: TileRect,
+    dst_origin_x: usize,
+    dst_origin_y: usize,
+    has_alpha: bool,
+    payload: &TilePayload,
+    band_dicts: Option<&ClientBandDictTable>,
+    decompressor: &mut ShardingDecompressor,
+    output_buf: &mut [u8],
+    output_stride: usize,
+) -> Result<()> {
+    let _pixels = rect.checked_pixels().location(loc!())?;
+    if !output_stride.is_multiple_of(4) {
+        bail!("output_stride {output_stride} must be a multiple of 4.");
+    }
+    let stride_px = output_stride / 4;
+    let end_x = dst_origin_x
+        .checked_add(rect.w as usize)
+        .context(loc!(), "single tile destination x overflow")?;
+    let end_y = dst_origin_y
+        .checked_add(rect.h as usize)
+        .context(loc!(), "single tile destination y overflow")?;
+    if end_x > stride_px {
+        bail!("single tile end_x {end_x} exceeds stride_px {stride_px}");
+    }
+    let min_bytes = end_y
+        .checked_mul(output_stride)
+        .context(loc!(), "single tile output byte length overflow")?;
+    if output_buf.len() < min_bytes {
+        bail!("output_buf len {} < {min_bytes}", output_buf.len());
+    }
+    let aos: &mut [Vec4u8] = bytemuck::cast_slice_mut(&mut output_buf[..min_bytes]);
+    // SAFETY: `unfilter_tile` writes initialized `Vec4u8` pixels only, and
+    // `end_x <= stride_px` and `end_y * output_stride <= min_bytes` guarantee
+    // the tile rectangle is strictly in bounds within `aos`.
+    let dst = unsafe {
+        DisjointImageMut::from_slice(aos, stride_px)
+            .as_uninit()
+            .tile_mut(dst_origin_x, dst_origin_y, rect.w as usize, rect.h as usize)
+    };
+    let tier = arch::Tier::detect();
+    let dict_lookup = band_dicts.map_or(BandDictLookup::None, BandDictLookup::ActiveOnly);
+    let state = decompressor.pool.inline_state_mut();
+    if has_alpha {
+        tier.dispatch_out_of_line(UnfilterSingleTile::<true> {
+            tier,
+            rect,
+            payload,
+            band_dicts: dict_lookup,
+            dst,
+            state,
+        })
+    } else {
+        tier.dispatch_out_of_line(UnfilterSingleTile::<false> {
+            tier,
+            rect,
+            payload,
+            band_dicts: dict_lookup,
+            dst,
+            state,
+        })
+    }
+}
+
+/// Decodes an owned `Vec<CompressedTile>` against a pre-validated
+/// [`ValidatedHeader`] into `output_buf`, moving `CachePut` payloads directly
+/// into `tile_cache` without cloning.
+#[instrument(skip_all, level = "debug")]
+pub fn decompress_and_unfilter_owned_tiles_with_stride(
+    validated: ValidatedHeader<'_>,
+    tiles: Vec<CompressedTile>,
+    decompressor: &mut ShardingDecompressor,
+    output_buf: &mut [u8],
+    output_stride: usize,
+    tile_cache: Option<&mut ClientTileCache>,
+) -> Result<()> {
+    unfilter_owned_tile_vec(
+        decompressor,
+        validated,
+        tiles,
+        output_stride,
+        TileDecodeMode::Full {
+            output_buf,
+            tile_cache,
+        },
+    )
+}
+
+/// Applies header cache resets, resolves `CacheHit` tiles into `output_buf`,
+/// and commits owned `CachePut` payloads + S3-FIFO state in lockstep without
+/// re-validating `header` or cloning `CachePut` buffers.
+#[instrument(skip_all, level = "debug")]
+pub fn resolve_cache_hits_and_commit_owned_with_stride(
+    validated: ValidatedHeader<'_>,
+    tiles: Vec<CompressedTile>,
+    decompressor: &mut ShardingDecompressor,
+    output_buf: &mut [u8],
+    output_stride: usize,
+    tile_cache: &mut ClientTileCache,
+) -> Result<()> {
+    unfilter_owned_tile_vec(
+        decompressor,
+        validated,
+        tiles,
+        output_stride,
+        TileDecodeMode::CacheHitsAndPutsOnly {
+            output_buf,
+            tile_cache,
+        },
+    )
+}
+
+/// Applies header cache resets, validates `CacheHit` references, and commits
+/// owned `CachePut` L2 admissions + S3-FIFO state without touching any pixel
+/// buffer or cloning `CachePut` payloads.
+#[instrument(skip_all, level = "debug")]
+pub fn decompress_cache_puts_only_owned_tiles(
+    validated: ValidatedHeader<'_>,
+    tiles: Vec<CompressedTile>,
+    decompressor: &mut ShardingDecompressor,
+    tile_cache: &mut ClientTileCache,
+) -> Result<()> {
+    let output_stride = validated.metadata().stride as usize;
+    unfilter_owned_tile_vec(
+        decompressor,
+        validated,
+        tiles,
+        output_stride,
+        TileDecodeMode::PutsOnly { tile_cache },
+    )
+}
+
 #[inline]
 const fn leaf_overlay_kind(leaf: &LeafPayload) -> TileOverlayKind {
     match leaf {
