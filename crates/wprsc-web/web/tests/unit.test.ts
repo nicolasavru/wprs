@@ -13,7 +13,11 @@
 // limitations under the License.
 
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 
 import {
   AUDIOFWD_MAGIC,
@@ -1097,4 +1101,74 @@ test("Display-P3 SDR canvas color-space selection and capability detection (CM4)
       (globalThis as { matchMedia?: unknown }).matchMedia = prevMatchMedia;
     }
   }
+});
+
+test("wprsc_web.wasm size budget, 16B allocator alignment, and Zstd customMem smoke check", async () => {
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const candidates: string[] = [];
+  if (process.env.WPRS_WEB_WASM) {
+    candidates.push(process.env.WPRS_WEB_WASM);
+  }
+  if (process.env.WPRS_WEB_DIST_DIR) {
+    candidates.push(resolve(process.env.WPRS_WEB_DIST_DIR, "wprsc_web.wasm"));
+  }
+  candidates.push(
+    resolve(testDir, "../../wprsc-web-dist/wprsc_web.wasm"),
+    resolve(testDir, "../dist/wprsc_web.wasm"),
+    resolve(process.cwd(), "crates/wprsc-web/web/dist/wprsc_web.wasm"),
+    resolve(process.cwd(), "target/wasm32-unknown-unknown/wasm-release/wprsc_web.wasm"),
+  );
+  const wasmPath = candidates.find((p) => existsSync(p));
+  if (!wasmPath) {
+    // Skip cleanly when running pure-TS tests without a compiled wasm bundle.
+    return;
+  }
+
+  const wasmBytes = readFileSync(wasmPath);
+  const gzipBytes = gzipSync(wasmBytes, { level: 9 });
+  const MAX_RAW_BYTES = 2 * 1024 * 1024; // 2.0 MiB
+  const MAX_GZIP_BYTES = 700 * 1024; // 700 KiB
+  assert.ok(
+    wasmBytes.byteLength > 0 && wasmBytes.byteLength <= MAX_RAW_BYTES,
+    `wprsc_web.wasm raw size ${wasmBytes.byteLength} B exceeds ${MAX_RAW_BYTES} B`,
+  );
+  assert.ok(
+    gzipBytes.byteLength > 0 && gzipBytes.byteLength <= MAX_GZIP_BYTES,
+    `wprsc_web.wasm gzip-9 size ${gzipBytes.byteLength} B exceeds ${MAX_GZIP_BYTES} B`,
+  );
+
+  interface WprscWebExports {
+    memory: WebAssembly.Memory;
+    wprsc_web_alloc(size: number): number;
+    wprsc_web_dealloc(ptr: number, size: number): void;
+    wprsc_web_client_new(cfgPtr: number, cfgLen: number): number;
+    wprsc_web_client_free(handle: number): void;
+    wprsc_web_worker_new(): number;
+    wprsc_web_worker_free(handle: number): void;
+  }
+
+  const instantiated = await WebAssembly.instantiate(new Uint8Array(wasmBytes), {});
+  const exports = instantiated.instance.exports as unknown as WprscWebExports;
+  assert.ok(exports.memory instanceof WebAssembly.Memory);
+
+  const allocSizes = [1, 3, 4, 7, 8, 15, 16, 17, 64, 4096];
+  const ptrs: Array<[number, number]> = [];
+  for (const sz of allocSizes) {
+    const ptr = exports.wprsc_web_alloc(sz) >>> 0;
+    assert.ok(ptr !== 0, `wprsc_web_alloc(${sz}) returned null`);
+    assert.equal(ptr & 15, 0, `wprsc_web_alloc(${sz}) returned unaligned ptr 0x${ptr.toString(16)}`);
+    ptrs.push([ptr, sz]);
+  }
+  for (const [ptr, sz] of ptrs) {
+    exports.wprsc_web_dealloc(ptr, sz);
+  }
+
+  // Creating client and worker contexts exercises `speshka::zstd_alloc`'s 16B
+  // `ZSTD_customMem` (`ZSTD_createDCtx_advanced`) on live wasm32 linear memory.
+  const client = exports.wprsc_web_client_new(0, 0) >>> 0;
+  assert.ok(client !== 0, "wprsc_web_client_new returned null");
+  const worker = exports.wprsc_web_worker_new() >>> 0;
+  assert.ok(worker !== 0, "wprsc_web_worker_new returned null");
+  exports.wprsc_web_worker_free(worker);
+  exports.wprsc_web_client_free(client);
 });

@@ -450,6 +450,21 @@ fn assert_no_legacy_movntdq(func: &FunctionAsm) {
     );
 }
 
+fn assert_no_vzeroupper_in_inner_loops(func: &FunctionAsm) {
+    let bad: Vec<&str> = func
+        .true_innermost_call_free_loop_insns()
+        .into_iter()
+        .filter(|insn| insn.mnemonic == "vzeroupper")
+        .map(|insn| insn.line.as_str())
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "Unexpected `vzeroupper` inside hot inner loop of `{}`:\n  {}",
+        func.name,
+        bad.join("\n  "),
+    );
+}
+
 fn assert_no_masked_vmovdqu8_in_inner_loops(func: &FunctionAsm) {
     let bad: Vec<&str> = func
         .true_innermost_call_free_loop_insns()
@@ -475,6 +490,7 @@ mod tests {
     use super::assert_no_legacy_movntdq;
     use super::assert_no_masked_vmovdqu8_in_inner_loops;
     use super::assert_no_stack_probes;
+    use super::assert_no_vzeroupper_in_inner_loops;
     use super::is_two_bool_first_true;
     use super::wprsc_asm;
 
@@ -492,6 +508,29 @@ mod tests {
             "simd_bytes::splat_row",
             "simd_bytes::copy_row_stream",
         ]);
+
+        // Monomorphization ceiling: at most 2 `HAS_ALPHA` instantiations per x86
+        // tier (`<= 8` total across scalar/ssse3/avx2/avx512) so duplicate per-caller
+        // closures never sneak back into `UnfilterTilesWorker`.
+        let all_unfilter_workers = bin.find_matching(|f| f.name.contains("UnfilterTilesWorker<"));
+        assert!(
+            all_unfilter_workers.len() <= 8,
+            "Monomorphization ceiling exceeded for `UnfilterTilesWorker`: expected <= 8 symbols across all tiers, found {}:\n  {}",
+            all_unfilter_workers.len(),
+            all_unfilter_workers
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n  "),
+        );
+
+        // No legacy non-VEX `movntdq` anywhere in AVX2/AVX-512 filtering symbols.
+        for func in bin.find_matching(|f| {
+            f.name.contains("speshka::filtering::")
+                && (f.name.contains("avx2") || f.name.contains("avx512"))
+        }) {
+            assert_no_legacy_movntdq(func);
+        }
 
         #[cfg(not(all(
             target_feature = "avx512bw",
@@ -528,6 +567,7 @@ mod tests {
                     func.name,
                 );
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 if is_two_bool_first_true(&func.name) {
                     assert!(
                         func.has_mnemonic("vmovntdq"),
@@ -542,6 +582,7 @@ mod tests {
                 assert_no_stack_probes(func);
                 assert_no_forbidden_calls(func, &["speshka::filtering::"]);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
             }
 
             let avx2_workers = bin.require_matching(
@@ -552,6 +593,16 @@ mod tests {
                         && f.name.contains("UnfilterTilesWorker<")
                 },
             );
+            assert!(
+                avx2_workers.len() <= 2,
+                "Expected at most 2 AVX2 `UnfilterTilesWorker` symbols (1 per HAS_ALPHA), found {}:\n  {}",
+                avx2_workers.len(),
+                avx2_workers
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n  "),
+            );
             for func in avx2_workers {
                 assert_no_stack_probes(func);
                 // `avx2::validate_palette_indices_impl` and `decode_palette_*_row_impl`
@@ -561,6 +612,7 @@ mod tests {
                     &["::row_", "subgreen_bgr3_to_bgra", "merge_bgrx_alpha_row"],
                 );
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     func.has_register("%ymm") && func.has_mnemonic("vmovntdq"),
                     "Expected `%ymm` and `vmovntdq` in `{}`.",
@@ -577,6 +629,7 @@ mod tests {
                 assert_no_stack_probes(func);
                 assert_no_forbidden_calls(func, &["decode_palette_", "validate_palette_indices"]);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     func.has_register("%ymm") && func.has_mnemonic("vmovntdq"),
                     "Expected `%ymm` and `vmovntdq` in `{}`.",
@@ -591,6 +644,7 @@ mod tests {
                 assert_no_stack_probes(func);
                 assert_no_forbidden_calls(func, &["speshka::filtering::"]);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 if !func.name.contains("decode_palette_8bpp_row_impl::<false>") {
                     assert!(
                         func.has_register("%ymm"),
@@ -615,6 +669,7 @@ mod tests {
                     &["row_up", "row_sub1_inverse", "merge_bgrx_alpha_row"],
                 );
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     func.has_register("%ymm"),
                     "Expected `%ymm` SIMD instructions in `{}`.",
@@ -644,6 +699,7 @@ mod tests {
                     &["row_up", "row_sub1_inverse", "merge_bgrx_alpha_row"],
                 );
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     func.has_register("%ymm"),
                     "Expected `%ymm` SIMD instructions in `{}`.",
@@ -662,6 +718,7 @@ mod tests {
             for func in avx2_copy {
                 assert_no_stack_probes(func);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     func.has_register("%ymm") && func.has_mnemonic("vmovntdq"),
                     "Expected `%ymm` and `vmovntdq` in `{}`.",
@@ -683,6 +740,7 @@ mod tests {
             assert_no_stack_probes(func);
             assert_no_forbidden_calls(func, &["speshka::filtering::"]);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert_no_masked_vmovdqu8_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm"),
@@ -707,6 +765,16 @@ mod tests {
                     && f.name.contains("UnfilterTilesWorker<")
             },
         );
+        assert!(
+            avx512_workers.len() <= 2,
+            "Expected at most 2 AVX-512 `UnfilterTilesWorker` symbols (1 per HAS_ALPHA), found {}:\n  {}",
+            avx512_workers.len(),
+            avx512_workers
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n  "),
+        );
         for func in avx512_workers {
             assert_no_stack_probes(func);
             assert_no_forbidden_calls(
@@ -714,6 +782,7 @@ mod tests {
                 &["::row_", "subgreen_bgr3_to_bgra", "merge_bgrx_alpha_row"],
             );
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm") && func.has_mnemonic("vmovntdq"),
                 "Expected `%zmm` and `vmovntdq` in `{}`.",
@@ -730,6 +799,7 @@ mod tests {
             assert_no_stack_probes(func);
             assert_no_forbidden_calls(func, &["decode_palette_", "validate_palette_indices"]);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm") && func.has_mnemonic("vmovntdq"),
                 "Expected `%zmm` and `vmovntdq` in `{}`.",
@@ -745,6 +815,7 @@ mod tests {
             assert_no_stack_probes(func);
             assert_no_forbidden_calls(func, &["speshka::filtering::"]);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             if !func.name.contains("decode_palette_8bpp_row_impl::<false>") {
                 assert!(
                     func.has_register("%zmm"),
@@ -770,6 +841,7 @@ mod tests {
                 &["row_up", "row_sub1_inverse", "merge_bgrx_alpha_row"],
             );
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm"),
                 "Expected `%zmm` SIMD instructions in `{}`.",
@@ -799,6 +871,7 @@ mod tests {
                 &["row_up", "row_sub1_inverse", "merge_bgrx_alpha_row"],
             );
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert_no_masked_vmovdqu8_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm"),
@@ -819,6 +892,7 @@ mod tests {
         for func in avx512_copy {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm") && func.has_mnemonic("vmovntdq"),
                 "Expected `%zmm` and `vmovntdq` in `{}`.",
@@ -847,6 +921,8 @@ mod tests {
                 },
             ) {
                 assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     func.has_register("%ymm"),
                     "Expected `%ymm` SIMD instructions in `{}`.",
@@ -858,24 +934,6 @@ mod tests {
                         "Expected VEX `vmovntdq` in streaming `{}`.",
                         func.name,
                     );
-                    let bad_loop_nt: Vec<&str> = func
-                        .true_innermost_call_free_loop_insns()
-                        .into_iter()
-                        .filter(|insn| insn.mnemonic == "movntdq")
-                        .map(|insn| insn.line.as_str())
-                        .collect();
-                    assert!(
-                        bad_loop_nt.is_empty(),
-                        "Legacy `movntdq` inside inner loop of `{}`:
-  {}",
-                        func.name,
-                        bad_loop_nt.join(
-                            "
-  "
-                        ),
-                    );
-                } else {
-                    assert_no_legacy_movntdq(func);
                 }
             }
 
@@ -884,6 +942,7 @@ mod tests {
             {
                 assert_no_stack_probes(func);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 // Guard against per-band stack zero-init (`memset`) and per-column
                 // tail `memcpy` regressions in the AVX2 `_SC` decoder.
                 assert_no_forbidden_calls(func, &["memset", "memcpy"]);
@@ -906,6 +965,7 @@ mod tests {
         ) {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm"),
                 "Expected `%zmm` SIMD instructions in `{}`.",
@@ -925,6 +985,7 @@ mod tests {
         {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert_no_forbidden_calls(func, &["memset", "memcpy"]);
             assert!(
                 func.has_register("%ymm"),
@@ -955,6 +1016,7 @@ mod tests {
             ) {
                 assert_no_stack_probes(func);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     !func.has_mnemonic("vpgatherdd"),
                     "Unexpected `vpgatherdd` in `{}`.",
@@ -986,6 +1048,7 @@ mod tests {
         ) {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 !func.has_mnemonic("vpgatherdd"),
                 "Unexpected `vpgatherdd` in `{}`.",
@@ -1014,6 +1077,7 @@ mod tests {
         for func in dec.find_matching(|f| f.name.contains("strip_rans_decode_channels_avx")) {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 !func.has_mnemonic("vpgatherdd"),
                 "Unexpected `vpgatherdd` in `{}`.",

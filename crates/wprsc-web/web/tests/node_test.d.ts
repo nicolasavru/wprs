@@ -18,3 +18,26 @@ declare module "node:assert/strict" {
   };
   export default assert;
 }
+
+declare module "node:fs" {
+  export function existsSync(path: string): boolean;
+  export function readFileSync(path: string): Uint8Array;
+}
+
+declare module "node:path" {
+  export function dirname(p: string): string;
+  export function resolve(...paths: string[]): string;
+}
+
+declare module "node:url" {
+  export function fileURLToPath(url: string): string;
+}
+
+declare module "node:zlib" {
+  export function gzipSync(buf: Uint8Array, options?: { level?: number }): Uint8Array;
+}
+
+declare const process: {
+  readonly env: Record<string, string | undefined>;
+  cwd(): string;
+};
