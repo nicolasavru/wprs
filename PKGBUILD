@@ -21,9 +21,9 @@ makedepends=(
 makedepends_x86_64=(nasm)
 optdepends=(
 	'dbus: session lock monitoring in wprsc and desktop shell forwarding in shellfwd'
-	'libpulse: virtual sink setup and audio forwarding in audiofwd'
+	'libpulse: virtual sink setup and PulseAudio fallback in audiofwd'
 	'openssh: SSH tunneling in the wprs launcher'
-	'pipewire: live desktop shadowing via wprs-shadow'
+	'pipewire: live desktop shadowing via wprs-shadow and audio forwarding via audiofwd'
 	'xdg-desktop-portal: live desktop shadowing via wprs-shadow'
 	'xdg-utils: default URL opener for wprs-open'
 	'xorg-xwayland: X11 application support via xwayland-xdg-shell'

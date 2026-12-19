@@ -1128,17 +1128,24 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback, MF: MicInputFacto
     }
 }
 
-/// Connects to `socket_path` and runs [`run_client_on_stream`], automatically
-/// reconnecting with bounded exponential backoff (`200 ms..=5 s` by default)
-/// when `config.reconnect` is `true`.
-pub fn run_client<D: AudioDecoder, P: AudioPlayback, MF: MicInputFactory>(
-    socket_path: &Path,
+/// Connects using `connect_stream` and runs [`run_client_on_stream`],
+/// automatically reconnecting with bounded exponential backoff
+/// (`200 ms..=5 s` by default) when `config.reconnect` is `true`.
+pub fn run_client_with_connector<F, D, P, MF>(
+    target_label: &str,
+    mut connect_stream: F,
     config: ClientConfig,
     mut decoder: D,
     mut playback: P,
     mic_factory: Option<&MF>,
     shutdown_fd: BorrowedFd<'_>,
-) -> Result<()> {
+) -> Result<()>
+where
+    F: FnMut() -> Result<UnixStream>,
+    D: AudioDecoder,
+    P: AudioPlayback,
+    MF: MicInputFactory,
+{
     let mut backoff = config.reconnect_initial_backoff;
 
     loop {
@@ -1146,7 +1153,7 @@ pub fn run_client<D: AudioDecoder, P: AudioPlayback, MF: MicInputFactory>(
             break;
         }
 
-        match UnixStream::connect(socket_path) {
+        match connect_stream() {
             Ok(stream) => {
                 if let Err(err) = decoder.reset() {
                     debug!("Decoder reset before session returned error: {err:#}");
@@ -1190,17 +1197,12 @@ pub fn run_client<D: AudioDecoder, P: AudioPlayback, MF: MicInputFactory>(
             },
             Err(err) => {
                 if !config.reconnect {
-                    return Err(err).with_context(|| {
-                        format!(
-                            "Failed to connect to audiofwdd at {}.",
-                            socket_path.display(),
-                        )
-                    });
+                    return Err(err);
                 }
                 debug!(
-                    socket = %socket_path.display(),
+                    target = target_label,
                     retry_ms = backoff.as_millis(),
-                    "Waiting for audiofwdd socket ({err}); will retry.",
+                    "Waiting for audiofwdd ({err:#}); will retry.",
                 );
             },
         }
@@ -1218,6 +1220,36 @@ pub fn run_client<D: AudioDecoder, P: AudioPlayback, MF: MicInputFactory>(
         debug!("Playback pause on client exit returned error: {err:#}");
     }
     Ok(())
+}
+
+/// Connects to `socket_path` and runs [`run_client_on_stream`], automatically
+/// reconnecting with bounded exponential backoff (`200 ms..=5 s` by default)
+/// when `config.reconnect` is `true`.
+pub fn run_client<D: AudioDecoder, P: AudioPlayback, MF: MicInputFactory>(
+    socket_path: &Path,
+    config: ClientConfig,
+    decoder: D,
+    playback: P,
+    mic_factory: Option<&MF>,
+    shutdown_fd: BorrowedFd<'_>,
+) -> Result<()> {
+    let label = socket_path.display().to_string();
+    run_client_with_connector(
+        &label,
+        || {
+            UnixStream::connect(socket_path).with_context(|| {
+                format!(
+                    "Failed to connect to audiofwdd at {}.",
+                    socket_path.display(),
+                )
+            })
+        },
+        config,
+        decoder,
+        playback,
+        mic_factory,
+        shutdown_fd,
+    )
 }
 
 impl<D: AudioDecoder> AudioDecoder for &mut D {

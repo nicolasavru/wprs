@@ -12,5 +12,5 @@ Package: wprs
 Architecture: amd64 arm64
 Depends: ${misc:Depends}, ${shlibs:Depends}, python3
 Recommends: openssh-client, openssh-server, xwayland, xdg-utils
-Suggests: pulseaudio-utils
+Suggests: pipewire, pulseaudio-utils
 Description: xpra, but for wayland, and written in rust

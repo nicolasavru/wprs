@@ -48,6 +48,8 @@ use audiofwd::client::NoMicInput;
 use audiofwd::client::SessionOutcome;
 use audiofwd::client::run_client;
 use audiofwd::client::run_client_on_stream;
+#[cfg(feature = "quic")]
+use audiofwd::client::run_client_with_connector;
 use audiofwd::codec::AudioEncoder;
 use audiofwd::codec::AudioEncoderFactory;
 use audiofwd::codec::ChannelLayout;
@@ -1015,6 +1017,166 @@ mod tests {
         cli_handle.join().unwrap();
         srv2_shut.write(1).unwrap();
         srv2_handle.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn e2e_bidirectional_opus_playback_and_mic_over_quic_datagrams() {
+        use audiofwd::quic::AuthorizedClients;
+        use audiofwd::quic::QuicAudioClientBridge;
+        use audiofwd::quic::QuicAudioServerBridge;
+        use audiofwd::quic::QuicAudioServerConfig;
+        use audiofwd::quic::QuicConnectTarget;
+        use audiofwd::quic::QuicHostPort;
+        use audiofwd::quic::SecretKey;
+        use audiofwd::quic::parse_host_port;
+
+        let (dir, sock_path) = temp_socket("quic-bidir");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server_key = SecretKey::generate();
+        let client_key = SecretKey::generate();
+        let quic_server = QuicAudioServerBridge::bind(
+            &parse_host_port("127.0.0.1:0", true).unwrap(),
+            QuicAudioServerConfig {
+                secret_key: server_key,
+                authorized_clients: AuthorizedClients::from_ids([client_key.public()]),
+            },
+            sock_path,
+        )
+        .unwrap();
+        let bound = quic_server.bound_addrs()[0];
+        let quic_client = Arc::new(
+            QuicAudioClientBridge::new(
+                client_key,
+                QuicConnectTarget {
+                    endpoint_id: quic_server.endpoint_id(),
+                    addr: QuicHostPort {
+                        host: bound.ip().to_string(),
+                        port: bound.port(),
+                    },
+                },
+            )
+            .unwrap(),
+        );
+
+        let srv_shut = Arc::new(
+            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
+                .unwrap(),
+        );
+        let cap_factory = Arc::new(MockCaptureFactory::new(ChannelLayout::Stereo));
+        let mic_out_factory = Arc::new(RealOpusMicOutputFactory::new());
+        let srv_cap = Arc::clone(&cap_factory);
+        let srv_mic_out = Arc::clone(&mic_out_factory);
+        let srv_shut_clone = Arc::clone(&srv_shut);
+        let srv_handle = thread::spawn(move || {
+            run_server(
+                listener,
+                ServerConfig {
+                    allow_mic: true,
+                    ..ServerConfig::default()
+                },
+                srv_cap.as_ref(),
+                &OpusAudioEncoderFactory::default(),
+                Some(srv_mic_out.as_ref()),
+                srv_shut_clone.as_fd(),
+            )
+            .unwrap();
+        });
+
+        let cli_shut = Arc::new(
+            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
+                .unwrap(),
+        );
+        let playback = SharedPlayback::new(ChannelLayout::Stereo);
+        let cli_playback = playback.clone();
+        let mic_in_factory = Arc::new(MockCaptureFactory::new(ChannelLayout::Mono));
+        let cli_mic_in = Arc::clone(&mic_in_factory);
+        let cli_shut_clone = Arc::clone(&cli_shut);
+        let cli_bridge = Arc::clone(&quic_client);
+        let cli_cfg = ClientConfig {
+            requested_frame_duration: Some(FrameDuration::Ms10),
+            jitter: JitterConfig::try_new_with_duration(
+                2,
+                8,
+                2,
+                MAX_PLC_FRAMES,
+                FrameDuration::Ms10,
+            )
+            .unwrap(),
+            reconnect: false,
+            mic_enabled: true,
+            mic_dtx: false,
+            ..ClientConfig::default()
+        };
+        let cli_handle = thread::spawn(move || {
+            let dec = OpusAudioDecoder::try_new(ChannelLayout::Stereo).unwrap();
+            run_client_with_connector(
+                "quic-loopback",
+                || cli_bridge.connect(),
+                cli_cfg,
+                dec,
+                cli_playback,
+                Some(cli_mic_in.as_ref()),
+                cli_shut_clone.as_fd(),
+            )
+            .unwrap();
+        });
+
+        wait_until(
+            Duration::from_secs(5),
+            || {
+                cap_factory.active_count.load(Ordering::SeqCst) == 1
+                    && mic_in_factory.active_count.load(Ordering::SeqCst) == 1
+            },
+            "QUIC audiofwd client attach with stereo playback and mono mic",
+        );
+
+        for idx in 0..12 {
+            cap_factory.push_pcm(&sine_frame(
+                idx,
+                ChannelLayout::Stereo,
+                FrameDuration::Ms10,
+                440.0,
+                14_000.0,
+            ));
+            mic_in_factory.push_pcm(&sine_frame(
+                idx,
+                ChannelLayout::Mono,
+                FrameDuration::Ms10,
+                660.0,
+                12_000.0,
+            ));
+            thread::sleep(Duration::from_millis(4));
+        }
+
+        wait_until(
+            Duration::from_secs(5),
+            || {
+                playback.loud_frame_count(3_000.0) >= 5
+                    && mic_out_factory.playback.loud_frame_count(2_500.0) >= 5
+            },
+            "bidirectional Opus playback and STREAM_MIC frames over QUIC datagrams",
+        );
+
+        let srv_stats = quic_server.stats();
+        let cli_stats = quic_client.stats();
+        assert!(
+            srv_stats.datagrams_sent >= 5 && cli_stats.datagrams_received >= 5,
+            "expected playback Opus frames over QUIC datagrams: srv={srv_stats:?} cli={cli_stats:?}",
+        );
+        assert!(
+            cli_stats.datagrams_sent >= 5 && srv_stats.datagrams_received >= 5,
+            "expected STREAM_MIC Opus frames over QUIC datagrams: srv={srv_stats:?} cli={cli_stats:?}",
+        );
+
+        cli_shut.write(1).unwrap();
+        cli_handle.join().unwrap();
+        srv_shut.write(1).unwrap();
+        srv_handle.join().unwrap();
+        drop(quic_client);
+        drop(quic_server);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

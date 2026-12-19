@@ -49,11 +49,16 @@ Remote host                               Local workstation
 
 `audiofwd` is a self-contained Cargo workspace with zero `libpulse-dev`,
 `libpipewire-dev`, or `libopus-dev` build dependencies (`opus` builds bundled
-`libopus` via `cmake`; runtime audio uses `pactl`, `parec`, and `pacat` from
-`pulseaudio-utils` / `pipewire-pulse`):
+`libopus` via `cmake`; runtime audio prefers in-process `dlopen` of
+`libpipewire-0.3.so.0` under `--backend auto` and falls back cleanly to
+`parec`/`pacat` from `pulseaudio-utils` / `pipewire-pulse`, while persistent
+virtual sink/mic creation uses `pactl`):
 
 ```sh
 cargo build --manifest-path audiofwd/Cargo.toml --release
+# Optional: enable mutually authenticated iroh QUIC transport (TLS 1.3 RPK +
+# aws-lc-rs X25519MLKEM768 + unreliable audio datagrams):
+cargo build --manifest-path audiofwd/Cargo.toml --release --features quic
 ```
 
 Binaries are written to `target/release/audiofwdd` and `target/release/audiofwd`.
@@ -105,6 +110,17 @@ audiofwd --socket "${XDG_RUNTIME_DIR:-/tmp}/audiofwd.sock"
 
 - `--socket <PATH>`: Unix socket path when not socket-activated (default
   `$XDG_RUNTIME_DIR/audiofwd.sock`, mode `0600`, env `AUDIOFWD_SOCKET`).
+- `--backend <auto|pipewire|pulse>`: audio capture/playback backend (default
+  `auto`, env `AUDIOFWD_BACKEND`). `auto` loads `libpipewire-0.3.so.0` in-process
+  when PipeWire is reachable and falls back to `parec`/`pacat` otherwise;
+  `pipewire` fails loudly if PipeWire is unavailable; `pulse` uses `parec`/`pacat`.
+- `--quic-listen <HOST:PORT>` (`--features quic`): listen for mutually
+  authenticated `iroh` QUIC audio connections (`wprs/audio/1`, reliable priority
+  control stream + unreliable `AudioPacket` datagrams).
+- `--quic-key <PATH>` (`--features quic`): `0o600` Ed25519 server private key
+  path (default `$XDG_STATE_HOME/audiofwd/quic-server.key`).
+- `--quic-authorized-clients <PATH>` (`--features quic`): static Ed25519
+  `EndpointId` allowlist (default `$XDG_CONFIG_HOME/audiofwd/authorized_clients`).
 - `--sink-name <NAME>`: persistent null sink name (default `audiofwd_sink`, env
   `AUDIOFWD_SINK_NAME`).
 - `--sink-description <DESC>`: `device.description` property for a newly
@@ -132,6 +148,13 @@ audiofwd --socket "${XDG_RUNTIME_DIR:-/tmp}/audiofwd.sock"
 
 - `--socket <PATH>`: forwarded `audiofwdd` socket path (default
   `$XDG_RUNTIME_DIR/audiofwd.sock`, env `AUDIOFWD_SOCKET`).
+- `--backend <auto|pipewire|pulse>`: audio playback/capture backend (default
+  `auto`, env `AUDIOFWD_BACKEND`).
+- `--quic-connect <ENDPOINT_ID@HOST:PORT>` (`--features quic`): connect directly
+  to `audiofwdd --quic-listen` over mutually authenticated `iroh` QUIC
+  (`wprs/audio/1`, conflicts with `--socket`).
+- `--quic-key <PATH>` (`--features quic`): `0o600` Ed25519 client private key
+  path (default `$XDG_STATE_HOME/audiofwd/quic-client.key`).
 - `--device <SINK>`: optional local PulseAudio/PipeWire playback sink name.
 - `--bitrate-kbps <16..=510>`: optional per-session bitrate override requested
   from `audiofwdd`.

@@ -470,3 +470,50 @@ fn write_queue_preserves_control_frames_and_reclaims_unsent_audio_for_control() 
     assert_eq!(decoder.next_frame().unwrap(), Some(Frame::Pong));
     assert_eq!(decoder.next_frame().unwrap(), None);
 }
+
+#[test]
+fn audio_datagram_round_trip_and_bounds_validation() {
+    let mut dgram = Vec::new();
+    encode_audio_datagram_into(
+        STREAM_MIC,
+        42,
+        0x0001_0000_0000_03c0,
+        &[0xDE, 0xAD, 0xBE],
+        &mut dgram,
+    )
+    .unwrap();
+    assert_eq!(dgram.len(), AUDIO_PACKET_HEADER_LEN + 3);
+    assert_eq!(
+        decode_audio_datagram(&dgram).unwrap(),
+        Frame::AudioPacket {
+            stream_id: STREAM_MIC,
+            seq: 42,
+            timestamp_samples: 0x0001_0000_0000_03c0,
+            opus_data: vec![0xDE, 0xAD, 0xBE],
+        },
+    );
+
+    let mut empty_out = Vec::new();
+    assert!(matches!(
+        encode_audio_datagram_into(STREAM_PLAYBACK, 0, 0, &[], &mut empty_out),
+        Err(ProtocolError::InvalidPayload { .. }),
+    ));
+    assert!(matches!(
+        encode_audio_datagram_into(
+            STREAM_PLAYBACK,
+            0,
+            0,
+            &vec![0x11; MAX_OPUS_PACKET_LEN + 1],
+            &mut empty_out,
+        ),
+        Err(ProtocolError::PayloadTooLarge { .. }),
+    ));
+    assert!(matches!(
+        decode_audio_datagram(&[0u8; AUDIO_PACKET_HEADER_LEN]),
+        Err(ProtocolError::InvalidPayload { .. }),
+    ));
+    assert!(matches!(
+        decode_audio_datagram(&vec![0u8; MAX_PAYLOAD_LEN + 1]),
+        Err(ProtocolError::PayloadTooLarge { .. }),
+    ));
+}

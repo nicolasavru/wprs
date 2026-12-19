@@ -35,8 +35,13 @@ pub mod client;
 pub mod codec;
 pub mod dtx;
 pub mod jitter;
+pub mod pipewire;
+pub mod pipewire_abi;
 pub mod protocol;
 pub mod pulse;
+#[cfg(feature = "quic")]
+pub mod quic;
 pub mod server;
+pub mod spa_pod;
 pub mod systemd;
 pub mod time;

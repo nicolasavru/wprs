@@ -126,7 +126,8 @@ pub const MAX_WRITE_QUEUE_BYTES: usize = 64 * 1024;
 
 const KIND_CLIENT_HELLO: u8 = 0x01;
 const KIND_SERVER_HELLO: u8 = 0x02;
-const KIND_AUDIO_PACKET: u8 = 0x03;
+/// Wire frame kind tag for [`Frame::AudioPacket`].
+pub const KIND_AUDIO_PACKET: u8 = 0x03;
 const KIND_SILENCE: u8 = 0x04;
 const KIND_PING: u8 = 0x05;
 const KIND_PONG: u8 = 0x06;
@@ -398,6 +399,42 @@ pub fn sanitize_error_message(raw: &str) -> String {
     out.trim().to_string()
 }
 
+/// Encodes a [`Frame::AudioPacket`] payload directly onto `out` without the
+/// 3-byte stream header (`[stream_id: u8][seq: u32 BE][timestamp_samples: u64 BE][opus_data...]`),
+/// for transmission as an unreliable QUIC datagram.
+pub fn encode_audio_datagram_into(
+    stream_id: u8,
+    seq: u32,
+    timestamp_samples: u64,
+    opus_data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), ProtocolError> {
+    if opus_data.is_empty() {
+        return Err(ProtocolError::InvalidPayload {
+            kind: KIND_AUDIO_PACKET,
+            detail: "AudioPacket opus_data must not be empty",
+        });
+    }
+    if opus_data.len() > MAX_OPUS_PACKET_LEN {
+        return Err(ProtocolError::PayloadTooLarge {
+            kind: KIND_AUDIO_PACKET,
+            len: AUDIO_PACKET_HEADER_LEN + opus_data.len(),
+        });
+    }
+    out.reserve(AUDIO_PACKET_HEADER_LEN + opus_data.len());
+    out.push(stream_id);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&timestamp_samples.to_be_bytes());
+    out.extend_from_slice(opus_data);
+    Ok(())
+}
+
+/// Decodes and validates an unreliable QUIC audio datagram payload into a
+/// [`Frame::AudioPacket`].
+pub fn decode_audio_datagram(payload: &[u8]) -> Result<Frame, ProtocolError> {
+    decode_frame_payload(KIND_AUDIO_PACKET, payload)
+}
+
 /// Encodes a [`Frame::AudioPacket`] directly from a borrowed `opus_data` slice
 /// onto `out`, avoiding an intermediate `Vec<u8>` allocation on hot audio paths.
 pub fn encode_audio_packet_into(
@@ -423,11 +460,7 @@ pub fn encode_audio_packet_into(
     out.reserve(FRAME_HEADER_LEN + payload_len);
     out.push(KIND_AUDIO_PACKET);
     out.extend_from_slice(&(payload_len as u16).to_be_bytes());
-    out.push(stream_id);
-    out.extend_from_slice(&seq.to_be_bytes());
-    out.extend_from_slice(&timestamp_samples.to_be_bytes());
-    out.extend_from_slice(opus_data);
-    Ok(())
+    encode_audio_datagram_into(stream_id, seq, timestamp_samples, opus_data, out)
 }
 
 /// Encodes `frame` onto `out` in `[kind: u8][len: u16 BE][payload]` format.

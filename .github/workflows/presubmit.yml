@@ -49,6 +49,7 @@ jobs:
           cargo test -p speshka --locked --no-default-features --features decode,jpeg
       - run: cargo test --manifest-path fidofwd/Cargo.toml --locked
       - run: cargo test --manifest-path audiofwd/Cargo.toml --locked
+      - run: cargo test --manifest-path audiofwd/Cargo.toml --locked --all-features
       - run: cargo test --manifest-path shellfwd/Cargo.toml --locked
 
   test-x86-simd:
@@ -289,6 +290,7 @@ jobs:
       - run: cargo +nightly clippy --workspace --locked --all-targets --all-features -- -D warnings
       - run: cargo +nightly clippy --manifest-path fidofwd/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets --all-features -- -D warnings
       - run: cargo +nightly clippy --manifest-path shellfwd/Cargo.toml --locked --all-targets -- -D warnings
 
   clippy-simd-x86:
@@ -336,6 +338,7 @@ jobs:
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       - run: cargo clippy --manifest-path fidofwd/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets --all-features -- -D warnings
       - run: cargo clippy --manifest-path shellfwd/Cargo.toml --locked --all-targets -- -D warnings
       - name: cargo doc --workspace --locked --no-deps --all-features
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features
@@ -343,8 +346,8 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --no-default-features
       - name: cargo doc fidofwd --locked --no-deps
         run: RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path fidofwd/Cargo.toml --locked --no-deps
-      - name: cargo doc audiofwd --locked --no-deps
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path audiofwd/Cargo.toml --locked --no-deps
+      - name: cargo doc audiofwd --locked --no-deps --all-features
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path audiofwd/Cargo.toml --locked --no-deps --all-features
       - name: cargo doc shellfwd --locked --no-deps
         run: RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path shellfwd/Cargo.toml --locked --no-deps
 
@@ -363,6 +366,7 @@ jobs:
       - run: cargo test -p wprs-replay --examples --locked
       - run: cargo test --manifest-path fidofwd/Cargo.toml --locked
       - run: cargo test --manifest-path audiofwd/Cargo.toml --locked
+      - run: cargo test --manifest-path audiofwd/Cargo.toml --locked --all-features
       - run: cargo test --manifest-path shellfwd/Cargo.toml --locked
       # `--no-default-features` skips `rav1d-asm` because `glycin-ng-rav1d 1.1.1`'s
       # `build.rs` unwraps `CARGO_CFG_TARGET_FEATURE`, which Cargo omits on
@@ -390,6 +394,7 @@ jobs:
       - run: cargo +nightly clippy --workspace --locked --all-targets --all-features -- -D warnings
       - run: cargo +nightly clippy --manifest-path fidofwd/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets --all-features -- -D warnings
       - run: cargo +nightly clippy --manifest-path shellfwd/Cargo.toml --locked --all-targets -- -D warnings
 
   deny:
@@ -405,7 +410,7 @@ jobs:
           tool: cargo-deny
       - run: cargo deny --workspace --locked --all-features check licenses bans sources
       - run: cargo deny --manifest-path fidofwd/Cargo.toml --config deny.toml --locked check licenses bans sources
-      - run: cargo deny --manifest-path audiofwd/Cargo.toml --config deny.toml --locked check licenses bans sources
+      - run: cargo deny --manifest-path audiofwd/Cargo.toml --config deny.toml --locked --all-features check licenses bans sources
       - run: cargo deny --manifest-path shellfwd/Cargo.toml --config deny.toml --locked check licenses bans sources
 
   pyrefly:

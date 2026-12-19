@@ -107,4 +107,39 @@ fn cli_args_parse_defaults_and_overrides() {
     assert!(Args::try_parse_from(["audiofwdd", "--bitrate-kbps", "8"]).is_err());
     assert!(Args::try_parse_from(["audiofwdd", "--bitrate-kbps", "600"]).is_err());
     assert!(Args::try_parse_from(["audiofwdd", "--frame-ms", "5"]).is_err());
+
+    assert_eq!(defaults.backend, AudioBackend::Auto);
+    let pw = Args::try_parse_from(["audiofwdd", "--backend", "pipewire"]).unwrap();
+    assert_eq!(pw.backend, AudioBackend::PipeWire);
+    let pulse = Args::try_parse_from(["audiofwdd", "--backend", "pulse"]).unwrap();
+    assert_eq!(pulse.backend, AudioBackend::Pulse);
+    assert!(Args::try_parse_from(["audiofwdd", "--backend", "alsa"]).is_err());
+
+    #[cfg(feature = "quic")]
+    {
+        assert_eq!(defaults.quic_listen, None);
+        assert_eq!(defaults.quic_key, None);
+        assert_eq!(defaults.quic_authorized_clients, None);
+
+        let quic_args = Args::try_parse_from([
+            "audiofwdd",
+            "--quic-listen",
+            "127.0.0.1:4433",
+            "--quic-key",
+            "/tmp/server.key",
+            "--quic-authorized-clients",
+            "/tmp/clients",
+        ])
+        .unwrap();
+        assert_eq!(quic_args.quic_listen.as_deref(), Some("127.0.0.1:4433"));
+        assert_eq!(quic_args.quic_key, Some(PathBuf::from("/tmp/server.key")));
+        assert_eq!(
+            quic_args.quic_authorized_clients,
+            Some(PathBuf::from("/tmp/clients")),
+        );
+        assert!(validate_args(&quic_args).is_ok());
+
+        let bad_quic = Args::try_parse_from(["audiofwdd", "--quic-listen", "not-a-port"]).unwrap();
+        assert!(validate_args(&bad_quic).is_err());
+    }
 }
