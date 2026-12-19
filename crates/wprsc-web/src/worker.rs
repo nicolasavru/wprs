@@ -325,6 +325,50 @@ impl TileDecodeWorker {
     }
 }
 
+/// Decodes a packed batch of worker tile jobs inline into `dst` (used when
+/// falling back from a crashed/timed-out Web Worker chunk without losing
+/// lockstep S3-FIFO state).
+pub fn decode_worker_batch_inline(
+    packed_batch: &[u8],
+    band_dicts: Option<&ClientBandDictTable>,
+    decompressor: &mut ShardingDecompressor,
+    dst: &mut [u8],
+    dst_stride: usize,
+) -> Result<usize> {
+    let jobs = parse_worker_tile_batch(packed_batch)?;
+    let mut decoded = 0usize;
+    for (_tile_idx, rect, job) in jobs {
+        let has_alpha = job[20] != 0;
+        let local_rect = TileRect {
+            x: 0,
+            y: 0,
+            w: rect.w,
+            h: rect.h,
+        };
+        let mut cur = &job[WORKER_JOB_HEADER_LEN..];
+        let payload = TilePayload::read_worker_framed(local_rect, has_alpha, &mut cur)?;
+        if !cur.is_empty() {
+            bail!(
+                "Trailing {} bytes in worker tile job payload during inline fallback.",
+                cur.len()
+            );
+        }
+        unfilter_single_tile_with_stride(
+            local_rect,
+            rect.x as usize,
+            rect.y as usize,
+            has_alpha,
+            &payload,
+            band_dicts,
+            decompressor,
+            dst,
+            dst_stride,
+        )?;
+        decoded += 1;
+    }
+    Ok(decoded)
+}
+
 /// Blits a packed worker decoded-tile result batch into `dst` (with row stride
 /// `dst_stride` bytes and total frame dimensions `frame_w x frame_h`).
 ///

@@ -34,6 +34,7 @@ use speshka::format::CompressedTile;
 use speshka::format::Framed;
 use speshka::format::MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER;
 use speshka::format::RawBufferHeader;
+use speshka::format::TileRect;
 use speshka::format::TileStreamMarker;
 use speshka::format::peek_compressed_tile_len;
 use speshka::format::peek_raw_buffer_header_len;
@@ -66,26 +67,37 @@ pub const MAX_BULK_OUTBOUND_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum unconsumed prefix retained before compacting [`WireReader::buf`].
 const COMPACT_THRESHOLD_BYTES: usize = 64 * 1024;
 
-/// Maximum server handshake wire size (`32 + 1 + 2 + 256 + 1 = 292` bytes).
+/// Maximum server handshake wire size (`8 + 256 + 1 = 265` bytes, bounded at `512`).
 const MAX_SERVER_HANDSHAKE_LEN: usize = 512;
+
+/// Maximum number of tiles batched into one [`WireItem::RawBufferTileChunk`]
+/// so Web Workers receive fine-grained streaming chunks (`27.1`) without
+/// excessive JS bridge round-trips on large frames.
+pub const MAX_STREAMING_CHUNK_TILES: usize = 16;
 
 /// Parsed item emitted by [`WireReader::next_item`].
 #[derive(Debug)]
 pub enum WireItem {
     Handshake(ServerHandshake),
     Request(Request),
-    RawBuffer {
-        header: RawBufferHeader,
-        tiles: Vec<CompressedTile>,
-    },
+    /// Start of a `RawBuffer` frame with its validated header. Followed by
+    /// zero or more [`WireItem::RawBufferTileChunk`] (and optional interleaved
+    /// [`WireItem::Request`]) items, terminated by [`WireItem::RawBufferEnd`]
+    /// (or [`WireItem::Displaced`]).
+    RawBufferStart(RawBufferHeader),
+    /// Incremental chunk of compressed tiles parsed from the active `RawBuffer`
+    /// stream without buffering the entire frame (`27.1`).
+    RawBufferTileChunk(Vec<CompressedTile>),
+    /// End of the active `RawBuffer` tile stream.
+    RawBufferEnd,
     VideoFrame(VideoFrame),
     Displaced,
 }
 
 #[derive(Debug)]
 struct ActiveRawBuffer {
-    header: RawBufferHeader,
-    tiles: Vec<CompressedTile>,
+    tile_rects: Vec<TileRect>,
+    received_tiles: usize,
     has_alpha: bool,
     interleaved_objects: usize,
 }
@@ -146,6 +158,7 @@ pub struct WireReader {
     buf: Vec<u8>,
     pos: usize,
     max_buffer_bytes: usize,
+    object_only: bool,
     state: ReaderState,
     object_decompressor: ObjectDecompressor,
 }
@@ -155,26 +168,45 @@ impl WireReader {
         Self::with_max_buffer_bytes(MAX_WIRE_BUFFER_BYTES)
     }
 
+    /// Creates an object-only lane reader (starting in `Idle`, without a wire
+    /// handshake) for WebTransport `Interactive` and `Bulk` streams (`20.8.A`).
+    pub fn new_object_lane() -> Result<Self> {
+        Ok(Self {
+            buf: Vec::with_capacity(4096),
+            pos: 0,
+            max_buffer_bytes: MAX_WIRE_BUFFER_BYTES,
+            object_only: true,
+            state: ReaderState::Idle,
+            object_decompressor: ObjectDecompressor::new()?,
+        })
+    }
+
     /// Creates a wire reader with a custom buffered-byte ceiling.
     pub fn with_max_buffer_bytes(max_buffer_bytes: usize) -> Result<Self> {
         Ok(Self {
             buf: Vec::with_capacity(64 * 1024),
             pos: 0,
             max_buffer_bytes,
+            object_only: false,
             state: ReaderState::AwaitingHandshake,
             object_decompressor: ObjectDecompressor::new()?,
         })
     }
 
-    /// Resets the wire parser back to `AwaitingHandshake` for a fresh display
+    /// Resets the wire parser back to its initial state for a fresh display
     /// transport connection.
     pub fn reset(&mut self) {
         self.buf.clear();
         self.pos = 0;
         if self.buf.capacity() > MAX_RETAINED_WIRE_BUFFER_BYTES {
-            self.buf = Vec::with_capacity(64 * 1024);
+            let cap = if self.object_only { 4096 } else { 64 * 1024 };
+            self.buf = Vec::with_capacity(cap);
         }
-        self.state = ReaderState::AwaitingHandshake;
+        self.state = if self.object_only {
+            ReaderState::Idle
+        } else {
+            ReaderState::AwaitingHandshake
+        };
     }
 
     /// Appends raw incoming transport bytes into the internal receive buffer,
@@ -261,8 +293,18 @@ impl WireReader {
                     self.consume(1);
                     match msg_type {
                         MessageType::Object => self.state = ReaderState::ReadingObject,
-                        MessageType::RawBuffer => self.state = ReaderState::ReadingRawBufferHeader,
-                        MessageType::VideoFrame => self.state = ReaderState::ReadingVideoFrame,
+                        MessageType::RawBuffer => {
+                            if self.object_only {
+                                bail!("Unexpected RawBuffer frame on object-only transport lane.");
+                            }
+                            self.state = ReaderState::ReadingRawBufferHeader;
+                        },
+                        MessageType::VideoFrame => {
+                            if self.object_only {
+                                bail!("Unexpected VideoFrame frame on object-only transport lane.");
+                            }
+                            self.state = ReaderState::ReadingVideoFrame;
+                        },
                         MessageType::Displaced => return Ok(Some(WireItem::Displaced)),
                     }
                 },
@@ -289,103 +331,119 @@ impl WireReader {
                     }
                     let _validated = validate_raw_buffer_header(&header)?;
                     self.consume(total);
-                    let expected_tiles = header.tile_rects.len();
-                    if expected_tiles == 0 {
-                        self.state = ReaderState::Idle;
-                        return Ok(Some(WireItem::RawBuffer {
-                            header,
-                            tiles: Vec::new(),
-                        }));
-                    }
                     let has_alpha = header.metadata.format == BufferFormat::Argb8888;
+                    let tile_rects = header.tile_rects.clone();
                     self.state = ReaderState::ReadingRawBufferTiles(Box::new(ActiveRawBuffer {
-                        header,
-                        tiles: Vec::with_capacity(expected_tiles),
+                        tile_rects,
+                        received_tiles: 0,
                         has_alpha,
                         interleaved_objects: 0,
                     }));
+                    return Ok(Some(WireItem::RawBufferStart(header)));
                 },
                 ReaderState::ReadingRawBufferTiles(_) => {
-                    let avail = &self.buf[self.pos..];
-                    if avail.is_empty() {
-                        return Ok(None);
+                    let done = {
+                        let ReaderState::ReadingRawBufferTiles(active) = &self.state else {
+                            unreachable!();
+                        };
+                        active.received_tiles == active.tile_rects.len()
+                    };
+                    if done {
+                        self.state = ReaderState::Idle;
+                        return Ok(Some(WireItem::RawBufferEnd));
                     }
-                    let mut marker_cur = &avail[..1];
-                    let marker = TileStreamMarker::framed_read(&mut marker_cur)?;
-                    match marker {
-                        TileStreamMarker::Displaced => {
-                            self.consume(1);
-                            self.state = ReaderState::Idle;
-                            return Ok(Some(WireItem::Displaced));
-                        },
-                        TileStreamMarker::InterleavedObject => {
-                            let Some(obj_len) = peek_object_payload_len(&avail[1..])? else {
-                                return Ok(None);
-                            };
-                            let ReaderState::ReadingRawBufferTiles(active) = &mut self.state else {
-                                unreachable!();
-                            };
-                            if active.interleaved_objects >= MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER
-                            {
-                                bail!(
-                                    "Exceeded max interleaved objects ({MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER}) in RawBuffer."
-                                );
-                            }
-                            active.interleaved_objects += 1;
-                            let body = &self.buf[self.pos + 1..self.pos + 1 + obj_len];
-                            let req = self
-                                .object_decompressor
-                                .read_framed_slice_with(body, deserialize_object::<Request>)?;
-                            self.consume(1 + obj_len);
-                            return Ok(Some(WireItem::Request(req)));
-                        },
-                        TileStreamMarker::Tile => {
-                            let (tile_len, tile) = {
-                                let ReaderState::ReadingRawBufferTiles(active) = &self.state else {
-                                    unreachable!();
-                                };
-                                let tile_bytes = &avail[1..];
-                                let Some(tile_len) = peek_compressed_tile_len(
-                                    tile_bytes,
-                                    &active.header.tile_rects,
-                                    active.has_alpha,
-                                )?
-                                else {
+
+                    let mut chunk = Vec::new();
+                    while chunk.len() < MAX_STREAMING_CHUNK_TILES {
+                        let avail = &self.buf[self.pos..];
+                        if avail.is_empty() {
+                            break;
+                        }
+                        let mut marker_cur = &avail[..1];
+                        let marker = TileStreamMarker::framed_read(&mut marker_cur)?;
+                        match marker {
+                            TileStreamMarker::Displaced => {
+                                if !chunk.is_empty() {
+                                    return Ok(Some(WireItem::RawBufferTileChunk(chunk)));
+                                }
+                                self.consume(1);
+                                self.state = ReaderState::Idle;
+                                return Ok(Some(WireItem::Displaced));
+                            },
+                            TileStreamMarker::InterleavedObject => {
+                                if !chunk.is_empty() {
+                                    return Ok(Some(WireItem::RawBufferTileChunk(chunk)));
+                                }
+                                let Some(obj_len) = peek_object_payload_len(&avail[1..])? else {
                                     return Ok(None);
                                 };
-                                let mut cur = &tile_bytes[..tile_len];
-                                let tile = CompressedTile::read_framed(
-                                    &active.header.tile_rects,
-                                    active.has_alpha,
-                                    &mut cur,
-                                )?;
-                                if !cur.is_empty() {
-                                    bail!("Trailing {} bytes in CompressedTile.", cur.len());
-                                }
-                                (tile_len, tile)
-                            };
-                            self.consume(1 + tile_len);
-                            let finished = {
                                 let ReaderState::ReadingRawBufferTiles(active) = &mut self.state
                                 else {
                                     unreachable!();
                                 };
-                                active.tiles.push(tile);
-                                active.tiles.len() == active.header.tile_rects.len()
-                            };
-                            if finished {
-                                let ReaderState::ReadingRawBufferTiles(active) =
-                                    std::mem::replace(&mut self.state, ReaderState::Idle)
-                                else {
-                                    unreachable!();
+                                if active.interleaved_objects
+                                    >= MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER
+                                {
+                                    bail!(
+                                        "Exceeded max interleaved objects ({MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER}) in RawBuffer."
+                                    );
+                                }
+                                active.interleaved_objects += 1;
+                                let body = &self.buf[self.pos + 1..self.pos + 1 + obj_len];
+                                let req = self
+                                    .object_decompressor
+                                    .read_framed_slice_with(body, deserialize_object::<Request>)?;
+                                self.consume(1 + obj_len);
+                                return Ok(Some(WireItem::Request(req)));
+                            },
+                            TileStreamMarker::Tile => {
+                                let (tile_len, tile) = {
+                                    let ReaderState::ReadingRawBufferTiles(active) = &self.state
+                                    else {
+                                        unreachable!();
+                                    };
+                                    let tile_bytes = &avail[1..];
+                                    let Some(tile_len) = peek_compressed_tile_len(
+                                        tile_bytes,
+                                        &active.tile_rects,
+                                        active.has_alpha,
+                                    )?
+                                    else {
+                                        break;
+                                    };
+                                    let mut cur = &tile_bytes[..tile_len];
+                                    let tile = CompressedTile::read_framed(
+                                        &active.tile_rects,
+                                        active.has_alpha,
+                                        &mut cur,
+                                    )?;
+                                    if !cur.is_empty() {
+                                        bail!("Trailing {} bytes in CompressedTile.", cur.len());
+                                    }
+                                    (tile_len, tile)
                                 };
-                                return Ok(Some(WireItem::RawBuffer {
-                                    header: active.header,
-                                    tiles: active.tiles,
-                                }));
-                            }
-                        },
+                                self.consume(1 + tile_len);
+                                chunk.push(tile);
+                                let reached_end = {
+                                    let ReaderState::ReadingRawBufferTiles(active) =
+                                        &mut self.state
+                                    else {
+                                        unreachable!();
+                                    };
+                                    active.received_tiles += 1;
+                                    active.received_tiles == active.tile_rects.len()
+                                };
+                                if reached_end {
+                                    break;
+                                }
+                            },
+                        }
                     }
+
+                    if !chunk.is_empty() {
+                        return Ok(Some(WireItem::RawBufferTileChunk(chunk)));
+                    }
+                    return Ok(None);
                 },
                 ReaderState::ReadingVideoFrame => {
                     let Some(total) = peek_video_frame_len(self.available())? else {
@@ -405,13 +463,15 @@ impl WireReader {
     }
 }
 
-/// Outbound `wprs-protocol` frame encoder queuing interactive/primary wire
-/// bytes separately from paced bulk transfer chunks (e.g., large clipboard
-/// replies) so interactive input never queues behind bulk data.
+/// Outbound `wprs-protocol` frame encoder separating `Primary`, optional
+/// `Interactive` (when WebTransport multi-lane mode is active), and paced
+/// `Bulk` transfer chunks (e.g., large clipboard replies).
 pub struct WireWriter {
     compressor: ObjectCompressor,
     serialize_buf: AlignedVec,
+    multi_lane: bool,
     outbound: Vec<u8>,
+    interactive_outbound: Vec<u8>,
     bulk_chunks: VecDeque<Vec<u8>>,
     bulk_queued_bytes: usize,
 }
@@ -421,14 +481,24 @@ impl WireWriter {
         Ok(Self {
             compressor: ObjectCompressor::new(1)?,
             serialize_buf: AlignedVec::with_capacity(4096),
+            multi_lane: false,
             outbound: Vec::with_capacity(4096),
+            interactive_outbound: Vec::new(),
             bulk_chunks: VecDeque::new(),
             bulk_queued_bytes: 0,
         })
     }
 
+    /// Configures whether interactive events (`PointerFrame`, `Keyboard`,
+    /// `FrameAck`, `Heartbeat`) are routed to a dedicated `Interactive` queue
+    /// (for WebTransport 3-lane mode) instead of the primary queue.
+    pub fn set_multi_lane(&mut self, multi_lane: bool) {
+        self.multi_lane = multi_lane;
+    }
+
     pub fn reset(&mut self) {
         self.outbound.clear();
+        self.interactive_outbound.clear();
         self.bulk_chunks.clear();
         self.bulk_queued_bytes = 0;
     }
@@ -437,18 +507,33 @@ impl WireWriter {
         handshake.write_to(&mut self.outbound)
     }
 
-    pub fn write_event(&mut self, event: &Event) -> Result<()> {
+    fn write_event_into_primary(&mut self, event: &Event, interactive: bool) -> Result<()> {
         self.serialize_buf.clear();
         let buf = std::mem::take(&mut self.serialize_buf);
         let serialized = serialize_object_into(event, buf)?;
-        MessageType::Object.framed_write(&mut self.outbound)?;
-        self.compressor
-            .write_framed(&serialized, &mut self.outbound)?;
+        let dst = if interactive && self.multi_lane {
+            &mut self.interactive_outbound
+        } else {
+            &mut self.outbound
+        };
+        MessageType::Object.framed_write(dst)?;
+        self.compressor.write_framed(&serialized, dst)?;
         self.serialize_buf = serialized;
         if self.serialize_buf.capacity() > 64 * 1024 {
             self.serialize_buf = AlignedVec::with_capacity(4096);
         }
         Ok(())
+    }
+
+    pub fn write_event(&mut self, event: &Event) -> Result<()> {
+        self.write_event_into_primary(event, false)
+    }
+
+    /// Writes a latency-critical interactive event onto the `Interactive`
+    /// lane when multi-lane transport is active, or onto the primary stream
+    /// over WebSocket.
+    pub fn write_interactive_event(&mut self, event: &Event) -> Result<()> {
+        self.write_event_into_primary(event, true)
     }
 
     /// Serializes a self-contained bulk `Event` (for example, a 16 KiB
@@ -479,6 +564,11 @@ impl WireWriter {
     }
 
     #[inline]
+    pub fn has_interactive_outbound(&self) -> bool {
+        !self.interactive_outbound.is_empty()
+    }
+
+    #[inline]
     pub fn has_bulk_outbound(&self) -> bool {
         !self.bulk_chunks.is_empty()
     }
@@ -488,12 +578,21 @@ impl WireWriter {
         self.bulk_queued_bytes
     }
 
-    /// Drains all queued interactive/primary outbound wire bytes.
+    /// Drains all queued primary outbound wire bytes.
     pub fn take_outbound(&mut self) -> Vec<u8> {
         if self.outbound.is_empty() {
             return Vec::new();
         }
         std::mem::take(&mut self.outbound)
+    }
+
+    /// Drains all queued interactive-lane outbound wire bytes (empty in
+    /// single-lane WebSocket mode).
+    pub fn take_interactive_outbound(&mut self) -> Vec<u8> {
+        if self.interactive_outbound.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.interactive_outbound)
     }
 
     /// Pops the next complete framed bulk event chunk, if any.

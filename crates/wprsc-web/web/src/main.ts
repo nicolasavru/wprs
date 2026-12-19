@@ -25,6 +25,8 @@ import {
   startDesktop,
 } from "./api.js";
 import { WebAudioPlayer } from "./audio.js";
+import type { AudioPlayerState, MicState } from "./audio.js";
+import { AvSyncController } from "./av_sync.js";
 import { DEFAULT_REFRESH_RATE_MHZ, probeBrowserCapabilities } from "./capabilities.js";
 import { ClipboardBridge } from "./clipboard.js";
 import { CursorController } from "./cursor.js";
@@ -46,9 +48,17 @@ import type {
   BrowserCapabilities,
   ClientAction,
   CompositeLayer,
+  SessionStatusResponse,
   ToplevelSummary,
   WebClientConfig,
 } from "./types.js";
+import {
+  TRANSPORT_LANE_BULK,
+  TRANSPORT_LANE_INTERACTIVE,
+  TRANSPORT_LANE_PRIMARY,
+  connectDisplayTransport,
+} from "./transport.js";
+import type { DisplayTransport, TransportLane } from "./transport.js";
 import { VideoDecoderPool } from "./video_decoder.js";
 import { WasmClient, loadWasmModule } from "./wasm_bridge.js";
 import { TileWorkerPool } from "./worker_pool.js";
@@ -73,6 +83,7 @@ const elStatusPill = byId<HTMLSpanElement>("status-pill");
 const elToplevelTabs = byId<HTMLElement>("toplevel-tabs");
 const elBtnLauncher = byId<HTMLButtonElement>("btn-launcher");
 const elBtnAudio = byId<HTMLButtonElement>("btn-audio");
+const elBtnMic = byId<HTMLButtonElement>("btn-mic");
 const elBtnClipboard = byId<HTMLButtonElement>("btn-clipboard");
 const elBtnFullscreen = byId<HTMLButtonElement>("btn-fullscreen");
 const elBtnLogout = byId<HTMLButtonElement>("btn-logout");
@@ -113,15 +124,16 @@ const elBtnDisconnectLogout = byId<HTMLButtonElement>("btn-disconnect-logout");
 const elToast = byId<HTMLDivElement>("toast");
 
 let authStatus: AuthStatusResponse | null = null;
+let sessionStatus: SessionStatusResponse | null = null;
 let capabilities: BrowserCapabilities | null = null;
 let wasmModule: WebAssembly.Module | null = null;
 let wasmClient: WasmClient | null = null;
 let renderer: DisplayRenderer | null = null;
 let rendererRecreating = false;
 let workerPool: TileWorkerPool | null = null;
-let ws: WebSocket | null = null;
+let transport: DisplayTransport | null = null;
 let wsGen = 0;
-let wsQueue: Uint8Array[] = [];
+let wsQueue: Array<{ lane: TransportLane; data: Uint8Array }> = [];
 let wsQueueDropped = false;
 let wsProcessing = false;
 let handshakeAccepted = false;
@@ -168,8 +180,20 @@ const clipboardBridge = new ClipboardBridge({
   onStatusToast: (msg) => showToast(msg),
 });
 
-const audioPlayer = new WebAudioPlayer(buildWebSocketUrl("/ws-audio"), (state) => {
-  updateAudioButton(state);
+const avSync = new AvSyncController();
+
+const audioPlayer = new WebAudioPlayer({
+  wsUrl: buildWebSocketUrl("/ws-audio"),
+  avSync,
+  onStateChange: (state, detail) => {
+    updateAudioButton(state, detail);
+  },
+  onMicStateChange: (state, detail) => {
+    updateMicButton(state, detail);
+  },
+  onAvSyncVideoDelay: (delayMs) => {
+    videoPool.pacer.setAvSyncVideoDelayMs(delayMs);
+  },
 });
 
 const videoPool = new VideoDecoderPool({
@@ -178,6 +202,7 @@ const videoPool = new VideoDecoderPool({
       frame.close();
       return;
     }
+    avSync.recordVideoPresent(performance.now(), meta.captureTsUs, meta.contentType);
     const key = surfaceKeyStr(meta.clientId, meta.surfaceId);
     activeVideoSurfaces.add(key);
     renderer.uploadVideoFrame(key, frame, {
@@ -253,13 +278,15 @@ function setStatusPill(text: string, state: "idle" | "connected" | "error"): voi
   }
 }
 
-function updateAudioButton(state: string, detail?: string): void {
+function updateAudioButton(state: AudioPlayerState, detail?: string): void {
   elBtnAudio.disabled = state === "unavailable";
   elBtnAudio.classList.toggle("active", state === "playing");
   if (state === "playing") {
     elBtnAudio.textContent = "Audio: On";
   } else if (state === "connecting") {
     elBtnAudio.textContent = "Audio: …";
+  } else if (state === "suspended") {
+    elBtnAudio.textContent = "Audio: Paused";
   } else if (state === "unavailable") {
     elBtnAudio.textContent = "Audio: N/A";
   } else {
@@ -267,6 +294,21 @@ function updateAudioButton(state: string, detail?: string): void {
   }
   if (detail) {
     elBtnAudio.title = detail;
+  }
+}
+
+function updateMicButton(state: MicState, detail?: string): void {
+  elBtnMic.disabled = state === "unavailable";
+  elBtnMic.classList.toggle("active", state === "active");
+  if (state === "active") {
+    elBtnMic.textContent = "Mic: On";
+  } else if (state === "unavailable") {
+    elBtnMic.textContent = "Mic: N/A";
+  } else {
+    elBtnMic.textContent = "Mic: Off";
+  }
+  if (detail) {
+    elBtnMic.title = detail;
   }
 }
 
@@ -529,12 +571,16 @@ async function handleRendererContextLost(previousBackend: "webgpu" | "webgl2"): 
 // ============================================================================
 
 function flushOutbound(): void {
-  if (!wasmClient || !ws || ws.readyState !== WebSocket.OPEN) {
+  if (!wasmClient || !transport) {
     return;
+  }
+  const interactive = wasmClient.takeInteractiveOutbound();
+  if (interactive && interactive.byteLength > 0) {
+    transport.sendLane(TRANSPORT_LANE_INTERACTIVE, interactive);
   }
   const bytes = wasmClient.takeOutbound();
   if (bytes && bytes.byteLength > 0) {
-    ws.send(bytes);
+    transport.sendLane(TRANSPORT_LANE_PRIMARY, bytes);
   }
   pumpBulkOutbound();
 }
@@ -544,15 +590,18 @@ function flushOutbound(): void {
  * behind interactive traffic without stalling input (`57.3.A` `P3`).
  */
 function pumpBulkOutbound(): void {
-  if (!wasmClient || !ws || ws.readyState !== WebSocket.OPEN) {
+  if (!wasmClient || !transport) {
     return;
   }
-  while (wasmClient.hasBulkOutbound() && ws.bufferedAmount < BULK_LOW_WATERMARK_BYTES) {
+  while (
+    wasmClient.hasBulkOutbound() &&
+    transport.bufferedBulkBytes() < BULK_LOW_WATERMARK_BYTES
+  ) {
     const chunk = wasmClient.takeBulkChunk();
     if (!chunk || chunk.byteLength === 0) {
       break;
     }
-    ws.send(chunk);
+    transport.sendLane(TRANSPORT_LANE_BULK, chunk);
   }
   if (wasmClient.hasBulkOutbound() && bulkPumpTimer === null) {
     bulkPumpTimer = window.setTimeout(() => {
@@ -572,7 +621,7 @@ function stopHeartbeat(): void {
 function startHeartbeat(): void {
   stopHeartbeat();
   heartbeatTimer = window.setInterval(() => {
-    if (!wasmClient || !handshakeAccepted || !ws || ws.readyState !== WebSocket.OPEN) {
+    if (!wasmClient || !handshakeAccepted || !transport) {
       return;
     }
     wasmClient.heartbeat(heartbeatSeq++);
@@ -641,16 +690,12 @@ function teardownDisplaySocket(): void {
     }
   }
   cursorCtrl.reset();
+  workerPool?.resetForReconnect();
+  audioPlayer.attachDisplayTransport(null);
 
-  if (ws) {
-    ws.onopen = null;
-    ws.onmessage = null;
-    ws.onerror = null;
-    ws.onclose = null;
-    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-      ws.close();
-    }
-    ws = null;
+  if (transport) {
+    transport.close();
+    transport = null;
   }
   wsQueue = [];
   wsQueueDropped = false;
@@ -658,13 +703,14 @@ function teardownDisplaySocket(): void {
   handshakeAccepted = false;
   initialSyncComplete = false;
   videoPool.closeAll();
+  avSync.reset();
   renderer?.clearSurfaces();
   currentLayers = [];
   currentToplevels = [];
   renderToplevelTabs();
 }
 
-function buildClientConfig(): WebClientConfig {
+function buildClientConfig(multiLane: boolean): WebClientConfig {
   const caps = capabilities;
   return {
     viewport_width: stageWidth,
@@ -677,6 +723,7 @@ function buildClientConfig(): WebClientConfig {
     tile_cache_l2_mib: 64,
     tile_cache_l1_mib: 32,
     parallel_workers: workerPool !== null && workerPool.workerCount > 0,
+    multi_lane: multiLane,
   };
 }
 
@@ -700,9 +747,9 @@ async function drainWsQueue(gen: number): Promise<void> {
   wsProcessing = true;
   try {
     while (wsQueue.length > 0 && gen === wsGen && wasmClient) {
-      const chunk = wsQueue.shift()!;
+      const item = wsQueue.shift()!;
       try {
-        wasmClient.feedBytes(chunk);
+        wasmClient.feedLaneBytes(item.lane, item.data);
         await processPendingActions(gen);
         flushOutbound();
       } catch (err) {
@@ -849,20 +896,64 @@ async function handleClientAction(action: ClientAction, gen: number): Promise<vo
       break;
     }
 
-    case "decode_tiles_parallel": {
+    case "sync_worker_dicts": {
       if (!wasmClient || !workerPool) {
         return;
       }
-      const batch = wasmClient.parallelJobsCopy();
+      const syncBytes = wasmClient.takeWorkerDictSyncCopy(action.sync_id);
+      if (syncBytes && syncBytes.byteLength > 0) {
+        try {
+          await workerPool.syncDicts(syncBytes);
+        } catch {
+          // If worker dict sync fails, individual chunks fall back inline cleanly.
+        }
+      }
+      break;
+    }
+
+    case "decode_tile_chunk": {
+      if (!wasmClient) {
+        return;
+      }
+      const frameId = action.frame_id;
+      const chunkId = action.chunk_id;
+      if (!workerPool) {
+        wasmClient.fallbackTileChunk(frameId, chunkId);
+        flushOutbound();
+        return;
+      }
+      const batch = wasmClient.chunkJobsCopy(chunkId);
       if (!batch) {
         return;
       }
-      const decoded = await workerPool.decodeBatch(batch);
-      if (gen !== wsGen || !wasmClient) {
-        return;
-      }
-      wasmClient.finishParallelFrame(action.job_id, decoded);
-      flushOutbound();
+      // Dispatch chunk asynchronously onto the Web Worker pool so subsequent
+      // streaming chunks in the same frame decode concurrently (`27.1`).
+      void workerPool
+        .decodeBatch(batch)
+        .then(
+          async (decoded) => {
+            if (gen !== wsGen || !wasmClient) return;
+            wasmClient.finishTileChunk(frameId, chunkId, decoded);
+            await processPendingActions(gen);
+            flushOutbound();
+            void drainWsQueue(gen);
+          },
+          async () => {
+            if (gen !== wsGen || !wasmClient) return;
+            // Seamless 1T inline fallback on worker timeout or crash (`27.1`).
+            try {
+              wasmClient.fallbackTileChunk(frameId, chunkId);
+              await processPendingActions(gen);
+              flushOutbound();
+              void drainWsQueue(gen);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              setStatusPill("Protocol Error", "error");
+              showDisconnect("Decode Error", msg, true);
+              teardownDisplaySocket();
+            }
+          },
+        );
       break;
     }
 
@@ -970,7 +1061,54 @@ async function connectDisplay(): Promise<void> {
     workerPool = await TileWorkerPool.tryCreate(wasmModule);
   }
 
-  const cfg = buildClientConfig();
+  const gen = wsGen;
+  let connected: DisplayTransport;
+  try {
+    connected = await connectDisplayTransport(sessionStatus, {
+      onLaneBytes: (lane, data) => {
+        if (gen !== wsGen) return;
+        // Bound wsQueue to protect WASM RAM under runaway server push (`S5`/`S14`).
+        if (wsQueue.length >= MAX_WS_QUEUE_FRAMES && lane === TRANSPORT_LANE_PRIMARY) {
+          wsQueueDropped = true;
+        }
+        wsQueue.push({ lane, data });
+        void drainWsQueue(gen);
+      },
+      onError: () => {
+        if (gen !== wsGen) return;
+        setStatusPill("Error", "error");
+      },
+      onClose: (reason) => {
+        if (gen !== wsGen) return;
+        teardownDisplaySocket();
+        if (reason.includes("4401")) {
+          setStatusPill("Signed out", "error");
+          void refreshAuthAndConnect();
+          return;
+        }
+        if (displaced || intentionalDisconnect) {
+          return;
+        }
+        setStatusPill("Disconnected", "error");
+        scheduleReconnect();
+      },
+    });
+  } catch (err) {
+    if (gen !== wsGen) return;
+    setStatusPill("Disconnected", "error");
+    showToast(err instanceof Error ? err.message : "Display connection failed.", 3000);
+    scheduleReconnect();
+    return;
+  }
+  if (gen !== wsGen) {
+    connected.close();
+    return;
+  }
+
+  transport = connected;
+  audioPlayer.attachDisplayTransport(connected);
+
+  const cfg = buildClientConfig(connected.multiLane);
   // Preserve WasmClient across in-tab reconnects so ClientTileCache resumes (`9d`).
   if (wasmClient) {
     wasmClient.resetForReconnect(cfg);
@@ -978,50 +1116,7 @@ async function connectDisplay(): Promise<void> {
     wasmClient = await WasmClient.instantiate(wasmModule, cfg);
   }
   wasmClient.startHandshake();
-
-  const gen = wsGen;
-  const socket = new WebSocket(buildWebSocketUrl("/ws"));
-  socket.binaryType = "arraybuffer";
-  ws = socket;
-
-  socket.onopen = () => {
-    if (gen !== wsGen) return;
-    flushOutbound();
-  };
-
-  socket.onmessage = (ev) => {
-    if (gen !== wsGen || !(ev.data instanceof ArrayBuffer)) {
-      return;
-    }
-    // Bound wsQueue to protect WASM RAM under runaway server push (`S5`/`S14`).
-    if (wsQueue.length >= MAX_WS_QUEUE_FRAMES) {
-      wsQueueDropped = true;
-    }
-    wsQueue.push(new Uint8Array(ev.data));
-    void drainWsQueue(gen);
-  };
-
-  socket.onerror = () => {
-    if (gen !== wsGen) return;
-    setStatusPill("Error", "error");
-  };
-
-  socket.onclose = (ev) => {
-    if (gen !== wsGen) return;
-    // Always run full teardown on socket close so pointer lock, cursor, and
-    // decoders are cleanly released (`56.5.A` `R12`).
-    teardownDisplaySocket();
-    if (ev.code === 4401) {
-      setStatusPill("Signed out", "error");
-      void refreshAuthAndConnect();
-      return;
-    }
-    if (displaced || intentionalDisconnect) {
-      return;
-    }
-    setStatusPill("Disconnected", "error");
-    scheduleReconnect();
-  };
+  flushOutbound();
 }
 
 // ============================================================================
@@ -1453,6 +1548,10 @@ function wireChromeControls(): void {
     void audioPlayer.setMuted(!audioPlayer.isMuted);
   });
 
+  elBtnMic.addEventListener("click", () => {
+    void audioPlayer.setMicEnabled(!audioPlayer.isMicEnabled);
+  });
+
   elBtnClipboard.addEventListener("click", () => {
     void clipboardBridge.syncLocalToRemote(true);
   });
@@ -1492,7 +1591,7 @@ function wireChromeControls(): void {
       wasmClient.dispose();
       wasmClient = null;
     }
-    audioPlayer.dispose();
+    audioPlayer.disconnect();
     clipboardBridge.clearPending();
     await logoutSession();
     await refreshAuthAndConnect();
@@ -1583,8 +1682,11 @@ async function refreshAuthAndConnect(): Promise<void> {
     getSessionStatus().catch(() => null),
     loadTargets(),
   ]);
+  sessionStatus = session;
   if (session && session.audio_available === false) {
-    updateAudioButton("unavailable", "Audio forwarding not configured on this server.");
+    audioPlayer.setServerAudioAvailable(false);
+  } else {
+    audioPlayer.setServerAudioAvailable(true);
   }
   await connectDisplay();
 }

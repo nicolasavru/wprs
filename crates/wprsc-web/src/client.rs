@@ -33,7 +33,6 @@ use serde_derive::Deserialize;
 use serde_derive::Serialize;
 use speshka::filtering::ClientTileCache;
 use speshka::filtering::apply_copy_rects_in_place;
-use speshka::filtering::decompress_and_unfilter_owned_tiles_with_stride;
 use speshka::filtering::decompress_cache_puts_only_owned_tiles;
 use speshka::filtering::resolve_cache_hits_and_commit_owned_with_stride;
 use speshka::filtering::unfilter_single_tile_with_stride;
@@ -129,9 +128,10 @@ use crate::surface::ToplevelSummary;
 use crate::surface::compute_popup_configure;
 use crate::surface::content_type_str;
 use crate::worker::apply_worker_decoded_batch;
+use crate::worker::decode_worker_batch_inline;
+use crate::worker::encode_worker_dict_sync;
 use crate::worker::is_worker_offload_candidate;
 use crate::worker::pack_worker_tile_batch;
-use crate::worker::tiles_reference_band_dict;
 
 /// Default browser virtual `wl_output` ID.
 const WEB_OUTPUT_ID: u32 = 1;
@@ -176,6 +176,8 @@ pub struct WebClientConfig {
     pub tile_cache_l1_mib: u32,
     #[serde(default)]
     pub parallel_workers: bool,
+    #[serde(default)]
+    pub multi_lane: bool,
 }
 
 fn default_viewport_width() -> i32 {
@@ -215,6 +217,7 @@ impl Default for WebClientConfig {
             tile_cache_l2_mib: default_l2_mib(),
             tile_cache_l1_mib: default_l1_mib(),
             parallel_workers: false,
+            multi_lane: false,
         }
     }
 }
@@ -291,8 +294,13 @@ pub enum ClientAction {
         dirty_rects: Vec<DirtyRect>,
         layers: Vec<CompositeLayer>,
     },
-    DecodeTilesParallel {
-        job_id: String,
+    SyncWorkerDicts {
+        sync_id: String,
+        batch_len: usize,
+    },
+    DecodeTileChunk {
+        frame_id: String,
+        chunk_id: u32,
         client_id: String,
         surface_id: String,
         frame_seq: String,
@@ -398,13 +406,18 @@ pub enum ClientInput {
     },
 }
 
-struct PendingParallelFrame {
-    job_id: u64,
+struct ActiveStreamingFrame {
+    frame_id: u64,
     key: SurfaceKey,
     header: RawBufferHeader,
-    tiles: Vec<CompressedTile>,
-    packed_jobs: Vec<u8>,
     size_changed: bool,
+    tight_stride: usize,
+    puts_only: bool,
+    reset_was_some: bool,
+    all_tiles: Vec<CompressedTile>,
+    pending_chunks: BTreeMap<u32, Vec<u8>>,
+    next_chunk_id: u32,
+    wire_ended: bool,
 }
 
 struct RemoteClipboardRead {
@@ -558,6 +571,8 @@ fn parse_surface_key(client_id: &str, surface_id: &str) -> Result<SurfaceKey> {
 pub struct WebClient {
     config: WebClientConfig,
     wire_reader: WireReader,
+    interactive_reader: WireReader,
+    bulk_reader: WireReader,
     wire_writer: WireWriter,
     decompressor: ShardingDecompressor,
     tile_cache: ClientTileCache,
@@ -583,8 +598,10 @@ pub struct WebClient {
     last_cursor_pixels: Vec<u8>,
     video_payloads: BTreeMap<u64, PendingVideoPayload>,
     next_video_payload_id: u64,
-    pending_parallel: Option<PendingParallelFrame>,
-    next_parallel_job_id: u64,
+    active_streaming: Option<ActiveStreamingFrame>,
+    next_streaming_frame_id: u64,
+    worker_dict_syncs: BTreeMap<u64, Vec<u8>>,
+    next_worker_dict_sync_id: u64,
     next_selection_id: u64,
     next_transfer_id: u64,
     local_clipboard_selection_id: Option<SelectionId>,
@@ -603,11 +620,15 @@ impl WebClient {
         let l2_cfg = build_tile_cache_config(config.tile_cache_l2_mib);
         let l1_bytes = build_l1_bytes(config.tile_cache_l1_mib);
         let tile_cache = ClientTileCache::with_budgets(l1_bytes, l2_cfg);
+        let mut wire_writer = WireWriter::new()?;
+        wire_writer.set_multi_lane(config.multi_lane);
 
         Ok(Self {
             config,
             wire_reader: WireReader::new()?,
-            wire_writer: WireWriter::new()?,
+            interactive_reader: WireReader::new_object_lane()?,
+            bulk_reader: WireReader::new_object_lane()?,
+            wire_writer,
             decompressor: ShardingDecompressor::new_pure_rust(NonZeroUsize::MIN)?,
             tile_cache,
             tile_cache_session_id: [0u8; 16],
@@ -632,8 +653,10 @@ impl WebClient {
             last_cursor_pixels: Vec::new(),
             video_payloads: BTreeMap::new(),
             next_video_payload_id: 1,
-            pending_parallel: None,
-            next_parallel_job_id: 1,
+            active_streaming: None,
+            next_streaming_frame_id: 1,
+            worker_dict_syncs: BTreeMap::new(),
+            next_worker_dict_sync_id: 1,
             next_selection_id: 1,
             next_transfer_id: 1,
             local_clipboard_selection_id: None,
@@ -663,9 +686,12 @@ impl WebClient {
             self.last_cache_seq = 0;
             self.tile_cache_dirty = false;
         }
+        self.wire_writer.set_multi_lane(config.multi_lane);
         self.config = config;
 
         self.wire_reader.reset();
+        self.interactive_reader.reset();
+        self.bulk_reader.reset();
         self.wire_writer.reset();
         self.surfaces.clear();
         self.actions.clear();
@@ -683,7 +709,8 @@ impl WebClient {
         self.active_cursor_surface = None;
         self.last_cursor_pixels.clear();
         self.video_payloads.clear();
-        self.pending_parallel = None;
+        self.active_streaming = None;
+        self.worker_dict_syncs.clear();
         self.local_clipboard_selection_id = None;
         self.pending_remote_reads.clear();
         Ok(())
@@ -743,16 +770,58 @@ impl WebClient {
         self.wire_writer.write_client_handshake(&hs)
     }
 
-    /// Feeds raw incoming bytes from the transport and processes all complete
-    /// wire items until blocked on incomplete bytes or a pending parallel
-    /// worker tile decode job.
+    /// Feeds raw incoming bytes from the primary (or WebSocket) transport and
+    /// processes complete wire items incrementally (`27.1`).
     pub fn feed_bytes(&mut self, data: &[u8]) -> Result<()> {
-        self.wire_reader.push_bytes(data)?;
-        self.drain_wire()
+        self.feed_lane_bytes(0, data)
+    }
+
+    /// Feeds raw incoming bytes for a WebTransport lane (`0 = Primary`,
+    /// `1 = Interactive`, `2 = Bulk`, `20.8.A`). Interactive and Bulk object
+    /// lanes drain immediately even while `Primary` is mid-`RawBuffer`, avoiding
+    /// head-of-line blocking for cursor updates, heartbeats, and clipboard data.
+    pub fn feed_lane_bytes(&mut self, lane: u8, data: &[u8]) -> Result<()> {
+        match lane {
+            0 => {
+                self.wire_reader.push_bytes(data)?;
+                self.drain_wire()
+            },
+            1 => {
+                self.interactive_reader.push_bytes(data)?;
+                self.drain_object_lane(true)
+            },
+            2 => {
+                self.bulk_reader.push_bytes(data)?;
+                self.drain_object_lane(false)
+            },
+            other => bail!("Invalid transport lane {other}: expected 0, 1, or 2."),
+        }
+    }
+
+    fn drain_object_lane(&mut self, interactive: bool) -> Result<()> {
+        loop {
+            let reader = if interactive {
+                &mut self.interactive_reader
+            } else {
+                &mut self.bulk_reader
+            };
+            let item = match reader.next_item() {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(err) => {
+                    self.actions.push_back(ClientAction::ProtocolError {
+                        message: format!("{err:#}"),
+                    });
+                    return Err(err);
+                },
+            };
+            self.handle_wire_item(item)?;
+        }
+        Ok(())
     }
 
     fn drain_wire(&mut self) -> Result<()> {
-        while self.pending_parallel.is_none() {
+        while !self.active_streaming.as_ref().is_some_and(|s| s.wire_ended) {
             let item = match self.wire_reader.next_item() {
                 Ok(Some(item)) => item,
                 Ok(None) => break,
@@ -772,9 +841,12 @@ impl WebClient {
         match item {
             WireItem::Handshake(hs) => self.handle_server_handshake(hs),
             WireItem::Request(req) => self.handle_request(req),
-            WireItem::RawBuffer { header, tiles } => self.handle_raw_buffer(header, tiles),
+            WireItem::RawBufferStart(header) => self.handle_raw_buffer_start(header),
+            WireItem::RawBufferTileChunk(tiles) => self.handle_raw_buffer_tile_chunk(tiles),
+            WireItem::RawBufferEnd => self.handle_raw_buffer_end(),
             WireItem::VideoFrame(frame) => self.handle_video_frame(frame),
             WireItem::Displaced => {
+                self.active_streaming = None;
                 self.actions.push_back(ClientAction::Displaced);
                 Ok(())
             },
@@ -1705,43 +1777,327 @@ impl WebClient {
         Ok(true)
     }
 
-    fn handle_raw_buffer(
-        &mut self,
-        header: RawBufferHeader,
-        tiles: Vec<CompressedTile>,
-    ) -> Result<()> {
+    fn handle_raw_buffer_start(&mut self, mut header: RawBufferHeader) -> Result<()> {
+        if self.active_streaming.is_some() {
+            bail!("Received RawBufferStart while another streaming frame is active.");
+        }
         let key = SurfaceKey::new(ClientId(header.client), WlSurfaceId(header.surface));
         let meta = header.metadata;
-        let validated = validate_raw_buffer_header(&header)?;
+        let _validated = validate_raw_buffer_header(&header)?;
+
+        // Apply tile-cache reset and `20.2.B` band-dictionary ops immediately
+        // on frame start so both 1T inline streaming decode and parallel Web
+        // Workers have live dictionaries before any tile chunk arrives (`27.1`).
+        let reset_was_some = header.reset_tile_cache.is_some();
+        if reset_was_some || !header.dict_ops.is_empty() {
+            if let Err(err) = self
+                .tile_cache
+                .apply_header_ops(header.reset_tile_cache, &header.dict_ops)
+            {
+                self.tile_cache_dirty = true;
+                return Err(err);
+            }
+            if self.config.parallel_workers {
+                let encoded = encode_worker_dict_sync(reset_was_some, &header.dict_ops)?;
+                let sync_id = self.next_worker_dict_sync_id;
+                self.next_worker_dict_sync_id += 1;
+                let batch_len = encoded.len();
+                self.worker_dict_syncs.insert(sync_id, encoded);
+                self.actions.push_back(ClientAction::SyncWorkerDicts {
+                    sync_id: sync_id.to_string(),
+                    batch_len,
+                });
+            }
+            // Clear applied ops so completion-time `resolve_cache_hits_*` does
+            // not re-apply them a second time.
+            header.reset_tile_cache = None;
+            header.dict_ops.clear();
+        }
 
         // If an incremental frame arrives for a surface that has no matching
-        // prior CPU buffer (e.g., mid-session resize, video fallback, or fresh
-        // reconnect), keep connection-wide S3-FIFO state in lockstep via
-        // `decompress_cache_puts_only_owned_tiles` and request a full keyframe.
-        let need_resync = header.incremental
+        // prior CPU buffer, keep connection-wide S3-FIFO state in lockstep via
+        // `puts_only` streaming and request a full keyframe on completion.
+        let puts_only = header.incremental
             && self.surfaces.get(key).is_none_or(|s| {
                 s.pixels.is_empty()
                     || s.metadata
                         .is_none_or(|prev| prev.width != meta.width || prev.height != meta.height)
             });
-        if need_resync {
+
+        let (size_changed, tight_stride) = if puts_only {
+            (false, meta.stride as usize)
+        } else {
+            let (changed, stride) = self.surfaces.ensure_pixel_buffer(key, meta)?;
+            if header.incremental && !header.copy_rects.is_empty() {
+                let surf = self.surfaces.get_mut(key).expect("surface ensured above");
+                apply_copy_rects_in_place(&mut surf.pixels, stride, &header.copy_rects);
+            }
+            (changed, stride)
+        };
+
+        let frame_id = self.next_streaming_frame_id;
+        self.next_streaming_frame_id += 1;
+        let expected_tiles = header.tile_rects.len();
+        self.active_streaming = Some(ActiveStreamingFrame {
+            frame_id,
+            key,
+            header,
+            size_changed,
+            tight_stride,
+            puts_only,
+            reset_was_some,
+            all_tiles: Vec::with_capacity(expected_tiles),
+            pending_chunks: BTreeMap::new(),
+            next_chunk_id: 1,
+            wire_ended: false,
+        });
+        Ok(())
+    }
+
+    fn handle_raw_buffer_tile_chunk(&mut self, chunk_tiles: Vec<CompressedTile>) -> Result<()> {
+        let Some(active) = self.active_streaming.as_mut() else {
+            bail!("Received RawBufferTileChunk without active streaming frame.");
+        };
+        if active.puts_only {
+            active.all_tiles.extend(chunk_tiles);
+            return Ok(());
+        }
+
+        let key = active.key;
+        let has_alpha = active.header.metadata.format == BufferFormat::Argb8888;
+        let tight_stride = active.tight_stride;
+
+        if self.config.parallel_workers {
+            // Fill non-offloadable non-hit tiles (`Solid`, `W2`) directly on the
+            // main thread immediately as the chunk arrives.
+            {
+                let surf = self
+                    .surfaces
+                    .get_mut(key)
+                    .context("Streaming surface disappeared mid-frame.")?;
+                for tile in &chunk_tiles {
+                    if matches!(tile.payload, TilePayload::CacheHit(_))
+                        || is_worker_offload_candidate(&tile.payload, true)
+                    {
+                        continue;
+                    }
+                    let rect = *active
+                        .header
+                        .tile_rects
+                        .get(tile.tile_idx as usize)
+                        .context("Streaming tile index out of bounds.")?;
+                    if let Err(err) = unfilter_single_tile_with_stride(
+                        rect,
+                        rect.x as usize,
+                        rect.y as usize,
+                        has_alpha,
+                        &tile.payload,
+                        Some(self.tile_cache.band_dicts()),
+                        &mut self.decompressor,
+                        &mut surf.pixels,
+                        tight_stride,
+                    ) {
+                        self.tile_cache_dirty = true;
+                        self.active_streaming = None;
+                        return Err(err);
+                    }
+                }
+            }
+
+            let (tile_count, packed_jobs) =
+                pack_worker_tile_batch(&active.header.tile_rects, &chunk_tiles, has_alpha, true)?;
+            if tile_count > 0 {
+                let chunk_id = active.next_chunk_id;
+                active.next_chunk_id = active.next_chunk_id.wrapping_add(1).max(1);
+                let batch_len = packed_jobs.len();
+                let frame_id = active.frame_id;
+                let frame_seq = active.header.frame_seq;
+                active.pending_chunks.insert(chunk_id, packed_jobs);
+                self.actions.push_back(ClientAction::DecodeTileChunk {
+                    frame_id: frame_id.to_string(),
+                    chunk_id,
+                    client_id: key.client.0.to_string(),
+                    surface_id: key.surface.0.to_string(),
+                    frame_seq: frame_seq.to_string(),
+                    tile_count,
+                    batch_len,
+                });
+            }
+            active.all_tiles.extend(chunk_tiles);
+            return Ok(());
+        }
+
+        // Single-threaded incremental streaming decode (`27.1`): decode each
+        // non-hit tile immediately as its chunk arrives instead of waiting for
+        // the end of the frame.
+        {
+            let surf = self
+                .surfaces
+                .get_mut(key)
+                .context("Streaming surface disappeared mid-frame.")?;
+            for tile in &chunk_tiles {
+                if matches!(tile.payload, TilePayload::CacheHit(_)) {
+                    continue;
+                }
+                let rect = *active
+                    .header
+                    .tile_rects
+                    .get(tile.tile_idx as usize)
+                    .context("Streaming tile index out of bounds.")?;
+                if let Err(err) = unfilter_single_tile_with_stride(
+                    rect,
+                    rect.x as usize,
+                    rect.y as usize,
+                    has_alpha,
+                    &tile.payload,
+                    Some(self.tile_cache.band_dicts()),
+                    &mut self.decompressor,
+                    &mut surf.pixels,
+                    tight_stride,
+                ) {
+                    self.tile_cache_dirty = true;
+                    self.active_streaming = None;
+                    return Err(err);
+                }
+            }
+        }
+        active.all_tiles.extend(chunk_tiles);
+        Ok(())
+    }
+
+    fn handle_raw_buffer_end(&mut self) -> Result<()> {
+        let ready = {
+            let Some(active) = self.active_streaming.as_mut() else {
+                bail!("Received RawBufferEnd without active streaming frame.");
+            };
+            active.wire_ended = true;
+            active.pending_chunks.is_empty()
+        };
+        if ready {
+            self.complete_streaming_frame()?;
+        }
+        Ok(())
+    }
+
+    /// Completes a previously emitted [`ClientAction::DecodeTileChunk`] by
+    /// blitting worker-decoded BGRA pixels into the active surface. When the
+    /// final chunk of a completed stream finishes, commits S3-FIFO state in
+    /// lockstep, emits `SurfaceFrameReady` atomically, and resumes wire
+    /// draining (`27.1`).
+    pub fn finish_tile_chunk(
+        &mut self,
+        frame_id: u64,
+        chunk_id: u32,
+        decoded_batch: &[u8],
+    ) -> Result<()> {
+        let ready = {
+            let Some(active) = self.active_streaming.as_mut() else {
+                bail!("No active streaming frame for frame_id {frame_id}.");
+            };
+            if active.frame_id != frame_id {
+                bail!(
+                    "Streaming frame_id mismatch: got {frame_id}, expected {}.",
+                    active.frame_id
+                );
+            }
+            if active.pending_chunks.remove(&chunk_id).is_none() {
+                bail!("Unknown or already-completed chunk_id {chunk_id} for frame {frame_id}.");
+            }
+            let key = active.key;
+            let meta = active.header.metadata;
+            let tight_stride = active.tight_stride;
+            let surf = self
+                .surfaces
+                .get_mut(key)
+                .context("Streaming surface disappeared before chunk completion.")?;
+            if let Err(err) = apply_worker_decoded_batch(
+                decoded_batch,
+                &active.header.tile_rects,
+                &mut surf.pixels,
+                tight_stride,
+                meta.width as u32,
+                meta.height as u32,
+            ) {
+                self.tile_cache_dirty = true;
+                self.active_streaming = None;
+                return Err(err);
+            }
+            active.wire_ended && active.pending_chunks.is_empty()
+        };
+        if ready {
+            self.complete_streaming_frame()?;
+            self.drain_wire()?;
+        }
+        Ok(())
+    }
+
+    /// Inline 1T fallback for a chunk whose Web Worker failed or timed out,
+    /// preserving deterministic S3-FIFO lockstep without tearing down the
+    /// display connection.
+    pub fn fallback_tile_chunk(&mut self, frame_id: u64, chunk_id: u32) -> Result<()> {
+        let ready = {
+            let Some(active) = self.active_streaming.as_mut() else {
+                bail!("No active streaming frame for fallback frame_id {frame_id}.");
+            };
+            if active.frame_id != frame_id {
+                bail!(
+                    "Streaming fallback frame_id mismatch: got {frame_id}, expected {}.",
+                    active.frame_id
+                );
+            }
+            let Some(packed) = active.pending_chunks.remove(&chunk_id) else {
+                bail!("Unknown chunk_id {chunk_id} for inline fallback on frame {frame_id}.");
+            };
+            let key = active.key;
+            let tight_stride = active.tight_stride;
+            let surf = self
+                .surfaces
+                .get_mut(key)
+                .context("Streaming surface disappeared before inline fallback.")?;
+            if let Err(err) = decode_worker_batch_inline(
+                &packed,
+                Some(self.tile_cache.band_dicts()),
+                &mut self.decompressor,
+                &mut surf.pixels,
+                tight_stride,
+            ) {
+                self.tile_cache_dirty = true;
+                self.active_streaming = None;
+                return Err(err);
+            }
+            active.wire_ended && active.pending_chunks.is_empty()
+        };
+        if ready {
+            self.complete_streaming_frame()?;
+            self.drain_wire()?;
+        }
+        Ok(())
+    }
+
+    fn complete_streaming_frame(&mut self) -> Result<()> {
+        let Some(active) = self.active_streaming.take() else {
+            return Ok(());
+        };
+        let key = active.key;
+        let validated = validate_raw_buffer_header(&active.header)?;
+
+        if active.puts_only {
             let puts_res = decompress_cache_puts_only_owned_tiles(
                 validated,
-                tiles,
+                active.all_tiles,
                 &mut self.decompressor,
                 &mut self.tile_cache,
             );
             match puts_res {
                 Ok(()) => {
-                    if header.reset_tile_cache.is_some() {
+                    if active.reset_was_some {
                         self.tile_cache_dirty = false;
                     }
-                    if header.cache_seq > 0 {
-                        self.last_cache_seq = header.cache_seq;
+                    if active.header.cache_seq > 0 {
+                        self.last_cache_seq = active.header.cache_seq;
                     }
                 },
                 Err(err) => {
-                    // Never advance `last_cache_seq` on decode failure (`R7`).
                     self.tile_cache_dirty = true;
                     return Err(err);
                 },
@@ -1750,151 +2106,34 @@ impl WebClient {
                 surface_id: key.surface,
                 payload: SurfaceEventPayload::BufferResyncRequested,
             }))?;
-            self.send_frame_ack(header.frame_seq, 0)?;
-            return Ok(());
+            return self.send_frame_ack(active.header.frame_seq, 0);
         }
 
-        let (size_changed, tight_stride) = self.surfaces.ensure_pixel_buffer(key, meta)?;
-        if header.incremental && !header.copy_rects.is_empty() {
-            let surf = self.surfaces.get_mut(key).expect("surface ensured above");
-            apply_copy_rects_in_place(&mut surf.pixels, tight_stride, &header.copy_rects);
-        }
-
-        // Parallel worker offload: skip `Solid` tiles (`W2`, filled directly on
-        // main thread) and fall back to inline single-thread decode when the
-        // frame carries session band dictionaries (replicated to workers in the
-        // streaming-decode stage).
-        let use_parallel = self.config.parallel_workers
-            && header.dict_ops.is_empty()
-            && !tiles_reference_band_dict(&tiles)
-            && tiles
-                .iter()
-                .filter(|t| is_worker_offload_candidate(&t.payload, false))
-                .count()
-                >= 2;
-        if use_parallel {
-            let has_alpha = meta.format == BufferFormat::Argb8888;
-            // Decode any non-offloadable non-hit tiles (such as `Solid`) right
-            // into `surf.pixels` on the main thread so `CacheHitsAndPutsOnly`
-            // never leaves them uninitialized (`W2`).
-            {
-                let surf = self.surfaces.get_mut(key).expect("surface ensured above");
-                for tile in &tiles {
-                    if matches!(tile.payload, TilePayload::CacheHit(_))
-                        || is_worker_offload_candidate(&tile.payload, false)
-                    {
-                        continue;
-                    }
-                    let rect = *header
-                        .tile_rects
-                        .get(tile.tile_idx as usize)
-                        .context("Solid tile index out of bounds.")?;
-                    unfilter_single_tile_with_stride(
-                        rect,
-                        rect.x as usize,
-                        rect.y as usize,
-                        has_alpha,
-                        &tile.payload,
-                        None,
-                        &mut self.decompressor,
-                        &mut surf.pixels,
-                        tight_stride,
-                    )?;
-                }
-            }
-            let (tile_count, packed_jobs) =
-                pack_worker_tile_batch(&header.tile_rects, &tiles, has_alpha, false)?;
-            if tile_count > 0 {
-                let job_id = self.next_parallel_job_id;
-                self.next_parallel_job_id += 1;
-                let batch_len = packed_jobs.len();
-                let frame_seq = header.frame_seq;
-                self.pending_parallel = Some(PendingParallelFrame {
-                    job_id,
-                    key,
-                    header,
-                    tiles,
-                    packed_jobs,
-                    size_changed,
-                });
-                self.actions.push_back(ClientAction::DecodeTilesParallel {
-                    job_id: job_id.to_string(),
-                    client_id: key.client.0.to_string(),
-                    surface_id: key.surface.0.to_string(),
-                    frame_seq: frame_seq.to_string(),
-                    tile_count,
-                    batch_len,
-                });
-                return Ok(());
-            }
-        }
-
-        // Single-threaded inline decode path (also used when all non-hit tiles
-        // are Solid or CacheHit, or when band dicts are present).
-        let decode_res = {
-            let surf = self.surfaces.get_mut(key).expect("surface ensured above");
-            decompress_and_unfilter_owned_tiles_with_stride(
-                validated,
-                tiles,
-                &mut self.decompressor,
-                &mut surf.pixels,
-                tight_stride,
-                Some(&mut self.tile_cache),
-            )
-        };
-        if let Err(err) = decode_res {
-            self.tile_cache_dirty = true;
-            return Err(err);
-        }
-        self.finalize_decoded_raw_buffer(key, &header, size_changed)
-    }
-
-    /// Completes a previously emitted `ClientAction::DecodeTilesParallel` job
-    /// by blitting the worker-decoded BGRA batch into the surface buffer,
-    /// resolving `CacheHit`s + committing S3-FIFO state in lockstep, emitting
-    /// `SurfaceFrameReady` + `FrameAck`, and resuming wire draining.
-    pub fn finish_parallel_frame(&mut self, job_id: u64, decoded_batch: &[u8]) -> Result<()> {
-        let Some(pending) = self.pending_parallel.take() else {
-            bail!("No pending parallel frame for job_id {job_id}.");
-        };
-        if pending.job_id != job_id {
-            self.pending_parallel = Some(pending);
-            bail!("Parallel job_id mismatch: got {job_id}.");
-        }
-
-        let key = pending.key;
-        let meta = pending.header.metadata;
-        let validated = validate_raw_buffer_header(&pending.header)?;
-        let tight_stride = (meta.width as usize) * 4;
-        let resolve_res = (|| -> Result<()> {
+        let resolve_res = {
             let surf = self
                 .surfaces
                 .get_mut(key)
-                .context("Pending parallel surface disappeared.")?;
-            apply_worker_decoded_batch(
-                decoded_batch,
-                &pending.header.tile_rects,
-                &mut surf.pixels,
-                tight_stride,
-                meta.width as u32,
-                meta.height as u32,
-            )?;
+                .context("Streaming surface disappeared at frame completion.")?;
             resolve_cache_hits_and_commit_owned_with_stride(
                 validated,
-                pending.tiles,
+                active.all_tiles,
                 &mut self.decompressor,
                 &mut surf.pixels,
-                tight_stride,
+                active.tight_stride,
                 &mut self.tile_cache,
             )
-        })();
+        };
         if let Err(err) = resolve_res {
             self.tile_cache_dirty = true;
             return Err(err);
         }
 
-        self.finalize_decoded_raw_buffer(key, &pending.header, pending.size_changed)?;
-        self.drain_wire()
+        self.finalize_decoded_raw_buffer(
+            key,
+            &active.header,
+            active.size_changed,
+            active.reset_was_some,
+        )
     }
 
     fn finalize_decoded_raw_buffer(
@@ -1902,8 +2141,9 @@ impl WebClient {
         key: SurfaceKey,
         header: &RawBufferHeader,
         size_changed: bool,
+        reset_was_some: bool,
     ) -> Result<()> {
-        if header.reset_tile_cache.is_some() {
+        if reset_was_some {
             self.tile_cache_dirty = false;
         }
         if header.cache_seq > 0 {
@@ -2009,7 +2249,7 @@ impl WebClient {
     }
 
     fn send_frame_ack(&mut self, seq: u64, decode_us: u32) -> Result<()> {
-        self.wire_writer.write_event(&Event::FrameAck {
+        self.wire_writer.write_interactive_event(&Event::FrameAck {
             seq,
             queue_depth: 0,
             decode_us,
@@ -2034,7 +2274,8 @@ impl WebClient {
             position: Point { x: lx, y: ly },
             kind: PointerEventKind::Motion { time },
         });
-        self.wire_writer.write_event(&Event::PointerFrame(frame))
+        self.wire_writer
+            .write_interactive_event(&Event::PointerFrame(frame))
     }
 
     pub fn pointer_button(&mut self, x: f64, y: f64, button: u32, pressed: bool) -> Result<()> {
@@ -2072,7 +2313,8 @@ impl WebClient {
                 }
             },
         });
-        self.wire_writer.write_event(&Event::PointerFrame(frame))
+        self.wire_writer
+            .write_interactive_event(&Event::PointerFrame(frame))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2126,7 +2368,8 @@ impl WebClient {
                 }),
             },
         });
-        self.wire_writer.write_event(&Event::PointerFrame(frame))
+        self.wire_writer
+            .write_interactive_event(&Event::PointerFrame(frame))
     }
 
     pub fn pointer_relative_motion(
@@ -2146,7 +2389,7 @@ impl WebClient {
             return Ok(());
         }
         self.wire_writer
-            .write_event(&Event::PointerRelativeMotion(PointerRelativeMotionEvent {
+            .write_interactive_event(&Event::PointerRelativeMotion(PointerRelativeMotionEvent {
                 utime: utime_us,
                 dx,
                 dy,
@@ -2162,7 +2405,7 @@ impl WebClient {
         if let Some(prev) = self.hovered_surface.take() {
             let serial = self.next_serial();
             self.wire_writer
-                .write_event(&Event::PointerFrame(vec![PointerEvent {
+                .write_interactive_event(&Event::PointerFrame(vec![PointerEvent {
                     surface_id: prev,
                     position: Point { x: 0.0, y: 0.0 },
                     kind: PointerEventKind::Leave { serial },
@@ -2181,7 +2424,7 @@ impl WebClient {
         let serial = self.next_serial();
         let time = self.next_time();
         self.wire_writer
-            .write_event(&Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            .write_interactive_event(&Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
                 serial,
                 time,
                 raw_code: evdev_code,
@@ -2205,7 +2448,7 @@ impl WebClient {
         }
         let serial = self.next_serial();
         self.wire_writer
-            .write_event(&Event::KeyboardEvent(KeyboardEvent::Modifiers {
+            .write_interactive_event(&Event::KeyboardEvent(KeyboardEvent::Modifiers {
                 serial,
                 raw_modifiers: RawModifiers {
                     depressed,
@@ -2227,7 +2470,7 @@ impl WebClient {
         if !self.handshake_accepted {
             return Ok(());
         }
-        self.wire_writer.write_event(&Event::Heartbeat {
+        self.wire_writer.write_interactive_event(&Event::Heartbeat {
             seq,
             last_rtt_us: None,
         })
@@ -2438,6 +2681,11 @@ impl WebClient {
     }
 
     #[inline]
+    pub fn has_interactive_outbound(&self) -> bool {
+        self.wire_writer.has_interactive_outbound()
+    }
+
+    #[inline]
     pub fn has_bulk_outbound(&self) -> bool {
         self.wire_writer.has_bulk_outbound()
     }
@@ -2445,6 +2693,11 @@ impl WebClient {
     #[inline]
     pub fn take_outbound(&mut self) -> Vec<u8> {
         self.wire_writer.take_outbound()
+    }
+
+    #[inline]
+    pub fn take_interactive_outbound(&mut self) -> Vec<u8> {
+        self.wire_writer.take_interactive_outbound()
     }
 
     #[inline]
@@ -2468,10 +2721,19 @@ impl WebClient {
         self.video_payloads.remove(&payload_id);
     }
 
-    pub fn pending_parallel_jobs(&self) -> Option<&[u8]> {
-        self.pending_parallel
+    pub fn worker_dict_sync(&self, sync_id: u64) -> Option<&[u8]> {
+        self.worker_dict_syncs.get(&sync_id).map(Vec::as_slice)
+    }
+
+    pub fn release_worker_dict_sync(&mut self, sync_id: u64) {
+        self.worker_dict_syncs.remove(&sync_id);
+    }
+
+    pub fn pending_chunk_jobs(&self, chunk_id: u32) -> Option<&[u8]> {
+        self.active_streaming
             .as_ref()
-            .map(|p| p.packed_jobs.as_slice())
+            .and_then(|s| s.pending_chunks.get(&chunk_id))
+            .map(Vec::as_slice)
     }
 
     pub fn latest_clipboard_bytes(&self) -> &[u8] {

@@ -16,6 +16,23 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  AUDIOFWD_MAGIC,
+  AudioStreamDecoder,
+  HELLO_FLAG_MIC_ENABLED,
+  STREAM_MIC,
+  STREAM_PLAYBACK,
+  encodeAudioClientHandshake,
+  encodeAudioPacket,
+} from "../src/audio.js";
+import {
+  LocalPcmRing,
+  PiDriftResampler,
+  SabPcmRing,
+  WebAudioJitterTracker,
+  createSabAudioRing,
+} from "../src/audio_dsp.js";
+import { AvSyncController } from "../src/av_sync.js";
+import {
   av1CodecStringForSize,
   av1CodecStringFromObu,
 } from "../src/capabilities.js";
@@ -39,10 +56,24 @@ import {
   shouldCollapseDirtyUpload,
 } from "../src/renderer.js";
 import {
+  TRANSPORT_LANE_BULK,
+  TRANSPORT_LANE_INTERACTIVE,
+  TRANSPORT_LANE_PRIMARY,
+  buildWebTransportOptions,
+  buildWebTransportUrl,
+  connectDisplayTransport,
+} from "../src/transport.js";
+import {
   VideoPlayoutPacer,
   type DecodedVideoOutput,
   type VideoFrameMetadata,
 } from "../src/video_decoder.js";
+import {
+  WORKER_JOB_HEADER_LEN,
+  WORKER_RESULT_HEADER_LEN,
+  parsePackedWorkerBatch,
+  partitionTasksLpt,
+} from "../src/worker_pool.js";
 
 test("av1CodecStringForSize selects spec level for SD, 1080p, 4K, and 8K", () => {
   assert.equal(av1CodecStringForSize(640, 480), "av01.0.04M.08");
@@ -277,4 +308,273 @@ test("buildXkbKeymapString emits valid xkb_keymap blocks for presets", () => {
   assert.match(de, /xkb_keymap \{/);
   assert.match(de, /pc\+de\+inet\(evdev\)/);
   assert.equal(buildXkbKeymapString("nonexistent"), null);
+});
+
+test("worker_pool parses 28-byte packed jobs and LPT-balances heavy tiles", () => {
+  const mkJob = (idx: number, w: number, h: number, payloadLen: number): Uint8Array => {
+    const buf = new Uint8Array(WORKER_JOB_HEADER_LEN + payloadLen);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, idx, true);
+    dv.setUint32(4, idx * 8, true);
+    dv.setUint32(8, 0, true);
+    dv.setUint32(12, w, true);
+    dv.setUint32(16, h, true);
+    dv.setUint8(20, 0);
+    dv.setUint32(24, payloadLen, true);
+    return buf;
+  };
+  const j0 = mkJob(0, 8, 8, 10);
+  const j1 = mkJob(1, 8, 8, 200);
+  const j2 = mkJob(2, 8, 8, 150);
+  const j3 = mkJob(3, 8, 8, 40);
+  const batch = new Uint8Array(4 + j0.length + j1.length + j2.length + j3.length);
+  new DataView(batch.buffer).setUint32(0, 4, true);
+  let pos = 4;
+  for (const j of [j0, j1, j2, j3]) {
+    batch.set(j, pos);
+    pos += j.length;
+  }
+
+  const parsed = parsePackedWorkerBatch(batch);
+  assert.equal(parsed.count, 4);
+  assert.equal(parsed.tasks.length, 4);
+  assert.equal(
+    parsed.totalOutputBytes,
+    4 + 4 * (WORKER_RESULT_HEADER_LEN + 8 * 8 * 4),
+  );
+
+  // LPT across 2 workers: worker 0 gets 200+10=210 (or 200+40), worker 1 gets 150+40+10=200.
+  const buckets = partitionTasksLpt(parsed.tasks, 2);
+  assert.equal(buckets.length, 2);
+  const loads = buckets.map((b) => b.reduce((s, t) => s + t.inLen, 0));
+  assert.ok(Math.abs(loads[0]! - loads[1]!) <= 30);
+});
+
+test("transport builds IPv6 WebTransport URLs, SHA-256 options, and falls back to WebSocket", async () => {
+  assert.equal(buildWebTransportUrl("example.com", 4433), "https://example.com:4433/wt");
+  assert.equal(buildWebTransportUrl("::1", 4433), "https://[::1]:4433/wt");
+
+  const hashBytes = new Uint8Array(32).fill(0xab);
+  const hashB64 = btoa(String.fromCharCode(...hashBytes));
+  const opts = buildWebTransportOptions(hashB64);
+  assert.equal(opts.serverCertificateHashes?.length, 1);
+  assert.equal(opts.serverCertificateHashes?.[0]?.algorithm, "sha-256");
+
+  // Invalid hash length throws.
+  assert.throws(() => buildWebTransportOptions(btoa("short")));
+
+  // Mock a WebTransport that writes 3 lane prefixes cleanly.
+  const writtenPrefixes: number[] = [];
+  class MockWebTransport {
+    readonly ready = Promise.resolve();
+    readonly closed = new Promise<{ closeCode?: number; reason?: string }>(() => {});
+    readonly datagrams = {
+      readable: new ReadableStream<Uint8Array>({ start() {} }),
+      writable: new WritableStream<Uint8Array>({ write() {} }),
+      maxDatagramSize: 1200,
+    };
+    async createBidirectionalStream(): Promise<WebTransportBidirectionalStream> {
+      return {
+        readable: new ReadableStream<Uint8Array>({ start() {} }),
+        writable: new WritableStream<Uint8Array>({
+          write(chunk) {
+            if (chunk.byteLength === 1) {
+              writtenPrefixes.push(chunk[0]!);
+            }
+          },
+        }),
+      };
+    }
+    close(): void {}
+  }
+
+  const wtTransport = await connectDisplayTransport(
+    {
+      wprsd_connected: true,
+      surface_count: 0,
+      wtPort: 8443,
+      wtCertHash: hashB64,
+    },
+    { onLaneBytes: () => {}, onClose: () => {}, onError: () => {} },
+    {
+      wtCtor: MockWebTransport as unknown as typeof WebTransport,
+      hostname: "127.0.0.1",
+      isSecureContext: true,
+    },
+  );
+  assert.equal(wtTransport.kind, "webtransport");
+  assert.equal(wtTransport.multiLane, true);
+  assert.deepEqual(
+    [...writtenPrefixes].sort((a, b) => a - b),
+    [TRANSPORT_LANE_PRIMARY, TRANSPORT_LANE_INTERACTIVE, TRANSPORT_LANE_BULK],
+  );
+  wtTransport.close();
+
+  // Failing WebTransport falls back transparently to WebSocket.
+  class FailingWebTransport {
+    readonly ready = Promise.reject(new Error("UDP blocked"));
+    readonly closed = Promise.resolve({});
+    readonly datagrams = {
+      readable: new ReadableStream<Uint8Array>({ start() {} }),
+      writable: new WritableStream<Uint8Array>({ write() {} }),
+    };
+    createBidirectionalStream(): Promise<WebTransportBidirectionalStream> {
+      return Promise.reject(new Error("closed"));
+    }
+    close(): void {}
+  }
+  const fakeWs = {
+    readyState: 1, // OPEN
+    binaryType: "arraybuffer",
+    bufferedAmount: 0,
+    addEventListener() {},
+    removeEventListener() {},
+    send() {},
+    close() {},
+  } as unknown as WebSocket;
+  // Set globalThis.WebSocket.OPEN if not present in Node.
+  const prevWs = (globalThis as { WebSocket?: unknown }).WebSocket;
+  if (!prevWs) {
+    (globalThis as { WebSocket?: unknown }).WebSocket = { OPEN: 1 };
+  }
+  try {
+    const fallback = await connectDisplayTransport(
+      { wprsd_connected: true, surface_count: 0, wtPort: 8443 },
+      { onLaneBytes: () => {}, onClose: () => {}, onError: () => {} },
+      {
+        wtCtor: FailingWebTransport as unknown as typeof WebTransport,
+        wsFactory: () => fakeWs,
+        wsUrl: "wss://127.0.0.1:8443/ws",
+        hostname: "127.0.0.1",
+        isSecureContext: true,
+      },
+    );
+    assert.equal(fallback.kind, "websocket");
+    assert.equal(fallback.multiLane, false);
+    fallback.close();
+  } finally {
+    if (!prevWs) {
+      delete (globalThis as { WebSocket?: unknown }).WebSocket;
+    }
+  }
+});
+
+test("audio protocol encodes mic handshake/packets and strictly validates ClockSync/Ping/Error", () => {
+  const hs = encodeAudioClientHandshake({ micEnabled: true });
+  const hsView = new DataView(hs.buffer);
+  assert.equal(hsView.getUint16(AUDIOFWD_MAGIC.byteLength + 3, false), HELLO_FLAG_MIC_ENABLED);
+
+  const micPkt = encodeAudioPacket(STREAM_MIC, 42, 960n, new Uint8Array([0xfc, 0x01, 0x02]));
+  const dec = new AudioStreamDecoder(false);
+  const parsed = dec.feed(micPkt);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0]?.type, "audio_packet");
+  if (parsed[0]?.type === "audio_packet") {
+    assert.equal(parsed[0].streamId, STREAM_MIC);
+    assert.equal(parsed[0].seq, 42);
+    assert.equal(parsed[0].timestampSamples, 960n);
+  }
+
+  // Valid 17-byte ClockSync frame.
+  const csFrame = new Uint8Array(3 + 17);
+  const csView = new DataView(csFrame.buffer);
+  csView.setUint8(0, 0x08);
+  csView.setUint16(1, 17, false);
+  csView.setUint8(3, STREAM_PLAYBACK);
+  csView.setBigUint64(4, 48000n, false);
+  csView.setBigUint64(12, 1_500_000n, false);
+  const csOut = dec.feed(csFrame);
+  assert.equal(csOut.length, 1);
+  assert.equal(csOut[0]?.type, "clock_sync");
+  if (csOut[0]?.type === "clock_sync") {
+    assert.equal(csOut[0].monotonicUs, 1_500_000n);
+  }
+
+  // Strict validation rejects non-empty Ping and >256-byte Error (`35.12.A`).
+  assert.throws(() => new AudioStreamDecoder(false).feed(new Uint8Array([0x05, 0x00, 0x01, 0x00])));
+  const bigErr = new Uint8Array(3 + 257);
+  bigErr[0] = 0x07;
+  new DataView(bigErr.buffer).setUint16(1, 257, false);
+  assert.throws(() => new AudioStreamDecoder(false).feed(bigErr));
+});
+
+test("audio_dsp SAB ring, jitter tracker, PI drift resampler, and clickless fade", () => {
+  const sab = createSabAudioRing(48000, 2);
+  const ring = new SabPcmRing(sab, 2);
+  const input = new Float32Array(2000 * 2);
+  for (let i = 0; i < 2000; i++) {
+    input[i * 2] = 0.5;
+    input[i * 2 + 1] = -0.5;
+  }
+  assert.equal(ring.pushInterleaved(input), 2000);
+  assert.equal(ring.availableFrames(), 2000);
+
+  // Jitter tracker detects gap, drops late, and resets cleanly on silence.
+  const jt = new WebAudioJitterTracker();
+  assert.equal(jt.onPacket(10, 20).action, "accept");
+  assert.equal(jt.onPacket(9, 20).action, "drop_late");
+  const gap = jt.onPacket(13, 20);
+  assert.equal(gap.action, "gap_conceal");
+  assert.equal(gap.missingFrames, 2);
+  assert.ok(gap.targetMs > 60);
+  jt.onSilence();
+  assert.ok(jt.effectiveTargetMs() <= 60);
+
+  // PI drift resampler ramps cleanly from 0 (fade-in), steers ratio within [0.995, 1.005],
+  // and fades smoothly toward 0 on underrun (no step click).
+  const local = new LocalPcmRing(2);
+  local.pushInterleaved(input);
+  const resampler = new PiDriftResampler(2, 48000);
+  const outL = new Float32Array(128);
+  const outR = new Float32Array(128);
+  resampler.renderQuantum([outL, outR], local.availableFrames(), 1000, (f) => local.popFrame(f));
+  assert.ok(resampler.ratio >= PiDriftResampler.MIN_RATIO);
+  assert.ok(resampler.ratio <= PiDriftResampler.MAX_RATIO);
+  // First rendered sample starts near 0 (clickless fade-in) and rises smoothly.
+  assert.ok(Math.abs(outL[0]!) < 0.05);
+  assert.ok(outL[127]! > outL[0]!);
+  // Drain to underrun and verify fade-out never jumps abruptly.
+  for (let k = 0; k < 25; k++) {
+    resampler.renderQuantum([outL, outR], local.availableFrames(), 1000, (f) => local.popFrame(f));
+  }
+  assert.ok(Math.abs(outL[127]!) < 0.05);
+});
+
+test("AvSyncController cancels arbitrary Delta_clock and enforces asymmetric Game vs Video policy", () => {
+  const sync = new AvSyncController();
+  // Arbitrary huge clock offset: localNowMs = 5_000 ms, remote CLOCK_MONOTONIC = 9_000_000_000 us.
+  const remoteBaseUs = 9_000_000_000n;
+  const localNowMs = 5000;
+
+  // Scenario 1: Bluetooth A2DP (+200 ms late audio) on `game` -> video delay MUST stay 0 ms!
+  sync.recordVideoPresent(localNowMs, Number(remoteBaseUs) - 30_000, "game"); // L_V = 30 ms
+  sync.recordAudioClockSync(0n, remoteBaseUs - 30_000n, 48000);
+  sync.recordAudioPacket(localNowMs, 0n, 30, 170); // L_A = 30 + 30 + 170 = 230 ms => skew = +200 ms
+  const gamePolicy = sync.evaluate(localNowMs);
+  assert.equal(gamePolicy.videoDelayMs, 0);
+  assert.equal(gamePolicy.audioExtraTargetMs, 0);
+  assert.ok(gamePolicy.skewMs !== null && Math.abs(gamePolicy.skewMs - 200) < 1);
+
+  // Scenario 2: Same +200 ms Bluetooth skew on `video` -> slewed video delay caps at 150 ms.
+  sync.recordVideoPresent(localNowMs + 16, Number(remoteBaseUs) - 14_000, "video");
+  const videoPolicy = sync.evaluate(localNowMs + 16);
+  assert.equal(videoPolicy.videoDelayMs, 150);
+
+  // Scenario 3: WAN early audio (-90 ms) on `game` -> video delay 0 ms, audio glides +80 ms.
+  const syncEarly = new AvSyncController();
+  syncEarly.recordVideoPresent(localNowMs, Number(remoteBaseUs) - 140_000, "game"); // L_V = 140 ms
+  syncEarly.recordAudioClockSync(0n, remoteBaseUs - 20_000n, 48000);
+  syncEarly.recordAudioPacket(localNowMs, 0n, 20, 10); // L_A = 50 ms => skew = -90 ms
+  const earlyPolicy = syncEarly.evaluate(localNowMs);
+  assert.equal(earlyPolicy.videoDelayMs, 0);
+  assert.equal(earlyPolicy.audioExtraTargetMs, 80);
+
+  // Scenario 4: Stale post-hiccup audio (> 200 ms behind live video) is shed immediately.
+  assert.equal(sync.shouldShedStaleAudio(0n, localNowMs + 20), false);
+  const staleSync = new AvSyncController();
+  staleSync.recordVideoPresent(localNowMs, Number(remoteBaseUs), "video");
+  staleSync.recordAudioClockSync(48000n, remoteBaseUs, 48000);
+  // Packet 14400 samples (300 ms) behind live video anchor is shed.
+  assert.equal(staleSync.shouldShedStaleAudio(48000n - 14400n, localNowMs), true);
+  assert.equal(staleSync.shouldShedStaleAudio(48000n - 4800n, localNowMs), false);
 });

@@ -4318,7 +4318,7 @@ impl ClientTileCache {
     }
 
     #[inline]
-    pub(crate) fn band_dicts(&self) -> &ClientBandDictTable {
+    pub fn band_dicts(&self) -> &ClientBandDictTable {
         &self.band_dicts
     }
 

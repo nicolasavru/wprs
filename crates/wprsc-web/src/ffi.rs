@@ -101,6 +101,7 @@ impl<T> HandleTable<T> {
 struct FfiClient {
     inner: WebClient,
     last_outbound: Vec<u8>,
+    last_interactive_outbound: Vec<u8>,
     last_bulk_chunk: Vec<u8>,
     last_action_json: Vec<u8>,
     last_error: Vec<u8>,
@@ -111,6 +112,7 @@ impl FfiClient {
         Self {
             inner,
             last_outbound: Vec::new(),
+            last_interactive_outbound: Vec::new(),
             last_bulk_chunk: Vec::new(),
             last_action_json: Vec::new(),
             last_error: Vec::new(),
@@ -358,6 +360,35 @@ pub unsafe extern "C" fn wprsc_web_feed_bytes(
     with_client_mut(handle, -1, |c| match c.inner.feed_bytes(bytes) {
         Ok(()) => 0,
         Err(err) => c.record_error(err),
+    })
+}
+
+/// Feeds incoming wire bytes for a WebTransport transport lane
+/// (`0 = Primary`, `1 = Interactive`, `2 = Bulk`).
+///
+/// # Safety
+/// If `len > 0`, `ptr` must be valid for reads of `len` initialized bytes, not
+/// concurrently mutated, and disjoint from internal WASM client buffers.
+// SAFETY: No other symbol in the final linked artifact shares this name.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wprsc_web_feed_lane_bytes(
+    handle: ClientHandle,
+    lane: u32,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    // SAFETY: Forwarded from function precondition.
+    let Some(bytes) = (unsafe { read_slice(ptr, len) }) else {
+        return -1;
+    };
+    let Ok(lane_u8) = u8::try_from(lane) else {
+        return with_client_mut(handle, -1, |c| c.record_error("Invalid transport lane."));
+    };
+    with_client_mut(handle, -1, |c| {
+        match c.inner.feed_lane_bytes(lane_u8, bytes) {
+            Ok(()) => 0,
+            Err(err) => c.record_error(err),
+        }
     })
 }
 
@@ -667,6 +698,27 @@ pub extern "C" fn wprsc_web_outbound_ptr(handle: ClientHandle) -> *const u8 {
     with_client(handle, ptr::null(), |c| non_empty_ptr(&c.last_outbound))
 }
 
+/// Moves queued interactive-lane outbound wire bytes (WebTransport `Interactive`
+/// lane) into the staging buffer and returns their byte length (`0` when empty).
+// SAFETY: No other symbol in the final linked artifact shares this name.
+#[unsafe(no_mangle)]
+pub extern "C" fn wprsc_web_take_interactive_outbound(handle: ClientHandle) -> usize {
+    with_client_mut(handle, 0, |c| {
+        c.last_interactive_outbound = c.inner.take_interactive_outbound();
+        c.last_interactive_outbound.len()
+    })
+}
+
+/// Returns a read-only pointer to the bytes staged by
+/// [`wprsc_web_take_interactive_outbound`], or null when empty.
+// SAFETY: No other symbol in the final linked artifact shares this name.
+#[unsafe(no_mangle)]
+pub extern "C" fn wprsc_web_interactive_outbound_ptr(handle: ClientHandle) -> *const u8 {
+    with_client(handle, ptr::null(), |c| {
+        non_empty_ptr(&c.last_interactive_outbound)
+    })
+}
+
 /// Pops the next paced bulk outbound chunk (e.g., 16 KiB clipboard chunk) into
 /// the staging buffer and returns its byte length (`0` when empty).
 // SAFETY: No other symbol in the final linked artifact shares this name.
@@ -855,48 +907,112 @@ pub extern "C" fn wprsc_web_cursor_pixels_len(handle: ClientHandle) -> usize {
     })
 }
 
-/// Returns a pointer to the packed binary worker tile-job batch for the
-/// pending `DecodeTilesParallel` action, or null when absent/empty.
+/// Returns a pointer to an encoded worker `BandDictOp` sync batch for
+/// `SyncWorkerDicts`, or null when absent/empty.
 // SAFETY: No other symbol in the final linked artifact shares this name.
 #[unsafe(no_mangle)]
-pub extern "C" fn wprsc_web_parallel_jobs_ptr(handle: ClientHandle) -> *const u8 {
+pub extern "C" fn wprsc_web_worker_dict_sync_ptr(
+    handle: ClientHandle,
+    sync_id_lo: u32,
+    sync_id_hi: u32,
+) -> *const u8 {
+    let id = u64::from(sync_id_lo) | (u64::from(sync_id_hi) << 32);
     with_client(handle, ptr::null(), |c| {
         c.inner
-            .pending_parallel_jobs()
+            .worker_dict_sync(id)
             .map_or(ptr::null(), non_empty_ptr)
     })
 }
 
-/// Returns the byte length of the packed worker tile-job batch.
+/// Returns the byte length of an encoded worker `BandDictOp` sync batch.
 // SAFETY: No other symbol in the final linked artifact shares this name.
 #[unsafe(no_mangle)]
-pub extern "C" fn wprsc_web_parallel_jobs_len(handle: ClientHandle) -> usize {
+pub extern "C" fn wprsc_web_worker_dict_sync_len(
+    handle: ClientHandle,
+    sync_id_lo: u32,
+    sync_id_hi: u32,
+) -> usize {
+    let id = u64::from(sync_id_lo) | (u64::from(sync_id_hi) << 32);
     with_client(handle, 0, |c| {
-        c.inner.pending_parallel_jobs().map_or(0, <[u8]>::len)
+        c.inner.worker_dict_sync(id).map_or(0, <[u8]>::len)
     })
 }
 
-/// Completes a pending parallel worker tile decode frame.
+/// Releases an encoded worker `BandDictOp` sync batch after copying it for
+/// broadcast to Web Workers.
+// SAFETY: No other symbol in the final linked artifact shares this name.
+#[unsafe(no_mangle)]
+pub extern "C" fn wprsc_web_release_worker_dict_sync(
+    handle: ClientHandle,
+    sync_id_lo: u32,
+    sync_id_hi: u32,
+) {
+    let id = u64::from(sync_id_lo) | (u64::from(sync_id_hi) << 32);
+    with_client_mut(handle, (), |c| c.inner.release_worker_dict_sync(id));
+}
+
+/// Returns a pointer to the packed binary worker tile-job batch for a pending
+/// `DecodeTileChunk` action (`chunk_id`), or null when absent/empty.
+// SAFETY: No other symbol in the final linked artifact shares this name.
+#[unsafe(no_mangle)]
+pub extern "C" fn wprsc_web_chunk_jobs_ptr(handle: ClientHandle, chunk_id: u32) -> *const u8 {
+    with_client(handle, ptr::null(), |c| {
+        c.inner
+            .pending_chunk_jobs(chunk_id)
+            .map_or(ptr::null(), non_empty_ptr)
+    })
+}
+
+/// Returns the byte length of the packed worker tile-job batch for `chunk_id`.
+// SAFETY: No other symbol in the final linked artifact shares this name.
+#[unsafe(no_mangle)]
+pub extern "C" fn wprsc_web_chunk_jobs_len(handle: ClientHandle, chunk_id: u32) -> usize {
+    with_client(handle, 0, |c| {
+        c.inner.pending_chunk_jobs(chunk_id).map_or(0, <[u8]>::len)
+    })
+}
+
+/// Completes a pending streaming worker tile chunk (`27.1`).
 ///
 /// # Safety
 /// If `len > 0`, `ptr` must be valid for reads of `len` initialized bytes, not
 /// concurrently mutated, and disjoint from internal WASM client buffers.
 // SAFETY: No other symbol in the final linked artifact shares this name.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wprsc_web_finish_parallel_frame(
+pub unsafe extern "C" fn wprsc_web_finish_tile_chunk(
     handle: ClientHandle,
-    job_id_lo: u32,
-    job_id_hi: u32,
+    frame_id_lo: u32,
+    frame_id_hi: u32,
+    chunk_id: u32,
     ptr: *const u8,
     len: usize,
 ) -> i32 {
-    let job_id = u64::from(job_id_lo) | (u64::from(job_id_hi) << 32);
+    let frame_id = u64::from(frame_id_lo) | (u64::from(frame_id_hi) << 32);
     // SAFETY: Forwarded from function precondition.
     let Some(bytes) = (unsafe { read_slice(ptr, len) }) else {
         return -1;
     };
     with_client_mut(handle, -1, |c| {
-        match c.inner.finish_parallel_frame(job_id, bytes) {
+        match c.inner.finish_tile_chunk(frame_id, chunk_id, bytes) {
+            Ok(()) => 0,
+            Err(err) => c.record_error(err),
+        }
+    })
+}
+
+/// Decodes a pending streaming tile chunk inline on the main thread if Web
+/// Workers crashed or timed out, keeping S3-FIFO state coherent.
+// SAFETY: No other symbol in the final linked artifact shares this name.
+#[unsafe(no_mangle)]
+pub extern "C" fn wprsc_web_fallback_tile_chunk(
+    handle: ClientHandle,
+    frame_id_lo: u32,
+    frame_id_hi: u32,
+    chunk_id: u32,
+) -> i32 {
+    let frame_id = u64::from(frame_id_lo) | (u64::from(frame_id_hi) << 32);
+    with_client_mut(handle, -1, |c| {
+        match c.inner.fallback_tile_chunk(frame_id, chunk_id) {
             Ok(()) => 0,
             Err(err) => c.record_error(err),
         }
