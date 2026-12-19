@@ -260,3 +260,72 @@ fn test_session_lock_pointer_removal_and_surface_client_cleanup() {
     );
     assert!(state.is_empty());
 }
+
+#[test]
+fn test_deactivate_matching_for_toplevel_escape_preserves_persistent_and_other_toplevels() {
+    let mut state: ClientPointerConstraintState<u32> = ClientPointerConstraintState::new();
+    let t1_root = surface(1, 10);
+    let t1_sub = surface(1, 11);
+    let t1_pending_one = surface(1, 12);
+    let t2_root = surface(1, 20);
+
+    let id_persist = PointerConstraintId(1);
+    let id_active_oneshot = PointerConstraintId(2);
+    let id_pending_oneshot = PointerConstraintId(3);
+    let id_other_toplevel = PointerConstraintId(4);
+
+    state.upsert_create(
+        id_persist,
+        t1_root,
+        PointerConstraintKind::Locked,
+        PointerConstraintLifetime::Persistent,
+        None,
+    );
+    state.upsert_create(
+        id_active_oneshot,
+        t1_sub,
+        PointerConstraintKind::Confined,
+        PointerConstraintLifetime::Oneshot,
+        None,
+    );
+    state.upsert_create(
+        id_pending_oneshot,
+        t1_pending_one,
+        PointerConstraintKind::Locked,
+        PointerConstraintLifetime::Oneshot,
+        None,
+    );
+    state.upsert_create(
+        id_other_toplevel,
+        t2_root,
+        PointerConstraintKind::Locked,
+        PointerConstraintLifetime::Persistent,
+        None,
+    );
+
+    assert!(state.on_host_active(id_persist, 10, false));
+    assert!(state.on_host_active(id_active_oneshot, 10, false));
+    assert!(state.on_host_active(id_other_toplevel, 10, false));
+
+    let belongs_to_t1 = |s: ClientSurface| s == t1_root || s == t1_sub || s == t1_pending_one;
+    let (all_matching, deactivated) = state.deactivate_matching(belongs_to_t1);
+    assert_eq!(
+        all_matching,
+        vec![id_persist, id_active_oneshot, id_pending_oneshot]
+    );
+    assert_eq!(deactivated, vec![id_persist, id_active_oneshot]);
+
+    // Active Oneshot became defunct; Persistent & never-activated Oneshot remain
+    // for re-materialization on re-grab, and t2 remains active untouched.
+    assert_eq!(state.get(id_active_oneshot), None);
+    assert_eq!(state.get(id_persist).unwrap().active_pointer, None);
+    assert_eq!(state.get(id_pending_oneshot).unwrap().active_pointer, None);
+    assert_eq!(
+        state.get(id_other_toplevel).unwrap().active_pointer,
+        Some(10)
+    );
+    assert_eq!(
+        state.matching_ids_sorted(belongs_to_t1),
+        vec![id_persist, id_pending_oneshot]
+    );
+}

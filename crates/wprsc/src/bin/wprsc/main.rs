@@ -34,6 +34,7 @@ use wprs_protocol::args::HostColor;
 use wprs_protocol::args::JpegQuality;
 use wprs_protocol::args::TileCacheL1MiB;
 use wprs_protocol::args::TileCacheL2MiB;
+use wprs_protocol::args::UngrabChord;
 use wprs_protocol::control_server;
 use wprs_protocol::prelude::*;
 use wprs_protocol::serialization::ClientConnectOptions;
@@ -114,6 +115,8 @@ wprs_protocol::define_bin_config! {
         pub open_url_command: Option<String> = None => args::open_url_command(),
         pub allow_file_dnd: bool = false => args::allow_file_dnd(),
         pub debug_overlay: bool = false => args::debug_overlay(),
+        pub fullscreen: bool = false => args::fullscreen(),
+        pub ungrab_chord: UngrabChord = UngrabChord::default() => args::ungrab_chord(),
         pub record_wire: Option<PathBuf> = None => args::record_wire(),
         pub av_sync_shm: Option<PathBuf> = None => args::av_sync_shm(),
     }
@@ -329,6 +332,8 @@ fn main() -> Result<()> {
         open_url_command: config.open_url_command,
         allow_file_dnd: config.allow_file_dnd,
         debug_overlay: config.debug_overlay,
+        fullscreen: config.fullscreen,
+        ungrab_chord: config.ungrab_chord,
         record_wire: config.record_wire,
         av_sync_shm: config.av_sync_shm,
     };

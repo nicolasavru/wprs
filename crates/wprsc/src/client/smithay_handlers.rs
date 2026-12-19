@@ -185,8 +185,10 @@ use crate::client::pointer_coalescer::PointerCoalesceContext;
 use crate::client::server_handlers::is_resize_edge_cursor;
 use crate::client::subsurface;
 use crate::client::sync_and_commit_toplevel_border_if_changed;
+use crate::client::ungrab_chord::KeyPressOutcome;
 use crate::client::window_border::BorderSyncContext;
 use crate::client::xdg_shell::HostToplevelDecorationData;
+use crate::client::xdg_shell::should_retry_post_restore_fullscreen;
 use crate::local_dmabuf::DmabufV3SyncData;
 use crate::local_dmabuf::HostDmabufParamsData;
 use crate::local_dmabuf::HostDmabufParamsFactoryData;
@@ -627,6 +629,7 @@ impl WindowHandler for WprsClientState {
         let now = Instant::now();
         let mut wire_configure =
             ToplevelConfigure::from_sctk_configure(&surface_id, configure, serial);
+        let client_fullscreen = self.client_fullscreen;
         let (was_configured, configure_to_send, arm_timer, pause_transition) = {
             let Ok(surface) = client.surface(&surface_id) else {
                 return;
@@ -642,10 +645,22 @@ impl WindowHandler for WprsClientState {
                 sync_and_commit_toplevel_border_if_changed(client, surface_id, &border_ctx);
                 return;
             }
-            wire_configure.session_restored =
-                std::mem::take(&mut toplevel.pending_session_restored);
+            let session_restored = std::mem::take(&mut toplevel.pending_session_restored);
+            wire_configure.session_restored = session_restored;
             let was_configured = std::mem::replace(&mut toplevel.configured, true);
             let was_pending = toplevel.resize_pacer.pending_deadline().is_some();
+            if should_retry_post_restore_fullscreen(
+                client_fullscreen,
+                session_restored,
+                was_configured,
+                wire_configure.state.is_fullscreen(),
+                toplevel.fullscreen,
+                toplevel.post_restore_fullscreen_retried,
+            ) {
+                toplevel.post_restore_fullscreen_retried = true;
+                toplevel.on_fullscreen_request(true);
+                toplevel.local_window.set_fullscreen(None);
+            }
             let configure_to_send = toplevel.resize_pacer.on_configure(
                 wire_configure,
                 is_resizing,
@@ -947,6 +962,7 @@ impl KeyboardHandler for WprsClientState {
         };
         let surface_id = target.surface;
         self.input.host_keyboard_focus = Some((target, serial));
+        self.input.ungrab_chord.reset();
         if self.is_session_locked() || self.is_surface_detached(target.client, surface_id) {
             self.input.sent_pressed_keys.clear();
             return;
@@ -996,6 +1012,8 @@ impl KeyboardHandler for WprsClientState {
     ) {
         let target = self.object_bimap.get_by_right(&surface.id()).copied();
         self.input.host_keyboard_focus = None;
+        self.input.current_modifiers = Modifiers::default();
+        self.input.ungrab_chord.reset();
         self.input.sent_pressed_keys.clear();
         if self.transport_closed
             || target.is_some_and(|cs| self.is_surface_detached(cs.client, cs.surface))
@@ -1023,10 +1041,25 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
-        let now = Instant::now();
-        if self.is_input_suppressed(BootTime::now()) || self.is_keyboard_focus_detached() {
+        if self.transport_closed || self.is_session_locked() || self.is_keyboard_focus_detached() {
             return;
         }
+        let boot_now = BootTime::now();
+        let now_ns = u64::try_from(boot_now.as_duration().as_nanos()).unwrap_or(u64::MAX);
+        if self.input.ungrab_chord.on_key_press(
+            now_ns,
+            self.input.current_modifiers,
+            event.keysym,
+            event.raw_code,
+        ) == KeyPressOutcome::SwallowAndToggle
+        {
+            self.toggle_local_grab_for_focused_toplevel();
+            return;
+        }
+        if self.is_input_stalled(boot_now) {
+            return;
+        }
+        let now = Instant::now();
         self.flush_pending_pointer_events(now);
         self.input.last_implicit_grab_serial = Some(serial);
         self.input.sent_pressed_keys.insert(event.raw_code);
@@ -1059,6 +1092,9 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
+        if self.input.ungrab_chord.on_key_repeat(event.raw_code) {
+            return;
+        }
         let now = Instant::now();
         if self.is_input_suppressed(BootTime::now()) || self.is_keyboard_focus_detached() {
             return;
@@ -1093,6 +1129,15 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
+        let now = BootTime::now();
+        let now_ns = u64::try_from(now.as_duration().as_nanos()).unwrap_or(u64::MAX);
+        if self
+            .input
+            .ungrab_chord
+            .on_key_release(now_ns, event.raw_code)
+        {
+            return;
+        }
         let was_sent = self.input.sent_pressed_keys.remove(&event.raw_code);
         if self.transport_closed || self.is_keyboard_focus_detached() {
             return;
@@ -1164,20 +1209,21 @@ impl KeyboardHandler for WprsClientState {
             )));
     }
 
-    #[instrument(skip(self, _conn, _qh, _keyboard, _modifiers), level = "debug")]
+    #[instrument(skip(self, _conn, _qh, _keyboard, modifiers), level = "debug")]
     fn update_modifiers(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _keyboard: &WlKeyboard,
         serial: u32,
-        _modifiers: Modifiers,
+        modifiers: Modifiers,
         raw_modifiers: RawModifiers,
         variant: u32,
     ) {
         if self.is_session_locked() {
             return;
         }
+        self.input.current_modifiers = modifiers;
         let raw_modifiers = SerRawModifiers::from_sctk(raw_modifiers);
         self.input.last_modifiers = Some((serial, raw_modifiers, variant));
         if self.transport_closed || self.is_keyboard_focus_detached() {
