@@ -24,14 +24,23 @@ fn viewport_request_and_commit_validation() {
         validate_set_source(0.0, 1.5, 10.0, 20.0),
         Ok(Some((0.0, 1.5, 10.0, 20.0)))
     );
-    assert_eq!(validate_set_source(-1.0, 0.0, 10.0, 10.0), Err(()));
-    assert_eq!(validate_set_source(0.0, 0.0, 0.0, 10.0), Err(()));
-    assert_eq!(validate_set_source(0.0, 0.0, f64::NAN, 10.0), Err(()));
+    assert_eq!(
+        validate_set_source(-1.0, 0.0, 10.0, 10.0),
+        Err(ViewportBadValue)
+    );
+    assert_eq!(
+        validate_set_source(0.0, 0.0, 0.0, 10.0),
+        Err(ViewportBadValue)
+    );
+    assert_eq!(
+        validate_set_source(0.0, 0.0, f64::NAN, 10.0),
+        Err(ViewportBadValue)
+    );
 
     assert_eq!(validate_set_destination(-1, -1), Ok(None));
     assert_eq!(validate_set_destination(100, 50), Ok(Some((100, 50))));
-    assert_eq!(validate_set_destination(-1, 50), Err(()));
-    assert_eq!(validate_set_destination(0, 50), Err(()));
+    assert_eq!(validate_set_destination(-1, 50), Err(ViewportBadValue));
+    assert_eq!(validate_set_destination(0, 50), Err(ViewportBadValue));
 
     let vp_ok = InnerViewportState {
         src: Some((0.0, 0.0, 50.0, 40.0)),

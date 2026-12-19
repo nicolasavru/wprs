@@ -180,6 +180,10 @@ impl BufferMetadata {
         (self.height as usize) * (self.stride as usize)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn validate(&self) -> Result<usize> {
         const MAX_SHM_BUFFER_BYTES: i32 = i32::MAX - 63;
 
@@ -462,7 +466,6 @@ impl Region {
         }
     }
 
-    #[cfg(test)]
     pub fn rects(&self) -> &[RegionRect] {
         &self.rects
     }

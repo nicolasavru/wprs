@@ -438,7 +438,7 @@ pub(crate) struct HwDecodedVideoFrame {
 /// Pure-Rust AV1 physical DPB slot tracker mapping AV1's 8 logical reference
 /// frame slots (`refresh_frame_flags`) onto `num_dpb_slots` physical DPB layers.
 #[derive(Clone, Debug)]
-pub(crate) struct Av1DpbSlotTracker {
+pub struct Av1DpbSlotTracker {
     num_dpb_slots: usize,
     /// Maps each of AV1's 8 virtual reference slots -> physical DPB slot index.
     virtual_to_physical: [Option<usize>; 8],
@@ -449,17 +449,17 @@ pub(crate) struct Av1DpbSlotTracker {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Av1PhysicalSlotInfo {
-    pub(crate) frame_type: u8,
-    pub(crate) ref_frame_sign_bias: u8,
-    pub(crate) order_hint: u8,
-    pub(crate) saved_order_hints: [u8; 8],
-    pub(crate) disable_frame_end_update_cdf: bool,
-    pub(crate) segmentation_enabled: bool,
+pub struct Av1PhysicalSlotInfo {
+    pub frame_type: u8,
+    pub ref_frame_sign_bias: u8,
+    pub order_hint: u8,
+    pub saved_order_hints: [u8; 8],
+    pub disable_frame_end_update_cdf: bool,
+    pub segmentation_enabled: bool,
 }
 
 impl Av1DpbSlotTracker {
-    pub(crate) fn new(num_dpb_slots: usize) -> Self {
+    pub fn new(num_dpb_slots: usize) -> Self {
         let count = num_dpb_slots.clamp(2, MAX_VIDEO_DPB_SLOTS);
         Self {
             num_dpb_slots: count,
@@ -470,19 +470,19 @@ impl Av1DpbSlotTracker {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.virtual_to_physical = [None; 8];
         self.physical_meta.fill(None);
         self.next_alloc_cursor = 0;
         self.needs_session_reset = true;
     }
 
-    pub(crate) fn needs_session_reset(&self) -> bool {
+    pub fn needs_session_reset(&self) -> bool {
         self.needs_session_reset
     }
 
     /// Physical DPB slots currently referenced by any virtual AV1 slot.
-    pub(crate) fn active_physical_slots(&self) -> Vec<usize> {
+    pub fn active_physical_slots(&self) -> Vec<usize> {
         let mut active = Vec::new();
         for slot in self.virtual_to_physical.into_iter().flatten() {
             if !active.contains(&slot) {
@@ -494,11 +494,7 @@ impl Av1DpbSlotTracker {
 
     /// Maps AV1 `ref_frame_idx[0..7]` to `reference_name_slot_indices[0..7]`
     /// (`-1` for unused or intra frames).
-    pub(crate) fn reference_name_slot_indices(
-        &self,
-        is_intra: bool,
-        ref_frame_idx: &[u8; 7],
-    ) -> [i32; 7] {
+    pub fn reference_name_slot_indices(&self, is_intra: bool, ref_frame_idx: &[u8; 7]) -> [i32; 7] {
         if is_intra {
             return [-1; 7];
         }
@@ -517,7 +513,7 @@ impl Av1DpbSlotTracker {
     ///
     /// Returns `None` if every physical DPB slot is pinned so callers never
     /// clobber an active reference slot (`VUID-vkCmdDecodeVideoKHR-referenceNameSlotIndices-09262`).
-    pub(crate) fn pick_setup_slot(
+    pub fn pick_setup_slot(
         &self,
         refresh_frame_flags: u8,
         is_keyframe: bool,
@@ -549,11 +545,11 @@ impl Av1DpbSlotTracker {
         None
     }
 
-    pub(crate) fn physical_meta(&self, slot: usize) -> Option<Av1PhysicalSlotInfo> {
+    pub fn physical_meta(&self, slot: usize) -> Option<Av1PhysicalSlotInfo> {
         self.physical_meta.get(slot).copied().flatten()
     }
 
-    pub(crate) fn commit(
+    pub fn commit(
         &mut self,
         setup_slot: usize,
         refresh_frame_flags: u8,
@@ -575,7 +571,7 @@ impl Av1DpbSlotTracker {
 /// Pure-Rust H.264 / H.265 DPB slot tracker supporting sliding-window eviction
 /// (`V3` H.264 `max_num_ref_frames`) and active-RPS eviction (`V3` H.265).
 #[derive(Clone, Debug)]
-pub(crate) struct H26xDpbSlotTracker {
+pub struct H26xDpbSlotTracker {
     num_dpb_slots: usize,
     slots: Vec<Option<(H26xPhysicalSlotInfo, u64)>>,
     next_age: u64,
@@ -584,13 +580,13 @@ pub(crate) struct H26xDpbSlotTracker {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct H26xPhysicalSlotInfo {
-    pub(crate) frame_num: u16,
-    pub(crate) poc: i32,
+pub struct H26xPhysicalSlotInfo {
+    pub frame_num: u16,
+    pub poc: i32,
 }
 
 impl H26xDpbSlotTracker {
-    pub(crate) fn new(num_dpb_slots: usize) -> Self {
+    pub fn new(num_dpb_slots: usize) -> Self {
         let count = num_dpb_slots.clamp(2, MAX_VIDEO_DPB_SLOTS);
         Self {
             num_dpb_slots: count,
@@ -601,19 +597,19 @@ impl H26xDpbSlotTracker {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.slots.fill(None);
         self.next_age = 1;
         self.cursor = 0;
         self.needs_session_reset = true;
     }
 
-    pub(crate) fn needs_session_reset(&self) -> bool {
+    pub fn needs_session_reset(&self) -> bool {
         self.needs_session_reset
     }
 
     /// Active DPB reference slots ordered from newest to oldest insertion age.
-    pub(crate) fn active_slots(&self) -> Vec<(usize, H26xPhysicalSlotInfo)> {
+    pub fn active_slots(&self) -> Vec<(usize, H26xPhysicalSlotInfo)> {
         let mut active: Vec<(usize, H26xPhysicalSlotInfo, u64)> = self
             .slots
             .iter()
@@ -626,7 +622,7 @@ impl H26xDpbSlotTracker {
 
     /// Picks a free (or oldest evictable) DPB slot for the current frame without
     /// overwriting any slot in `protected_slots`.
-    pub(crate) fn pick_setup_slot(&self, is_idr: bool, protected_slots: &[usize]) -> usize {
+    pub fn pick_setup_slot(&self, is_idr: bool, protected_slots: &[usize]) -> usize {
         if is_idr {
             return 0;
         }
@@ -652,7 +648,7 @@ impl H26xDpbSlotTracker {
 
     /// H.264 §8.2.5.3 sliding-window eviction: drops oldest reference slots
     /// until at most `max_refs` slots remain occupied (`V3`).
-    pub(crate) fn evict_to_max_refs(&mut self, max_refs: usize, keep_slot: usize) {
+    pub fn evict_to_max_refs(&mut self, max_refs: usize, keep_slot: usize) {
         let limit = max_refs.clamp(1, self.num_dpb_slots);
         loop {
             let occupied = self.slots.iter().filter(|s| s.is_some()).count();
@@ -676,7 +672,7 @@ impl H26xDpbSlotTracker {
 
     /// H.265 §8.3.2 active-RPS eviction: removes any DPB slot whose POC is not
     /// present in the current picture's reference picture set (`V3`).
-    pub(crate) fn retain_only_pocs(&mut self, allowed_pocs: &[i32]) {
+    pub fn retain_only_pocs(&mut self, allowed_pocs: &[i32]) {
         for slot in &mut self.slots {
             if let Some((info, _)) = *slot
                 && !allowed_pocs.contains(&info.poc)
@@ -686,7 +682,7 @@ impl H26xDpbSlotTracker {
         }
     }
 
-    pub(crate) fn commit(
+    pub fn commit(
         &mut self,
         setup_slot: usize,
         is_idr: bool,
@@ -713,7 +709,7 @@ impl H26xDpbSlotTracker {
 /// either the slice's parsed explicit short-term RPS POC lists (`V3`) or, when
 /// `explicit_before_pocs`/`explicit_after_pocs` are absent (e.g. inter-RPS
 /// prediction), from `active_refs` sorted by POC distance.
-pub(crate) fn populate_h265_ref_pic_sets(
+pub fn populate_h265_ref_pic_sets(
     current_poc: i32,
     active_refs: &[(usize, H26xPhysicalSlotInfo)],
     explicit_before_pocs: Option<&[i32]>,

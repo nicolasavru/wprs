@@ -68,7 +68,7 @@ pub const MIN_RESAMPLE_RATIO: f64 = 0.995;
 pub const MAX_RESAMPLE_RATIO: f64 = 1.005;
 
 const CATCHUP_SLACK_FRAMES: usize = 2;
-const MAX_JITTER_ESTIMATE_SEQ_STEP: i32 = 64;
+const MAX_JITTER_ESTIMATE_SEQ_STEP: u32 = 64;
 const MAX_TICKS_PER_WAKE: usize = 4;
 const PI_KP: f64 = 0.002;
 const PI_KI: f64 = 0.000_04;
@@ -390,7 +390,7 @@ impl JitterBuffer {
         if seq_delta == 0 {
             return;
         }
-        if seq_delta.abs() <= MAX_JITTER_ESTIMATE_SEQ_STEP {
+        if seq_delta.unsigned_abs() <= MAX_JITTER_ESTIMATE_SEQ_STEP {
             let expected_ms = f64::from(seq_delta) * f64::from(self.config.frame_duration_ms);
             let actual_ms = now_ms - prev_ms;
             let transit_diff = (actual_ms - expected_ms).abs();
@@ -402,7 +402,7 @@ impl JitterBuffer {
                 self.steady_frames = 0;
             }
         }
-        if seq_delta > 0 || seq_delta.abs() > MAX_JITTER_ESTIMATE_SEQ_STEP {
+        if seq_delta > 0 || seq_delta.unsigned_abs() > MAX_JITTER_ESTIMATE_SEQ_STEP {
             self.last_transit = Some((seq, now_ms));
         }
     }
@@ -535,7 +535,7 @@ impl JitterBuffer {
                 }
                 let diff = seq_diff(seq, self.next_seq);
                 if diff < 0 {
-                    if -diff <= self.config.max_frames as i32 {
+                    if diff.unsigned_abs() <= self.config.max_frames as u32 {
                         self.next_seq = seq;
                     } else {
                         self.packets_dropped_late += 1;
@@ -579,7 +579,7 @@ impl JitterBuffer {
 
                 if diff < 0 {
                     self.packets_dropped_late += 1;
-                    if -diff <= self.config.max_frames as i32 {
+                    if diff.unsigned_abs() <= self.config.max_frames as u32 {
                         self.bump_target_on_impairment();
                     }
                     return;

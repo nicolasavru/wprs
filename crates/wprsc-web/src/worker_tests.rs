@@ -175,3 +175,13 @@ fn worker_dict_sync_roundtrip_and_reset() {
     worker.apply_dict_sync(&reset).unwrap();
     assert_eq!(worker.active_dict_count(), 0);
 }
+
+#[test]
+fn parse_worker_tile_batch_rejects_inflated_count_without_oom() {
+    let mut malformed = [0u8; 32];
+    malformed[0..4].copy_from_slice(&0x7473_6f48u32.to_le_bytes());
+    assert!(parse_worker_tile_batch(&malformed).is_err());
+
+    malformed[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(parse_worker_tile_batch(&malformed).is_err());
+}

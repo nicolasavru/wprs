@@ -72,7 +72,7 @@ use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
 
 /// Maximum number of `SHAPE` rectangles retained or emitted per window kind or
 /// `SK::BOUNDING ∩ SK::INPUT` intersection before collapsing to a bounding box.
-pub(crate) const MAX_SHAPE_RECTS: usize = 256;
+pub const MAX_SHAPE_RECTS: usize = 256;
 
 /// Maximum cumulative pixel area processed across `bounding_rects` inside
 /// [`apply_bounding_shape_mask`] before collapsing to a single bounding box.
@@ -119,7 +119,7 @@ fn rects_bounding_box(rects: &[X11Rectangle]) -> Option<X11Rectangle> {
 
 /// Caps a `SHAPE` rectangle list to [`MAX_SHAPE_RECTS`], collapsing larger
 /// lists to their single bounding box while preserving empty shapes as empty.
-pub(crate) fn cap_shape_rects(rects: Vec<X11Rectangle>) -> Vec<X11Rectangle> {
+pub fn cap_shape_rects(rects: Vec<X11Rectangle>) -> Vec<X11Rectangle> {
     if rects.len() <= MAX_SHAPE_RECTS {
         return rects;
     }
@@ -137,7 +137,7 @@ fn cap_shape_rects_ref(rects: &[X11Rectangle]) -> Cow<'_, [X11Rectangle]> {
 /// Action to synchronize a reparented frame window's `SK::INPUT` mask with its
 /// client window's effective X11 shape (`SK::BOUNDING ∩ SK::INPUT`).
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(crate) enum FrameInputShapeAction {
+pub enum FrameInputShapeAction {
     Reset { frame_win: u32 },
     FromBounding { frame_win: u32, client_win: u32 },
     FromInput { frame_win: u32, client_win: u32 },
@@ -217,7 +217,7 @@ pub(crate) fn should_mirror_initial_input_shape(
 
 /// Plans how a reparented frame window's `SK::INPUT` mask should reflect its
 /// client window's active `SK::BOUNDING` and custom `SK::INPUT` shapes.
-pub(crate) fn plan_frame_input_shape(
+pub fn plan_frame_input_shape(
     frame_win: Option<u32>,
     client_win: u32,
     has_bounding: bool,
@@ -248,7 +248,7 @@ pub(crate) fn plan_frame_input_shape(
 /// `bounding_rects` are copied from `src`, with alpha forced to `0xFF` when
 /// `force_opaque_alpha` is `true` (for `Xrgb8888` source buffers whose X byte
 /// is undefined).
-pub(crate) fn apply_bounding_shape_mask(
+pub fn apply_bounding_shape_mask(
     src: &[u8],
     dst: &mut [u8],
     width: i32,
@@ -333,7 +333,7 @@ pub(crate) fn apply_bounding_shape_mask(
 
 /// Builds a masked `ARGB8888` [`RetainedBuffer`] from `unmasked` and
 /// `bounding_rects` (used while detached from the outer Wayland compositor).
-pub(crate) fn masked_retained_buffer(
+pub fn masked_retained_buffer(
     unmasked: &RetainedBuffer,
     bounding_rects: &[X11Rectangle],
 ) -> Option<RetainedBuffer> {
@@ -373,8 +373,8 @@ fn scaled_region_rect(x0: i32, y0: i32, x1: i32, y1: i32, scale: f64) -> Option<
     let sy0 = (f64::from(y0) / scale).floor() as i32;
     let sx1 = (f64::from(x1) / scale).ceil() as i32;
     let sy1 = (f64::from(y1) / scale).ceil() as i32;
-    let w = sx1 - sx0;
-    let h = sy1 - sy0;
+    let w = sx1.saturating_sub(sx0);
+    let h = sy1.saturating_sub(sy0);
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -390,7 +390,7 @@ fn scaled_region_rect(x0: i32, y0: i32, x1: i32, y1: i32, scale: f64) -> Option<
 ///
 /// Returns `None` when neither shape is active so callers preserve `Xwayland`'s
 /// own `wl_surface` input region.
-pub(crate) fn x11_shape_input_region(
+pub fn x11_shape_input_region(
     bounding_rects: Option<&[X11Rectangle]>,
     input_rects: Option<&[X11Rectangle]>,
     scale: f64,

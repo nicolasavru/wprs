@@ -597,7 +597,7 @@ fn pam_error_string(
 }
 
 /// Parses a `"KEY=VALUE"` entry from `pam_getenvlist`.
-pub(crate) fn parse_pam_env_entry(raw: &str) -> Option<(String, String)> {
+pub fn parse_pam_env_entry(raw: &str) -> Option<(String, String)> {
     let (key, val) = raw.split_once('=')?;
     if key.is_empty() {
         return None;

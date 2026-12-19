@@ -1,0 +1,5 @@
+org.example.term
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Exec=foot --title "Hello World" %U

@@ -396,3 +396,38 @@ fn fractional_resampler_refills_underbuffered_playing_queue_without_plc() {
         frame_samples,
     );
 }
+
+#[test]
+fn push_audio_handles_half_u32_sequence_jump_without_overflow() {
+    let cfg = JitterConfig::try_new(2, 12, 3, 3).unwrap();
+    let mut jb = JitterBuffer::new(cfg);
+
+    // Priming state: exact i32::MIN sequence distance (0x8000_0000) must not
+    // overflow `.abs()` / unary negation or poison the EWMA jitter estimate.
+    jb.push_audio(10, vec![1], Duration::from_millis(0));
+    jb.push_audio(
+        10u32.wrapping_add(0x8000_0000),
+        vec![2],
+        Duration::from_millis(20),
+    );
+    assert_eq!(jb.stats().packets_dropped_late, 1);
+    assert_eq!(jb.jitter_ms(), 0.0);
+
+    // Advance into Playing state and verify the same half-space jump is
+    // dropped cleanly without bumping target depth or panicking.
+    jb.push_audio(11, vec![3], Duration::from_millis(40));
+    jb.push_audio(12, vec![4], Duration::from_millis(60));
+    assert!(matches!(
+        jb.tick_playout(),
+        PlayoutDecision::DecodePacket(_)
+    ));
+    assert!(jb.is_playing());
+    let target_before = jb.target_frames();
+    jb.push_audio(
+        11u32.wrapping_add(0x8000_0000),
+        vec![5],
+        Duration::from_millis(80),
+    );
+    assert_eq!(jb.stats().packets_dropped_late, 2);
+    assert_eq!(jb.target_frames(), target_before);
+}

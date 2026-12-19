@@ -92,7 +92,7 @@ pub(crate) fn should_attach_activation_serial(
 }
 
 /// Validates a `_NET_STARTUP_ID` or `xdg_activation_token_v1` token string.
-pub(crate) fn validate_activation_token(raw: &str) -> Option<&str> {
+pub fn validate_activation_token(raw: &str) -> Option<&str> {
     if raw.is_empty()
         || raw.len() > MAX_WAYLAND_METADATA_BYTES
         || raw.chars().any(|c| c == '\0' || c.is_control())
@@ -338,10 +338,10 @@ pub(crate) const fn argb_unpremul_to_premul(px: u32) -> u32 {
 /// Selected square icon extracted from an X11 `_NET_WM_ICON` `CARDINAL[]`
 /// property, encoded as native-endian premultiplied `ARGB8888` bytes.
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct ParsedWmIcon {
-    pub(crate) size: u32,
-    pub(crate) argb8888: Vec<u8>,
-    pub(crate) digest: u64,
+pub struct ParsedWmIcon {
+    pub size: u32,
+    pub argb8888: Vec<u8>,
+    pub digest: u64,
 }
 
 fn is_better_icon_size(candidate: u32, current: u32, target: u32) -> bool {
@@ -357,7 +357,7 @@ fn is_better_icon_size(candidate: u32, current: u32, target: u32) -> bool {
 /// overflow/truncation, skips non-square or oversized frames (`>
 /// MAX_TOPLEVEL_ICON_DIM`), scans at most 64 frames, and returns the best match
 /// for `preferred_sizes` (smallest square `>= target`, else largest square).
-pub(crate) fn parse_best_net_wm_icon(
+pub fn parse_best_net_wm_icon(
     words: &[u32],
     preferred_sizes: Option<&[u32]>,
 ) -> Option<ParsedWmIcon> {

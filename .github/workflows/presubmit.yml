@@ -169,6 +169,24 @@ jobs:
       - run: cargo test --manifest-path wlcs/Cargo.toml --locked --release
       - run: ./wlcs/run_wlcs.sh
 
+  fuzz-corpus-smoke:
+    name: Fuzz seed corpus smoke replay
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master (2026-12-10)
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz-corpus-smoke
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
+      - run: cargo +nightly test --manifest-path fuzz/Cargo.toml --locked --test corpus_smoke
+
   asan-ubsan:
     name: ASan + UBSan (--lib & e2e)
     runs-on: ubuntu-26.04
@@ -352,6 +370,7 @@ jobs:
           toolchain: nightly
           components: rustfmt
       - run: cargo +nightly fmt --all -- --check
+      - run: cargo +nightly fmt --manifest-path fuzz/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path wlcs/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path fidofwd/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path audiofwd/Cargo.toml --all -- --check
@@ -374,6 +393,7 @@ jobs:
       - run: cargo +nightly clippy --workspace --locked --all-targets --no-default-features -- -D warnings
       - run: cargo +nightly clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - run: cargo +nightly clippy --manifest-path fuzz/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path wlcs/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path fidofwd/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
@@ -482,6 +502,7 @@ jobs:
       - run: cargo +nightly clippy --workspace --locked --all-targets --no-default-features -- -D warnings
       - run: cargo +nightly clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - run: cargo +nightly clippy --manifest-path fuzz/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path wlcs/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path fidofwd/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
@@ -541,6 +562,9 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny --workspace --locked --all-features check licenses bans sources
+      # `fuzz` pulls `libfuzzer-sys` (`NCSA` license, intentionally absent from
+      # root `deny.toml`'s production allowlist), so enforce `bans` and `sources`.
+      - run: cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml --locked check bans sources
       - run: cargo deny --manifest-path wlcs/Cargo.toml --config deny.toml --locked check licenses bans sources
       - run: cargo deny --manifest-path fidofwd/Cargo.toml --config deny.toml --locked check licenses bans sources
       - run: cargo deny --manifest-path audiofwd/Cargo.toml --config deny.toml --locked --all-features check licenses bans sources

@@ -97,15 +97,15 @@ pub(crate) mod keyboard_grab;
 #[cfg(all(test, not(miri)))]
 pub(crate) mod proxy_test_harness;
 pub mod reconnect;
-pub(crate) mod scaling;
-pub(crate) mod shape;
+pub mod scaling;
+pub mod shape;
 pub(crate) mod tablet;
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
-pub(crate) mod window_extras;
+pub mod window_extras;
 pub mod wmname;
-pub(crate) mod xsettings;
+pub mod xsettings;
 pub mod xwayland;
 
 use client::Role;
@@ -159,17 +159,17 @@ use xsettings::XftSettings;
 /// Maximum UTF-8 byte length forwarded for X11 window titles and `WM_CLASS`
 /// `app_id` strings over the outer Wayland socket (well under `wayland-backend`'s
 /// 4096-byte message buffer limit).
-pub(crate) const MAX_WAYLAND_METADATA_BYTES: usize = 2048;
+pub const MAX_WAYLAND_METADATA_BYTES: usize = 2048;
 
 /// Maximum Unicode scalar value count rendered in an `AdwaitaFrame` titlebar
 /// (including the trailing ellipsis when truncated).
-pub(crate) const MAX_FRAME_TITLE_CHARS: usize = 256;
+pub const MAX_FRAME_TITLE_CHARS: usize = 256;
 
 /// Maximum UTF-8 byte length of a single forwarded MIME type (per RFC 6838).
-pub(crate) const MAX_WAYLAND_MIME_BYTES: usize = 256;
+pub const MAX_WAYLAND_MIME_BYTES: usize = 256;
 
 /// Maximum number of MIME types forwarded in a single selection or DnD offer.
-pub(crate) const MAX_WAYLAND_MIME_COUNT: usize = 256;
+pub const MAX_WAYLAND_MIME_COUNT: usize = 256;
 
 /// Maximum payload size (16 MiB) transcoded between X11 `STRING` (ISO-8859-1)
 /// and Wayland `text/plain;charset=utf-8`.
@@ -179,7 +179,7 @@ const MAX_TRANSCODED_SELECTION_BYTES: usize = 16 * 1024 * 1024;
 /// before sending it over Wayland: truncates at the first interior NUL byte,
 /// strips control characters, and caps UTF-8 byte length at `max_bytes` on a
 /// valid char boundary.
-pub(crate) fn sanitize_wayland_string(raw: &str, max_bytes: usize) -> String {
+pub fn sanitize_wayland_string(raw: &str, max_bytes: usize) -> String {
     let before_nul = raw.split('\0').next().unwrap_or("");
     let mut out = String::new();
     for ch in before_nul.chars() {
@@ -198,7 +198,7 @@ pub(crate) fn sanitize_wayland_string(raw: &str, max_bytes: usize) -> String {
 /// Sanitizes and truncates an X11 window title for `AdwaitaFrame::set_title`
 /// to at most [`MAX_FRAME_TITLE_CHARS`] Unicode scalar values (appending `'…'`
 /// when truncated) so huge titles cannot allocate unbounded title pixmaps.
-pub(crate) fn truncate_frame_title(raw: &str) -> String {
+pub fn truncate_frame_title(raw: &str) -> String {
     let sanitized = sanitize_wayland_string(raw, MAX_WAYLAND_METADATA_BYTES);
     let mut chars = sanitized.chars();
     let mut out = String::new();
@@ -220,7 +220,7 @@ pub(crate) fn truncate_frame_title(raw: &str) -> String {
 /// Wayland, rejecting empty strings, NUL bytes, control characters, whitespace,
 /// entries longer than [`MAX_WAYLAND_MIME_BYTES`], and internal X11 control
 /// atoms (`MULTIPLE`, `SAVE_TARGETS`).
-pub(crate) fn sanitize_wayland_mime(raw: &str) -> Option<String> {
+pub fn sanitize_wayland_mime(raw: &str) -> Option<String> {
     if raw.is_empty()
         || raw.len() > MAX_WAYLAND_MIME_BYTES
         || matches!(raw, "MULTIPLE" | "SAVE_TARGETS")
@@ -235,7 +235,7 @@ pub(crate) fn sanitize_wayland_mime(raw: &str) -> Option<String> {
 
 /// Sanitizes, deduplicates, and caps a list of MIME types to
 /// [`MAX_WAYLAND_MIME_COUNT`].
-pub(crate) fn sanitize_wayland_mimes<'a>(mimes: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+pub fn sanitize_wayland_mimes<'a>(mimes: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for mime in mimes {
@@ -253,7 +253,7 @@ pub(crate) fn sanitize_wayland_mimes<'a>(mimes: impl IntoIterator<Item = &'a str
 
 /// Transcodes UTF-8 bytes to ISO-8859-1 (X11 `STRING`), mapping invalid UTF-8
 /// sequences and code points outside `U+0000..=U+00FF` to `'?'`.
-pub(crate) fn utf8_to_latin1(bytes: &[u8]) -> Vec<u8> {
+pub fn utf8_to_latin1(bytes: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(bytes);
     text.chars()
         .map(|ch| {
@@ -295,22 +295,22 @@ pub(crate) fn logical_buffer_size(
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(crate) enum WaylandWindowRole {
+pub enum WaylandWindowRole {
     Toplevel { fullscreen: bool, splash: bool },
     Popup,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct X11RoleHints<'a> {
-    pub(crate) window_type: Option<WmWindowType>,
-    pub(crate) is_override_redirect: bool,
-    pub(crate) has_transient_for: bool,
-    pub(crate) motif_hints: &'a MwmHints,
-    pub(crate) forced_size: bool,
-    pub(crate) accepts_input: bool,
-    pub(crate) wm_class: &'a str,
-    pub(crate) dims: (i32, i32),
-    pub(crate) output_sizes: &'a [(i32, i32)],
+pub struct X11RoleHints<'a> {
+    pub window_type: Option<WmWindowType>,
+    pub is_override_redirect: bool,
+    pub has_transient_for: bool,
+    pub motif_hints: &'a MwmHints,
+    pub forced_size: bool,
+    pub accepts_input: bool,
+    pub wm_class: &'a str,
+    pub dims: (i32, i32),
+    pub output_sizes: &'a [(i32, i32)],
 }
 
 /// Returns the X11 root-coordinate geometry of `surface`.
@@ -397,7 +397,7 @@ pub(crate) fn select_fullscreen_monitor_output_id(
 }
 
 /// Classifies an X11 window into its target Wayland shell role.
-pub(crate) fn classify_wayland_window_type(hints: &X11RoleHints<'_>) -> WaylandWindowRole {
+pub fn classify_wayland_window_type(hints: &X11RoleHints<'_>) -> WaylandWindowRole {
     if hints.window_type == Some(WmWindowType::Splash) && !hints.is_override_redirect {
         return WaylandWindowRole::Toplevel {
             fullscreen: false,
@@ -494,7 +494,7 @@ pub(crate) fn classify_x11_surface_role(
 /// and untyped windows with `WM_TRANSIENT_FOR` (treated as dialogs per EWMH)
 /// map to [`DialogHint::Dialog`]. All other toplevels map to
 /// [`DialogHint::None`].
-pub(crate) fn classify_dialog_hint(
+pub fn classify_dialog_hint(
     window_type: Option<WmWindowType>,
     has_transient_for: bool,
     is_modal: bool,
@@ -531,7 +531,7 @@ pub(crate) fn x11_surface_dialog_hint(x11_surface: &X11Surface) -> DialogHint {
 ///    present.
 /// 3. `Xwayland`'s inner `wl_surface` input region, keeping `None` (infinite)
 ///    and `Some(empty)` (click-through) distinct per `wayland.xml`.
-pub(crate) fn resolve_surface_input_region(
+pub fn resolve_surface_input_region(
     inner_input_region: Option<Region>,
     shape_input_region: Option<Region>,
     is_dnd_icon: bool,
@@ -552,7 +552,7 @@ pub(crate) fn resolve_surface_input_region(
 /// rectangle collapse to `None`. When an X11 bounding shape masks outer pixels
 /// to `alpha = 0`, the opaque region is cleared to `None` so the host
 /// compositor blends the masked `ARGB8888` alpha channel accurately.
-pub(crate) fn normalize_surface_opaque_region(
+pub fn normalize_surface_opaque_region(
     inner_opaque_region: Option<Region>,
     has_bounding_shape: bool,
 ) -> Option<Region> {

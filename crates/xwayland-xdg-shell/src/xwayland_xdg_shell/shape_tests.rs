@@ -380,6 +380,24 @@ fn test_shape_rect_count_intersection_and_area_caps() {
     assert_eq!(&dst[4..8], &[0x77, 0x77, 0x77, 0xFF]);
 }
 
+#[test]
+fn x11_shape_input_region_handles_tiny_scale_without_overflow() {
+    let rects = [X11Rectangle {
+        x: -10,
+        y: -10,
+        width: 20,
+        height: 20,
+    }];
+    let region = x11_shape_input_region(Some(&rects), None, 1e-10).expect("active shape region");
+    assert_eq!(
+        region.rects(),
+        &[RegionRect {
+            kind: RectangleKind::Add,
+            rect: SerRectangle::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+        }]
+    );
+}
+
 #[cfg(not(miri))]
 mod wire_tests {
     use std::collections::HashMap;

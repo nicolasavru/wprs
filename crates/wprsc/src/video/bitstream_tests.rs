@@ -894,3 +894,41 @@ fn test_av1_global_motion_bit_tree_and_short_signaling_ref_mapping() {
     assert!(av1_get_relative_dist(7, 5, true, 8) > 0);
     assert!(av1_get_relative_dist(4, 5, true, 8) < 0);
 }
+
+#[test]
+fn test_sps_rejects_zero_h265_dimensions_and_overflowing_h264_mb_extent() {
+    // Regression from `bitstream_parse` fuzzing: H.265 SPS with
+    // `pic_width_in_luma_samples == 0` or `pic_height_in_luma_samples == 0`
+    // must be rejected instead of returning `(0, 0)`.
+    let fuzz_h265_zero_dim: &[u8] = &[
+        0x00, 0x00, 0x79, 0x00, 0x40, 0x0a, 0x01, 0x01, 0xff, 0x0c, 0xff, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x67, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+        0x1e, 0xba, 0x02, 0x40, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0xaf, 0x1d, 0x80, 0xf7, 0xe1,
+        0x66, 0xf8, 0xc7, 0xec, 0xc0, 0x7a, 0x52, 0x9d, 0x6b, 0xaf, 0xac, 0xd6, 0x1b, 0x5e, 0x3c,
+        0x18, 0xf0,
+    ];
+    assert_eq!(
+        peek_bitstream_coded_extent(VideoCodec::H265, fuzz_h265_zero_dim),
+        None
+    );
+    assert!(parse_h265_access_unit(fuzz_h265_zero_dim, &H265ParseContext::default()).is_err());
+
+    // H.264 SPS whose `pic_width_in_mbs_minus1` would overflow `(v + 1) * 16`.
+    let mut sps = BitWriter::default();
+    sps.push_bits(66, 8); // Baseline profile
+    sps.push_bits(0, 8); // constraints
+    sps.push_bits(40, 8); // level
+    sps.push_ue(0); // sps_id
+    sps.push_ue(0); // log2_max_frame_num_minus4
+    sps.push_ue(2); // pic_order_cnt_type
+    sps.push_ue(1); // max_num_ref_frames
+    sps.push_bit(false); // gaps_in_frame_num_value_allowed_flag
+    sps.push_ue(0x1000_0000); // overflows (v + 1) * 16 in u32
+    sps.push_ue(7); // pic_height_in_map_units_minus1
+    sps.push_bit(true); // frame_mbs_only_flag
+    sps.push_bit(true); // direct_8x8_inference_flag
+    sps.push_bit(false); // frame_cropping_flag
+    let sps_rbsp = sps.finish_rbsp();
+    assert!(parse_h264_sps(&sps_rbsp).is_err());
+}

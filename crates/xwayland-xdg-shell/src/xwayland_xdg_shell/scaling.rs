@@ -99,9 +99,9 @@ pub(crate) const fn oriented_buffer_size(
 /// Double-buffered `wp_viewport` state received from an inner `Xwayland`
 /// client.
 #[derive(Debug, Default, Copy, Clone, PartialEq)]
-pub(crate) struct InnerViewportState {
-    pub(crate) src: Option<(f64, f64, f64, f64)>,
-    pub(crate) dst: Option<(i32, i32)>,
+pub struct InnerViewportState {
+    pub src: Option<(f64, f64, f64, f64)>,
+    pub dst: Option<(i32, i32)>,
 }
 
 impl InnerViewportState {
@@ -110,16 +110,21 @@ impl InnerViewportState {
     }
 }
 
+/// Protocol `bad_value` error returned by [`validate_set_source`] and
+/// [`validate_set_destination`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct ViewportBadValue;
+
 /// Validates `wp_viewport.set_source` arguments per `viewporter.xml`.
 ///
 /// All `-1.0` clears the source rectangle; otherwise all values must be finite
 /// with `x >= 0`, `y >= 0`, `width > 0`, and `height > 0`.
-pub(crate) fn validate_set_source(
+pub fn validate_set_source(
     x: f64,
     y: f64,
     width: f64,
     height: f64,
-) -> std::result::Result<Option<(f64, f64, f64, f64)>, ()> {
+) -> std::result::Result<Option<(f64, f64, f64, f64)>, ViewportBadValue> {
     if x == -1.0 && y == -1.0 && width == -1.0 && height == -1.0 {
         return Ok(None);
     }
@@ -132,7 +137,7 @@ pub(crate) fn validate_set_source(
         || width <= 0.0
         || height <= 0.0
     {
-        return Err(());
+        return Err(ViewportBadValue);
     }
     Ok(Some((x, y, width, height)))
 }
@@ -141,15 +146,15 @@ pub(crate) fn validate_set_source(
 ///
 /// `(-1, -1)` clears the destination size; otherwise both dimensions must be
 /// strictly positive.
-pub(crate) const fn validate_set_destination(
+pub const fn validate_set_destination(
     width: i32,
     height: i32,
-) -> std::result::Result<Option<(i32, i32)>, ()> {
+) -> std::result::Result<Option<(i32, i32)>, ViewportBadValue> {
     if width == -1 && height == -1 {
         return Ok(None);
     }
     if width <= 0 || height <= 0 {
-        return Err(());
+        return Err(ViewportBadValue);
     }
     Ok(Some((width, height)))
 }
@@ -157,7 +162,7 @@ pub(crate) const fn validate_set_destination(
 /// Protocol error detected when latching a committed `wp_viewport` against a
 /// surface's attached buffer.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum ViewportCommitError {
+pub enum ViewportCommitError {
     BadSize,
     OutOfBuffer,
 }
@@ -165,7 +170,7 @@ pub(crate) enum ViewportCommitError {
 /// Validates a committed inner `wp_viewport` against an attached buffer of
 /// `(buf_w, buf_h)` pixels, `buffer_scale`, and `transform` per
 /// `viewporter.xml`.
-pub(crate) fn validate_committed_viewport(
+pub fn validate_committed_viewport(
     vp: &InnerViewportState,
     buf_w: i32,
     buf_h: i32,
@@ -1068,7 +1073,7 @@ impl Dispatch<SrvWpViewport, InnerViewportData> for WprsState {
                     Ok(src) => {
                         state.surfaces.entry(sid).or_default().pending_viewport.src = src;
                     },
-                    Err(()) => {
+                    Err(ViewportBadValue) => {
                         resource.post_error(
                             srv_viewport::Error::BadValue,
                             "Invalid wp_viewport.set_source rectangle.",
@@ -1093,7 +1098,7 @@ impl Dispatch<SrvWpViewport, InnerViewportData> for WprsState {
                     Ok(dst) => {
                         state.surfaces.entry(sid).or_default().pending_viewport.dst = dst;
                     },
-                    Err(()) => {
+                    Err(ViewportBadValue) => {
                         resource.post_error(
                             srv_viewport::Error::BadValue,
                             "Invalid wp_viewport.set_destination size.",
