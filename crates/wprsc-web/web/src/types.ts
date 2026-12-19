@@ -131,6 +131,16 @@ export type ClientAction =
       layers: CompositeLayer[];
     }
   | {
+      type: "vram_frame_ready";
+      client_id: string;
+      surface_id: string;
+      frame_seq: string;
+      width: number;
+      height: number;
+      cmd_len: number;
+      layers: CompositeLayer[];
+    }
+  | {
       type: "sync_worker_dicts";
       sync_id: string;
       batch_len: number;
@@ -208,7 +218,8 @@ export type ClientInput =
         cursor_end: number;
       };
     }
-  | { set_keymap: { keymap: string } };
+  | { set_keymap: { keymap: string } }
+  | { vram_lost: { vram_l1_enabled: boolean; vram_wgsl_enabled: boolean } };
 
 export interface WebClientConfig {
   viewport_width: number;
@@ -222,6 +233,8 @@ export interface WebClientConfig {
   tile_cache_l1_mib: number;
   parallel_workers: boolean;
   multi_lane?: boolean;
+  vram_l1_enabled?: boolean;
+  vram_wgsl_enabled?: boolean;
 }
 
 export interface BrowserCapabilities {

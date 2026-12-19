@@ -32,4 +32,5 @@ pub mod client;
 pub mod ffi;
 pub mod protocol;
 pub mod surface;
+pub mod vram_l1;
 pub mod worker;

@@ -1610,3 +1610,494 @@ fn native_speshka_encoder_lossless_jpeg_scroll_and_cache_roundtrip() {
     assert_eq!(ready_frame_count, 4);
     assert!(client.surface_pixels(1, 77).unwrap().len() == (h as usize) * stride);
 }
+
+fn parse_vram_opcodes(cmds: &[u8]) -> Vec<u8> {
+    assert!(cmds.len() >= 8);
+    let magic = u32::from_le_bytes([cmds[0], cmds[1], cmds[2], cmds[3]]);
+    assert_eq!(magic, crate::vram_l1::VRAM_CMD_MAGIC);
+    let count = u32::from_le_bytes([cmds[4], cmds[5], cmds[6], cmds[7]]);
+    let mut pos = 8usize;
+    let mut ops = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let op = cmds[pos];
+        ops.push(op);
+        match op {
+            crate::vram_l1::CMD_COPY_RECT
+            | crate::vram_l1::CMD_COPY_FROM_L1
+            | crate::vram_l1::CMD_WGSL_SOLID => pos += 16,
+            crate::vram_l1::CMD_PROMOTE_TO_L1 => pos += 12,
+            crate::vram_l1::CMD_UPLOAD_CPU_TILE => {
+                let len = u32::from_le_bytes([
+                    cmds[pos + 12],
+                    cmds[pos + 13],
+                    cmds[pos + 14],
+                    cmds[pos + 15],
+                ]) as usize;
+                pos += 16 + len;
+            },
+            crate::vram_l1::CMD_WGSL_PALETTE => {
+                let pal_count = u16::from_le_bytes([cmds[pos + 12], cmds[pos + 13]]) as usize;
+                let idx_len = u32::from_le_bytes([
+                    cmds[pos + 16],
+                    cmds[pos + 17],
+                    cmds[pos + 18],
+                    cmds[pos + 19],
+                ]) as usize;
+                pos += 20 + pal_count * 4 + idx_len;
+            },
+            crate::vram_l1::CMD_WGSL_BAND_REPROW => {
+                let h = u16::from_le_bytes([cmds[pos + 14], cmds[pos + 15]]) as usize;
+                let n_bands = u16::from_le_bytes([cmds[pos + 16], cmds[pos + 17]]) as usize;
+                let col_ranks_len = u32::from_le_bytes([
+                    cmds[pos + 20],
+                    cmds[pos + 21],
+                    cmds[pos + 22],
+                    cmds[pos + 23],
+                ]) as usize;
+                let stream_len = u32::from_le_bytes([
+                    cmds[pos + 24],
+                    cmds[pos + 25],
+                    cmds[pos + 26],
+                    cmds[pos + 27],
+                ]) as usize;
+                pos += 28 + h * 4 + n_bands * 16 + col_ranks_len * 2 + stream_len;
+            },
+            other => panic!("unexpected VRAM opcode {other}"),
+        }
+    }
+    assert_eq!(pos, cmds.len());
+    ops
+}
+
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn vram_l1_zero_cpu_pixels_promote_copy_from_l1_cursor_cpu_and_vram_lost() {
+    let cfg = WebClientConfig {
+        vram_l1_enabled: true,
+        vram_wgsl_enabled: true,
+        tile_cache_l2_mib: 16,
+        tile_cache_l1_mib: 32,
+        ..Default::default()
+    };
+    let mut vram_client = WebClient::new(cfg).unwrap();
+    complete_handshake(&mut vram_client, false);
+
+    let mut cpu_client = WebClient::new(WebClientConfig {
+        vram_l1_enabled: false,
+        vram_wgsl_enabled: false,
+        tile_cache_l2_mib: 16,
+        tile_cache_l1_mib: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    complete_handshake(&mut cpu_client, false);
+
+    let cid = ClientId(1);
+    let toplevel_sid = WlSurfaceId(10);
+    let cursor_sid = WlSurfaceId(20);
+
+    // Register toplevel (10) and cursor (20).
+    let mut setup_wire = Vec::new();
+    let mut tl_state = SurfaceState::new(cid, toplevel_sid, None);
+    tl_state.role = Some(Role::XdgToplevel(XdgToplevelState::default()));
+    write_server_request(
+        &Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: cid,
+                surface: toplevel_sid,
+            },
+            payload: SurfaceRequestPayload::Commit(Box::new(tl_state)),
+        }),
+        &mut setup_wire,
+    );
+    let mut cur_state = SurfaceState::new(cid, cursor_sid, None);
+    cur_state.role = Some(Role::Cursor(Point { x: 2, y: 2 }));
+    write_server_request(
+        &Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: cid,
+                surface: cursor_sid,
+            },
+            payload: SurfaceRequestPayload::Commit(Box::new(cur_state)),
+        }),
+        &mut setup_wire,
+    );
+    write_server_request(
+        &Request::CursorImage(CursorImage {
+            serial: Some(1),
+            seq: 1,
+            status: CursorImageStatus::Surface {
+                client_surface: ClientSurface {
+                    client: cid,
+                    surface: cursor_sid,
+                },
+                hotspot: Point { x: 2, y: 2 },
+            },
+        }),
+        &mut setup_wire,
+    );
+    vram_client.feed_bytes(&setup_wire).unwrap();
+    cpu_client.feed_bytes(&setup_wire).unwrap();
+    let _ = drain_actions(&mut vram_client);
+    let _ = drain_actions(&mut cpu_client);
+    let _ = vram_client.take_outbound();
+    let _ = cpu_client.take_outbound();
+
+    // Frame 1 on toplevel (16x8): tile 0 Solid + CachePut(slot 0), tile 1 Palette 1-bpp.
+    let r0 = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let r1 = TileRect {
+        x: 8,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let hdr1 = RawBufferHeader {
+        frame_seq: 1,
+        client: 1,
+        surface: 10,
+        metadata: BufferMetadata {
+            width: 16,
+            height: 8,
+            stride: 64,
+            format: BufferFormat::Xrgb8888,
+        },
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: Some(TileCacheConfig::from_l2_bytes(16 * 1024 * 1024)),
+        cache_seq: 1,
+        dict_ops: Vec::new(),
+        tile_rects: vec![r0, r1],
+    };
+    let t0 = CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut {
+            slot_id: 0,
+            admit_main: false,
+        }),
+        payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0xFF])),
+    };
+    let t1 = CompressedTile {
+        tile_idx: 1,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Palette {
+            has_alpha: false,
+            palette: vec![1, 2, 3, 4, 5, 6],
+            data: EncodedBytes::Uncompressed(vec![0xAA; 8]),
+        }),
+    };
+    let mut f1_wire = Vec::new();
+    MessageType::RawBuffer.framed_write(&mut f1_wire).unwrap();
+    hdr1.framed_write(&mut f1_wire).unwrap();
+    TileStreamMarker::Tile.framed_write(&mut f1_wire).unwrap();
+    t0.write_framed(r0, false, &mut f1_wire).unwrap();
+    TileStreamMarker::Tile.framed_write(&mut f1_wire).unwrap();
+    t1.write_framed(r1, false, &mut f1_wire).unwrap();
+
+    vram_client.feed_bytes(&f1_wire).unwrap();
+    cpu_client.feed_bytes(&f1_wire).unwrap();
+
+    let acts1 = drain_actions(&mut vram_client);
+    assert!(
+        acts1.iter().any(|a| matches!(
+            a,
+            ClientAction::VramFrameReady {
+                width: 16,
+                height: 8,
+                cmd_len,
+                ..
+            } if *cmd_len > 8
+        )),
+        "expected VramFrameReady on toplevel"
+    );
+    assert!(vram_client.surface_pixels(1, 10).is_none());
+    assert_eq!(vram_client.surface_store().total_pixel_bytes(), 0);
+    assert_eq!(vram_client.vram_l1_occupied(), 1);
+    assert_eq!(
+        parse_vram_opcodes(vram_client.last_vram_cmds()),
+        vec![
+            crate::vram_l1::CMD_WGSL_SOLID,
+            crate::vram_l1::CMD_WGSL_PALETTE,
+            crate::vram_l1::CMD_PROMOTE_TO_L1,
+        ]
+    );
+    assert_eq!(
+        vram_client.tile_cache().state_digest(),
+        cpu_client.tile_cache().state_digest()
+    );
+
+    // Cursor surface (8x8) MUST stay on CPU pixel path even when VRAM L1 is enabled.
+    let cur_rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let cur_hdr = RawBufferHeader {
+        frame_seq: 2,
+        client: 1,
+        surface: 20,
+        metadata: BufferMetadata {
+            width: 8,
+            height: 8,
+            stride: 32,
+            format: BufferFormat::Argb8888,
+        },
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        cache_seq: 1,
+        dict_ops: Vec::new(),
+        tile_rects: vec![cur_rect],
+    };
+    let cur_tile = CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid([0x44, 0x55, 0x66, 0xFF])),
+    };
+    let mut cur_wire = Vec::new();
+    MessageType::RawBuffer.framed_write(&mut cur_wire).unwrap();
+    cur_hdr.framed_write(&mut cur_wire).unwrap();
+    TileStreamMarker::Tile.framed_write(&mut cur_wire).unwrap();
+    cur_tile
+        .write_framed(cur_rect, true, &mut cur_wire)
+        .unwrap();
+
+    vram_client.feed_bytes(&cur_wire).unwrap();
+    let cur_acts = drain_actions(&mut vram_client);
+    assert!(cur_acts.iter().any(
+        |a| matches!(a, ClientAction::SurfaceFrameReady { surface_id, .. } if surface_id == "20")
+    ));
+    assert!(vram_client.surface_pixels(1, 20).is_some());
+    assert!(vram_client.cursor_pixels().is_some());
+
+    // Frame 2 on toplevel: CacheHit on slot 0 -> emits CMD_COPY_FROM_L1 (0 B upload!).
+    let hdr2 = RawBufferHeader {
+        frame_seq: 3,
+        client: 1,
+        surface: 10,
+        metadata: BufferMetadata {
+            width: 16,
+            height: 8,
+            stride: 64,
+            format: BufferFormat::Xrgb8888,
+        },
+        incremental: true,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        cache_seq: 2,
+        dict_ops: Vec::new(),
+        tile_rects: vec![r1],
+    };
+    let hit_tile = CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::CacheHit(CacheHitRef {
+            slot_id: 0,
+            region: CacheHitRegion::Full,
+        }),
+    };
+    let mut f2_wire = Vec::new();
+    MessageType::RawBuffer.framed_write(&mut f2_wire).unwrap();
+    hdr2.framed_write(&mut f2_wire).unwrap();
+    TileStreamMarker::Tile.framed_write(&mut f2_wire).unwrap();
+    hit_tile.write_framed(r1, false, &mut f2_wire).unwrap();
+
+    vram_client.feed_bytes(&f2_wire).unwrap();
+    cpu_client.feed_bytes(&f2_wire).unwrap();
+    let _ = drain_actions(&mut vram_client);
+    let _ = drain_actions(&mut cpu_client);
+    assert_eq!(
+        parse_vram_opcodes(vram_client.last_vram_cmds()),
+        vec![crate::vram_l1::CMD_COPY_FROM_L1]
+    );
+    assert_eq!(
+        vram_client.tile_cache().state_digest(),
+        cpu_client.tile_cache().state_digest()
+    );
+
+    // VramLost clears VRAM L1 atlas and requests BufferResyncRequested for toplevel 10 only.
+    let _ = vram_client.take_outbound();
+    vram_client
+        .push_input(ClientInput::VramLost {
+            vram_l1_enabled: true,
+            vram_wgsl_enabled: false,
+        })
+        .unwrap();
+    assert_eq!(vram_client.vram_l1_occupied(), 0);
+    assert!(vram_client.last_vram_cmds().is_empty());
+    let lost_evs = read_all_client_events(&vram_client.take_outbound());
+    assert!(lost_evs.iter().any(|e| matches!(
+        e,
+        Event::Surface(SurfaceEvent {
+            surface_id,
+            payload: SurfaceEventPayload::BufferResyncRequested,
+        }) if *surface_id == toplevel_sid
+    )));
+    assert!(!lost_evs.iter().any(|e| matches!(
+        e,
+        Event::Surface(SurfaceEvent {
+            surface_id,
+            payload: SurfaceEventPayload::BufferResyncRequested,
+        }) if *surface_id == cursor_sid
+    )));
+
+    // Frame 3 (full keyframe with CacheHit slot 0 after VramLost, WGSL disabled):
+    // falls back to L2 CPU tile decode + CMD_UPLOAD_CPU_TILE + re-promotes to VRAM L1!
+    let hdr3 = RawBufferHeader {
+        frame_seq: 4,
+        client: 1,
+        surface: 10,
+        metadata: BufferMetadata {
+            width: 16,
+            height: 8,
+            stride: 64,
+            format: BufferFormat::Xrgb8888,
+        },
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        cache_seq: 3,
+        dict_ops: Vec::new(),
+        tile_rects: vec![r0, r1],
+    };
+    let hit0 = CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::CacheHit(CacheHitRef {
+            slot_id: 0,
+            region: CacheHitRegion::Full,
+        }),
+    };
+    let hit1 = CompressedTile {
+        tile_idx: 1,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
+    };
+    let mut f3_wire = Vec::new();
+    MessageType::RawBuffer.framed_write(&mut f3_wire).unwrap();
+    hdr3.framed_write(&mut f3_wire).unwrap();
+    TileStreamMarker::Tile.framed_write(&mut f3_wire).unwrap();
+    hit0.write_framed(r0, false, &mut f3_wire).unwrap();
+    TileStreamMarker::Tile.framed_write(&mut f3_wire).unwrap();
+    hit1.write_framed(r1, false, &mut f3_wire).unwrap();
+
+    vram_client.feed_bytes(&f3_wire).unwrap();
+    assert_eq!(vram_client.vram_l1_occupied(), 1);
+    assert_eq!(
+        parse_vram_opcodes(vram_client.last_vram_cmds()),
+        vec![
+            crate::vram_l1::CMD_UPLOAD_CPU_TILE,
+            crate::vram_l1::CMD_UPLOAD_CPU_TILE,
+            crate::vram_l1::CMD_PROMOTE_TO_L1,
+        ]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn vram_l1_wgsl_matches_cpu_client_digest_on_real_speshka_stream() {
+    use std::num::NonZeroUsize;
+
+    use speshka::CompressionMode;
+    use speshka::EncodeOptions;
+    use speshka::Encoder;
+    use speshka::FrameSpec;
+
+    let w = 256u32;
+    let h = 256u32;
+    let stride = (w * 4) as usize;
+    let spec = FrameSpec::tight(w, h, BufferFormat::Xrgb8888).unwrap();
+
+    let mut frame_a = vec![0u8; (h as usize) * stride];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y as usize) * stride + (x as usize) * 4;
+            frame_a[off] = if (x / 16 + y / 16) % 2 == 0 { 24 } else { 240 };
+            frame_a[off + 1] = if (x / 16 + y / 16) % 2 == 0 { 28 } else { 220 };
+            frame_a[off + 2] = if (x / 16 + y / 16) % 2 == 0 { 36 } else { 200 };
+            frame_a[off + 3] = 0xFF;
+        }
+    }
+    let mut frame_b = vec![0u8; (h as usize) * stride];
+    for px in frame_b.as_chunks_mut::<4>().0 {
+        *px = [50, 60, 70, 0xFF];
+    }
+
+    let cache_cfg = TileCacheConfig::from_l2_bytes(16 * 1024 * 1024);
+    let mut encoder = Encoder::with_tile_cache(NonZeroUsize::MIN, cache_cfg).unwrap();
+
+    let mut wire1 = Vec::new();
+    let opts1 = EncodeOptions::new()
+        .with_stream_ids(1, 50)
+        .with_frame_seq(1)
+        .with_mode(CompressionMode::Lossless);
+    MessageType::RawBuffer.framed_write(&mut wire1).unwrap();
+    encoder
+        .encode_frame_into(&frame_a, spec, &opts1, &mut wire1)
+        .unwrap();
+
+    let mut wire2 = Vec::new();
+    let opts2 = EncodeOptions::new()
+        .with_stream_ids(1, 50)
+        .with_frame_seq(2)
+        .with_mode(CompressionMode::Lossless);
+    MessageType::RawBuffer.framed_write(&mut wire2).unwrap();
+    encoder
+        .encode_frame_into(&frame_b, spec, &opts2, &mut wire2)
+        .unwrap();
+
+    // Tab switch back to frame_a -> hits L2 & VRAM L1!
+    let mut wire3 = Vec::new();
+    let opts3 = EncodeOptions::new()
+        .with_stream_ids(1, 50)
+        .with_frame_seq(3)
+        .with_mode(CompressionMode::Lossless);
+    MessageType::RawBuffer.framed_write(&mut wire3).unwrap();
+    encoder
+        .encode_frame_into(&frame_a, spec, &opts3, &mut wire3)
+        .unwrap();
+
+    let mut vram_client = WebClient::new(WebClientConfig {
+        tile_cache_l2_mib: 16,
+        tile_cache_l1_mib: 32,
+        vram_l1_enabled: true,
+        vram_wgsl_enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    complete_handshake(&mut vram_client, false);
+
+    let mut cpu_client = WebClient::new(WebClientConfig {
+        tile_cache_l2_mib: 16,
+        tile_cache_l1_mib: 8,
+        vram_l1_enabled: false,
+        vram_wgsl_enabled: false,
+        ..Default::default()
+    })
+    .unwrap();
+    complete_handshake(&mut cpu_client, false);
+
+    for wire in [&wire1, &wire2, &wire3] {
+        vram_client.feed_bytes(wire).unwrap();
+        cpu_client.feed_bytes(wire).unwrap();
+        assert_eq!(
+            vram_client.tile_cache().state_digest(),
+            cpu_client.tile_cache().state_digest()
+        );
+        assert!(vram_client.surface_pixels(1, 50).is_none());
+        assert_eq!(vram_client.surface_store().total_pixel_bytes(), 0);
+    }
+
+    // Frame 3 returned to frame_a and MUST have used VRAM L1 CopyFromL1!
+    let ops3 = parse_vram_opcodes(vram_client.last_vram_cmds());
+    assert!(
+        ops3.contains(&crate::vram_l1::CMD_COPY_FROM_L1),
+        "expected CMD_COPY_FROM_L1 on tab-switch back to frame_a, got {ops3:?}"
+    );
+}

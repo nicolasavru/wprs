@@ -536,8 +536,17 @@ async function handleRendererContextLost(previousBackend: "webgpu" | "webgl2"): 
     renderer = next;
     renderer.resize(stageWidth, stageHeight, stageDpr, stagePhysWidth, stagePhysHeight);
 
-    // Re-upload all mapped surfaces from WasmClient CPU pixel buffers.
+    // Notify WASM client that VRAM textures & L1 atlas were lost (`62.3.3`),
+    // re-uploading any CPU-backed surfaces (such as cursors or WebGL2 fallback).
     if (wasmClient) {
+      if (handshakeAccepted) {
+        wasmClient.pushInput({
+          vram_lost: {
+            vram_l1_enabled: renderer.supportsVramL1,
+            vram_wgsl_enabled: renderer.supportsWgslDirectWrite,
+          },
+        });
+      }
       for (const layer of currentLayers) {
         const key = surfaceKeyStr(layer.client_id, layer.surface_id);
         const px = wasmClient.surfacePixelsView(layer.client_id, layer.surface_id);
@@ -712,6 +721,8 @@ function teardownDisplaySocket(): void {
 
 function buildClientConfig(multiLane: boolean): WebClientConfig {
   const caps = capabilities;
+  const vramL1 = renderer?.supportsVramL1 ?? false;
+  const vramWgsl = renderer?.supportsWgslDirectWrite ?? false;
   return {
     viewport_width: stageWidth,
     viewport_height: stageHeight,
@@ -721,9 +732,11 @@ function buildClientConfig(multiLane: boolean): WebClientConfig {
     refresh_rate_mhz: caps?.refreshRateMhz ?? DEFAULT_REFRESH_RATE_MHZ,
     av1_supported: caps?.webcodecsAv1 ?? false,
     tile_cache_l2_mib: 64,
-    tile_cache_l1_mib: 32,
+    tile_cache_l1_mib: vramL1 ? 0 : 32,
     parallel_workers: workerPool !== null && workerPool.workerCount > 0,
     multi_lane: multiLane,
+    vram_l1_enabled: vramL1,
+    vram_wgsl_enabled: vramWgsl,
   };
 }
 
@@ -890,6 +903,21 @@ async function handleClientAction(action: ClientAction, gen: number): Promise<vo
             action.full_upload,
             action.dirty_rects,
           );
+        }
+        renderer.render(currentLayers);
+      }
+      break;
+    }
+
+    case "vram_frame_ready": {
+      currentLayers = action.layers;
+      const key = surfaceKeyStr(action.client_id, action.surface_id);
+      videoPool.onSpeshkaFrame(key);
+      activeVideoSurfaces.delete(key);
+      if (wasmClient && renderer) {
+        const cmds = wasmClient.vramCmdsView();
+        if (cmds && cmds.byteLength > 0) {
+          renderer.executeVramCommands(key, action.width, action.height, cmds);
         }
         renderer.render(currentLayers);
       }
