@@ -424,6 +424,7 @@ pub fn parse_apps_config_json(json: &str, xdg_dirs: &[PathBuf]) -> Result<Vec<Ap
 #[derive(Debug, Default, Clone)]
 pub struct TargetRegistry {
     apps: BTreeMap<String, AppTarget>,
+    allowed_desktop_environments: Option<Vec<&'static str>>,
 }
 
 impl TargetRegistry {
@@ -453,6 +454,40 @@ impl TargetRegistry {
         Ok(registry)
     }
 
+    /// Restricts permitted desktop environments to an explicit subset of
+    /// [`ALLOWED_DESKTOP_ENVIRONMENTS`]. Empty `allowed` leaves all presets
+    /// permitted.
+    pub fn with_allowed_desktop_environments(mut self, allowed: &[String]) -> Result<Self> {
+        if allowed.is_empty() {
+            self.allowed_desktop_environments = None;
+            return Ok(self);
+        }
+        let mut validated = Vec::with_capacity(allowed.len());
+        for raw in allowed {
+            let canonical = validate_desktop_environment(raw)?;
+            if !validated.contains(&canonical) {
+                validated.push(canonical);
+            }
+        }
+        self.allowed_desktop_environments = Some(validated);
+        Ok(self)
+    }
+
+    /// Validates `de` against this registry's configured desktop environment
+    /// allowlist.
+    pub fn validate_allowed_de(&self, de: &str) -> Result<&'static str> {
+        let canonical = validate_desktop_environment(de)?;
+        if let Some(allowed) = &self.allowed_desktop_environments
+            && !allowed.contains(&canonical)
+        {
+            bail!(
+                "Desktop environment {de:?} is not in the configured --allow-de allowlist ({}).",
+                allowed.join(", ")
+            );
+        }
+        Ok(canonical)
+    }
+
     /// Registers a validated [`AppTarget`], rejecting duplicate IDs.
     pub fn insert(&mut self, target: AppTarget) -> Result<()> {
         if self.apps.contains_key(&target.id) {
@@ -470,11 +505,12 @@ impl TargetRegistry {
     /// Serializes the allowlisted desktop environments and apps for
     /// `GET /api/targets`.
     pub fn public_targets(&self) -> TargetsResponse {
+        let des: &[&'static str] = self
+            .allowed_desktop_environments
+            .as_deref()
+            .unwrap_or(ALLOWED_DESKTOP_ENVIRONMENTS);
         TargetsResponse {
-            desktop_environments: ALLOWED_DESKTOP_ENVIRONMENTS
-                .iter()
-                .map(|&s| s.to_string())
-                .collect(),
+            desktop_environments: des.iter().map(|&s| s.to_string()).collect(),
             apps: self
                 .apps
                 .values()

@@ -15,10 +15,13 @@
 //! `wprsd-ctrl.sock` session introspection, debounced `--auto-start-desktop`,
 //! and strictly allowlisted desktop/application launching.
 
+use std::env;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -36,14 +39,17 @@ use tracing::warn;
 use wprs_protocol::control_server::WprsdControlRequest;
 use wprs_protocol::control_server::WprsdInfo;
 use wprs_protocol::control_server::send_request;
+use wprs_protocol::state_dir::default_runtime_dir;
 use wprs_protocol::time::BootTime;
 
 use crate::desktop_entry::AppTarget;
 use crate::desktop_entry::TargetRegistry;
 use crate::desktop_entry::TargetsResponse;
-use crate::desktop_entry::validate_desktop_environment;
 
 const CONTROL_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_READY_POLL_MIN: Duration = Duration::from_millis(50);
+const CONTROL_READY_POLL_MAX: Duration = Duration::from_millis(250);
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_AUTO_START_DEBOUNCE: Duration = Duration::from_secs(10);
 const DEFAULT_WAYLAND_DISPLAY: &str = "wprs-0";
@@ -182,13 +188,22 @@ impl SystemdController for UserSystemdController {
     }
 }
 
-/// Spawns allowlisted GUI applications directly onto `wprsd`'s Wayland display.
+/// Spawns allowlisted GUI applications directly onto `wprsd`'s Wayland/XWayland
+/// display.
 pub trait AppLauncher: Send + Sync + fmt::Debug {
-    fn spawn_app(&self, target: &AppTarget, wayland_display: &str) -> Result<u32>;
+    fn spawn_app(
+        &self,
+        target: &AppTarget,
+        wayland_display: &str,
+        xwayland_display: Option<&str>,
+        xwayland_xauthority: Option<&str>,
+    ) -> Result<u32>;
 }
 
-/// Production launcher spawning allowlisted targets directly with Wayland
-/// environment variables and a background child-reaper task.
+/// Production launcher spawning allowlisted targets into a transient user
+/// systemd scope (`app.slice`, falling back to a detached `setsid()` session
+/// when no user systemd manager is available) so web-launched GUI apps survive
+/// proxy restarts and session logouts (`P5`).
 #[derive(Debug, Default)]
 pub struct ProcessAppLauncher;
 
@@ -200,27 +215,167 @@ const WAYLAND_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("XDG_SESSION_TYPE", "wayland"),
 ];
 
-impl AppLauncher for ProcessAppLauncher {
-    fn spawn_app(&self, target: &AppTarget, wayland_display: &str) -> Result<u32> {
-        let mut cmd = Command::new(&target.program);
-        cmd.args(&target.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .env("WAYLAND_DISPLAY", wayland_display);
+/// Pure command + environment specification built for launching an allowlisted
+/// GUI application (`P5` + `D7`).
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct AppLaunchSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env_set: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+}
 
-        for &(key, default_val) in WAYLAND_ENV_DEFAULTS {
-            if std::env::var_os(key).is_none() {
-                cmd.env(key, default_val);
-            }
+pub(crate) fn build_app_launch_spec(
+    target: &AppTarget,
+    wayland_display: &str,
+    xwayland_display: Option<&str>,
+    xwayland_xauthority: Option<&str>,
+    use_systemd_scope: bool,
+) -> AppLaunchSpec {
+    let mut env_set = vec![("WAYLAND_DISPLAY".to_string(), wayland_display.to_string())];
+    let mut env_remove = Vec::new();
+
+    if let Some(display) = xwayland_display {
+        env_set.push(("DISPLAY".to_string(), display.to_string()));
+    } else {
+        env_remove.push("DISPLAY".to_string());
+    }
+    if let Some(xauth) = xwayland_xauthority {
+        env_set.push(("XAUTHORITY".to_string(), xauth.to_string()));
+    } else {
+        env_remove.push("XAUTHORITY".to_string());
+    }
+    for &(key, default_val) in WAYLAND_ENV_DEFAULTS {
+        if env::var_os(key).is_none() {
+            env_set.push((key.to_string(), default_val.to_string()));
         }
+    }
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to spawn allowlisted target {:?} ({:?}).",
-                target.id, target.program
-            )
-        })?;
+    if use_systemd_scope {
+        let mut args = vec![
+            "--user".to_string(),
+            "--scope".to_string(),
+            "--slice=app.slice".to_string(),
+            "--collect".to_string(),
+            "--quiet".to_string(),
+            "--".to_string(),
+            target.program.clone(),
+        ];
+        args.extend(target.args.iter().cloned());
+        AppLaunchSpec {
+            program: "systemd-run".to_string(),
+            args,
+            env_set,
+            env_remove,
+        }
+    } else {
+        AppLaunchSpec {
+            program: target.program.clone(),
+            args: target.args.clone(),
+            env_set,
+            env_remove,
+        }
+    }
+}
+
+fn binary_in_path(name: &str) -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
+}
+
+fn user_systemd_scope_available() -> bool {
+    default_runtime_dir().join("systemd/private").exists() && binary_in_path("systemd-run")
+}
+
+fn spawn_with_spec(
+    spec: &AppLaunchSpec,
+    detach_session: bool,
+) -> io::Result<tokio::process::Child> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for key in &spec.env_remove {
+        cmd.env_remove(key);
+    }
+    for (key, val) in &spec.env_set {
+        cmd.env(key, val);
+    }
+    if detach_session {
+        // SAFETY:
+        // Operation: `Command::pre_exec` invoking `nix::unistd::setsid()`.
+        // Contract: Runs in the post-`fork()` child using only async-signal-safe
+        // calls without heap allocation or locks.
+        // Evidence: `setsid(2)` is async-signal-safe per POSIX `signal-safety(7)`
+        // and converts any errno directly into `io::Error::from_raw_os_error`.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(|_| ())
+                    .map_err(|err| io::Error::from_raw_os_error(err as i32))
+            });
+        }
+    }
+    cmd.spawn()
+}
+
+impl AppLauncher for ProcessAppLauncher {
+    fn spawn_app(
+        &self,
+        target: &AppTarget,
+        wayland_display: &str,
+        xwayland_display: Option<&str>,
+        xwayland_xauthority: Option<&str>,
+    ) -> Result<u32> {
+        let mut child = if user_systemd_scope_available() {
+            let scoped_spec = build_app_launch_spec(
+                target,
+                wayland_display,
+                xwayland_display,
+                xwayland_xauthority,
+                true,
+            );
+            match spawn_with_spec(&scoped_spec, false) {
+                Ok(child) => child,
+                Err(err) => {
+                    warn!(
+                        target_id = %target.id,
+                        error = %err,
+                        "systemd-run --user --scope failed; falling back to detached spawn."
+                    );
+                    let direct_spec = build_app_launch_spec(
+                        target,
+                        wayland_display,
+                        xwayland_display,
+                        xwayland_xauthority,
+                        false,
+                    );
+                    spawn_with_spec(&direct_spec, true).with_context(|| {
+                        format!(
+                            "Failed to spawn allowlisted target {:?} ({:?}).",
+                            target.id, target.program
+                        )
+                    })?
+                },
+            }
+        } else {
+            let direct_spec = build_app_launch_spec(
+                target,
+                wayland_display,
+                xwayland_display,
+                xwayland_xauthority,
+                false,
+            );
+            spawn_with_spec(&direct_spec, true).with_context(|| {
+                format!(
+                    "Failed to spawn allowlisted target {:?} ({:?}).",
+                    target.id, target.program
+                )
+            })?
+        };
         let pid = child.id().unwrap_or(0);
         let target_id = target.id.clone();
 
@@ -238,7 +393,7 @@ impl AppLauncher for ProcessAppLauncher {
     }
 }
 
-fn write_desktop_env_override(path: &PathBuf, de: &str) -> Result<()> {
+fn write_desktop_env_override(path: &Path, de: &str) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
         anyhow::anyhow!(
             "Desktop env path {} has no parent directory.",
@@ -247,6 +402,28 @@ fn write_desktop_env_override(path: &PathBuf, de: &str) -> Result<()> {
     })?;
     fs::create_dir_all(parent)
         .with_context(|| format!("Failed to create directory {}.", parent.display()))?;
+
+    // Preserve any existing user-configured variables (such as
+    // `WPRS_DESKTOP_OUTPUTS` or `WAYLAND_DISPLAY`) while replacing only
+    // `WPRS_DESKTOP_DE=` (`P13`).
+    let existing = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to read existing desktop env override {}.",
+                    path.display()
+                )
+            });
+        },
+    };
+    let mut lines: Vec<&str> = existing
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("WPRS_DESKTOP_DE="))
+        .collect();
+    let de_line = format!("WPRS_DESKTOP_DE={de}");
+    lines.push(&de_line);
 
     let tmp_path = parent.join(format!(
         ".wprs-desktop.env.tmp.{}.{}",
@@ -268,8 +445,10 @@ fn write_desktop_env_override(path: &PathBuf, de: &str) -> Result<()> {
                 tmp_path.display()
             )
         })?;
-    writeln!(file, "WPRS_DESKTOP_DE={de}")
-        .with_context(|| format!("Failed to write {}.", tmp_path.display()))?;
+    for line in lines {
+        writeln!(file, "{line}")
+            .with_context(|| format!("Failed to write {}.", tmp_path.display()))?;
+    }
     file.sync_all()
         .with_context(|| format!("Failed to sync {}.", tmp_path.display()))?;
     drop(file);
@@ -306,6 +485,7 @@ pub struct SessionController {
     desktop_env_file: PathBuf,
     auto_start_desktop: bool,
     auto_start_debounce: Duration,
+    control_ready_timeout: Duration,
     last_auto_start: Mutex<Option<BootTime>>,
 }
 
@@ -330,13 +510,20 @@ impl SessionController {
             desktop_env_file,
             auto_start_desktop,
             auto_start_debounce: DEFAULT_AUTO_START_DEBOUNCE,
+            control_ready_timeout: DEFAULT_CONTROL_READY_TIMEOUT,
             last_auto_start: Mutex::new(None),
         }
     }
 
     #[cfg(test)]
-    fn with_auto_start_debounce(mut self, debounce: Duration) -> Self {
+    pub(crate) fn with_auto_start_debounce(mut self, debounce: Duration) -> Self {
         self.auto_start_debounce = debounce;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_control_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.control_ready_timeout = timeout;
         self
     }
 
@@ -345,11 +532,38 @@ impl SessionController {
         self.targets.public_targets()
     }
 
+    /// Validates `de` against this controller's configured desktop allowlist.
+    pub fn validate_desktop_environment(&self, de: &str) -> Result<&'static str> {
+        self.targets.validate_allowed_de(de)
+    }
+
     async fn query_wprsd_info(&self) -> Result<WprsdInfo> {
         let client = Arc::clone(&self.wprsd_client);
         tokio::task::spawn_blocking(move || client.query_info())
             .await
             .context("wprsd control query task panicked.")?
+    }
+
+    /// Queries `wprsd-ctrl.sock` with a brief bounded readiness retry loop so
+    /// a freshly socket-activated `wprsd` has time to finish binding its
+    /// control socket before auto-start gives up (`P4`).
+    async fn query_wprsd_info_with_wait(&self) -> Result<WprsdInfo> {
+        let deadline = BootTime::now() + self.control_ready_timeout;
+        let mut backoff = CONTROL_READY_POLL_MIN;
+        loop {
+            match self.query_wprsd_info().await {
+                Ok(info) => return Ok(info),
+                Err(err) => {
+                    let now = BootTime::now();
+                    if now >= deadline {
+                        return Err(err);
+                    }
+                    let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+                    tokio::time::sleep(sleep_for).await;
+                    backoff = backoff.saturating_mul(2).min(CONTROL_READY_POLL_MAX);
+                },
+            }
+        }
     }
 
     async fn is_desktop_active(&self) -> bool {
@@ -416,7 +630,7 @@ impl SessionController {
             return Ok(false);
         }
 
-        let info = match self.query_wprsd_info().await {
+        let info = match self.query_wprsd_info_with_wait().await {
             Ok(info) => info,
             Err(err) => {
                 debug!(error = %err, "Skipping desktop auto-start: wprsd control socket unreachable.");
@@ -450,7 +664,7 @@ impl SessionController {
     /// desktop systemd service.
     pub async fn start_desktop(&self, de: Option<&str>) -> Result<Option<&'static str>> {
         let validated_de = match de {
-            Some(raw) => Some(validate_desktop_environment(raw)?),
+            Some(raw) => Some(self.targets.validate_allowed_de(raw)?),
             None => None,
         };
 
@@ -490,7 +704,9 @@ impl SessionController {
         Ok(())
     }
 
-    /// Launches a server-allowlisted application target by `target_id`.
+    /// Launches a server-allowlisted application target by `target_id`,
+    /// forwarding `WAYLAND_DISPLAY` plus any active XWayland `DISPLAY` and
+    /// `XAUTHORITY` from `wprsd`.
     pub async fn launch_app(
         &self,
         target_id: &str,
@@ -501,16 +717,28 @@ impl SessionController {
             .cloned()
             .ok_or_else(|| LaunchError::UnknownTarget(target_id.to_string()))?;
 
-        let wayland_display = self
-            .query_wprsd_info()
-            .await
-            .ok()
-            .and_then(|info| info.wayland_display)
+        let info = self.query_wprsd_info().await.ok();
+        let wayland_display = info
+            .as_ref()
+            .and_then(|i| i.wayland_display.clone())
             .unwrap_or_else(|| DEFAULT_WAYLAND_DISPLAY.to_string());
+        let xwayland_display = info
+            .as_ref()
+            .and_then(|i| i.xwayland_display)
+            .map(|n| format!(":{n}"));
+        let xwayland_xauthority = info
+            .as_ref()
+            .and_then(|i| i.xwayland_xauthority.clone())
+            .filter(|s| !s.is_empty());
 
         let pid = self
             .launcher
-            .spawn_app(&target, &wayland_display)
+            .spawn_app(
+                &target,
+                &wayland_display,
+                xwayland_display.as_deref(),
+                xwayland_xauthority.as_deref(),
+            )
             .map_err(LaunchError::SpawnFailed)?;
 
         Ok(LaunchResponse {
