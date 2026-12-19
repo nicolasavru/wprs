@@ -3,6 +3,7 @@ disable audiofwdd.socket
 disable shellfwdd.service
 disable shellfwdd.socket
 disable wprs-desktop.service
+disable wprs-shadow.service
 disable wprs-tray.service
 disable wprsd.service
 disable wprsd.socket

@@ -272,6 +272,19 @@ mod tests {
                 && tray_unit.contains("Wants=dbus.socket"),
             "wprs-tray.service must order after and want dbus.socket.",
         );
+        assert!(
+            disabled.contains("wprs-shadow.service"),
+            "wprs-shadow.service must be disabled by default.",
+        );
+        let shadow_unit = read_repo_file("wprs-shadow.service");
+        assert!(
+            shadow_unit.contains("Requires=wprsd.service")
+                && shadow_unit.contains("After=graphical-session.target dbus.socket wprsd.service")
+                && shadow_unit.contains("PartOf=graphical-session.target wprsd.service")
+                && shadow_unit.contains("Wants=dbus.socket")
+                && shadow_unit.contains("ExecStart=/usr/bin/wprs-shadow --no-interactive\n"),
+            "wprs-shadow.service must require wprsd.service, order after graphical-session.target/dbus.socket/wprsd.service, and run --no-interactive.",
+        );
     }
 
     #[test]
@@ -279,7 +292,7 @@ mod tests {
         let rules = read_repo_file("debian/rules");
         assert!(
             rules.contains(
-                "\tcargo build -p wprs-replay -p wprsc -p wprsd -p xwayland-xdg-shell --locked --profile=release-lto --bins"
+                "\tcargo build -p wprs-replay -p wprs-shadow -p wprsc -p wprsd -p xwayland-xdg-shell --locked --profile=release-lto --bins"
             ),
             "debian/rules must build only the packaged workspace crates with --locked --profile=release-lto --bins.",
         );
@@ -348,7 +361,7 @@ mod tests {
         );
         assert!(
             pkgbuild.contains(
-                "cargo build -p wprs-replay -p wprsc -p wprsd -p xwayland-xdg-shell --frozen --profile=release-lto --bins"
+                "cargo build -p wprs-replay -p wprs-shadow -p wprsc -p wprsd -p xwayland-xdg-shell --frozen --profile=release-lto --bins"
             ),
             "PKGBUILD must build only the packaged workspace crates with --frozen --profile=release-lto --bins.",
         );

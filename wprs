@@ -72,6 +72,16 @@ def _positive_int(arg: str) -> int:
     return value
 
 
+def _positive_u32(arg: str) -> int:
+  value = _positive_int(arg)
+  if value > 0xFFFFFFFF:
+    raise argparse.ArgumentTypeError(
+        f'Expected a positive 32-bit integer, got {arg!r}.'
+    )
+  else:
+    return value
+
+
 def _non_negative_int(arg: str) -> int:
   try:
     value = int(arg)
@@ -2740,13 +2750,17 @@ def maybe_start_wprsc(
   ):
     socket_args.append(f'--av-sync-shm={get_av_sync_shm_path(args)}')
 
-  is_desktop = getattr(args, 'subcommands', None) == 'desktop'
-  fullscreen_explicit = is_desktop and bool(
-      getattr(args, 'desktop_fullscreen_explicit', False)
+  is_fullscreen_session = getattr(args, 'subcommands', None) in (
+      'desktop',
+      'shadow',
   )
-  if is_desktop and fullscreen_explicit:
+  fullscreen_explicit = is_fullscreen_session and bool(
+      getattr(args, 'desktop_fullscreen_explicit', False)
+      or getattr(args, 'shadow_fullscreen_explicit', False)
+  )
+  if is_fullscreen_session and fullscreen_explicit:
     request_fullscreen = bool(getattr(args, 'fullscreen', False))
-  elif is_desktop:
+  elif is_fullscreen_session:
     request_fullscreen = bool(getattr(args, 'fullscreen', True)) and (
         '--no-fullscreen' not in args.wprsc_args
     )
@@ -2797,7 +2811,7 @@ def maybe_start_wprsc(
     launch_cmd = fullscreen_cmd
   elif fullscreen_explicit:
     launch_cmd = no_fullscreen_cmd
-  elif is_desktop:
+  elif is_fullscreen_session:
     launch_cmd = no_fullscreen_cmd
   else:
     launch_cmd = base_cmd
@@ -2816,7 +2830,7 @@ def maybe_start_wprsc(
           legacy_fullscreen_cmd,
           legacy_no_fullscreen_cmd,
       )
-      if is_desktop or can_reuse_desktop_wprsc
+      if is_fullscreen_session or can_reuse_desktop_wprsc
       else (launch_cmd,)
   )
 
@@ -9860,11 +9874,491 @@ def run_portable_session(args: argparse.Namespace) -> int:
     return 0
 
 
+_SHADOW_CURSOR_MODE_CHOICES = ('metadata', 'embedded', 'hidden')
+_SHADOW_LOG_LEVEL_CHOICES = ('error', 'warn', 'info', 'debug', 'trace')
+
+_REMOTE_SHADOW_START_SCRIPT = (
+    'set -e\n'
+    f'{_REMOTE_DIR_RESOLVE}\n'
+    'req_display=$1\n'
+    'force_restart=$2\n'
+    'reuse_installed=$3\n'
+    'start_installed=$4\n'
+    'config_sig=$5\n'
+    'shift 5\n'
+    'envfile="$dir/wprs-shadow.env"\n'
+    'activefile="$dir/wprs-shadow.active"\n'
+    'pidfile="$dir/wprs-shadow.pid"\n'
+    'logfile="$dir/wprs-shadow.log"\n'
+    f'{_REMOTE_DESKTOP_PID_ALIVE_FN}'
+    'read_active() {\n'
+    '  active_display=""\n'
+    '  active_sig=""\n'
+    '  if [ -r "$activefile" ]; then\n'
+    '    while IFS="=" read -r k v || [ -n "$k" ]; do\n'
+    '      case "$k" in\n'
+    '        WAYLAND_DISPLAY) active_display=$v ;;\n'
+    '        WPRS_SHADOW_CONFIG_SIG) active_sig=$v ;;\n'
+    '      esac\n'
+    '    done < "$activefile"\n'
+    '  fi\n'
+    '}\n'
+    'write_env_file() {\n'
+    '  tmp_path=$(umask 077 && mktemp "$dir/.wprs-shadow-env.XXXXXX" 2>/dev/null)'
+    ' || tmp_path="$dir/.wprs-shadow-env.$$"\n'
+    '  (\n'
+    '    umask 077\n'
+    '    {\n'
+    '      if [ -r "$envfile" ]; then\n'
+    '        while IFS= read -r line || [ -n "$line" ]; do\n'
+    '          case "$line" in\n'
+    '            WAYLAND_DISPLAY=*) ;;\n'
+    '            *) printf "%s\\n" "$line" ;;\n'
+    '          esac\n'
+    '        done < "$envfile"\n'
+    '      fi\n'
+    '      printf "WAYLAND_DISPLAY=%s\\n" "$req_display"\n'
+    '    } > "$tmp_path"\n'
+    '  )\n'
+    '  mv -f "$tmp_path" "$envfile"\n'
+    '}\n'
+    'write_active_file() {\n'
+    '  tmp_path=$(umask 077 && mktemp "$dir/.wprs-shadow-active.XXXXXX" 2>/dev/null)'
+    ' || tmp_path="$dir/.wprs-shadow-active.$$"\n'
+    '  ( umask 077; printf "WAYLAND_DISPLAY=%s\\nWPRS_SHADOW_CONFIG_SIG=%s\\n"'
+    ' "$req_display" "$config_sig" > "$tmp_path" )\n'
+    '  mv -f "$tmp_path" "$activefile"\n'
+    '}\n'
+    'stop_pidfile() {\n'
+    '  if [ -f "$pidfile" ]; then\n'
+    '    old_pid=$(cat "$pidfile" 2>/dev/null || true)\n'
+    '    case "$old_pid" in\n'
+    '      ""|0*|*[!0-9]*) old_pid="" ;;\n'
+    '    esac\n'
+    '    if [ -n "$old_pid" ] && is_pid_alive "$old_pid"; then\n'
+    '      kill -s TERM -- "-$old_pid" 2>/dev/null'
+    ' || kill -s TERM "$old_pid" 2>/dev/null || true\n'
+    '      i=0\n'
+    '      while [ "$i" -lt 40 ]; do\n'
+    '        is_pid_alive "$old_pid" || break\n'
+    '        sleep 0.05 2>/dev/null || sleep 1\n'
+    '        i=$((i + 1))\n'
+    '      done\n'
+    '      if is_pid_alive "$old_pid"; then\n'
+    '        kill -s KILL -- "-$old_pid" 2>/dev/null'
+    ' || kill -s KILL "$old_pid" 2>/dev/null || true\n'
+    '      fi\n'
+    '    fi\n'
+    '    rm -f "$pidfile"\n'
+    '  fi\n'
+    '}\n'
+    'check_systemd_unit_started() {\n'
+    '  unit_name=$1\n'
+    '  sleep 0.2 2>/dev/null || sleep 1\n'
+    '  unit_sub=$(systemctl --user show -p SubState --value "$unit_name"'
+    ' 2>/dev/null || true)\n'
+    '  case "$unit_sub" in\n'
+    '    failed|auto-restart|dead|exited)\n'
+    '      printf "Error: %s exited immediately (SubState=%s).\\n"'
+    ' "$unit_name" "$unit_sub" >&2\n'
+    '      journalctl --user -u "$unit_name" -n 20 --no-pager >&2'
+    ' 2>/dev/null || true\n'
+    '      exit 1\n'
+    '      ;;\n'
+    '  esac\n'
+    '}\n'
+    'sd_ok=0\n'
+    'if command -v systemctl >/dev/null 2>&1; then\n'
+    '  sd_state=$(systemctl --user is-system-running 2>/dev/null || true)\n'
+    '  case "$sd_state" in\n'
+    '    running|degraded|starting) sd_ok=1 ;;\n'
+    '  esac\n'
+    'fi\n'
+    'if [ "$sd_ok" = 1 ]; then\n'
+    '  load_state=$(systemctl --user show -p LoadState --value'
+    ' wprs-shadow.service 2>/dev/null || true)\n'
+    '  transient=$(systemctl --user show -p Transient --value'
+    ' wprs-shadow.service 2>/dev/null || true)\n'
+    '  installed_unit=0\n'
+    '  if [ "$load_state" = loaded ] && [ "$transient" != yes ]; then\n'
+    '    installed_unit=1\n'
+    '  fi\n'
+    '  svc_active=$(systemctl --user show -p ActiveState --value'
+    ' wprs-shadow.service 2>/dev/null || true)\n'
+    '  if [ "$installed_unit" = 1 ] && [ "$force_restart" = 0 ]'
+    ' && [ "$reuse_installed" = 1 ]; then\n'
+    '    case "$svc_active" in\n'
+    '      active|reloading)\n'
+    '        read_active\n'
+    '        eff_display=${active_display:-wprs-0}\n'
+    '        if [ "$eff_display" = "$req_display" ]; then\n'
+    '          printf "Reusing active wprs-shadow.service session.\\n"\n'
+    '          exit 0\n'
+    '        fi\n'
+    '        ;;\n'
+    '    esac\n'
+    '  fi\n'
+    '  if [ "$installed_unit" = 1 ] && [ "$start_installed" = 1 ]; then\n'
+    '    systemctl --user stop wprs-shadow-session.service >/dev/null 2>&1 || true\n'
+    '    systemctl --user reset-failed wprs-shadow-session.service >/dev/null 2>&1 || true\n'
+    '    stop_pidfile\n'
+    '    write_env_file\n'
+    '    systemctl --user reset-failed wprs-shadow.service >/dev/null 2>&1 || true\n'
+    '    case "$svc_active" in\n'
+    '      active|activating|reloading)\n'
+    '        systemctl --user restart wprs-shadow.service\n'
+    '        check_systemd_unit_started wprs-shadow.service\n'
+    '        write_active_file\n'
+    '        printf "Restarted wprs-shadow.service (display=%s).\\n" "$req_display"\n'
+    '        exit 0\n'
+    '        ;;\n'
+    '      *)\n'
+    '        systemctl --user start wprs-shadow.service\n'
+    '        check_systemd_unit_started wprs-shadow.service\n'
+    '        write_active_file\n'
+    '        printf "Started wprs-shadow.service (display=%s).\\n" "$req_display"\n'
+    '        exit 0\n'
+    '        ;;\n'
+    '    esac\n'
+    '  elif command -v systemd-run >/dev/null 2>&1; then\n'
+    '    if [ "$installed_unit" = 1 ]; then\n'
+    '      transient_unit=wprs-shadow-session.service\n'
+    '    else\n'
+    '      transient_unit=wprs-shadow.service\n'
+    '    fi\n'
+    '    tr_active=$(systemctl --user show -p ActiveState --value'
+    ' "$transient_unit" 2>/dev/null || true)\n'
+    '    if [ "$force_restart" = 0 ]; then\n'
+    '      case "$tr_active" in\n'
+    '        active|reloading)\n'
+    '          read_active\n'
+    '          if [ "$active_display" = "$req_display" ]'
+    ' && [ "$active_sig" = "$config_sig" ]; then\n'
+    '            printf "Reusing active transient %s session.\\n" "$transient_unit"\n'
+    '            exit 0\n'
+    '          fi\n'
+    '          ;;\n'
+    '      esac\n'
+    '    fi\n'
+    '    shadow_bin=$(command -v wprs-shadow 2>/dev/null || true)\n'
+    '    if [ -z "$shadow_bin" ]; then\n'
+    '      printf "Error: wprs-shadow not found on PATH on the remote host.\\n" >&2\n'
+    '      exit 1\n'
+    '    fi\n'
+    '    systemctl --user stop wprs-shadow.service >/dev/null 2>&1 || true\n'
+    '    systemctl --user stop wprs-shadow-session.service >/dev/null 2>&1 || true\n'
+    '    systemctl --user reset-failed wprs-shadow.service >/dev/null 2>&1 || true\n'
+    '    systemctl --user reset-failed wprs-shadow-session.service >/dev/null 2>&1 || true\n'
+    '    stop_pidfile\n'
+    '    wprsd_svc_state=$(systemctl --user show -p LoadState --value'
+    ' wprsd.service 2>/dev/null || true)\n'
+    '    gfx_state=$(systemctl --user show -p ActiveState --value'
+    ' graphical-session.target 2>/dev/null || true)\n'
+    '    if [ "$force_restart" = 1 ]; then\n'
+    '      restart_policy=no\n'
+    '    else\n'
+    '      restart_policy=on-failure\n'
+    '    fi\n'
+    '    wprsd_props=""\n'
+    '    if [ "$wprsd_svc_state" = loaded ]; then\n'
+    '      wprsd_props="--property=Requires=wprsd.service'
+    ' --property=PartOf=wprsd.service"\n'
+    '    fi\n'
+    '    gfx_props=""\n'
+    '    if [ "$gfx_state" = active ]; then\n'
+    '      gfx_props="--property=PartOf=graphical-session.target"\n'
+    '    fi\n'
+    '    systemd-run --user \\\n'
+    '      --unit="$transient_unit" \\\n'
+    '      --description="wprs live desktop session shadowing bridge" \\\n'
+    '      --property=CollectMode=inactive-or-failed \\\n'
+    '      --property=After=graphical-session.target \\\n'
+    '      --property=After=dbus.socket \\\n'
+    '      --property=After=wprsd.service \\\n'
+    '      --property=Wants=dbus.socket \\\n'
+    '      --property="Restart=$restart_policy" \\\n'
+    '      --property=RestartSec=2 \\\n'
+    '      --property=Slice=app.slice \\\n'
+    '      --setenv="XDG_RUNTIME_DIR=$dir" \\\n'
+    '      --setenv="WAYLAND_DISPLAY=$req_display" \\\n'
+    '      --setenv="PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}" \\\n'
+    '      --setenv="RUST_BACKTRACE=1" \\\n'
+    '      $wprsd_props $gfx_props \\\n'
+    '      -- "$shadow_bin" --wayland-display "$req_display" "$@"\n'
+    '    check_systemd_unit_started "$transient_unit"\n'
+    '    write_active_file\n'
+    '    printf "Started transient %s (display=%s).\\n"'
+    ' "$transient_unit" "$req_display"\n'
+    '    exit 0\n'
+    '  fi\n'
+    'fi\n'
+    'existing_pid=""\n'
+    'if [ -f "$pidfile" ]; then\n'
+    '  existing_pid=$(cat "$pidfile" 2>/dev/null || true)\n'
+    '  case "$existing_pid" in\n'
+    '    ""|0*|*[!0-9]*) existing_pid="" ;;\n'
+    '  esac\n'
+    'fi\n'
+    'if [ "$force_restart" = 0 ] && [ -n "$existing_pid" ]'
+    ' && is_pid_alive "$existing_pid"; then\n'
+    '  read_active\n'
+    '  if [ "$active_display" = "$req_display" ]'
+    ' && [ "$active_sig" = "$config_sig" ]; then\n'
+    '    printf "Reusing active detached wprs-shadow session (pid=%s).\\n"'
+    ' "$existing_pid"\n'
+    '    exit 0\n'
+    '  fi\n'
+    'fi\n'
+    'stop_pidfile\n'
+    'shadow_bin=$(command -v wprs-shadow 2>/dev/null || true)\n'
+    'if [ -z "$shadow_bin" ]; then\n'
+    '  printf "Error: wprs-shadow not found on PATH on the remote host.\\n" >&2\n'
+    '  exit 1\n'
+    'fi\n'
+    '( umask 077; : >> "$logfile" )\n'
+    'if command -v setsid >/dev/null 2>&1; then\n'
+    '  XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=$req_display RUST_BACKTRACE=1'
+    ' setsid "$shadow_bin" --wayland-display "$req_display" "$@"'
+    ' </dev/null >>"$logfile" 2>&1 &\n'
+    'else\n'
+    '  XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=$req_display RUST_BACKTRACE=1'
+    ' nohup "$shadow_bin" --wayland-display "$req_display" "$@"'
+    ' </dev/null >>"$logfile" 2>&1 &\n'
+    'fi\n'
+    'pid=$!\n'
+    'sleep 0.2 2>/dev/null || sleep 1\n'
+    'if ! is_pid_alive "$pid"; then\n'
+    '  wait "$pid" 2>/dev/null || true\n'
+    '  rm -f "$pidfile"\n'
+    '  printf "Error: Detached wprs-shadow exited immediately. Check %s for'
+    ' details.\\n" "$logfile" >&2\n'
+    '  if [ -r "$logfile" ]; then\n'
+    '    tail -n 20 "$logfile" >&2 || true\n'
+    '  fi\n'
+    '  exit 1\n'
+    'fi\n'
+    'tmp_pid=$(umask 077 && mktemp "$dir/.wprs-shadow-pid.XXXXXX" 2>/dev/null)'
+    ' || tmp_pid="$dir/.wprs-shadow-pid.$$"\n'
+    '( umask 077; printf "%s\\n" "$pid" > "$tmp_pid" )\n'
+    'mv -f "$tmp_pid" "$pidfile"\n'
+    'write_active_file\n'
+    'printf "Started detached wprs-shadow session (pid=%s, display=%s,'
+    ' log=%s).\\n" "$pid" "$req_display" "$logfile"\n'
+)
+
+_REMOTE_SHADOW_STOP_SCRIPT = (
+    'set -e\n'
+    f'{_REMOTE_DIR_RESOLVE}\n'
+    'pidfile="$dir/wprs-shadow.pid"\n'
+    'activefile="$dir/wprs-shadow.active"\n'
+    'stopped=0\n'
+    f'{_REMOTE_DESKTOP_PID_ALIVE_FN}'
+    'if command -v systemctl >/dev/null 2>&1; then\n'
+    '  sd_state=$(systemctl --user is-system-running 2>/dev/null || true)\n'
+    '  case "$sd_state" in\n'
+    '    running|degraded|starting)\n'
+    '      for unit in wprs-shadow.service wprs-shadow-session.service; do\n'
+    '        active_state=$(systemctl --user show -p ActiveState --value'
+    ' "$unit" 2>/dev/null || true)\n'
+    '        case "$active_state" in\n'
+    '          active|activating|reloading) stopped=1 ;;\n'
+    '        esac\n'
+    '        systemctl --user stop "$unit" >/dev/null 2>&1 || true\n'
+    '        systemctl --user reset-failed "$unit" >/dev/null 2>&1 || true\n'
+    '      done\n'
+    '      ;;\n'
+    '  esac\n'
+    'fi\n'
+    'if [ -f "$pidfile" ]; then\n'
+    '  pid=$(cat "$pidfile" 2>/dev/null || true)\n'
+    '  case "$pid" in\n'
+    '    ""|0*|*[!0-9]*) pid="" ;;\n'
+    '  esac\n'
+    '  if [ -n "$pid" ] && is_pid_alive "$pid"; then\n'
+    '    stopped=1\n'
+    '    kill -s TERM -- "-$pid" 2>/dev/null'
+    ' || kill -s TERM "$pid" 2>/dev/null || true\n'
+    '    i=0\n'
+    '    while [ "$i" -lt 40 ]; do\n'
+    '      is_pid_alive "$pid" || break\n'
+    '      sleep 0.05 2>/dev/null || sleep 1\n'
+    '      i=$((i + 1))\n'
+    '    done\n'
+    '    if is_pid_alive "$pid"; then\n'
+    '      kill -s KILL -- "-$pid" 2>/dev/null'
+    ' || kill -s KILL "$pid" 2>/dev/null || true\n'
+    '    fi\n'
+    '  fi\n'
+    '  rm -f "$pidfile"\n'
+    'fi\n'
+    'rm -f "$activefile"\n'
+    'if [ "$stopped" = 1 ]; then\n'
+    '  printf "Stopped wprs-shadow session (wprsd left running).\\n"\n'
+    'else\n'
+    '  printf "No active wprs-shadow session found (wprsd left running).\\n"\n'
+    'fi\n'
+)
+
+
+def build_shadow_cli_args(
+    *,
+    restore_token_file: str | None = None,
+    no_restore_token: bool = False,
+    reset_token: bool = False,
+    no_interactive: bool = False,
+    cursor_mode: str | None = None,
+    fixed_fps: int | None = None,
+    no_input: bool = False,
+    clipboard: bool = False,
+    allow_cross_gpu_dmabuf: bool = False,
+    session_desktop: str | None = None,
+    log_level: str | None = None,
+) -> list[str]:
+  """Builds CLI arguments forwarded 1:1 to `wprs-shadow`."""
+  if no_restore_token and (restore_token_file is not None or reset_token):
+    raise ValueError(
+        '--no-restore-token cannot be combined with --restore-token-file or'
+        ' --reset-token.'
+    )
+
+  cli_args: list[str] = []
+  if restore_token_file is not None:
+    cli_args.extend([
+        '--restore-token-file',
+        _validate_non_empty_no_ctrl(restore_token_file, '--restore-token-file'),
+    ])
+
+  if no_restore_token:
+    cli_args.append('--no-restore-token')
+
+  if reset_token:
+    cli_args.append('--reset-token')
+
+  if no_interactive:
+    cli_args.append('--no-interactive')
+
+  if cursor_mode is not None:
+    if cursor_mode not in _SHADOW_CURSOR_MODE_CHOICES:
+      choices = ', '.join(_SHADOW_CURSOR_MODE_CHOICES)
+      raise ValueError(
+          f'Unsupported --cursor-mode={cursor_mode!r}. Supported values:'
+          f' {choices}.'
+      )
+
+    cli_args.extend(['--cursor-mode', cursor_mode])
+
+  if fixed_fps is not None:
+    if (
+        isinstance(fixed_fps, bool)
+        or not isinstance(fixed_fps, int)
+        or not 1 <= fixed_fps <= 0xFFFFFFFF
+    ):
+      raise ValueError(
+          f'Expected --fixed-fps in 1..=4294967295, got {fixed_fps!r}.'
+      )
+
+    cli_args.extend(['--fixed-fps', str(fixed_fps)])
+
+  if no_input:
+    cli_args.append('--no-input')
+
+  if clipboard:
+    cli_args.append('--clipboard')
+
+  if allow_cross_gpu_dmabuf:
+    cli_args.append('--allow-cross-gpu-dmabuf')
+
+  if session_desktop is not None:
+    cli_args.extend([
+        '--session-desktop',
+        _validate_non_empty_no_ctrl(session_desktop, '--session-desktop'),
+    ])
+
+  if log_level is not None:
+    if log_level not in _SHADOW_LOG_LEVEL_CHOICES:
+      choices = ', '.join(_SHADOW_LOG_LEVEL_CHOICES)
+      raise ValueError(
+          f'Unsupported --log-level={log_level!r}. Supported values: {choices}.'
+      )
+
+    cli_args.extend(['--log-level', log_level])
+
+  return cli_args
+
+
+def _build_remote_shadow_start_cmd(
+    *,
+    wayland_display: str,
+    shadow_args: Sequence[str] = (),
+    reset_token: bool = False,
+) -> list[str]:
+  validated_display = _validate_wayland_display(wayland_display)
+  extra_args = list(shadow_args)
+  force_restart = reset_token or ('--reset-token' in extra_args)
+  reuse_installed = (not force_restart) and (
+      not extra_args or extra_args == ['--no-interactive']
+  )
+  start_installed = (not force_restart) and (extra_args == ['--no-interactive'])
+  config_sig = hashlib.sha256(
+      json.dumps(
+          {'wayland_display': validated_display, 'args': extra_args},
+          separators=(',', ':'),
+      ).encode()
+  ).hexdigest()
+  return [
+      'sh',
+      '-c',
+      _REMOTE_SHADOW_START_SCRIPT,
+      '_',
+      validated_display,
+      '1' if force_restart else '0',
+      '1' if reuse_installed else '0',
+      '1' if start_installed else '0',
+      config_sig,
+      *extra_args,
+  ]
+
+
+def _build_remote_shadow_stop_cmd() -> list[str]:
+  return ['sh', '-c', _REMOTE_SHADOW_STOP_SCRIPT]
+
+
+def run_shadow(args: argparse.Namespace) -> int:
+  """Attaches `wprsc` and starts, reuses, or stops a `wprs-shadow` session."""
+  if is_direct_transport_destination(args):
+    _reject_direct_transport_for_subcommand(args, 'shadow')
+
+  if args.stop:
+    return run_remote_command(args, _build_remote_shadow_stop_cmd(), {})
+
+  attach(args)
+  shadow_args = build_shadow_cli_args(
+      restore_token_file=args.restore_token_file,
+      no_restore_token=args.no_restore_token,
+      reset_token=args.reset_token,
+      no_interactive=args.no_interactive,
+      cursor_mode=args.cursor_mode,
+      fixed_fps=args.fixed_fps,
+      no_input=args.no_input,
+      clipboard=args.clipboard,
+      allow_cross_gpu_dmabuf=args.allow_cross_gpu_dmabuf,
+      session_desktop=args.session_desktop,
+      log_level=args.log_level,
+  )
+  start_cmd = _build_remote_shadow_start_cmd(
+      wayland_display=args.wprsd_wayland_display,
+      shadow_args=shadow_args,
+      reset_token=args.reset_token,
+  )
+  return run_remote_command(args, start_cmd, {})
+
+
 _DEST_SUBCOMMANDS = frozenset((
     'attach',
     'detach',
     'run',
     'desktop',
+    'shadow',
     'restart-wprsd',
     'logs',
     'info',
@@ -10327,7 +10821,7 @@ class _WprsArgumentParser(argparse.ArgumentParser):
         continue
 
       if (
-          cli_has_title_prefix or subcmd == 'desktop'
+          cli_has_title_prefix or subcmd in ('desktop', 'shadow')
       ) and spec.dest in _TITLE_PREFIX_DESTS:
         default_val = (
             list(spec.default) if spec.kind == 'args_list' else spec.default
@@ -10505,6 +10999,85 @@ class _WprsArgumentParser(argparse.ArgumentParser):
       except ValueError as ex:
         self.error(str(ex))
 
+    elif subcmd == 'shadow':
+      dest = getattr(parsed, 'destination', '')
+      if (
+          not isinstance(dest, str)
+          or not dest.strip()
+          or any(ch in dest for ch in ('\r', '\n', '\0'))
+      ):
+        self.error(
+            'shadow requires a non-empty destination without control'
+            ' characters.'
+        )
+
+      fullscreen_explicit = hasattr(parsed, 'fullscreen')
+      restore_token_file_explicit = hasattr(parsed, 'restore_token_file')
+      cursor_mode_explicit = hasattr(parsed, 'cursor_mode')
+      fixed_fps_explicit = hasattr(parsed, 'fixed_fps')
+      session_desktop_explicit = hasattr(parsed, 'session_desktop')
+      log_level_explicit = hasattr(parsed, 'log_level')
+      has_start_opt = (
+          fullscreen_explicit
+          or restore_token_file_explicit
+          or cursor_mode_explicit
+          or fixed_fps_explicit
+          or session_desktop_explicit
+          or log_level_explicit
+          or bool(getattr(parsed, 'no_restore_token', False))
+          or bool(getattr(parsed, 'reset_token', False))
+          or bool(getattr(parsed, 'no_interactive', False))
+          or bool(getattr(parsed, 'no_input', False))
+          or bool(getattr(parsed, 'clipboard', False))
+          or bool(getattr(parsed, 'allow_cross_gpu_dmabuf', False))
+      )
+      if getattr(parsed, 'stop', False) and has_start_opt:
+        self.error(
+            '--stop cannot be combined with shadow start or fullscreen options.'
+        )
+
+      if getattr(parsed, 'no_restore_token', False) and (
+          restore_token_file_explicit or bool(getattr(parsed, 'reset_token', False))
+      ):
+        self.error(
+            '--no-restore-token cannot be combined with --restore-token-file or'
+            ' --reset-token.'
+        )
+
+      for opt_flag, attr_name in (
+          ('--restore-token-file', 'restore_token_file'),
+          ('--session-desktop', 'session_desktop'),
+      ):
+        if hasattr(parsed, attr_name):
+          try:
+            _validate_non_empty_no_ctrl(getattr(parsed, attr_name), opt_flag)
+          except ValueError as ex:
+            self.error(str(ex))
+
+        else:
+          setattr(parsed, attr_name, None)
+
+      if not cursor_mode_explicit:
+        setattr(parsed, 'cursor_mode', None)
+
+      if not fixed_fps_explicit:
+        setattr(parsed, 'fixed_fps', None)
+
+      if not log_level_explicit:
+        setattr(parsed, 'log_level', None)
+
+      setattr(parsed, 'shadow_fullscreen_explicit', fullscreen_explicit)
+      if not fullscreen_explicit:
+        setattr(parsed, 'fullscreen', not bool(getattr(parsed, 'stop', False)))
+
+      try:
+        _validate_wayland_display(
+            str(getattr(parsed, 'wprsd_wayland_display', 'wprs-0')),
+            '--wprsd-wayland-display',
+        )
+      except ValueError as ex:
+        self.error(str(ex))
+
     elif subcmd == 'desktop-session':
       explicit_display = getattr(parsed, 'wayland_display', None)
       if explicit_display is not None:
@@ -10543,11 +11116,14 @@ def build_parser() -> argparse.ArgumentParser:
       prog='wprs',
       usage=(
           '%(prog)s [options] <destination>'
-          ' {attach,detach,run,desktop,restart-wprsd,logs,info,ctl,export-apps}'
+          ' {attach,detach,run,desktop,shadow,restart-wprsd,logs,info,ctl,export-apps}'
           ' ...\n'
           '       %(prog)s [options] desktop <destination>'
           ' [--de {auto,sway,labwc,plasma,gnome,niri,weston}] [--outputs N]'
           ' [--fullscreen | --no-fullscreen] [--stop]\n'
+          '       %(prog)s [options] shadow <destination>'
+          ' [--fullscreen | --no-fullscreen] [--no-interactive]'
+          ' [--reset-token] [--no-input] [--stop]\n'
           '       %(prog)s [options] desktop-session'
           ' [--de {auto,sway,labwc,plasma,gnome,niri,weston}] [--outputs N]'
           ' [--wayland-display NAME]\n'
@@ -11248,6 +11824,126 @@ def build_parser() -> argparse.ArgumentParser:
       ),
   )
 
+  parser_shadow = subparsers.add_parser(
+      'shadow',
+      help=(
+          'Attach wprsc and start, reuse, or stop a wprs-shadow live desktop'
+          ' shadowing session.'
+      ),
+  )
+  parser_shadow.add_argument('destination')
+  shadow_fullscreen_group = parser_shadow.add_mutually_exclusive_group()
+  shadow_fullscreen_group.add_argument(
+      '--fullscreen',
+      dest='fullscreen',
+      action='store_true',
+      default=argparse.SUPPRESS,
+      help=(
+          'Enable fullscreen mode on wprsc for shadowed monitor windows'
+          ' (default).'
+      ),
+  )
+  shadow_fullscreen_group.add_argument(
+      '--no-fullscreen',
+      dest='fullscreen',
+      action='store_false',
+      default=argparse.SUPPRESS,
+      help='Keep shadowed monitor windows non-fullscreen.',
+  )
+  parser_shadow.add_argument(
+      '--restore-token-file',
+      default=argparse.SUPPRESS,
+      metavar='PATH',
+      help='Override path for the persistent portal restore_token file.',
+  )
+  parser_shadow.add_argument(
+      '--no-restore-token',
+      action='store_true',
+      default=False,
+      help='Do not read or save a portal restore_token.',
+  )
+  parser_shadow.add_argument(
+      '--reset-token',
+      action='store_true',
+      default=False,
+      help=(
+          'Remove any saved portal restore_token before requesting a new'
+          ' session.'
+      ),
+  )
+  parser_shadow.add_argument(
+      '--no-interactive',
+      action='store_true',
+      default=False,
+      help=(
+          'Fail instead of prompting interactively when no valid restore_token'
+          ' exists.'
+      ),
+  )
+  parser_shadow.add_argument(
+      '--cursor-mode',
+      choices=_SHADOW_CURSOR_MODE_CHOICES,
+      default=argparse.SUPPRESS,
+      help='Cursor delivery mode: metadata, embedded, or hidden (default: metadata).',
+  )
+  parser_shadow.add_argument(
+      '--fixed-fps',
+      type=_positive_u32,
+      default=argparse.SUPPRESS,
+      metavar='FPS',
+      help=(
+          'Request a fixed N/1 capture framerate instead of variable 0/1'
+          ' (workaround for KWin 6.7 half-speed animations).'
+      ),
+  )
+  parser_shadow.add_argument(
+      '--no-input',
+      action='store_true',
+      default=False,
+      help='Capture read-only via ScreenCast without RemoteDesktop input or EIS.',
+  )
+  parser_shadow.add_argument(
+      '--clipboard',
+      '--enable-clipboard',
+      dest='clipboard',
+      action='store_true',
+      default=False,
+      help=(
+          'Request org.freedesktop.portal.Clipboard on RemoteDesktop sessions'
+          ' (default: off).'
+      ),
+  )
+  parser_shadow.add_argument(
+      '--allow-cross-gpu-dmabuf',
+      action='store_true',
+      default=False,
+      help=(
+          'Allow forwarding tiled DMA-BUFs across different PCI GPUs (default:'
+          ' false).'
+      ),
+  )
+  parser_shadow.add_argument(
+      '--session-desktop',
+      default=argparse.SUPPRESS,
+      metavar='NAME',
+      help=(
+          'Override XDG_SESSION_DESKTOP for scoping the default restore_token'
+          ' filename.'
+      ),
+  )
+  parser_shadow.add_argument(
+      '--log-level',
+      choices=_SHADOW_LOG_LEVEL_CHOICES,
+      default=argparse.SUPPRESS,
+      help='Stderr log level for wprs-shadow (default: info).',
+  )
+  parser_shadow.add_argument(
+      '--stop',
+      action='store_true',
+      default=False,
+      help='Stop the remote wprs-shadow session without stopping wprsd.',
+  )
+
   parser_desktop_session = subparsers.add_parser(
       'desktop-session',
       help=(
@@ -11441,6 +12137,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
   elif parsed_args.subcommands == 'desktop':
     return run_desktop(parsed_args)
+  elif parsed_args.subcommands == 'shadow':
+    return run_shadow(parsed_args)
   elif parsed_args.subcommands == 'portable-session':
     return run_portable_session(parsed_args)
 

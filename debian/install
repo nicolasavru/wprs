@@ -2,6 +2,7 @@ wprs usr/bin
 wprs-portable-session usr/bin
 target/release-lto/wprs-open usr/bin
 target/release-lto/wprs-replay usr/bin
+target/release-lto/wprs-shadow usr/bin
 target/release-lto/wprs-tray usr/bin
 target/release-lto/wprsc usr/bin
 target/release-lto/wprsd usr/bin
@@ -17,6 +18,7 @@ audiofwd/systemd/audiofwdd.socket usr/lib/systemd/user
 shellfwd/systemd/shellfwdd.service usr/lib/systemd/user
 shellfwd/systemd/shellfwdd.socket usr/lib/systemd/user
 wprs-desktop.service usr/lib/systemd/user
+wprs-shadow.service usr/lib/systemd/user
 wprs-tray.service usr/lib/systemd/user
 wprsd.service usr/lib/systemd/user
 wprsd.socket usr/lib/systemd/user

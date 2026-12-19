@@ -16988,6 +16988,36 @@ class DesktopCommandTest(_WprsTestCase):
     )
     self.assertNotIn('--display 100', xwayland_unit_text)
 
+    shadow_unit_path = os.path.join(repo_root, 'wprs-shadow.service')
+    with open(shadow_unit_path, 'r', encoding='utf-8') as f:
+      shadow_unit_text = f.read()
+
+    for expected_line in (
+        '[Unit]',
+        'Description=wprs live desktop session shadowing bridge',
+        'Documentation=https://github.com/wayland-transpositor/wprs',
+        'Requires=wprsd.service',
+        'After=graphical-session.target dbus.socket wprsd.service',
+        'PartOf=graphical-session.target wprsd.service',
+        'Wants=dbus.socket',
+        '[Service]',
+        'Type=notify',
+        'Environment=WAYLAND_DISPLAY=wprs-0',
+        'Environment="RUST_BACKTRACE=1"',
+        'EnvironmentFile=-%E/wprs/shadow.env',
+        'EnvironmentFile=-%t/wprs-shadow.env',
+        'ExecStart=/usr/bin/wprs-shadow --no-interactive',
+        'WatchdogSec=30',
+        'Restart=on-failure',
+        'RestartSec=2',
+        'Slice=app.slice',
+        '[Install]',
+        'WantedBy=graphical-session.target',
+    ):
+      self.assertIn(expected_line, shadow_unit_text)
+
+    self.assertNotIn('wprsd.socket', shadow_unit_text)
+
     if shutil.which('systemd-analyze') is not None:
       true_bin = shutil.which('true') or '/bin/true'
       with tempfile.TemporaryDirectory() as verify_dir:
@@ -16997,6 +17027,10 @@ class DesktopCommandTest(_WprsTestCase):
             (
                 'wprs-desktop.service',
                 [('ExecStart=/usr/bin/wprs ', f'ExecStart={wprs_script} ')],
+            ),
+            (
+                'wprs-shadow.service',
+                [('ExecStart=/usr/bin/wprs-shadow ', f'ExecStart={true_bin} ')],
             ),
             (
                 'wprsd.service',
@@ -17045,6 +17079,16 @@ class DesktopCommandTest(_WprsTestCase):
           pkgbuild_text,
       )
       self.assertIn(
+          'install -Dm755 target/release-lto/wprs-shadow'
+          ' "$pkgdir/usr/bin/wprs-shadow"',
+          pkgbuild_text,
+      )
+      self.assertIn(
+          'install -Dm644 wprs-shadow.service'
+          ' "$pkgdir/usr/lib/systemd/user/wprs-shadow.service"',
+          pkgbuild_text,
+      )
+      self.assertIn(
           'install -Dm755 wprs-portable-session'
           ' "$pkgdir/usr/bin/wprs-portable-session"',
           pkgbuild_text,
@@ -17060,6 +17104,8 @@ class DesktopCommandTest(_WprsTestCase):
     ) as f:
       deb_install = f.read()
       self.assertIn('wprs-desktop.service usr/lib/systemd/user', deb_install)
+      self.assertIn('target/release-lto/wprs-shadow usr/bin', deb_install)
+      self.assertIn('wprs-shadow.service usr/lib/systemd/user', deb_install)
       self.assertIn('wprs-portable-session usr/bin', deb_install)
       self.assertIn(
           'wprs-portable.desktop usr/share/wayland-sessions', deb_install
@@ -17098,6 +17144,8 @@ class DesktopCommandTest(_WprsTestCase):
       preset_text = f.read()
       self.assertIn('disable wprs-desktop.service', preset_text)
       self.assertNotIn('enable wprs-desktop.service', preset_text)
+      self.assertIn('disable wprs-shadow.service', preset_text)
+      self.assertNotIn('enable wprs-shadow.service', preset_text)
 
   def test_run_and_attach_reuse_active_desktop_wprsc_without_restarting(
       self,
@@ -18264,6 +18312,645 @@ class DesktopCommandTest(_WprsTestCase):
 
     self.assertEqual(rc, 1)
     self.assertIn('No active wprsc control socket found', stderr_buf.getvalue())
+
+
+class ShadowCommandTest(_WprsTestCase):
+
+  def test_cli_parsing_both_orders_and_all_flags(self) -> None:
+    for argv in (
+        ['myhost', 'shadow'],
+        ['shadow', 'myhost'],
+    ):
+      args = self.parse_args(argv)
+      self.assertEqual(args.subcommands, 'shadow')
+      self.assertEqual(args.destination, 'myhost')
+      self.assertTrue(args.fullscreen)
+      self.assertFalse(args.shadow_fullscreen_explicit)
+      self.assertFalse(args.stop)
+      self.assertIsNone(args.restore_token_file)
+      self.assertFalse(args.no_restore_token)
+      self.assertFalse(args.reset_token)
+      self.assertFalse(args.no_interactive)
+      self.assertIsNone(args.cursor_mode)
+      self.assertIsNone(args.fixed_fps)
+      self.assertFalse(args.no_input)
+      self.assertFalse(args.clipboard)
+      self.assertFalse(args.allow_cross_gpu_dmabuf)
+      self.assertIsNone(args.session_desktop)
+      self.assertIsNone(args.log_level)
+
+    full = self.parse_args([
+        '--wprsd-wayland-display=wprs-7',
+        'myhost',
+        'shadow',
+        '--no-fullscreen',
+        '--restore-token-file',
+        '/tmp/my shadow.token',
+        '--reset-token',
+        '--no-interactive',
+        '--cursor-mode',
+        'embedded',
+        '--fixed-fps',
+        '60',
+        '--no-input',
+        '--enable-clipboard',
+        '--allow-cross-gpu-dmabuf',
+        '--session-desktop',
+        'KDE',
+        '--log-level',
+        'debug',
+    ])
+    self.assertEqual(full.subcommands, 'shadow')
+    self.assertEqual(full.destination, 'myhost')
+    self.assertEqual(full.wprsd_wayland_display, 'wprs-7')
+    self.assertFalse(full.fullscreen)
+    self.assertTrue(full.shadow_fullscreen_explicit)
+    self.assertEqual(full.restore_token_file, '/tmp/my shadow.token')
+    self.assertTrue(full.reset_token)
+    self.assertTrue(full.no_interactive)
+    self.assertEqual(full.cursor_mode, 'embedded')
+    self.assertEqual(full.fixed_fps, 60)
+    self.assertTrue(full.no_input)
+    self.assertTrue(full.clipboard)
+    self.assertTrue(full.allow_cross_gpu_dmabuf)
+    self.assertEqual(full.session_desktop, 'KDE')
+    self.assertEqual(full.log_level, 'debug')
+    self.assertEqual(
+        wprs.build_shadow_cli_args(
+            restore_token_file=full.restore_token_file,
+            no_restore_token=full.no_restore_token,
+            reset_token=full.reset_token,
+            no_interactive=full.no_interactive,
+            cursor_mode=full.cursor_mode,
+            fixed_fps=full.fixed_fps,
+            no_input=full.no_input,
+            clipboard=full.clipboard,
+            allow_cross_gpu_dmabuf=full.allow_cross_gpu_dmabuf,
+            session_desktop=full.session_desktop,
+            log_level=full.log_level,
+        ),
+        [
+            '--restore-token-file',
+            '/tmp/my shadow.token',
+            '--reset-token',
+            '--no-interactive',
+            '--cursor-mode',
+            'embedded',
+            '--fixed-fps',
+            '60',
+            '--no-input',
+            '--clipboard',
+            '--allow-cross-gpu-dmabuf',
+            '--session-desktop',
+            'KDE',
+            '--log-level',
+            'debug',
+        ],
+    )
+
+    stop_args = self.parse_args(['myhost', 'shadow', '--stop'])
+    self.assertTrue(stop_args.stop)
+    self.assertFalse(stop_args.fullscreen)
+
+  def test_cli_validation_rejects_invalid_combinations(self) -> None:
+    invalid_argvs = (
+        ['myhost', 'shadow', '--stop', '--fullscreen'],
+        ['myhost', 'shadow', '--stop', '--no-fullscreen'],
+        ['myhost', 'shadow', '--stop', '--reset-token'],
+        ['myhost', 'shadow', '--stop', '--no-interactive'],
+        ['myhost', 'shadow', '--stop', '--fixed-fps', '60'],
+        ['myhost', 'shadow', '--fullscreen', '--no-fullscreen'],
+        [
+            'myhost',
+            'shadow',
+            '--no-restore-token',
+            '--restore-token-file',
+            '/tmp/a.token',
+        ],
+        ['myhost', 'shadow', '--no-restore-token', '--reset-token'],
+        ['myhost', 'shadow', '--fixed-fps', '0'],
+        ['myhost', 'shadow', '--fixed-fps', '4294967296'],
+        ['myhost', 'shadow', '--cursor-mode', 'bogus'],
+        ['myhost', 'shadow', '--log-level', 'verbose'],
+        ['myhost', 'shadow', '--restore-token-file', '   '],
+        ['myhost', 'shadow', '--session-desktop', 'bad\nval'],
+    )
+    for argv in invalid_argvs:
+      stderr_buf = io.StringIO()
+      with contextlib.redirect_stderr(stderr_buf):
+        with self.assertRaises(SystemExit) as cm:
+          self.parse_args(argv)
+
+      self.assertEqual(cm.exception.code, 2, f'Expected exit 2 for {argv!r}')
+
+  def test_shadow_rejects_direct_transport_destinations(self) -> None:
+    for dest in (
+        'unix:///tmp/wprs.sock',
+        'tcp://127.0.0.1:4444',
+        'vsock://2:4444',
+        'quic://127.0.0.1:4444',
+    ):
+      args = self.parse_args([dest, 'shadow'])
+      with self.assertRaisesRegex(
+          RuntimeError, "Subcommand 'shadow' is not supported"
+      ):
+        wprs.run_shadow(args)
+
+  def test_shadow_defaults_to_fullscreen_inhibit_shortcuts_and_empty_title(
+      self,
+  ) -> None:
+    cfg_path = os.path.join(self.config_dir, 'shadow-title.json')
+    with open(cfg_path, 'w', encoding='utf-8') as f:
+      json.dump({'title_prefix_hostname': True}, f)
+
+    dest_hash = 'c' * 64
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    started_cmds: list[list[str]] = []
+
+    def fake_start_wprsc(
+        args: argparse.Namespace,
+        cmd: list[str],
+        wayland_debug: bool,
+        *,
+        socket_path_override: str | None = None,
+        transport_override: str | None = None,
+    ) -> wprs.SessionRecord:
+      del wayland_debug, socket_path_override, transport_override
+      started_cmds.append(list(cmd))
+      record = wprs.SessionRecord(
+          version=1,
+          destination=args.destination,
+          destination_hash=dest_hash,
+          supervisor='detached',
+          unit_name=None,
+          pid=os.getpid(),
+          log_file=None,
+          socket_path=wprs.get_wprs_socket_path(args),
+          control_socket_path=wprs.get_wprs_control_socket_path(args),
+          wprsc_cmd=list(cmd),
+          wprsc_env=wprs.wprsc_env(args.wprsc_wayland_debug),
+          ssh_tunnel_args=[],
+          started_at='2026-01-01T00:00:00Z',
+          transport='ssh',
+      )
+      wprs.save_session_record(record)
+      return record
+
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'start_wprsc', autospec=True, side_effect=fake_start_wprsc
+        )
+    )
+    self.enter_context(
+        mock.patch.object(wprs, 'stop_wprsc', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'query_capabilities',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=True),
+        )
+    )
+    mock_ctl = self.enter_context(
+        mock.patch.object(
+            wprs, '_send_control_request', autospec=True, return_value={'ok': True}
+        )
+    )
+
+    args_default = self.parse_args([
+        f'--config-file={cfg_path}',
+        '--audio-forwarding=false',
+        '--wprsc-args=--ungrab-chord=Ctrl+Alt+Shift+U --standby-on-displace',
+        'myhost',
+        'shadow',
+    ])
+    wprs.maybe_start_wprsc(args_default)
+    self.assertEqual(len(started_cmds), 1)
+    cmd = started_cmds[0]
+    self.assertIn('--fullscreen', cmd)
+    self.assertIn('--inhibit-shortcuts', cmd)
+    self.assertIn('--title-prefix=', cmd)
+    self.assertIn('--ungrab-chord=Ctrl+Alt+Shift+U', cmd)
+    self.assertIn('--standby-on-displace', cmd)
+    self.assertEqual(mock_ctl.mock_calls, [])
+
+    # Re-attaching with --no-fullscreen reuses the active wprsc and sends
+    # live set_fullscreen=off over the control socket.
+    args_windowed = self.parse_args([
+        f'--config-file={cfg_path}',
+        '--audio-forwarding=false',
+        '--wprsc-args=--ungrab-chord=Ctrl+Alt+Shift+U --standby-on-displace',
+        'myhost',
+        'shadow',
+        '--no-fullscreen',
+    ])
+    wprs.maybe_start_wprsc(args_windowed)
+    self.assertEqual(len(started_cmds), 1)
+    self.assertEqual(
+        mock_ctl.mock_calls,
+        [
+            mock.call(
+                wprs.get_wprs_control_socket_path(args_windowed),
+                {'cmd': 'set_fullscreen', 'action': 'off'},
+                timeout_s=10.0,
+            )
+        ],
+    )
+
+  def test_run_shadow_start_and_stop_dispatch(self) -> None:
+    mock_attach = self.enter_context(
+        mock.patch.object(wprs, 'attach', autospec=True)
+    )
+    mock_remote = self.enter_context(
+        mock.patch.object(
+            wprs, 'run_remote_command', autospec=True, return_value=0
+        )
+    )
+
+    rc = wprs.main([
+        '--wprsd-wayland-display=wprs-2',
+        'myhost',
+        'shadow',
+        '--fixed-fps',
+        '60',
+        '--no-input',
+        '--clipboard',
+    ])
+    self.assertEqual(rc, 0)
+    self.assertEqual(len(mock_attach.mock_calls), 1)
+    self.assertEqual(len(mock_remote.mock_calls), 1)
+    start_cmd = mock_remote.mock_calls[0].args[1]
+    self.assertEqual(start_cmd[:2], ['sh', '-c'])
+    self.assertEqual(start_cmd[3:8], ['_', 'wprs-2', '0', '0', '0'])
+    self.assertEqual(
+        start_cmd[9:],
+        ['--fixed-fps', '60', '--no-input', '--clipboard'],
+    )
+
+    mock_attach.reset_mock()
+    mock_remote.reset_mock()
+
+    rc_stop = wprs.main(['shadow', 'myhost', '--stop'])
+    self.assertEqual(rc_stop, 0)
+    self.assertEqual(mock_attach.mock_calls, [])
+    self.assertEqual(len(mock_remote.mock_calls), 1)
+    stop_cmd = mock_remote.mock_calls[0].args[1]
+    self.assertEqual(stop_cmd, wprs._build_remote_shadow_stop_cmd())
+
+  def test_remote_shadow_installed_systemd_unit_lifecycle(self) -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      fake_bin = os.path.join(tmpdir, 'bin')
+      os.makedirs(fake_bin)
+      state_file = os.path.join(tmpdir, 'svc.active')
+      calls_log = os.path.join(tmpdir, 'systemctl.log')
+
+      systemctl_path = os.path.join(fake_bin, 'systemctl')
+      with open(systemctl_path, 'w', encoding='utf-8') as f:
+        f.write(
+            '#!/bin/sh\n'
+            f'printf "%s\\n" "$*" >> "{calls_log}"\n'
+            'case "$*" in\n'
+            '  "--user is-system-running") echo running ;;\n'
+            '  "--user show -p LoadState --value wprs-shadow.service") echo loaded ;;\n'
+            '  "--user show -p Transient --value wprs-shadow.service") echo no ;;\n'
+            '  "--user show -p SubState --value wprs-shadow.service") echo running ;;\n'
+            '  "--user show -p ActiveState --value wprs-shadow.service")\n'
+            f'    if [ -f "{state_file}" ]; then echo active; else echo inactive; fi ;;\n'
+            '  "--user show -p ActiveState --value wprs-shadow-session.service") echo inactive ;;\n'
+            '  "--user start wprs-shadow.service"|"--user restart wprs-shadow.service")\n'
+            f'    : > "{state_file}" ;;\n'
+            '  "--user stop wprs-shadow.service")\n'
+            f'    rm -f "{state_file}" ;;\n'
+            '  *) exit 0 ;;\n'
+            'esac\n'
+        )
+
+      os.chmod(systemctl_path, 0o755)
+      envfile = os.path.join(tmpdir, 'wprs-shadow.env')
+      with open(envfile, 'w', encoding='utf-8') as f:
+        f.write('CUSTOM_SHADOW_OPT=keep\nWAYLAND_DISPLAY=old-0\n')
+
+      env = os.environ.copy()
+      env['XDG_RUNTIME_DIR'] = tmpdir
+      env['PATH'] = f'{fake_bin}:{env.get("PATH", "")}'
+
+      # 1. Start installed unit with --no-interactive.
+      p1 = subprocess.run(
+          wprs._build_remote_shadow_start_cmd(
+              wayland_display='wprs-0', shadow_args=['--no-interactive']
+          ),
+          env=env,
+          capture_output=True,
+          text=True,
+          check=True,
+      )
+      self.assertIn('Started wprs-shadow.service (display=wprs-0).', p1.stdout)
+      with open(envfile, 'r', encoding='utf-8') as f:
+        env_contents = f.read()
+
+      self.assertIn('CUSTOM_SHADOW_OPT=keep\n', env_contents)
+      self.assertIn('WAYLAND_DISPLAY=wprs-0\n', env_contents)
+      self.assertNotIn('WAYLAND_DISPLAY=old-0\n', env_contents)
+
+      # 2. Reuse active installed unit even when invoked with default empty args.
+      p2 = subprocess.run(
+          wprs._build_remote_shadow_start_cmd(wayland_display='wprs-0'),
+          env=env,
+          capture_output=True,
+          text=True,
+          check=True,
+      )
+      self.assertIn('Reusing active wprs-shadow.service session.', p2.stdout)
+
+      # 3. Also reuse when started externally without wprs-shadow.active.
+      os.unlink(os.path.join(tmpdir, 'wprs-shadow.active'))
+      p3 = subprocess.run(
+          wprs._build_remote_shadow_start_cmd(wayland_display='wprs-0'),
+          env=env,
+          capture_output=True,
+          text=True,
+          check=True,
+      )
+      self.assertIn('Reusing active wprs-shadow.service session.', p3.stdout)
+
+      # 4. Restart installed unit when display changes under --no-interactive.
+      p4 = subprocess.run(
+          wprs._build_remote_shadow_start_cmd(
+              wayland_display='wprs-3', shadow_args=['--no-interactive']
+          ),
+          env=env,
+          capture_output=True,
+          text=True,
+          check=True,
+      )
+      self.assertIn('Restarted wprs-shadow.service (display=wprs-3).', p4.stdout)
+
+      # 5. Stop clears state and stops both static and transient units.
+      p5 = subprocess.run(
+          wprs._build_remote_shadow_stop_cmd(),
+          env=env,
+          capture_output=True,
+          text=True,
+          check=True,
+      )
+      self.assertIn('Stopped wprs-shadow session', p5.stdout)
+      self.assertFalse(os.path.exists(state_file))
+      self.assertFalse(os.path.exists(os.path.join(tmpdir, 'wprs-shadow.active')))
+
+      with open(calls_log, 'r', encoding='utf-8') as f:
+        calls = f.read().splitlines()
+
+      self.assertIn('--user start wprs-shadow.service', calls)
+      self.assertIn('--user restart wprs-shadow.service', calls)
+      self.assertIn('--user stop wprs-shadow.service', calls)
+      self.assertIn('--user stop wprs-shadow-session.service', calls)
+
+  def test_remote_shadow_transient_systemd_run_and_reset_token(self) -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      fake_bin = os.path.join(tmpdir, 'bin')
+      os.makedirs(fake_bin)
+      tr_state = os.path.join(tmpdir, 'transient.active')
+      sdrun_log = os.path.join(tmpdir, 'systemd-run.log')
+
+      systemctl_path = os.path.join(fake_bin, 'systemctl')
+      with open(systemctl_path, 'w', encoding='utf-8') as f:
+        f.write(
+            '#!/bin/sh\n'
+            'case "$*" in\n'
+            '  "--user is-system-running") echo running ;;\n'
+            '  "--user show -p LoadState --value wprs-shadow.service") echo loaded ;;\n'
+            '  "--user show -p Transient --value wprs-shadow.service") echo no ;;\n'
+            '  "--user show -p ActiveState --value wprs-shadow.service") echo inactive ;;\n'
+            '  "--user show -p LoadState --value wprsd.service") echo loaded ;;\n'
+            '  "--user show -p ActiveState --value graphical-session.target") echo active ;;\n'
+            '  "--user show -p SubState --value wprs-shadow-session.service") echo running ;;\n'
+            '  "--user show -p ActiveState --value wprs-shadow-session.service")\n'
+            f'    if [ -f "{tr_state}" ]; then echo active; else echo inactive; fi ;;\n'
+            '  "--user stop wprs-shadow-session.service")\n'
+            f'    rm -f "{tr_state}" ;;\n'
+            '  *) exit 0 ;;\n'
+            'esac\n'
+        )
+
+      os.chmod(systemctl_path, 0o755)
+      sdrun_path = os.path.join(fake_bin, 'systemd-run')
+      with open(sdrun_path, 'w', encoding='utf-8') as f:
+        f.write(
+            '#!/bin/sh\n'
+            f'printf "===\\n" >> "{sdrun_log}"\n'
+            f'for a in "$@"; do printf "%s\\n" "$a" >> "{sdrun_log}"; done\n'
+            f': > "{tr_state}"\n'
+        )
+
+      os.chmod(sdrun_path, 0o755)
+      fake_shadow = os.path.join(fake_bin, 'wprs-shadow')
+      with open(fake_shadow, 'w', encoding='utf-8') as f:
+        f.write('#!/bin/sh\nexit 0\n')
+
+      os.chmod(fake_shadow, 0o755)
+      env = os.environ.copy()
+      env['XDG_RUNTIME_DIR'] = tmpdir
+      env['PATH'] = f'{fake_bin}:{env.get("PATH", "")}'
+
+      token_path = '/tmp/space path/custom.token'
+      p1 = subprocess.run(
+          wprs._build_remote_shadow_start_cmd(
+              wayland_display='wprs-0',
+              shadow_args=[
+                  '--restore-token-file',
+                  token_path,
+                  '--fixed-fps',
+                  '60',
+              ],
+          ),
+          env=env,
+          capture_output=True,
+          text=True,
+          check=True,
+      )
+      self.assertIn(
+          'Started transient wprs-shadow-session.service (display=wprs-0).',
+          p1.stdout,
+      )
+
+      # Identical invocation reuses the running transient unit.
+      p2 = subprocess.run(
+          wprs._build_remote_shadow_start_cmd(
+              wayland_display='wprs-0',
+              shadow_args=[
+                  '--restore-token-file',
+                  token_path,
+                  '--fixed-fps',
+                  '60',
+              ],
+          ),
+          env=env,
+          capture_output=True,
+          text=True,
+          check=True,
+      )
+      self.assertIn(
+          'Reusing active transient wprs-shadow-session.service session.',
+          p2.stdout,
+      )
+
+      # --reset-token forces a restart and sets Restart=no so a crash never
+      # re-wipes a newly saved token.
+      p3 = subprocess.run(
+          wprs._build_remote_shadow_start_cmd(
+              wayland_display='wprs-0',
+              shadow_args=['--reset-token'],
+              reset_token=True,
+          ),
+          env=env,
+          capture_output=True,
+          text=True,
+          check=True,
+      )
+      self.assertIn(
+          'Started transient wprs-shadow-session.service (display=wprs-0).',
+          p3.stdout,
+      )
+
+      with open(sdrun_log, 'r', encoding='utf-8') as f:
+        invocations = [
+            block.strip().splitlines()
+            for block in f.read().split('===\n')
+            if block.strip()
+        ]
+
+      self.assertEqual(len(invocations), 2)
+      first_args, second_args = invocations
+      self.assertIn('--unit=wprs-shadow-session.service', first_args)
+      self.assertIn('--property=Requires=wprsd.service', first_args)
+      self.assertIn('--property=PartOf=wprsd.service', first_args)
+      self.assertIn('--property=PartOf=graphical-session.target', first_args)
+      self.assertIn('--property=Restart=on-failure', first_args)
+      self.assertEqual(
+          first_args[first_args.index('--') + 1 :],
+          [
+              fake_shadow,
+              '--wayland-display',
+              'wprs-0',
+              '--restore-token-file',
+              token_path,
+              '--fixed-fps',
+              '60',
+          ],
+      )
+      self.assertIn('--property=Restart=no', second_args)
+      self.assertEqual(
+          second_args[second_args.index('--') + 1 :],
+          [fake_shadow, '--wayland-display', 'wprs-0', '--reset-token'],
+      )
+
+  def test_remote_shadow_detached_fallback_start_reuse_crash_and_stop(
+      self,
+  ) -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      fake_bin = os.path.join(tmpdir, 'bin')
+      os.makedirs(fake_bin)
+      # Provide a minimal PATH without systemctl so detached fallback runs.
+      for tool in ('sh', 'sleep', 'cat', 'rm', 'mv', 'mktemp', 'tail', 'setsid', 'nohup'):
+        resolved = shutil.which(tool)
+        if resolved is not None:
+          os.symlink(resolved, os.path.join(fake_bin, tool))
+
+      env = os.environ.copy()
+      env['XDG_RUNTIME_DIR'] = tmpdir
+      env['PATH'] = fake_bin
+
+      # 1. Missing wprs-shadow binary fails loudly.
+      p_missing = subprocess.run(
+          wprs._build_remote_shadow_start_cmd(wayland_display='wprs-0'),
+          env=env,
+          capture_output=True,
+          text=True,
+      )
+      self.assertNotEqual(p_missing.returncode, 0)
+      self.assertIn('wprs-shadow not found on PATH', p_missing.stderr)
+
+      # 2. Fake wprs-shadow that stays alive starts, reuses, and stops cleanly.
+      args_log = os.path.join(tmpdir, 'shadow-args.log')
+      fake_shadow = os.path.join(fake_bin, 'wprs-shadow')
+      with open(fake_shadow, 'w', encoding='utf-8') as f:
+        f.write(
+            '#!/bin/sh\n'
+            f'printf "%s\\n" "$*" >> "{args_log}"\n'
+            'sleep 30\n'
+        )
+
+      os.chmod(fake_shadow, 0o755)
+      try:
+        p1 = subprocess.run(
+            wprs._build_remote_shadow_start_cmd(
+                wayland_display='wprs-0', shadow_args=['--no-input']
+            ),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn('Started detached wprs-shadow session', p1.stdout)
+        pid_path = os.path.join(tmpdir, 'wprs-shadow.pid')
+        self.assertTrue(os.path.exists(pid_path))
+
+        p2 = subprocess.run(
+            wprs._build_remote_shadow_start_cmd(
+                wayland_display='wprs-0', shadow_args=['--no-input']
+            ),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn('Reusing active detached wprs-shadow session', p2.stdout)
+
+        p_stop = subprocess.run(
+            wprs._build_remote_shadow_stop_cmd(),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn('Stopped wprs-shadow session', p_stop.stdout)
+        self.assertFalse(os.path.exists(pid_path))
+
+        # 3. Immediate crash surfaces log output and exits non-zero.
+        with open(fake_shadow, 'w', encoding='utf-8') as f:
+          f.write('#!/bin/sh\necho "portal denied" >&2\nexit 1\n')
+
+        os.chmod(fake_shadow, 0o755)
+        p_crash = subprocess.run(
+            wprs._build_remote_shadow_start_cmd(wayland_display='wprs-0'),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(p_crash.returncode, 0)
+        self.assertIn('exited immediately', p_crash.stderr)
+        self.assertIn('portal denied', p_crash.stderr)
+        self.assertFalse(os.path.exists(pid_path))
+      finally:
+        subprocess.run(
+            wprs._build_remote_shadow_stop_cmd(),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
 
 
 if __name__ == '__main__':

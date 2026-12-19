@@ -1,0 +1,22 @@
+[Unit]
+Description=wprs live desktop session shadowing bridge
+Documentation=https://github.com/wayland-transpositor/wprs
+Requires=wprsd.service
+After=graphical-session.target dbus.socket wprsd.service
+PartOf=graphical-session.target wprsd.service
+Wants=dbus.socket
+
+[Service]
+Type=notify
+Environment=WAYLAND_DISPLAY=wprs-0
+Environment="RUST_BACKTRACE=1"
+EnvironmentFile=-%E/wprs/shadow.env
+EnvironmentFile=-%t/wprs-shadow.env
+ExecStart=/usr/bin/wprs-shadow --no-interactive
+WatchdogSec=30
+Restart=on-failure
+RestartSec=2
+Slice=app.slice
+
+[Install]
+WantedBy=graphical-session.target

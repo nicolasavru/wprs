@@ -23,6 +23,8 @@ optdepends=(
 	'dbus: session lock monitoring in wprsc and desktop shell forwarding in shellfwd'
 	'libpulse: virtual sink setup and audio forwarding in audiofwd'
 	'openssh: SSH tunneling in the wprs launcher'
+	'pipewire: live desktop shadowing via wprs-shadow'
+	'xdg-desktop-portal: live desktop shadowing via wprs-shadow'
 	'xdg-utils: default URL opener for wprs-open'
 	'xorg-xwayland: X11 application support via xwayland-xdg-shell'
 	'xwayland-satellite: alternative XWayland backend'
@@ -65,7 +67,7 @@ build() {
 	# rustc's linker cannot read without `-ffat-lto-objects`.
 	export CFLAGS="${CFLAGS:+$CFLAGS }-ffat-lto-objects"
 	export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffat-lto-objects"
-	cargo build -p wprs-replay -p wprsc -p wprsd -p xwayland-xdg-shell --frozen --profile=release-lto --bins
+	cargo build -p wprs-replay -p wprs-shadow -p wprsc -p wprsd -p xwayland-xdg-shell --frozen --profile=release-lto --bins
 	cargo build --manifest-path audiofwd/Cargo.toml --frozen --release --bins
 	cargo build --manifest-path fidofwd/Cargo.toml --frozen --release --bins
 	cargo build --manifest-path shellfwd/Cargo.toml --frozen --release --bins
@@ -77,6 +79,7 @@ package() {
 	install -Dm755 wprs-portable-session "$pkgdir/usr/bin/wprs-portable-session"
 	install -Dm755 target/release-lto/wprs-open "$pkgdir/usr/bin/wprs-open"
 	install -Dm755 target/release-lto/wprs-replay "$pkgdir/usr/bin/wprs-replay"
+	install -Dm755 target/release-lto/wprs-shadow "$pkgdir/usr/bin/wprs-shadow"
 	install -Dm755 target/release-lto/wprs-tray "$pkgdir/usr/bin/wprs-tray"
 	install -Dm755 target/release-lto/wprsc "$pkgdir/usr/bin/wprsc"
 	install -Dm755 target/release-lto/wprsd "$pkgdir/usr/bin/wprsd"
@@ -97,6 +100,7 @@ package() {
 	install -Dm644 shellfwd/systemd/shellfwdd.service "$pkgdir/usr/lib/systemd/user/shellfwdd.service"
 	install -Dm644 shellfwd/systemd/shellfwdd.socket "$pkgdir/usr/lib/systemd/user/shellfwdd.socket"
 	install -Dm644 wprs-desktop.service "$pkgdir/usr/lib/systemd/user/wprs-desktop.service"
+	install -Dm644 wprs-shadow.service "$pkgdir/usr/lib/systemd/user/wprs-shadow.service"
 	install -Dm644 wprs-tray.service "$pkgdir/usr/lib/systemd/user/wprs-tray.service"
 	install -Dm644 wprsd.service "$pkgdir/usr/lib/systemd/user/wprsd.service"
 	install -Dm644 wprsd.socket "$pkgdir/usr/lib/systemd/user/wprsd.socket"
