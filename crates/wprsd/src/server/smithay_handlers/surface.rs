@@ -137,16 +137,22 @@ use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::dmabuf;
 #[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::AppliedReadback;
+#[cfg(feature = "dmabuf")]
 use crate::server::dmabuf::DmabufReadRect;
 #[cfg(feature = "dmabuf")]
 use crate::server::dmabuf::DmabufReadbackDone;
 #[cfg(feature = "dmabuf")]
 use crate::server::dmabuf::DmabufReadbackJob;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::DmabufReadbackPayload;
 use crate::server::dmabuf::HeldBufferRelease;
 #[cfg(feature = "dmabuf")]
 use crate::server::dmabuf::InFlightDmabufReadback;
 use crate::server::dmabuf::LocalDmabufSendFailure;
 use crate::server::dmabuf::PendingDmabufCommit;
+#[cfg(feature = "vulkan")]
+use crate::server::dmabuf::SignalSyncobjOnDrop;
 use crate::server::dmabuf::WprsSyncobjPoint;
 #[cfg(feature = "dmabuf")]
 use crate::server::dmabuf::plan_dmabuf_read_rect;
@@ -580,12 +586,15 @@ fn commit_dmabuf_buffer(
     state: &mut WprsServerState,
     connected: bool,
     is_paused: bool,
+    non_buffer_dirty: bool,
     priority_class: SurfacePriorityClass,
     frame_callbacks: Vec<WlCallback>,
     presentation_feedback: Option<PresentationFeedbackBatch>,
     frame_ready_at: Instant,
     present_ready_at: Instant,
 ) -> Result<DmabufCommitOutcome> {
+    #[cfg(not(feature = "dmabuf"))]
+    let _ = non_buffer_dirty;
     let metadata = match dmabuf::dmabuf_buffer_metadata(&dmabuf) {
         Ok(metadata) => metadata,
         Err(err) => {
@@ -755,19 +764,27 @@ fn commit_dmabuf_buffer(
 
     #[cfg(feature = "dmabuf")]
     {
-        if state.dmabuf_backend.is_some() {
+        if let Some(backend) = state.dmabuf_backend.as_ref() {
+            let vulkan_active = backend.vulkan_active();
+            let has_matching_backing = tracked.dmabuf.has_matching_backing(metadata);
             match commit_damage_rects {
                 Some(rects) => {
-                    if tracked.dmabuf.has_matching_backing(metadata) {
+                    if has_matching_backing {
                         tracked.dmabuf.readback_damage.merge(rects.clone());
                     } else {
                         tracked.dmabuf.readback_damage.mark_full();
                     }
-                    tracked.pending_damage.merge(rects);
+                    if !vulkan_active {
+                        tracked.pending_damage.merge(rects);
+                    } else if !has_matching_backing {
+                        tracked.pending_damage.mark_full();
+                    }
                 },
                 None => {
                     tracked.dmabuf.readback_damage.mark_full();
-                    tracked.pending_damage.mark_full();
+                    if !vulkan_active || !has_matching_backing {
+                        tracked.pending_damage.mark_full();
+                    }
                 },
             }
             let readback_damage = tracked.dmabuf.readback_damage.take_rects();
@@ -775,7 +792,7 @@ fn commit_dmabuf_buffer(
                 metadata.width,
                 metadata.height,
                 readback_damage.as_deref(),
-                tracked.dmabuf.has_matching_backing(metadata),
+                has_matching_backing,
             );
             return match state.dispatch_dmabuf_readback(
                 surface_id,
@@ -784,13 +801,20 @@ fn commit_dmabuf_buffer(
                 acquire_point,
                 metadata,
                 read_rect,
+                !has_matching_backing,
+                readback_damage,
                 Some(release),
             ) {
                 Ok(job_id) => {
                     tracked.dmabuf.readback_in_flight = Some(job_id);
+                    tracked.dmabuf.had_gpu_readback = true;
                     tracked.has_committed = true;
                     tracked.last_commit_unmapped_xdg = false;
-                    tracked.dirty = true;
+                    tracked.dirty = if vulkan_active {
+                        non_buffer_dirty
+                    } else {
+                        true
+                    };
                     state.session_mut().replace_deferred_presentation_feedback(
                         surface_id,
                         presentation_feedback,
@@ -2891,9 +2915,12 @@ impl WprsServerState {
         match prep_res {
             Ok((commit, evictions)) => {
                 self.discard_in_flight_shadow_for(surface_id);
-                tracked
+                if tracked
                     .dmabuf
-                    .on_local_passthrough_sent(dmabuf.weak(), metadata, saved_acquire);
+                    .on_local_passthrough_sent(dmabuf.weak(), metadata, saved_acquire)
+                {
+                    self.notify_dmabuf_surface_cleared(surface_id);
+                }
                 for req in evictions {
                     self.serializer.writer().send(SendType::Object(req));
                 }
@@ -2924,9 +2951,10 @@ impl WprsServerState {
     }
 
     #[cfg(feature = "dmabuf")]
+    #[allow(clippy::too_many_arguments)]
     #[instrument(
-        skip(self, dmabuf, acquire_point, release),
-        fields(surface = surface_id.0, generation, rect = ?read_rect),
+        skip(self, dmabuf, acquire_point, damage_rects, release),
+        fields(surface = surface_id.0, generation, rect = ?read_rect, force_full),
         level = "debug"
     )]
     pub(crate) fn dispatch_dmabuf_readback(
@@ -2937,8 +2965,13 @@ impl WprsServerState {
         acquire_point: Option<WprsSyncobjPoint>,
         metadata: BufferMetadata,
         read_rect: DmabufReadRect,
+        force_full: bool,
+        damage_rects: Option<Vec<Rectangle<i32>>>,
         release: Option<HeldBufferRelease>,
     ) -> Result<u64> {
+        #[cfg(not(feature = "vulkan"))]
+        let _ = (force_full, damage_rects);
+
         let backend = self
             .dmabuf_backend
             .as_ref()
@@ -2948,6 +2981,25 @@ impl WprsServerState {
             .checked_add(1)
             .expect("dmabuf job_id counter overflowed u64");
         self.next_dmabuf_job_id = job_id;
+
+        #[cfg(feature = "vulkan")]
+        let (main_release, worker_release_point) = if backend.vulkan_active() {
+            match release {
+                Some(rel) => {
+                    let (wl_buf, rp) = rel.into_parts();
+                    (
+                        wl_buf.map(|b| HeldBufferRelease::new(b, None)),
+                        SignalSyncobjOnDrop(rp),
+                    )
+                },
+                None => (None, SignalSyncobjOnDrop(None)),
+            }
+        } else {
+            (release, SignalSyncobjOnDrop(None))
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let main_release = release;
+
         backend
             .enqueue(DmabufReadbackJob {
                 job_id,
@@ -2957,6 +3009,12 @@ impl WprsServerState {
                 acquire_point,
                 metadata,
                 read_rect,
+                #[cfg(feature = "vulkan")]
+                force_full,
+                #[cfg(feature = "vulkan")]
+                damage_rects,
+                #[cfg(feature = "vulkan")]
+                release_point: worker_release_point,
             })
             .location(loc!())?;
         self.gles_readbacks_dispatched += 1;
@@ -2964,7 +3022,7 @@ impl WprsServerState {
             job_id,
             InFlightDmabufReadback {
                 surface_id,
-                _release: release,
+                _release: main_release,
             },
         );
         Ok(job_id)
@@ -2977,7 +3035,6 @@ impl WprsServerState {
             job_id = done.job_id,
             surface = done.surface_id.0,
             generation = done.generation,
-            rect = ?done.read_rect,
         ),
         level = "debug"
     )]
@@ -2990,24 +3047,24 @@ impl WprsServerState {
             StaleOrDisconnected,
         }
 
-        // Dropping the in-flight entry immediately signals any explicit
-        // `DrmSyncPoint` release fence and sends `wl_buffer.release()` now
+        // Dropping the in-flight entry immediately sends `wl_buffer.release()`
+        // (and signals any main-thread `WprsSyncobjPoint` on the GLES path) now
         // that `"wprsd-gl-readback"` has finished reading the GPU buffer.
         drop(self.in_flight_dmabuf_readbacks.remove(&done.job_id));
 
-        let done_pixels = done.pixels;
+        let mut done_payload = Some(done.payload);
         let surface_id = done.surface_id;
         let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
-            if let Ok(buf) = done_pixels {
-                self.recycle_dmabuf_readback_buffer(buf);
+            if let Some(Ok(DmabufReadbackPayload::GlesRect { pixels, .. })) = done_payload.take() {
+                self.recycle_dmabuf_readback_buffer(pixels);
             }
             self.discard_surface_presentation_feedbacks(surface_id);
             self.maybe_emit_initial_sync_complete();
             return;
         };
         if !surface.is_alive() {
-            if let Ok(buf) = done_pixels {
-                self.recycle_dmabuf_readback_buffer(buf);
+            if let Some(Ok(DmabufReadbackPayload::GlesRect { pixels, .. })) = done_payload.take() {
+                self.recycle_dmabuf_readback_buffer(pixels);
             }
             self.discard_surface_presentation_feedbacks(surface_id);
             self.maybe_emit_initial_sync_complete();
@@ -3030,6 +3087,7 @@ impl WprsServerState {
         };
         let children_dirty = !drained_dirty.is_empty();
 
+        let mut recycled_gles_buf: Option<Vec<u8>> = None;
         let completion = compositor::with_states(&surface, |surface_data| {
             let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                 return ReadbackCompletion::StaleOrDisconnected;
@@ -3037,39 +3095,99 @@ impl WprsServerState {
             let mut tracked_guard = locked_state.0.lock().unwrap();
             let tracked = &mut *tracked_guard;
 
-            let readback_ok = match &done_pixels {
-                Ok(pixels) => match tracked.dmabuf.apply_completed_readback(
-                    done.job_id,
-                    done.generation,
-                    done.metadata,
-                    done.read_rect,
-                    pixels,
-                    self.compressor.as_mut(),
-                ) {
-                    Ok(true) => true,
-                    Ok(false) => return ReadbackCompletion::StaleOrDisconnected,
-                    Err(err) => {
-                        warn!(?err, "Failed applying completed GLES dmabuf readback.");
-                        if !tracked
-                            .dmabuf
-                            .on_readback_failed(done.job_id, done.generation)
-                        {
-                            return ReadbackCompletion::StaleOrDisconnected;
-                        }
-                        false
-                    },
+            let applied = match done_payload.take().expect("with_states runs once") {
+                Ok(DmabufReadbackPayload::GlesRect { rect, pixels }) => {
+                    let res = tracked.dmabuf.apply_completed_readback(
+                        done.job_id,
+                        done.generation,
+                        done.metadata,
+                        rect,
+                        &pixels,
+                        self.compressor.as_mut(),
+                    );
+                    recycled_gles_buf = Some(pixels);
+                    match res {
+                        Ok(true) => {
+                            let is_full = rect.is_full(done.metadata.width, done.metadata.height);
+                            let vulkan_active = self
+                                .dmabuf_backend
+                                .as_ref()
+                                .is_some_and(dmabuf::DmabufBackend::vulkan_active);
+                            if vulkan_active || tracked.pending_damage.is_none() {
+                                if is_full {
+                                    tracked.pending_damage.mark_full();
+                                } else {
+                                    tracked.pending_damage.merge(vec![Rectangle::new(
+                                        rect.x, rect.y, rect.w, rect.h,
+                                    )]);
+                                }
+                            }
+                            Some(if is_full {
+                                AppliedReadback::Full
+                            } else {
+                                AppliedReadback::Rects(Vec::new())
+                            })
+                        },
+                        Ok(false) => Some(AppliedReadback::Stale),
+                        Err(err) => {
+                            warn!(?err, "Failed applying completed GLES dmabuf readback.");
+                            if !tracked
+                                .dmabuf
+                                .on_readback_failed(done.job_id, done.generation)
+                            {
+                                return ReadbackCompletion::StaleOrDisconnected;
+                            }
+                            None
+                        },
+                    }
+                },
+                #[cfg(feature = "vulkan")]
+                Ok(DmabufReadbackPayload::Vulkan(outcome)) => {
+                    match tracked.dmabuf.apply_completed_vulkan_readback(
+                        done.job_id,
+                        done.generation,
+                        done.metadata,
+                        outcome,
+                        self.compressor.as_mut(),
+                    ) {
+                        Ok(AppliedReadback::Stale) => Some(AppliedReadback::Stale),
+                        Ok(AppliedReadback::Unchanged) => Some(AppliedReadback::Unchanged),
+                        Ok(AppliedReadback::Full) => {
+                            tracked.pending_damage.mark_full();
+                            Some(AppliedReadback::Full)
+                        },
+                        Ok(AppliedReadback::Rects(rects)) => {
+                            tracked.pending_damage.merge(rects);
+                            Some(AppliedReadback::Rects(Vec::new()))
+                        },
+                        Err(err) => {
+                            warn!(?err, "Failed applying completed Vulkan dmabuf readback.");
+                            self.notify_dmabuf_surface_cleared(surface_id);
+                            if !tracked
+                                .dmabuf
+                                .on_readback_failed(done.job_id, done.generation)
+                            {
+                                return ReadbackCompletion::StaleOrDisconnected;
+                            }
+                            None
+                        },
+                    }
                 },
                 Err(err) => {
-                    warn!(?err, "GLES dmabuf readback failed on worker thread.");
+                    warn!(?err, "GPU dmabuf readback failed on worker thread.");
                     if !tracked
                         .dmabuf
                         .on_readback_failed(done.job_id, done.generation)
                     {
                         return ReadbackCompletion::StaleOrDisconnected;
                     }
-                    false
+                    None
                 },
             };
+
+            if matches!(applied, Some(AppliedReadback::Stale)) {
+                return ReadbackCompletion::StaleOrDisconnected;
+            }
 
             if !self.is_connected() {
                 return ReadbackCompletion::StaleOrDisconnected;
@@ -3180,12 +3298,13 @@ impl WprsServerState {
                 } else {
                     (next.release, next.acquire_point)
                 };
+                let has_matching_backing = tracked.dmabuf.has_matching_backing(next.metadata);
                 let readback_damage = tracked.dmabuf.readback_damage.take_rects();
                 let read_rect = plan_dmabuf_read_rect(
                     next.metadata.width,
                     next.metadata.height,
                     readback_damage.as_deref(),
-                    tracked.dmabuf.has_matching_backing(next.metadata),
+                    has_matching_backing,
                 );
                 match self.dispatch_dmabuf_readback(
                     surface_id,
@@ -3194,21 +3313,39 @@ impl WprsServerState {
                     next_acquire,
                     next.metadata,
                     read_rect,
+                    !has_matching_backing,
+                    readback_damage,
                     Some(next_release),
                 ) {
                     Ok(job_id) => {
                         tracked.dmabuf.readback_in_flight = Some(job_id);
+                        tracked.dmabuf.had_gpu_readback = true;
                         return ReadbackCompletion::DeferredOrChained;
                     },
                     Err(err) => {
-                        warn!(?err, "Failed to dispatch chained GLES dmabuf readback.");
+                        warn!(?err, "Failed to dispatch chained GPU dmabuf readback.");
                         return ReadbackCompletion::Failed;
                     },
                 }
             }
 
-            if !readback_ok {
+            let Some(applied) = applied else {
                 return ReadbackCompletion::Failed;
+            };
+
+            let was_committed = self.session_ref().is_surface_committed(surface_id);
+            let icon_dirty = self.session_ref().is_toplevel_icon_dirty(surface_id);
+
+            #[cfg(feature = "vulkan")]
+            if matches!(applied, AppliedReadback::Unchanged)
+                && was_committed
+                && !tracked.dirty
+                && tracked.pending_damage.is_none()
+                && tracked.pending_buffer_delta.is_none()
+                && !children_dirty
+                && !icon_dirty
+            {
+                return ReadbackCompletion::SkippedUnchanged;
             }
 
             if is_paused {
@@ -3235,42 +3372,45 @@ impl WprsServerState {
             }
             tracked.state.z_ordered_children = surface_order;
 
+            let has_pixel_damage = !was_committed || !tracked.pending_damage.is_none();
             let pending_damage_rects = tracked.pending_damage.take_rects();
             let pending_buffer_delta = tracked.pending_buffer_delta.take();
-            let was_committed = self.session_ref().is_surface_committed(surface_id);
-            let icon_dirty = self.session_ref().is_toplevel_icon_dirty(surface_id);
 
-            let Some(backing) = tracked.dmabuf.cpu_backing.as_mut() else {
-                return ReadbackCompletion::Failed;
-            };
-            if let Some(compressor) = self.compressor.as_mut() {
-                backing.ensure_raw(compressor);
-            }
-            let scan_damage = match &pending_damage_rects {
-                Some(rects) => ScanDamage::BufferRects(rects),
-                None => ScanDamage::Full,
-            };
             let mut buffer_to_send = None;
             let mut damage_to_send = None;
-            match self.encode_and_send_cpu_buffer(
-                backing.as_buffer_pointer(),
-                backing.metadata(),
-                &mut tracked.state,
-                scan_damage,
-            ) {
-                EncodeBufferOutcome::Sent { metadata, damage } => {
-                    buffer_to_send = Some(BufferAssignment::New(metadata));
-                    damage_to_send = damage;
-                },
-                EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
-                    buffer_to_send = Some(BufferAssignment::LocalShm(local_ref));
-                    damage_to_send = damage;
-                },
-                EncodeBufferOutcome::Unchanged => {},
-                EncodeBufferOutcome::Failed(err) => {
-                    warn!(?err, "Failed encoding completed dmabuf CPU backing.");
+            if has_pixel_damage {
+                let Some(backing) = tracked.dmabuf.cpu_backing.as_mut() else {
                     return ReadbackCompletion::Failed;
-                },
+                };
+                if let Some(compressor) = self.compressor.as_mut() {
+                    backing.ensure_raw(compressor);
+                }
+                let scan_damage = match &pending_damage_rects {
+                    Some(rects) => ScanDamage::BufferRects(rects),
+                    None => ScanDamage::Full,
+                };
+                match self.encode_and_send_cpu_buffer(
+                    backing.as_buffer_pointer(),
+                    backing.metadata(),
+                    &mut tracked.state,
+                    scan_damage,
+                ) {
+                    EncodeBufferOutcome::Sent { metadata, damage } => {
+                        buffer_to_send = Some(BufferAssignment::New(metadata));
+                        damage_to_send = damage;
+                    },
+                    EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
+                        buffer_to_send = Some(BufferAssignment::LocalShm(local_ref));
+                        damage_to_send = damage;
+                    },
+                    EncodeBufferOutcome::Unchanged => {},
+                    EncodeBufferOutcome::Failed(err) => {
+                        warn!(?err, "Failed encoding completed dmabuf CPU backing.");
+                        return ReadbackCompletion::Failed;
+                    },
+                }
+            } else {
+                let _ = applied;
             }
 
             if was_committed
@@ -3315,7 +3455,7 @@ impl WprsServerState {
             ReadbackCompletion::Sent
         });
 
-        if let Ok(buf) = done_pixels {
+        if let Some(buf) = recycled_gles_buf {
             self.recycle_dmabuf_readback_buffer(buf);
         }
 
@@ -3465,7 +3605,9 @@ fn commit_single_pixel_buffer(
     // copying its 4x `u32` RGBA channels, and drop/release any prior committed
     // `wl_shm` or dmabuf buffer without retaining this single-pixel `wl_buffer`.
     tracked.set_committed_wl_buffer(None);
-    tracked.dmabuf.clear();
+    if tracked.dmabuf.clear() {
+        state.notify_dmabuf_surface_cleared(surface_id);
+    }
     buffer.release();
     surface_attributes.damage.clear();
     tracked.pending_damage = PendingDamage::None;
@@ -3924,6 +4066,11 @@ pub(crate) fn commit_impl(
         let Some(SmithayBufferAssignment::NewBuffer(buffer)) = incoming_buffer else {
             unreachable!("incoming_dmabuf requires SmithayBufferAssignment::NewBuffer");
         };
+        let non_buffer_dirty = !was_committed
+            || was_dirty
+            || prev_without_buffer
+                .as_ref()
+                .is_none_or(|prev| tracked.state.clone_without_buffer() != *prev);
         let release = HeldBufferRelease::new(buffer, incoming_release_point);
         match commit_dmabuf_buffer(
             surface,
@@ -3936,6 +4083,7 @@ pub(crate) fn commit_impl(
             state,
             connected,
             is_paused,
+            non_buffer_dirty,
             priority_class,
             frame_callbacks,
             presentation_feedback,
@@ -3991,7 +4139,9 @@ pub(crate) fn commit_impl(
                         Ok(Ok(_)) => {
                             surface_attributes.damage.clear();
                             tracked.set_committed_wl_buffer(Some(buffer));
-                            tracked.dmabuf.clear();
+                            if tracked.dmabuf.clear() {
+                                state.notify_dmabuf_surface_cleared(surface_id);
+                            }
                             has_new_buffer = true;
                         },
                         Ok(Err(err)) => {
@@ -4072,7 +4222,9 @@ pub(crate) fn commit_impl(
                     }
                     surface_attributes.damage.clear();
                     tracked.set_committed_wl_buffer(Some(buffer));
-                    tracked.dmabuf.clear();
+                    if tracked.dmabuf.clear() {
+                        state.notify_dmabuf_surface_cleared(surface_id);
+                    }
                     tracked.has_committed = true;
                     tracked.last_commit_unmapped_xdg = false;
                     tracked.dirty = true;
@@ -4121,7 +4273,9 @@ pub(crate) fn commit_impl(
                         } => {
                             surface_attributes.damage.clear();
                             tracked.set_committed_wl_buffer_released(buffer);
-                            tracked.dmabuf.clear();
+                            if tracked.dmabuf.clear() {
+                                state.notify_dmabuf_surface_cleared(surface_id);
+                            }
                             has_new_buffer = true;
                             raw_buffer_sent = true;
                             encoded_damage = Some(damage);
@@ -4137,7 +4291,9 @@ pub(crate) fn commit_impl(
                         EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
                             surface_attributes.damage.clear();
                             tracked.set_committed_wl_buffer_released(buffer);
-                            tracked.dmabuf.clear();
+                            if tracked.dmabuf.clear() {
+                                state.notify_dmabuf_surface_cleared(surface_id);
+                            }
                             has_new_buffer = true;
                             raw_buffer_sent = true;
                             encoded_damage = Some(damage);
@@ -4155,7 +4311,9 @@ pub(crate) fn commit_impl(
                         EncodeBufferOutcome::Unchanged => {
                             surface_attributes.damage.clear();
                             tracked.set_committed_wl_buffer_released(buffer);
-                            tracked.dmabuf.clear();
+                            if tracked.dmabuf.clear() {
+                                state.notify_dmabuf_surface_cleared(surface_id);
+                            }
                             encoded_damage = Some(None);
                             state.schedule_or_fire_callbacks_and_presentation(
                                 surface.clone(),
@@ -4189,7 +4347,9 @@ pub(crate) fn commit_impl(
                 drop(presentation_feedback);
                 surface_attributes.damage.clear();
                 tracked.set_committed_wl_buffer(None);
-                tracked.dmabuf.clear();
+                if tracked.dmabuf.clear() {
+                    state.notify_dmabuf_surface_cleared(surface_id);
+                }
                 tracked.pending_damage = PendingDamage::None;
                 tracked.pending_buffer_delta = None;
                 tracked.state.buffer = None;
