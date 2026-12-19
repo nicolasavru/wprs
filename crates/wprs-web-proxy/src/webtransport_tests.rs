@@ -275,7 +275,13 @@ fn test_proxy_state(
     #[derive(Debug)]
     struct DummyLauncher;
     impl AppLauncher for DummyLauncher {
-        fn spawn_app(&self, _: &crate::desktop_entry::AppTarget, _: &str) -> Result<u32> {
+        fn spawn_app(
+            &self,
+            _: &crate::desktop_entry::AppTarget,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<u32> {
             Ok(1)
         }
     }

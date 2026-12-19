@@ -75,8 +75,14 @@ fn zeroizing_bytes_clears_buffer_and_auth_mode_metadata() {
     let mut zb = ZeroizingBytes::from_string("s3cr3t".to_string());
     assert_eq!(zb.as_bytes(), b"s3cr3t");
     assert_eq!(zb.as_str(), Some("s3cr3t"));
-    zb.0[0] = b'x';
+    zb.clear();
+    assert!(zb.is_empty());
     drop(zb);
+
+    let auth_multi = Authenticator::MultiUserPam;
+    assert!(auth_multi.requires_session());
+    assert_eq!(auth_multi.implicit_username(), None);
+    assert_eq!(auth_multi.mode().as_str(), "pam");
 
     let auth_none = Authenticator::None {
         username: "alice".to_string(),
@@ -138,7 +144,7 @@ async fn pam_auth_rejects_other_users_passes_rhost_and_enforces_uniform_failure_
     let res = auth
         .authenticate(
             Some("root".to_string()),
-            Some(ZeroizingBytes::from_str("correct-horse-battery")),
+            Some(ZeroizingBytes::from_text("correct-horse-battery")),
             None,
             Some(client_ip),
         )
@@ -158,7 +164,7 @@ async fn pam_auth_rejects_other_users_passes_rhost_and_enforces_uniform_failure_
     let res = auth
         .authenticate(
             Some("alice".to_string()),
-            Some(ZeroizingBytes::from_str("wrong-password")),
+            Some(ZeroizingBytes::from_text("wrong-password")),
             None,
             Some(client_ip),
         )
@@ -177,7 +183,7 @@ async fn pam_auth_rejects_other_users_passes_rhost_and_enforces_uniform_failure_
     let res = auth
         .authenticate(
             Some("alice".to_string()),
-            Some(ZeroizingBytes::from_str("correct-horse-battery")),
+            Some(ZeroizingBytes::from_text("correct-horse-battery")),
             None,
             Some(client_ip),
         )

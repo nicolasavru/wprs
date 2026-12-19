@@ -204,6 +204,7 @@ jobs:
               cargo +nightly miri test -p speshka --locked --target ${{ matrix.cfg.target }} --lib -- --skip filtering::
               cargo +nightly miri test -p wprs-protocol --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-replay --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprs-web-session --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-web-proxy --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprsc-web --locked --target ${{ matrix.cfg.target }} --lib
               ;;
@@ -236,6 +237,7 @@ jobs:
               cargo +nightly miri test -p speshka --locked --target ${{ matrix.cfg.target }} --lib -- --skip filtering::
               cargo +nightly miri test -p wprs-protocol --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-replay --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprs-web-session --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-web-proxy --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprsc-web --locked --target ${{ matrix.cfg.target }} --lib
               ;;
@@ -403,7 +405,7 @@ jobs:
       - run: cargo +nightly clippy --manifest-path shellfwd/Cargo.toml --locked --all-targets -- -D warnings
 
   wasm32-web:
-    name: wasm32-unknown-unknown (speshka, wprs-protocol, wprsc-web & embedded proxy)
+    name: wasm32-unknown-unknown (speshka, wprs-protocol, wprsc-web, wprs-web-session & proxy)
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     env:
@@ -436,6 +438,7 @@ jobs:
           TSC="${PWD}/crates/wprsc-web/web/node_modules/.bin/tsc"
           "${TSC}" -p crates/wprsc-web/web/tsconfig.json --noEmit
           ./crates/wprsc-web/build_web.sh "${RUNNER_TEMP}/wprsc-web-dist"
+          cargo test -p wprs-web-session --locked
           WPRS_WEB_DIST_DIR="${RUNNER_TEMP}/wprsc-web-dist" cargo test -p wprs-web-proxy --locked
           cargo test -p wprsc-web --locked
           "${TSC}" -p crates/wprsc-web/web/tsconfig.tests.json --outDir "${RUNNER_TEMP}/wprsc-web-tests"

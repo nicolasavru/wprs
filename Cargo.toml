@@ -11,6 +11,7 @@ members = [
     "crates/wprs-shadow",
     "crates/wprs-e2e",
     "crates/wprs-web-proxy",
+    "crates/wprs-web-session",
 ]
 default-members = [
     "crates/speshka",
@@ -22,6 +23,7 @@ default-members = [
     "crates/wprs-shadow",
     "crates/wprs-e2e",
     "crates/wprs-web-proxy",
+    "crates/wprs-web-session",
 ]
 exclude = [
     "fidofwd",

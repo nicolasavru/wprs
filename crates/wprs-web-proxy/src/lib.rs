@@ -17,6 +17,7 @@
 pub mod auth;
 pub mod config;
 pub mod desktop_entry;
+pub mod multi_user;
 pub mod origin;
 pub mod rate_limit;
 pub mod server;

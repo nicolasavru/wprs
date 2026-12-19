@@ -1067,10 +1067,9 @@ async fn serve_wt_session(
         }
     });
 
-    if let Err(err) = state.session_control.maybe_auto_start_desktop().await {
-        warn!(error = %err, "Desktop auto-start failed before WebTransport connect.");
-    }
-
+    // Connect to `wprs.sock` BEFORE triggering `maybe_auto_start_desktop()` so
+    // systemd socket-activated `wprsd.socket` starts `wprsd` and binds
+    // `wprsd-ctrl.sock` before auto-start queries surface count (`P4`).
     let unix_stream = match UnixStream::connect(&state.wprsd_socket).await {
         Ok(stream) => stream,
         Err(err) => {
@@ -1086,6 +1085,12 @@ async fn serve_wt_session(
             });
         },
     };
+
+    if let Some(ctrl) = &state.session_control
+        && let Err(err) = ctrl.maybe_auto_start_desktop().await
+    {
+        warn!(error = %err, "Desktop auto-start failed after WebTransport connect.");
+    }
 
     let (unix_read, mut unix_write) = unix_stream.into_split();
     let mut unix_reader = BufferedAsyncReader::new(unix_read);

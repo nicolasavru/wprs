@@ -37,6 +37,8 @@ use wprs_web_proxy::config::cli_parser;
 use wprs_web_proxy::config::runtime_dir;
 use wprs_web_proxy::desktop_entry::TargetRegistry;
 use wprs_web_proxy::desktop_entry::default_xdg_application_dirs;
+use wprs_web_proxy::multi_user::MultiUserFrontEnd;
+use wprs_web_proxy::multi_user::UnixSessionHelperClient;
 use wprs_web_proxy::origin::AllowedHosts;
 use wprs_web_proxy::server::ProxyState;
 use wprs_web_proxy::server::serve_tcp;
@@ -162,22 +164,20 @@ async fn shutdown_signal() {
     }
 }
 
-async fn run_proxy(cfg: ProxyConfig, worker_owned_fd: Option<OwnedFd>) -> Result<()> {
-    let username = current_process_username()?;
-    let auth = build_authenticator(&cfg, username)?;
-    let static_bundle = match &cfg.static_dir {
-        Some(dir) => StaticBundle::from_dir(dir)?,
-        None => StaticBundle::embedded(),
+fn build_session_control(cfg: &ProxyConfig) -> Result<SessionController> {
+    let xdg_dirs = if cfg.app_desktop_dirs.is_empty() {
+        default_xdg_application_dirs()
+    } else {
+        cfg.app_desktop_dirs.clone()
     };
-
-    let xdg_dirs = default_xdg_application_dirs();
     let targets = TargetRegistry::load(
         &cfg.allow_desktop_app,
         cfg.apps_config.as_deref(),
         &xdg_dirs,
-    )?;
+    )?
+    .with_allowed_desktop_environments(&cfg.allow_de)?;
     let desktop_env_file = runtime_dir().join("wprs-desktop.env");
-    let session_control = SessionController::new(
+    Ok(SessionController::new(
         Arc::new(UnixWprsdControlClient::new(
             cfg.wprsd_control_socket.clone(),
         )),
@@ -187,9 +187,19 @@ async fn run_proxy(cfg: ProxyConfig, worker_owned_fd: Option<OwnedFd>) -> Result
         cfg.desktop_service.clone(),
         desktop_env_file,
         cfg.auto_start_desktop,
-    );
+    ))
+}
+
+async fn run_proxy(cfg: ProxyConfig, worker_owned_fd: Option<OwnedFd>) -> Result<()> {
+    let static_bundle = match &cfg.static_dir {
+        Some(dir) => StaticBundle::from_dir(dir)?,
+        None => StaticBundle::embedded(),
+    };
 
     if let Some(owned_fd) = worker_owned_fd {
+        let username = current_process_username()?;
+        let auth = build_authenticator(&cfg, username)?;
+        let session_control = build_session_control(&cfg)?;
         let allowed_hosts = build_allowed_hosts(&cfg, &[]);
         let state = Arc::new(
             ProxyState::new(
@@ -245,16 +255,26 @@ async fn run_proxy(cfg: ProxyConfig, worker_owned_fd: Option<OwnedFd>) -> Result
         None
     };
 
-    let mut proxy_state = ProxyState::new(
-        auth,
-        static_bundle,
-        session_control,
-        cfg.wprsd_socket.clone(),
-        cfg.audiofwd_socket.clone(),
-        cfg.trust_proxy,
-        cfg.coop_coep(),
-    )
-    .with_allowed_hosts(allowed_hosts);
+    let mut proxy_state = if cfg.multi_user {
+        let helper_client = Arc::new(UnixSessionHelperClient::new(cfg.session_socket.clone()));
+        let multi_user = Arc::new(MultiUserFrontEnd::new(helper_client));
+        ProxyState::new_multi_user(multi_user, static_bundle, cfg.trust_proxy, cfg.coop_coep())
+            .with_allowed_hosts(allowed_hosts)
+    } else {
+        let username = current_process_username()?;
+        let auth = build_authenticator(&cfg, username)?;
+        let session_control = build_session_control(&cfg)?;
+        ProxyState::new(
+            auth,
+            static_bundle,
+            session_control,
+            cfg.wprsd_socket.clone(),
+            cfg.audiofwd_socket.clone(),
+            cfg.trust_proxy,
+            cfg.coop_coep(),
+        )
+        .with_allowed_hosts(allowed_hosts)
+    };
     if let Some(wt) = &wt_server {
         proxy_state = proxy_state.with_webtransport(wt.info());
     }
@@ -265,6 +285,8 @@ async fn run_proxy(cfg: ProxyConfig, worker_owned_fd: Option<OwnedFd>) -> Result
         listen = %bound_addr,
         wt_listen = ?wt_bound,
         tls = tls_acceptor.is_some(),
+        multi_user = cfg.multi_user,
+        session_socket = %cfg.session_socket.display(),
         auth = state.auth.mode().as_str(),
         trust_proxy = cfg.trust_proxy,
         coop_coep = cfg.coop_coep(),
