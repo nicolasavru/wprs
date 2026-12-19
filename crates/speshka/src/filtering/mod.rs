@@ -176,10 +176,13 @@ use std::mem::MaybeUninit;
 
 #[cfg(test)]
 pub(crate) use arch::ScalarKernel;
+pub use band_dict::ClientBandDictTable;
 #[cfg(feature = "decode")]
 pub use decode::TileDecodeCapture;
 #[cfg(feature = "decode")]
 pub use decode::decompress_and_unfilter;
+#[cfg(feature = "decode")]
+pub use decode::decompress_and_unfilter_owned_tiles_with_stride;
 #[cfg(feature = "decode")]
 pub use decode::decompress_and_unfilter_streaming;
 #[cfg(feature = "decode")]
@@ -193,9 +196,15 @@ pub use decode::decompress_and_unfilter_tiles_with_stride;
 #[cfg(feature = "decode")]
 pub use decode::decompress_cache_puts_only;
 #[cfg(feature = "decode")]
+pub use decode::decompress_cache_puts_only_owned_tiles;
+#[cfg(feature = "decode")]
 pub use decode::decompress_cache_puts_only_tiles;
 #[cfg(feature = "decode")]
+pub use decode::resolve_cache_hits_and_commit_owned_with_stride;
+#[cfg(feature = "decode")]
 pub use decode::resolve_cache_hits_and_commit_with_stride;
+#[cfg(feature = "decode")]
+pub use decode::unfilter_single_tile_with_stride;
 #[cfg(feature = "encode")]
 pub use encode::EncodeFrameStats;
 #[cfg(feature = "encode")]
