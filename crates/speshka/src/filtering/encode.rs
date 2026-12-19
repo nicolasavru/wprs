@@ -352,7 +352,7 @@ fn encode_palette_from_parts<const HAS_ALPHA: bool>(
     zstd_scratch: &mut Vec<u8>,
 ) -> LeafPayload {
     let n_colors = palette.len();
-    debug_assert!((2..=256).contains(&n_colors));
+    assert!((2..=256).contains(&n_colors));
     let pal_has_alpha = HAS_ALPHA && !all_opaque && palette.iter().any(|&c| (c >> 24) != 0xFF);
     let entry_bytes = if pal_has_alpha { 4 } else { 3 };
     let mut palette_bytes = Vec::with_capacity(n_colors * entry_bytes);
@@ -1958,7 +1958,7 @@ fn filter_tile<const HAS_ALPHA: bool>(
     state: &mut CompressorWorkerState,
 ) -> TilePayload {
     match mode {
-        CompressionMode::Lossless => {
+        CompressionMode::Lossless | CompressionMode::Video => {
             let (local_img, local_rect) = img.view_rect(rect);
             TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
                 tier, local_img, local_rect, meta.tile, band_dict, strip_rans, fast_link, state,
@@ -3469,7 +3469,9 @@ fn encode_prepared_frame_inner(
     let mode = prepared.mode;
     let optimize_coding = prepared.optimize_jpeg_coding;
     let fast_link = prepared.fast_link;
-    let strip_rans = prepared.strip_rans && matches!(mode, CompressionMode::Lossless) && !fast_link;
+    let strip_rans = prepared.strip_rans
+        && matches!(mode, CompressionMode::Lossless | CompressionMode::Video)
+        && !fast_link;
     let tier = prepared.tier;
     let is_hybrid = prepared.cache_plan.is_some() && matches!(mode, CompressionMode::Hybrid { .. });
     let band_dict = prepared

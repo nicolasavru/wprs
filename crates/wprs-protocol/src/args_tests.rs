@@ -317,6 +317,38 @@ fn test_compression_cli_and_ron_parsing() {
             .unwrap(),
         Some(CompressionKind::Hybrid)
     );
+    assert_eq!(
+        mode_opts
+            .run_inner(&["--compression-mode", "av1"][..])
+            .unwrap(),
+        Some(CompressionKind::Video)
+    );
+    assert_eq!(
+        mode_opts.run_inner(&["--mode=av1"][..]).unwrap(),
+        Some(CompressionKind::Video)
+    );
+    assert_eq!(
+        mode_opts.run_inner(&["--mode", "video"][..]).unwrap(),
+        Some(CompressionKind::Video)
+    );
+    assert_eq!(CompressionKind::Video.to_string(), "av1");
+    for (raw_ron, expected) in [
+        ("Lossless", CompressionKind::Lossless),
+        ("\"lossless\"", CompressionKind::Lossless),
+        ("Hybrid", CompressionKind::Hybrid),
+        ("\"hybrid\"", CompressionKind::Hybrid),
+        ("Video", CompressionKind::Video),
+        ("Av1", CompressionKind::Video),
+        ("\"av1\"", CompressionKind::Video),
+        ("\"video\"", CompressionKind::Video),
+    ] {
+        assert_eq!(
+            ron::from_str::<CompressionKind>(raw_ron).unwrap(),
+            expected,
+            "RON parse mismatch for {raw_ron}"
+        );
+    }
+    assert_eq!(ron::to_string(&CompressionKind::Video).unwrap(), "Video");
     assert!(
         mode_opts
             .run_inner(&["--compression-mode", "turbo"][..])
@@ -701,11 +733,16 @@ fn test_video_mode_config_ron_cli_and_validation() {
         .unwrap();
     assert_eq!(parsed, default_cfg);
 
-    let partial: VideoModeConfig =
-        ron::from_str("(enabled: false, preset: 12, max_bandwidth_bps: 0)").unwrap();
+    let partial: VideoModeConfig = ron::from_str(
+        "(enabled: false, preset: 12, max_bandwidth_bps: 0, max_concurrent_encoders: 6, max_encoder_memory_mib: 512)",
+    )
+    .unwrap();
     assert!(!partial.enabled);
     assert_eq!(partial.preset, 12);
     assert_eq!(partial.max_bandwidth_bps, 0);
+    assert_eq!(partial.max_concurrent_encoders, 6);
+    assert_eq!(partial.max_encoder_memory_mib, 512);
+    assert_eq!(partial.max_encoder_memory_bytes(), 512 * 1024 * 1024);
     assert_eq!(partial.enter_frames, default_cfg.enter_frames);
 
     for bad in [
@@ -729,6 +766,10 @@ fn test_video_mode_config_ron_cli_and_validation() {
         "(min_bitrate_kbps: 99)",
         "(min_bitrate_kbps: 8000, max_bitrate_kbps: 4000)",
         "(max_bitrate_kbps: 100001)",
+        "(max_concurrent_encoders: 0)",
+        "(max_concurrent_encoders: 17)",
+        "(max_encoder_memory_mib: 31)",
+        "(max_encoder_memory_mib: 4097)",
     ] {
         assert!(
             ron::from_str::<VideoModeConfig>(bad).is_err(),
