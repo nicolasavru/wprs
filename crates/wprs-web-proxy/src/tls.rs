@@ -38,7 +38,7 @@ pub(crate) fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 /// Parses a single DER TLV element `(tag, content, rest)` from `input`.
-fn parse_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn parse_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, after_tag) = input.split_first()?;
     let (&first_len, after_len) = after_tag.split_first()?;
     let (len, rest) = if first_len & 0x80 == 0 {
@@ -151,11 +151,11 @@ pub struct LoadedTls {
     pub san_hosts: Vec<String>,
 }
 
-/// Loads a PEM certificate chain and private key from disk and builds a
-/// TLS 1.3-only `tokio-rustls` [`TlsAcceptor`] configured for HTTP/1.1
-/// (supporting RFC 6455 WebSocket upgrades) with post-quantum `X25519MLKEM768`
-/// key exchange and stateless RFC 5077 session tickets.
-pub fn load_tls(cert_path: &Path, key_path: &Path) -> Result<LoadedTls> {
+/// Loads a PEM certificate chain and private key from disk.
+pub(crate) fn load_pem_certs_and_key(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
         .with_context(|| {
             format!(
@@ -177,14 +177,23 @@ pub fn load_tls(cert_path: &Path, key_path: &Path) -> Result<LoadedTls> {
         );
     }
 
-    let san_hosts = extract_cert_san_hosts(&certs[0]);
     let key = PrivateKeyDer::from_pem_file(key_path).with_context(|| {
         format!(
             "Failed to parse PEM private key from {}.",
             key_path.display()
         )
     })?;
+    Ok((certs, key))
+}
 
+/// Builds a TLS 1.3-only [`rustls::ServerConfig`] backed by `aws-lc-rs`
+/// (with post-quantum `X25519MLKEM768` preferred), stateless RFC 5077 session
+/// tickets, no in-memory session cache, and the caller-supplied ALPN list.
+pub(crate) fn build_tls13_server_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<ServerConfig> {
     let mut config = ServerConfig::builder_with_provider(tls_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("Failed to initialize rustls TLS 1.3 protocol version.")?
@@ -192,10 +201,21 @@ pub fn load_tls(cert_path: &Path, key_path: &Path) -> Result<LoadedTls> {
         .with_single_cert(certs, key)
         .context("TLS certificate chain and private key do not form a valid pair.")?;
 
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = alpn_protocols;
     config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()
         .context("Failed to initialize stateless TLS session ticketer.")?;
     config.session_storage = Arc::new(NoServerSessionStorage {});
+    Ok(config)
+}
+
+/// Loads a PEM certificate chain and private key from disk and builds a
+/// TLS 1.3-only `tokio-rustls` [`TlsAcceptor`] configured for HTTP/1.1
+/// (supporting RFC 6455 WebSocket upgrades) with post-quantum `X25519MLKEM768`
+/// key exchange and stateless RFC 5077 session tickets.
+pub fn load_tls(cert_path: &Path, key_path: &Path) -> Result<LoadedTls> {
+    let (certs, key) = load_pem_certs_and_key(cert_path, key_path)?;
+    let san_hosts = extract_cert_san_hosts(&certs[0]);
+    let config = build_tls13_server_config(certs, key, vec![b"http/1.1".to_vec()])?;
     Ok(LoadedTls {
         acceptor: TlsAcceptor::from(Arc::new(config)),
         san_hosts,

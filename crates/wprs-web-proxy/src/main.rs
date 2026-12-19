@@ -23,6 +23,7 @@ use anyhow::bail;
 use nix::sys::socket::UnixAddr;
 use nix::sys::socket::getsockname;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use wprs_protocol::utils::raise_nofile_soft_limit;
@@ -46,6 +47,12 @@ use wprs_web_proxy::session_control::UnixWprsdControlClient;
 use wprs_web_proxy::session_control::UserSystemdController;
 use wprs_web_proxy::static_assets::StaticBundle;
 use wprs_web_proxy::tls::load_tls;
+use wprs_web_proxy::webtransport::DEFAULT_CERT_ROTATION_INTERVAL;
+use wprs_web_proxy::webtransport::DEFAULT_WT_HANDSHAKE_TIMEOUT;
+use wprs_web_proxy::webtransport::WebTransportServer;
+use wprs_web_proxy::webtransport::WtIdentitySource;
+use wprs_web_proxy::webtransport::WtServerOptions;
+use wprs_web_proxy::webtransport::collect_self_signed_sans;
 
 /// Soft file-descriptor target raised at startup so high connection bursts do
 /// not hit the legacy 1024 soft `RLIMIT_NOFILE` ceiling.
@@ -116,7 +123,24 @@ fn build_allowed_hosts(cfg: &ProxyConfig, tls_san_hosts: &[String]) -> AllowedHo
     if !bind_ip.is_unspecified() {
         hosts.extend([bind_ip.to_string()]);
     }
+    if let Some(wt_addr) = cfg.wt_listen {
+        let wt_ip = wt_addr.ip();
+        if !wt_ip.is_unspecified() {
+            hosts.extend([wt_ip.to_string()]);
+        }
+    }
     hosts
+}
+
+async fn wait_shutdown_flag(mut rx: watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -194,25 +218,52 @@ async fn run_proxy(cfg: ProxyConfig, worker_owned_fd: Option<OwnedFd>) -> Result
     let allowed_hosts = build_allowed_hosts(&cfg, san_hosts);
     let tls_acceptor = loaded_tls.map(|t| t.acceptor);
 
-    let state = Arc::new(
-        ProxyState::new(
-            auth,
-            static_bundle,
-            session_control,
-            cfg.wprsd_socket.clone(),
-            cfg.audiofwd_socket.clone(),
-            cfg.trust_proxy,
-            cfg.coop_coep(),
-        )
-        .with_allowed_hosts(allowed_hosts),
-    );
-
     let listener = TcpListener::bind(cfg.listen)
         .await
         .with_context(|| format!("Failed to bind TCP listener on {}.", cfg.listen))?;
     let bound_addr = listener.local_addr().unwrap_or(cfg.listen);
+
+    let wt_server = if let Some(wt_addr) = cfg.wt_listen {
+        let identity = match (&cfg.tls_cert, &cfg.tls_key) {
+            (Some(cert_path), Some(key_path)) => WtIdentitySource::PemFiles {
+                cert_path: cert_path.clone(),
+                key_path: key_path.clone(),
+            },
+            _ => WtIdentitySource::SelfSigned {
+                sans: collect_self_signed_sans(&allowed_hosts, wt_addr.ip()),
+                rotation_interval: DEFAULT_CERT_ROTATION_INTERVAL,
+            },
+        };
+        Some(WebTransportServer::bind(WtServerOptions {
+            bind_addr: wt_addr,
+            identity,
+            http_origin_port: Some(bound_addr.port()),
+            http_tls_active: tls_acceptor.is_some(),
+            handshake_timeout: DEFAULT_WT_HANDSHAKE_TIMEOUT,
+        })?)
+    } else {
+        None
+    };
+
+    let mut proxy_state = ProxyState::new(
+        auth,
+        static_bundle,
+        session_control,
+        cfg.wprsd_socket.clone(),
+        cfg.audiofwd_socket.clone(),
+        cfg.trust_proxy,
+        cfg.coop_coep(),
+    )
+    .with_allowed_hosts(allowed_hosts);
+    if let Some(wt) = &wt_server {
+        proxy_state = proxy_state.with_webtransport(wt.info());
+    }
+    let state = Arc::new(proxy_state);
+
+    let wt_bound = wt_server.as_ref().and_then(|wt| wt.local_addr().ok());
     info!(
         listen = %bound_addr,
+        wt_listen = ?wt_bound,
         tls = tls_acceptor.is_some(),
         auth = state.auth.mode().as_str(),
         trust_proxy = cfg.trust_proxy,
@@ -221,7 +272,25 @@ async fn run_proxy(cfg: ProxyConfig, worker_owned_fd: Option<OwnedFd>) -> Result
         "Starting wprs-web-proxy."
     );
 
-    serve_tcp(listener, tls_acceptor, state, shutdown_signal()).await
+    if let Some(wt) = wt_server {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let signal_task = tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        });
+        let tcp_res = serve_tcp(
+            listener,
+            tls_acceptor,
+            Arc::clone(&state),
+            wait_shutdown_flag(shutdown_rx.clone()),
+        );
+        let wt_res = wt.serve(state, wait_shutdown_flag(shutdown_rx));
+        let res = tokio::try_join!(tcp_res, wt_res).map(|((), ())| ());
+        signal_task.abort();
+        res
+    } else {
+        serve_tcp(listener, tls_acceptor, state, shutdown_signal()).await
+    }
 }
 
 fn main() -> Result<()> {

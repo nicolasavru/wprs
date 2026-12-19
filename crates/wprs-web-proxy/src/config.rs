@@ -66,6 +66,7 @@ impl FromStr for CliAuthMode {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ProxyConfig {
     pub listen: SocketAddr,
+    pub wt_listen: Option<SocketAddr>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub trust_proxy: bool,
@@ -123,6 +124,9 @@ impl ProxyConfig {
             if self.token_file.is_some() {
                 bail!("--worker-fd cannot be combined with --token-file.");
             }
+            if self.wt_listen.is_some() {
+                bail!("--worker-fd cannot be combined with --wt-listen.");
+            }
         } else {
             if self.trust_proxy
                 && !self.listen.ip().is_loopback()
@@ -170,6 +174,11 @@ pub fn cli_parser_with_runtime_dir(default_runtime: PathBuf) -> OptionParser<Pro
         .help("Bind address for HTTP/HTTPS serving (e.g. 127.0.0.1:8080, 0.0.0.0:8080, [::]:8080).")
         .argument::<SocketAddr>("ADDR")
         .fallback(default_listen);
+
+    let wt_listen = long("wt-listen")
+        .help("Optional UDP bind address for WebTransport (HTTP/3) 3-lane streaming and audio datagrams (e.g. 127.0.0.1:4443).")
+        .argument::<SocketAddr>("ADDR")
+        .optional();
 
     let tls_cert = long("tls-cert")
         .help(
@@ -266,6 +275,7 @@ pub fn cli_parser_with_runtime_dir(default_runtime: PathBuf) -> OptionParser<Pro
 
     construct!(ProxyConfig {
         listen,
+        wt_listen,
         tls_cert,
         tls_key,
         trust_proxy,

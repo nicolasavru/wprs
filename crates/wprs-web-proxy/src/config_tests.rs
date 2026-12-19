@@ -102,4 +102,14 @@ fn config_validation_rejects_incomplete_tls_missing_token_stdio_worker_fd_and_ba
 
     let bad_host = parse_args(&["--allowed-host", "workstation.example:8080"]);
     assert!(bad_host.validate().is_err());
+
+    let wt_valid = parse_args(&["--wt-listen", "127.0.0.1:4443", "--auth", "none"]);
+    assert_eq!(
+        wt_valid.wt_listen,
+        Some("127.0.0.1:4443".parse::<SocketAddr>().unwrap())
+    );
+    assert!(wt_valid.validate().is_ok());
+
+    let worker_wt = parse_args(&["--worker-fd", "3", "--wt-listen", "127.0.0.1:4443"]);
+    assert!(worker_wt.validate().is_err());
 }
