@@ -15,6 +15,7 @@ audiofwd/systemd/audiofwdd.service usr/lib/systemd/user
 audiofwd/systemd/audiofwdd.socket usr/lib/systemd/user
 shellfwd/systemd/shellfwdd.service usr/lib/systemd/user
 shellfwd/systemd/shellfwdd.socket usr/lib/systemd/user
+wprs-desktop.service usr/lib/systemd/user
 wprs-tray.service usr/lib/systemd/user
 wprsd.service usr/lib/systemd/user
 wprsd.socket usr/lib/systemd/user
