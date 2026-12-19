@@ -347,6 +347,10 @@ pub(crate) struct TrackedSurfaceState {
     /// Per-surface DMA-BUF CPU backing, generation counter, and unread pending
     /// dmabuf commit state.
     pub(crate) dmabuf: SurfaceDmabufState,
+    /// Fullscreen target output ID preserved across a `wprsc` reconnect so
+    /// reattaching to the same physical monitor restores exact pinning once
+    /// `OutputEvent::New` confirms the output identity.
+    pub(crate) preserved_fullscreen_output_id: Option<u32>,
 }
 
 impl TrackedSurfaceState {
@@ -2406,6 +2410,10 @@ pub struct WprsServerState {
     pub outputs: HashMap<u32, (Output, GlobalId)>,
     pub(crate) retired_globals: VecDeque<(Instant, RetiredGlobal)>,
     retired_globals_timer_armed: bool,
+    /// Output IDs carried over from a previous `wprsc` connection awaiting
+    /// confirmation or replacement before `OutputEvent::SyncComplete` prunes
+    /// any remaining stale globals.
+    pub(crate) pending_stale_outputs: HashSet<u32>,
     pub(crate) session: Option<ClientSession>,
     /// Optional systemd `sd_notify` handle for live `STATUS=...` updates on
     /// client attach/detach.
@@ -2709,6 +2717,7 @@ impl WprsServerState {
             outputs: HashMap::new(),
             retired_globals: VecDeque::new(),
             retired_globals_timer_armed: false,
+            pending_stale_outputs: HashSet::new(),
             session: None,
             systemd_notifier: None,
             log_reloader: LogReloader::global(),
@@ -5715,6 +5724,7 @@ impl WprsServerState {
                     deferred_reactive_popup_configure: None,
                     last_frame_callback_at: None,
                     dmabuf: SurfaceDmabufState::default(),
+                    preserved_fullscreen_output_id: None,
                 }))
             })
         });

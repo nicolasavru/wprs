@@ -827,6 +827,8 @@ pub struct AppClientState {
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
+    output_globals: HashMap<u32, WlOutput>,
+    pub output_names: HashMap<ObjectId, String>,
     pub output_refresh_mhz: HashMap<ObjectId, i32>,
     pub surface_outputs: HashMap<ObjectId, Vec<ObjectId>>,
 
@@ -1151,9 +1153,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                     state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wl_output" => {
-                    state
-                        .outputs
-                        .push(registry.bind(name, version.min(4), qh, ()));
+                    let output: WlOutput = registry.bind(name, version.min(4), qh, ());
+                    state.output_globals.insert(name, output.clone());
+                    state.outputs.push(output);
                 },
                 _ => {},
             }
@@ -1167,6 +1169,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 state.syncobj_global = None;
                 state.syncobj_manager = None;
                 state.syncobj_removed = true;
+            }
+            if let Some(removed_output) = state.output_globals.remove(&name) {
+                state.outputs.retain(|out| out.id() != removed_output.id());
+                state.output_names.remove(&removed_output.id());
             }
             state
                 .registry_events
@@ -2105,10 +2111,18 @@ impl Dispatch<WlOutput, ()> for AppClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Mode { flags, refresh, .. } = event
-            && matches!(flags, WEnum::Value(mode) if mode.contains(wl_output::Mode::Current))
-        {
-            state.output_refresh_mhz.insert(proxy.id(), refresh);
+        match event {
+            wl_output::Event::Mode {
+                flags: WEnum::Value(mode),
+                refresh,
+                ..
+            } if mode.contains(wl_output::Mode::Current) => {
+                state.output_refresh_mhz.insert(proxy.id(), refresh);
+            },
+            wl_output::Event::Name { name } => {
+                state.output_names.insert(proxy.id(), name);
+            },
+            _ => {},
         }
     }
 }
@@ -3995,6 +4009,21 @@ impl RemoteApp {
         done
     }
 
+    pub fn active_outputs(&self) -> Vec<(u32, String, WlOutput)> {
+        let mut entries: Vec<(u32, String, WlOutput)> = self
+            .state
+            .output_globals
+            .iter()
+            .filter_map(|(&global_name, output)| {
+                self.state
+                    .output_names
+                    .get(&output.id())
+                    .map(|name| (global_name, name.clone(), output.clone()))
+            })
+            .collect();
+        entries.sort_by_key(|(global_name, _, _)| *global_name);
+        entries
+    }
     pub fn create_surface(&self) -> WlSurface {
         let compositor = self
             .state

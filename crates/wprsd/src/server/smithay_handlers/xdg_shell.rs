@@ -44,8 +44,20 @@ use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 
+use crate::proto_conv::ClientIdExt;
+use crate::proto_conv::ClientSurfaceExt;
+use crate::proto_conv::FromSmithay;
+use crate::proto_conv::TryFromSmithay;
+use crate::proto_conv::WlSurfaceIdExt;
+use crate::proto_conv::XdgPopupStateExt;
+use crate::serial_map::SerialKind;
+use crate::server::LockedSurfaceState;
+use crate::server::PendingDamage;
+use crate::server::RemovedSessionSurface;
+use crate::server::WprsServerState;
 use wprs_protocol::prelude::*;
 use wprs_protocol::serialization;
+use wprs_protocol::serialization::HostProtocolCaps;
 use wprs_protocol::serialization::Request;
 use wprs_protocol::serialization::SendType;
 use wprs_protocol::serialization::geometry::Point as SerPoint;
@@ -55,6 +67,7 @@ use wprs_protocol::serialization::wayland::ClientSurface;
 use wprs_protocol::serialization::wayland::Role;
 use wprs_protocol::serialization::wayland::SurfaceState;
 use wprs_protocol::serialization::wayland::WlSurfaceId;
+use wprs_protocol::serialization::xdg_shell::DecorationIntent;
 use wprs_protocol::serialization::xdg_shell::DecorationMode;
 use wprs_protocol::serialization::xdg_shell::FullscreenState;
 use wprs_protocol::serialization::xdg_shell::Move;
@@ -67,19 +80,6 @@ use wprs_protocol::serialization::xdg_shell::XdgPopupState;
 use wprs_protocol::serialization::xdg_shell::XdgPositioner;
 use wprs_protocol::serialization::xdg_shell::XdgSurfaceState;
 use wprs_protocol::serialization::xdg_shell::XdgToplevelState;
-use wprs_protocol::serialization::HostProtocolCaps;
-use wprs_protocol::serialization::xdg_shell::DecorationIntent;
-use crate::server::LockedSurfaceState;
-use crate::server::PendingDamage;
-use crate::server::RemovedSessionSurface;
-use crate::server::WprsServerState;
-use crate::proto_conv::ClientIdExt;
-use crate::proto_conv::ClientSurfaceExt;
-use crate::proto_conv::FromSmithay;
-use crate::proto_conv::TryFromSmithay;
-use crate::proto_conv::WlSurfaceIdExt;
-use crate::proto_conv::XdgPopupStateExt;
-use crate::serial_map::SerialKind;
 
 #[instrument(skip_all, level = "debug")]
 pub fn set_xdg_surface_attributes(surface_data: &SurfaceData, surface_state: &mut SurfaceState) {
@@ -229,7 +229,11 @@ impl WprsServerState {
             let tracked = &mut locked_state.0.lock().unwrap();
 
             if let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role {
+                let prev_fullscreen = toplevel_state.fullscreen;
                 toplevel_state_mutator(toplevel_state);
+                if toplevel_state.fullscreen != prev_fullscreen {
+                    tracked.preserved_fullscreen_output_id = None;
+                }
                 if !is_committed {
                     tracked.dirty = true;
                 }

@@ -168,6 +168,7 @@ use wprs_protocol::serialization::wayland::KeyboardEvent;
 use wprs_protocol::serialization::wayland::LocalDmabufHostCaps;
 use wprs_protocol::serialization::wayland::LocalDmabufSurfaceFeedback;
 use wprs_protocol::serialization::wayland::OutputEvent;
+use wprs_protocol::serialization::wayland::OutputInfo;
 use wprs_protocol::serialization::wayland::OutputPresentationFeedback;
 use wprs_protocol::serialization::wayland::PointerConstraintEvent;
 use wprs_protocol::serialization::wayland::PointerEvent;
@@ -197,6 +198,8 @@ use wprs_protocol::serialization::xdg_shell::PopupConfigureKind;
 use wprs_protocol::serialization::xdg_shell::PopupEvent;
 use wprs_protocol::serialization::xdg_shell::ToplevelConfigure;
 use wprs_protocol::serialization::xdg_shell::ToplevelEvent;
+use wprs_protocol::serialization::xdg_shell::ToplevelRequest;
+use wprs_protocol::serialization::xdg_shell::ToplevelRequestPayload;
 use wprs_protocol::systemd;
 use wprs_protocol::time::BootTime;
 use wprs_protocol::url_open;
@@ -1811,7 +1814,87 @@ impl WprsServerState {
             {
                 tl.fullscreen = Some(FullscreenState::Set(None));
             }
+            if tracked.preserved_fullscreen_output_id == Some(output_id) {
+                tracked.preserved_fullscreen_output_id = None;
+            }
         });
+    }
+
+    fn output_matches_identity(local_output: &Output, output: &OutputInfo) -> bool {
+        let expected_name = format!("{}_{}", output.id, output.name.as_deref().unwrap_or("None"));
+        let props = local_output.physical_properties();
+        local_output.name() == expected_name
+            && props.size == output.physical_size.into_smithay()
+            && props.subpixel == output.subpixel.into_smithay()
+            && props.make == output.make
+            && props.model == output.model
+    }
+
+    fn create_tracked_output(&self, output: OutputInfo) -> (Output, GlobalId) {
+        let mut new_output = Output::new(
+            format!("{}_{}", output.id, output.name.as_deref().unwrap_or("None")),
+            PhysicalProperties {
+                size: output.physical_size.into_smithay(),
+                subpixel: output.subpixel.into_smithay(),
+                make: output.make.clone(),
+                model: output.model.clone(),
+                serial_number: String::new(),
+            },
+        );
+        compositor_utils::update_output(&mut new_output, output);
+        let global_id = new_output.create_global::<Self>(&self.dh);
+        (new_output, global_id)
+    }
+
+    fn remove_tracked_output(&mut self, output_id: u32) {
+        let removed = self.outputs.remove(&output_id);
+        self.presentation_pacer.on_output_removed(output_id);
+        // Always prune `output_id` even if `Destroy` arrives before
+        // `zxdg_output_v1.done` unblocked `OutputEvent::New`.
+        self.remove_output_from_surfaces(
+            output_id,
+            removed.as_ref().map(|(local_output, _)| local_output),
+        );
+        if let Some((output, global_id)) = removed {
+            output.cleanup();
+            self.retire_output_global(output, global_id);
+        }
+    }
+
+    fn restore_preserved_fullscreen_for_output(&self, output_id: u32) {
+        let mut restored_surfaces: Vec<ClientSurface> = Vec::new();
+        self.for_each_mapped_surface(|_surface, _, tracked| {
+            if tracked.preserved_fullscreen_output_id != Some(output_id) {
+                return;
+            }
+            tracked.preserved_fullscreen_output_id = None;
+            let Some(Role::XdgToplevel(tl)) = &mut tracked.state.role else {
+                return;
+            };
+            if tl.fullscreen != Some(FullscreenState::Set(None)) {
+                return;
+            }
+            tl.fullscreen = Some(FullscreenState::Set(Some(output_id)));
+            let is_committed = self
+                .active_session()
+                .is_some_and(|session| session.is_surface_committed(tracked.state.id));
+            if is_committed {
+                restored_surfaces.push(ClientSurface {
+                    client: tracked.state.client,
+                    surface: tracked.state.id,
+                });
+            } else {
+                tracked.dirty = true;
+            }
+        });
+        for surface in restored_surfaces {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Toplevel(ToplevelRequest {
+                    surface,
+                    payload: ToplevelRequestPayload::SetFullscreen(Some(output_id)),
+                })));
+        }
     }
 
     fn enter_surfaces_on_output(&self, output_id: u32, output: &Output) {
@@ -1858,15 +1941,37 @@ impl WprsServerState {
                     return Ok(());
                 }
                 let output_id = output.id;
-                let output_count = self.outputs.len();
-                let local_output = match self.outputs.entry(output_id) {
-                    Entry::Occupied(mut entry) => {
-                        let local_output = &mut entry.get_mut().0;
-                        compositor_utils::update_output(local_output, output);
-                        local_output.clone()
+                self.pending_stale_outputs.remove(&output_id);
+                let (local_output, can_restore_fullscreen) = match self.outputs.get_mut(&output_id)
+                {
+                    Some((existing_output, _))
+                        if Self::output_matches_identity(existing_output, &output) =>
+                    {
+                        compositor_utils::update_output(existing_output, output);
+                        (existing_output.clone(), true)
                     },
-                    Entry::Vacant(entry) => {
-                        if output_count >= MAX_CLIENT_OUTPUTS {
+                    Some(_) => {
+                        // Add the replacement global before retiring the old one so
+                        // nested compositors never see a transient 0-output gap.
+                        let (new_output, new_global_id) = self.create_tracked_output(output);
+                        let old = self
+                            .outputs
+                            .insert(output_id, (new_output.clone(), new_global_id));
+                        self.presentation_pacer.on_output_removed(output_id);
+                        if let Some((old_output, old_global_id)) = old {
+                            self.for_each_mapped_surface(|surface, _, tracked| {
+                                old_output.leave(surface);
+                                if tracked.preserved_fullscreen_output_id == Some(output_id) {
+                                    tracked.preserved_fullscreen_output_id = None;
+                                }
+                            });
+                            old_output.cleanup();
+                            self.retire_output_global(old_output, old_global_id);
+                        }
+                        (new_output, false)
+                    },
+                    None => {
+                        if self.outputs.len() >= MAX_CLIENT_OUTPUTS {
                             warn!(
                                 output_id,
                                 max = MAX_CLIENT_OUTPUTS,
@@ -1874,25 +1979,19 @@ impl WprsServerState {
                             );
                             return Ok(());
                         }
-                        let mut new_output = Output::new(
-                            format!("{}_{}", output_id, output.name.as_deref().unwrap_or("None")),
-                            PhysicalProperties {
-                                size: output.physical_size.into_smithay(),
-                                subpixel: output.subpixel.into_smithay(),
-                                make: output.make.clone(),
-                                model: output.model.clone(),
-                                serial_number: String::new(),
-                            },
-                        );
-                        compositor_utils::update_output(&mut new_output, output);
-                        let global_id = new_output.create_global::<Self>(&self.dh);
-                        entry.insert((new_output.clone(), global_id));
-                        new_output
+                        let (new_output, global_id) = self.create_tracked_output(output);
+                        self.outputs
+                            .insert(output_id, (new_output.clone(), global_id));
+                        (new_output, true)
                     },
                 };
                 // Host compositors with `zxdg_output_v1` can emit `wl_surface.enter`
-                // (`OutputsChanged`) before `zxdg_output_v1.done` unblocks `OutputEvent::New`.
+                // (`OutputsChanged`) before `zxdg_output_v1.done` unblocked `OutputEvent::New`.
                 self.enter_surfaces_on_output(output_id, &local_output);
+                self.refresh_fallback_fractional_scales_for_output(output_id);
+                if can_restore_fullscreen {
+                    self.restore_preserved_fullscreen_for_output(output_id);
+                }
             },
             OutputEvent::Update(output) => {
                 if !output.has_valid_wire_strings() {
@@ -1915,20 +2014,16 @@ impl WprsServerState {
                 self.refresh_fallback_fractional_scales_for_output(output_id);
             },
             OutputEvent::Destroy(output) => {
-                let removed = self.outputs.remove(&output.id);
-                self.presentation_pacer.on_output_removed(output.id);
-                // Always prune `output.id` even if `Destroy` arrives before
-                // `zxdg_output_v1.done` unblocked `OutputEvent::New`.
-                self.remove_output_from_surfaces(
-                    output.id,
-                    removed.as_ref().map(|(local_output, _)| local_output),
-                );
-                if let Some((output, global_id)) = removed {
-                    output.cleanup();
-                    self.retire_output_global(output, global_id);
-                }
+                self.pending_stale_outputs.remove(&output.id);
+                self.remove_tracked_output(output.id);
             },
             OutputEvent::SyncComplete => {
+                let mut stale_ids: Vec<u32> = self.pending_stale_outputs.drain().collect();
+                stale_ids.sort_unstable();
+                for stale_id in stale_ids {
+                    self.remove_tracked_output(stale_id);
+                }
+                self.refresh_target_framerate();
                 self.dispatch_initial_sync();
                 return Ok(());
             },
@@ -2359,6 +2454,7 @@ impl WprsServerState {
     }
 
     fn end_session_inner(&mut self, notify_detached: bool) {
+        self.pending_stale_outputs.clear();
         self.idle_refresh_timer_deadline = None;
         self.idle_refresh_timer_gen = self.idle_refresh_timer_gen.wrapping_add(1);
         self.toplevel_icon_manager_state.clear_host_icon_sizes();
@@ -4397,7 +4493,17 @@ impl WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_connect(&mut self, conn_id: u64, attach_info: ClientAttachInfo) -> Result<()> {
-        let old_outputs: Vec<_> = self.outputs.drain().collect();
+        if self.session.is_some() {
+            self.end_session_inner(false);
+        } else {
+            self.reset_input_state(Vec::new(), Vec::new(), None, ServerTouchState::default());
+        }
+        // Keep existing `wl_output` globals live until the new client's
+        // `OutputEvent::New` + `OutputEvent::SyncComplete` batch reconciles
+        // them (avoiding tear-down churn on same-client reconnect and
+        // transient 0-output drops when switching between multi- and
+        // single-monitor clients).
+        self.pending_stale_outputs = self.outputs.keys().copied().collect();
         // Clear all previous-session `output_ids` unconditionally (including IDs
         // recorded by `OutputsChanged` before `OutputEvent::New` arrived), and
         // clear any pending popup grab serials or deferred commit state from a
@@ -4406,26 +4512,28 @@ impl WprsServerState {
             tracked.pending_buffer_delta = None;
             tracked.pending_damage = PendingDamage::None;
             let surface_state = &mut tracked.state;
-            for (_, (local_output, _)) in &old_outputs {
+            for (local_output, _) in self.outputs.values() {
                 local_output.leave(surface);
             }
             surface_state.output_ids.clear();
             tracked.grabbed_popup = false;
-            if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
-                popup_state.grab_serial = None;
+            match &mut surface_state.role {
+                Some(Role::XdgPopup(popup_state)) => {
+                    popup_state.grab_serial = None;
+                },
+                Some(Role::XdgToplevel(toplevel_state)) => {
+                    if let Some(FullscreenState::Set(output_id)) = &mut toplevel_state.fullscreen {
+                        if let Some(prev_id) = output_id.take() {
+                            tracked.preserved_fullscreen_output_id = Some(prev_id);
+                        }
+                    } else {
+                        tracked.preserved_fullscreen_output_id = None;
+                    }
+                },
+                _ => {},
             }
         });
-        for (output_id, (output, global_id)) in old_outputs {
-            self.presentation_pacer.on_output_removed(output_id);
-            output.cleanup();
-            self.retire_output_global(output, global_id);
-        }
         self.refresh_target_framerate();
-        if self.session.is_some() {
-            self.end_session_inner(false);
-        } else {
-            self.reset_input_state(Vec::new(), Vec::new(), None, ServerTouchState::default());
-        }
         let target_tile_cache = attach_info.tile_cache_l2.clamped();
         // Always reap an already-finished encode job before deciding resume;
         // block briefly only when a reconnecting peer actually presents a
