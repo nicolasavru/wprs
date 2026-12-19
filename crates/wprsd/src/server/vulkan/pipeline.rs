@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
 use std::os::fd::AsFd;
@@ -46,10 +47,13 @@ use wprs_protocol::serialization::wayland::BufferFormat;
 use wprs_protocol::serialization::wayland::BufferMetadata;
 use wprs_protocol::serialization::wayland::WlSurfaceId;
 
+use crate::server::dmabuf::DmabufReadRect;
 use crate::server::dmabuf::WprsSyncobjPoint;
 use crate::server::dmabuf::wait_sync_file_fd;
 use crate::server::vulkan::abi::CoarseMePushConstants;
 use crate::server::vulkan::abi::CopyRectShiftPushConstants;
+use crate::server::vulkan::abi::DIFF_FLAG_CACHE_MIRROR_ENABLED;
+use crate::server::vulkan::abi::DIFF_FLAG_CACHE_REQUIRE_LOSSLESS;
 use crate::server::vulkan::abi::DIFF_FLAG_DITHER_10BIT;
 use crate::server::vulkan::abi::DIFF_FLAG_FORCE_FULL;
 use crate::server::vulkan::abi::DIFF_FLAG_HAS_ALPHA;
@@ -69,6 +73,7 @@ use crate::server::vulkan::abi::PackPushConstants;
 use crate::server::vulkan::abi::ProbeVoteGpu;
 use crate::server::vulkan::abi::VulkanDirtyFrame;
 use crate::server::vulkan::abi::VulkanMotionSummary;
+use crate::server::vulkan::abi::align_staging_bytes;
 use crate::server::vulkan::abi::clamp_damage_rects_for_gpu;
 use crate::server::vulkan::abi::luma_grid_dims;
 use crate::server::vulkan::abi::max_staging_bytes_for_frame;
@@ -77,6 +82,13 @@ use crate::server::vulkan::abi::plan_dirty_quad_patches;
 use crate::server::vulkan::abi::quad_grid_dims;
 use crate::server::vulkan::abi::validate_motion_result;
 use crate::server::vulkan::context::VulkanComputeContext;
+use crate::server::vulkan::gpu_hash::GpuTileHashKey;
+use crate::server::vulkan::tile_cache_mirror::MAX_VRAM_CACHE_DELTAS_PER_FRAME;
+use crate::server::vulkan::tile_cache_mirror::VRAM_CACHE_BUFFER_BYTES;
+use crate::server::vulkan::tile_cache_mirror::VRAM_CACHE_SLOT_BYTES;
+use crate::server::vulkan::tile_cache_mirror::VRAM_CACHE_SLOTS;
+use crate::server::vulkan::tile_cache_mirror::VramCacheDelta;
+use crate::server::vulkan::tile_cache_mirror::VramCacheSlot;
 use crate::server::vulkan::wc_read::read_staging_bytes;
 use crate::server::vulkan::wc_read::select_staging_memory_type;
 
@@ -1469,6 +1481,12 @@ pub(crate) struct VulkanComputeEngine {
     me_control_buf: Option<HostMappedBuffer>,
     curr_luma_buf: Option<DeviceLocalBuffer>,
     me_probes_buf: Option<DeviceLocalBuffer>,
+    vram_cache_buf: Option<DeviceLocalBuffer>,
+    vram_cache_key: GpuTileHashKey,
+    vram_cache_enabled: bool,
+    vram_cache_needs_clear: bool,
+    pending_cache_delta_order: VecDeque<u32>,
+    pending_cache_deltas: HashMap<u32, VramCacheSlot>,
     scroll_scratch: Option<ScratchShadowImage>,
     dirty_meta_cap: usize,
     staging_cap_bytes: usize,
@@ -1521,6 +1539,12 @@ impl VulkanComputeEngine {
             me_control_buf: None,
             curr_luma_buf: None,
             me_probes_buf: None,
+            vram_cache_buf: None,
+            vram_cache_key: GpuTileHashKey::random(),
+            vram_cache_enabled: false,
+            vram_cache_needs_clear: true,
+            pending_cache_delta_order: VecDeque::new(),
+            pending_cache_deltas: HashMap::new(),
             scroll_scratch: None,
             dirty_meta_cap: 0,
             staging_cap_bytes: 0,
@@ -1541,6 +1565,7 @@ impl VulkanComputeEngine {
             binding_layout(3, vk::DescriptorType::STORAGE_BUFFER),
             binding_layout(4, vk::DescriptorType::STORAGE_BUFFER),
             binding_layout(5, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(6, vk::DescriptorType::STORAGE_BUFFER),
         ];
         engine.diff_set_layout =
             create_compute_set_layout(&engine.ctx.device, &diff_bindings, "diff_and_scan")?;
@@ -1668,7 +1693,7 @@ impl VulkanComputeEngine {
                 .descriptor_count(5),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(16),
+                .descriptor_count(17),
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(6)
@@ -1722,6 +1747,11 @@ impl VulkanComputeEngine {
             &engine.ctx,
             (MAX_ME_PROBES as usize) * mem::size_of::<ProbeVoteGpu>(),
             vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?);
+        engine.vram_cache_buf = Some(DeviceLocalBuffer::new(
+            &engine.ctx,
+            VRAM_CACHE_BUFFER_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
         )?);
         engine.ensure_frame_buffers(64, 256 * 1024)?;
 
@@ -1817,7 +1847,7 @@ impl VulkanComputeEngine {
         validate_dmabuf_extent(w, h, caps.max_extent).is_ok()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     pub(crate) fn record_failed_import_format_for_test(
         &mut self,
         fourcc: Fourcc,
@@ -1827,13 +1857,13 @@ impl VulkanComputeEngine {
             .insert((fourcc, u64::from(modifier)));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     pub(crate) fn is_failed_import_format(&self, fourcc: Fourcc, modifier: Modifier) -> bool {
         self.failed_import_formats
             .contains(&(fourcc, u64::from(modifier)))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     #[inline]
     pub(crate) fn destroy_surface_count(&self) -> u64 {
         self.destroy_surface_count
@@ -2147,6 +2177,7 @@ impl VulkanComputeEngine {
         explicit_wait_semaphore: Option<vk::Semaphore>,
         release_point: &mut Option<WprsSyncobjPoint>,
         override_use_cached_copy: Option<bool>,
+        require_lossless: bool,
         recycled_packed_buf: &mut Vec<u8>,
     ) -> std::result::Result<VulkanFrameOutcome, VulkanProcessError> {
         let pre_err = |error: anyhow::Error| VulkanProcessError {
@@ -2272,6 +2303,14 @@ impl VulkanComputeEngine {
             .buffer(me_probes_buf.buffer)
             .offset(0)
             .range(vk::WHOLE_SIZE)];
+        let vram_cache_buf = self
+            .vram_cache_buf
+            .as_ref()
+            .expect("vram_cache_buf initialized");
+        let vram_cache_info = [vk::DescriptorBufferInfo::default()
+            .buffer(vram_cache_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
 
         let prev_luma_info = shadow_prev_luma_buf.map(|buffer| {
             [vk::DescriptorBufferInfo::default()
@@ -2291,7 +2330,7 @@ impl VulkanComputeEngine {
                 .image_layout(vk::ImageLayout::GENERAL)]
         });
 
-        let mut writes = Vec::with_capacity(24);
+        let mut writes = Vec::with_capacity(25);
         writes.extend_from_slice(&[
             vk::WriteDescriptorSet::default()
                 .dst_set(self.diff_set)
@@ -2323,6 +2362,11 @@ impl VulkanComputeEngine {
                 .dst_binding(5)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&me_control_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.diff_set)
+                .dst_binding(6)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&vram_cache_info),
             vk::WriteDescriptorSet::default()
                 .dst_set(self.pack_set)
                 .dst_binding(0)
@@ -2442,6 +2486,12 @@ impl VulkanComputeEngine {
         if dither_10bit {
             flags |= DIFF_FLAG_DITHER_10BIT;
         }
+        if self.vram_cache_enabled {
+            flags |= DIFF_FLAG_CACHE_MIRROR_ENABLED;
+            if require_lossless {
+                flags |= DIFF_FLAG_CACHE_REQUIRE_LOSSLESS;
+            }
+        }
 
         let max_dirty_quads = u32::try_from(self.dirty_meta_cap)
             .context(loc!(), "dirty_meta_cap exceeds u32.")
@@ -2449,6 +2499,7 @@ impl VulkanComputeEngine {
         let staging_capacity_bytes = u32::try_from(self.staging_cap_bytes)
             .context(loc!(), "staging_cap_bytes exceeds u32.")
             .map_err(pre_err)?;
+        let hash_key = self.vram_cache_key.words();
         let diff_pc = DiffScanPushConstants {
             width,
             height,
@@ -2458,6 +2509,10 @@ impl VulkanComputeEngine {
             damage_rect_count: damage_count,
             max_dirty_quads,
             staging_capacity_bytes,
+            hash_key0: hash_key[0],
+            hash_key1: hash_key[1],
+            hash_key2: hash_key[2],
+            hash_key3: hash_key[3],
         };
         let pack_pc = PackPushConstants {
             flags,
@@ -2485,8 +2540,25 @@ impl VulkanComputeEngine {
 
         let init_header = IndirectDispatchHeader::INITIAL;
         let init_me_ctrl = MeControlBuffer::INITIAL;
-        // SAFETY: `indirect_buf` and `me_control_buf` have `TRANSFER_DST` usage
-        // and sizes matching their respective structs (<= 64 bytes).
+        let vram_cache_handle = vram_cache_buf.buffer;
+        let clear_vram_cache = self.vram_cache_needs_clear;
+        self.vram_cache_needs_clear = false;
+        let mut frame_deltas: Vec<VramCacheDelta> = Vec::with_capacity(
+            self.pending_cache_delta_order
+                .len()
+                .min(MAX_VRAM_CACHE_DELTAS_PER_FRAME),
+        );
+        for _ in 0..MAX_VRAM_CACHE_DELTAS_PER_FRAME {
+            let Some(slot_idx) = self.pending_cache_delta_order.pop_front() else {
+                break;
+            };
+            if let Some(slot) = self.pending_cache_deltas.remove(&slot_idx) {
+                frame_deltas.push(VramCacheDelta { slot_idx, slot });
+            }
+        }
+        // SAFETY: `indirect_buf`, `me_control_buf`, and `vram_cache_handle` have
+        // `TRANSFER_DST` usage; all `cmd_update_buffer` offsets and lengths are
+        // 4-byte aligned, disjoint across `frame_deltas`, and within bounds.
         unsafe {
             self.ctx.device.cmd_update_buffer(
                 cmd,
@@ -2500,6 +2572,34 @@ impl VulkanComputeEngine {
                 0,
                 bytemuck::bytes_of(&init_me_ctrl),
             );
+            if clear_vram_cache {
+                self.ctx
+                    .device
+                    .cmd_fill_buffer(cmd, vram_cache_handle, 0, vk::WHOLE_SIZE, 0);
+                if !frame_deltas.is_empty() {
+                    let transfer_waw = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &transfer_waw,
+                        &[],
+                        &[],
+                    );
+                }
+            }
+            for delta in &frame_deltas {
+                let offset = u64::from(delta.slot_idx) * (VRAM_CACHE_SLOT_BYTES as u64);
+                self.ctx.device.cmd_update_buffer(
+                    cmd,
+                    vram_cache_handle,
+                    offset,
+                    bytemuck::bytes_of(&delta.slot),
+                );
+            }
         }
 
         let subresource = vk::ImageSubresourceRange {
@@ -3184,6 +3284,237 @@ impl VulkanComputeEngine {
         })
     }
 
+    /// Resets the `320 KiB` VRAM `ServerTileCache` mirror, rotates its keyed
+    /// Chaskey-12 session key, drops any queued stale deltas, and schedules a
+    /// GPU `vkCmdFillBuffer` clear before the next compute submission.
+    pub(crate) fn reset_tile_cache_mirror(&mut self, new_key: GpuTileHashKey, enabled: bool) {
+        self.vram_cache_key = new_key;
+        self.vram_cache_enabled = enabled;
+        self.vram_cache_needs_clear = true;
+        self.pending_cache_delta_order.clear();
+        self.pending_cache_deltas.clear();
+    }
+
+    /// Queues deduplicated `VramCacheDelta` slot updates to be applied in
+    /// `<= 1 KiB` batches (`vkCmdUpdateBuffer`) inside subsequent
+    /// `run_diff_and_pack` submissions with zero extra GPU submit/fence bubble.
+    pub(crate) fn queue_tile_cache_deltas(&mut self, deltas: Vec<VramCacheDelta>) {
+        if !self.vram_cache_enabled {
+            return;
+        }
+        for delta in deltas {
+            if (delta.slot_idx as usize) >= VRAM_CACHE_SLOTS {
+                continue;
+            }
+            if !self.pending_cache_deltas.contains_key(&delta.slot_idx) {
+                self.pending_cache_delta_order.push_back(delta.slot_idx);
+            }
+            self.pending_cache_deltas.insert(delta.slot_idx, delta.slot);
+        }
+    }
+
+    /// Reads back only the specified rectangular regions from `surface_id`'s
+    /// persistent VRAM shadow image in one `vkCmdCopyImageToBuffer` submission
+    /// (used to recover rare in-flight `HostQuadMirror` eviction races without
+    /// reading back the entire surface).
+    pub(crate) fn readback_shadow_rects(
+        &mut self,
+        surface_id: WlSurfaceId,
+        rects: &[DmabufReadRect],
+    ) -> Result<(BufferMetadata, Vec<Vec<u8>>)> {
+        if self.poisoned {
+            bail!("Vulkan compute engine is poisoned.");
+        }
+        if rects.is_empty() {
+            bail!("readback_shadow_rects requires at least one rectangle.");
+        }
+        let (shadow_image, width, height, format) = {
+            let shadow = self.shadows.get(&surface_id).with_context(loc!(), || {
+                format!("No Vulkan VRAM shadow image exists for surface {surface_id:?}.")
+            })?;
+            if shadow.layout != vk::ImageLayout::GENERAL {
+                bail!(
+                    "Vulkan VRAM shadow image for surface {surface_id:?} has never been populated."
+                );
+            }
+            (shadow.image, shadow.width, shadow.height, shadow.format)
+        };
+        let width_i32 = i32::try_from(width).context(loc!(), "Shadow width exceeds i32.")?;
+        let height_i32 = i32::try_from(height).context(loc!(), "Shadow height exceeds i32.")?;
+        let stride_i32 = width_i32
+            .checked_mul(4)
+            .context(loc!(), "Shadow stride exceeds i32.")?;
+
+        let mut regions = Vec::with_capacity(rects.len());
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(rects.len());
+        let mut total_bytes: u32 = 0;
+        for &rect in rects {
+            let end_x = rect
+                .x
+                .checked_add(rect.w)
+                .context(loc!(), "Shadow rect x + w overflow.")?;
+            let end_y = rect
+                .y
+                .checked_add(rect.h)
+                .context(loc!(), "Shadow rect y + h overflow.")?;
+            if rect.x < 0
+                || rect.y < 0
+                || rect.w <= 0
+                || rect.h <= 0
+                || end_x > width_i32
+                || end_y > height_i32
+            {
+                bail!("Shadow rect {rect:?} exceeds shadow bounds {width}x{height}.");
+            }
+            let rect_bytes = u32::try_from(
+                rect.byte_len()
+                    .context(loc!(), "Shadow rect byte length overflow.")?,
+            )
+            .context(loc!(), "Shadow rect byte length exceeds u32.")?;
+            let aligned = align_staging_bytes(rect_bytes)
+                .context(loc!(), "Shadow rect aligned length overflow.")?;
+            let offset = total_bytes;
+            total_bytes = total_bytes
+                .checked_add(aligned)
+                .context(loc!(), "Total shadow rect staging bytes overflow.")?;
+            ranges.push((offset as usize, rect_bytes as usize));
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(u64::from(offset))
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_offset(vk::Offset3D {
+                        x: rect.x,
+                        y: rect.y,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: rect.w as u32,
+                        height: rect.h as u32,
+                        depth: 1,
+                    }),
+            );
+        }
+
+        let total_bytes_usize = total_bytes as usize;
+        self.ensure_frame_buffers(self.dirty_meta_cap.max(64), total_bytes_usize)?;
+        let staging_buf_handle = self
+            .staging_buf
+            .as_ref()
+            .expect("staging_buf initialized")
+            .buffer;
+
+        let cmd = self.ctx.command_buffer;
+        // SAFETY: command buffer is idle before recording.
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+        }
+        .context(
+            loc!(),
+            "Failed to reset command buffer for shadow rect readback.",
+        )?;
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` was just reset.
+        unsafe { self.ctx.device.begin_command_buffer(cmd, &begin_info) }.context(
+            loc!(),
+            "Failed to begin command buffer for shadow rect readback.",
+        )?;
+
+        let subresource = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let pre_img_barrier = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(shadow_image)
+            .subresource_range(subresource)];
+        let post_barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+
+        // SAFETY: `shadow_image` is in `GENERAL` layout with `TRANSFER_SRC`,
+        // `staging_buf_handle` has `TRANSFER_DST` and disjoint copy ranges
+        // within `total_bytes_usize <= staging_buf.size`.
+        unsafe {
+            self.ctx.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &pre_img_barrier,
+            );
+            self.ctx.device.cmd_copy_image_to_buffer(
+                cmd,
+                shadow_image,
+                vk::ImageLayout::GENERAL,
+                staging_buf_handle,
+                &regions,
+            );
+            self.ctx.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &post_barrier,
+                &[],
+                &[],
+            );
+            self.ctx.device.end_command_buffer(cmd)
+        }
+        .context(loc!(), "Failed to end shadow rect readback command buffer.")?;
+
+        let mut no_acq = None;
+        self.submit_and_wait(cmd, &mut no_acq, None)?;
+
+        let mut raw_staging = vec![0u8; total_bytes_usize];
+        let staging_buf = self.staging_buf.as_ref().expect("staging_buf initialized");
+        // SAFETY: GPU fence completed and `post_barrier` flushed transfer writes
+        // to `HOST_READ`; `total_bytes_usize <= staging_buf.size`.
+        unsafe {
+            staging_buf.read_bytes(&self.ctx.device, &mut raw_staging, staging_buf.is_cached)
+        }?;
+
+        let mut out = Vec::with_capacity(ranges.len());
+        let force_opaque = !format.has_alpha();
+        for (offset, len) in ranges {
+            let mut buf = raw_staging[offset..offset + len].to_vec();
+            if force_opaque {
+                for px in buf.as_chunks_mut::<4>().0 {
+                    px[3] = 0xFF;
+                }
+            }
+            out.push(buf);
+        }
+        Ok((
+            BufferMetadata {
+                width: width_i32,
+                height: height_i32,
+                stride: stride_i32,
+                format,
+            },
+            out,
+        ))
+    }
+
     /// Processes a hardware Linux DMA-BUF commit using cached per-`wl_buffer`
     /// `VkImage` import, per-surface VRAM shadow diff/scan, and indirect
     /// compacted staging readback into `recycled_packed_buf`.
@@ -3198,6 +3529,7 @@ impl VulkanComputeEngine {
         damage_rects: Option<&[Rectangle<i32>]>,
         acquire_sync_fd: &mut Option<OwnedFd>,
         release_point: &mut Option<WprsSyncobjPoint>,
+        require_lossless: bool,
         recycled_packed_buf: &mut Vec<u8>,
     ) -> std::result::Result<VulkanFrameOutcome, VulkanProcessError> {
         let pre_err = |error: anyhow::Error| VulkanProcessError {
@@ -3289,8 +3621,32 @@ impl VulkanComputeEngine {
             None,
             release_point,
             None,
+            require_lossless,
             recycled_packed_buf,
         )
+    }
+
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn configure_tile_cache_mirror_for_test(
+        &mut self,
+        key: GpuTileHashKey,
+        enabled: bool,
+    ) {
+        self.reset_tile_cache_mirror(key, enabled);
+    }
+
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn queue_tile_cache_deltas_for_test(&mut self, deltas: Vec<VramCacheDelta>) {
+        self.queue_tile_cache_deltas(deltas);
+    }
+
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn readback_shadow_rects_for_test(
+        &mut self,
+        surface_id: WlSurfaceId,
+        rects: &[DmabufReadRect],
+    ) -> Result<(BufferMetadata, Vec<Vec<u8>>)> {
+        self.readback_shadow_rects(surface_id, rects)
     }
 
     #[cfg(all(test, not(miri)))]
@@ -3324,6 +3680,7 @@ impl VulkanComputeEngine {
         damage_rects: Option<&[Rectangle<i32>]>,
         override_use_cached_copy: Option<bool>,
         signal_acquire_semaphore_first: bool,
+        require_lossless: bool,
         recycled_packed_buf: &mut Vec<u8>,
     ) -> Result<VulkanFrameOutcome> {
         assert_eq!(
@@ -3555,6 +3912,7 @@ impl VulkanComputeEngine {
                 signal_acquire_semaphore_first.then_some(test_acquire_sem),
                 &mut no_release,
                 override_use_cached_copy,
+                require_lossless,
                 recycled_packed_buf,
             )
             .map_err(|e| e.error)
@@ -3619,6 +3977,42 @@ impl VulkanComputeEngine {
             damage_rects,
             override_use_cached_copy,
             signal_acquire_semaphore_first,
+            true,
+            &mut tmp_packed,
+        )
+    }
+
+    /// Uploads a raw tightly packed BGRA8/BGRX8 pixel buffer and executes the
+    /// compute pipeline with an explicit `require_lossless` cache-probe gate.
+    #[cfg(all(test, not(miri)))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_cpu_pixels_with_cache_for_test(
+        &mut self,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        format: BufferFormat,
+        force_full: bool,
+        require_lossless: bool,
+    ) -> Result<VulkanFrameOutcome> {
+        let mut tmp_packed = Vec::new();
+        self.process_cpu_pixels_with_vk_format_into_buf_for_test(
+            surface_id,
+            generation,
+            width,
+            height,
+            pixels,
+            vk::Format::B8G8R8A8_UNORM,
+            false,
+            format,
+            false,
+            force_full,
+            None,
+            None,
+            false,
+            require_lossless,
             &mut tmp_packed,
         )
     }
@@ -3662,6 +4056,7 @@ impl VulkanComputeEngine {
             damage_rects,
             override_use_cached_copy,
             false,
+            true,
             recycled_packed_buf,
         )
     }
@@ -3733,6 +4128,9 @@ impl Drop for VulkanComputeEngine {
             buf.destroy(&self.ctx.device);
         }
         if let Some(buf) = self.me_probes_buf.take() {
+            buf.destroy(&self.ctx.device);
+        }
+        if let Some(buf) = self.vram_cache_buf.take() {
             buf.destroy(&self.ctx.device);
         }
         if let Some(buf) = self.me_control_buf.take() {

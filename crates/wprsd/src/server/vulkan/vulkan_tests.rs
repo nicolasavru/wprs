@@ -30,6 +30,10 @@ use wprs_protocol::serialization::wayland::WlSurfaceId;
 use crate::server::dmabuf::DmabufCpuBacking;
 use crate::server::dmabuf::DmabufReadRect;
 use crate::server::dmabuf::filter_vulkan_dmabuf_formats;
+use crate::server::vulkan::HostQuadMirror;
+use crate::server::vulkan::MirrorQuadKey;
+use crate::server::vulkan::VramCacheSlot;
+use crate::server::vulkan::VramTileCacheMirror;
 #[cfg(not(miri))]
 use crate::server::vulkan::VulkanComputeContext;
 #[cfg(not(miri))]
@@ -41,6 +45,8 @@ use crate::server::vulkan::VulkanFrameOutcome;
 use crate::server::vulkan::VulkanMotionSummary;
 use crate::server::vulkan::abi::CoarseMePushConstants;
 use crate::server::vulkan::abi::CopyRectShiftPushConstants;
+use crate::server::vulkan::abi::DIFF_FLAG_CACHE_MIRROR_ENABLED;
+use crate::server::vulkan::abi::DIFF_FLAG_CACHE_REQUIRE_LOSSLESS;
 use crate::server::vulkan::abi::DIFF_FLAG_DITHER_10BIT;
 use crate::server::vulkan::abi::DamageRectGpu;
 use crate::server::vulkan::abi::DiffScanPushConstants;
@@ -52,6 +58,8 @@ use crate::server::vulkan::abi::MAX_DAMAGE_RECTS;
 use crate::server::vulkan::abi::MAX_ME_PROBES;
 use crate::server::vulkan::abi::ME_MIN_DIM;
 use crate::server::vulkan::abi::META_FLAG_ALL_OPAQUE;
+use crate::server::vulkan::abi::META_FLAG_CACHE_HIT;
+use crate::server::vulkan::abi::META_FLAG_HASH_VALID;
 use crate::server::vulkan::abi::META_FLAG_IS_SOLID;
 use crate::server::vulkan::abi::MeControlBuffer;
 use crate::server::vulkan::abi::MeRefinePushConstants;
@@ -64,7 +72,11 @@ use crate::server::vulkan::abi::QUAD_H;
 use crate::server::vulkan::abi::QUAD_W;
 use crate::server::vulkan::abi::STAGING_ENTRY_ALIGN;
 use crate::server::vulkan::abi::align_staging_bytes;
+#[cfg(not(miri))]
+use crate::server::vulkan::abi::apply_vulkan_frame_with_cache_in_place;
 use crate::server::vulkan::abi::clamp_damage_rects_for_gpu;
+#[cfg(not(miri))]
+use crate::server::vulkan::abi::extract_quad_pixels_from_buffer;
 use crate::server::vulkan::abi::luma_grid_dims;
 use crate::server::vulkan::abi::matches_drm_device;
 use crate::server::vulkan::abi::max_staging_bytes_for_frame;
@@ -73,16 +85,29 @@ use crate::server::vulkan::abi::plan_dirty_quad_patches;
 use crate::server::vulkan::abi::plan_speshka_tile_rects_from_vulkan_patches;
 use crate::server::vulkan::abi::quad_grid_dims;
 use crate::server::vulkan::abi::scan_quad_cpu_reference;
+#[cfg(not(miri))]
+use crate::server::vulkan::abi::splice_rect_pixels_into_buffer;
 use crate::server::vulkan::abi::validate_dirty_quad_meta;
 use crate::server::vulkan::abi::validate_motion_result;
 use crate::server::vulkan::context::INTEL_VENDOR_ID;
 use crate::server::vulkan::context::select_compute_queue_family;
 use crate::server::vulkan::context::should_skip_driver;
 use crate::server::vulkan::context::supports_high_global_priority;
+use crate::server::vulkan::gpu_hash::GPU_HASH_DOMAIN_BIT;
+use crate::server::vulkan::gpu_hash::GpuTileHash;
+use crate::server::vulkan::gpu_hash::GpuTileHashKey;
+use crate::server::vulkan::gpu_hash::hash_quad_chaskey12_cpu;
+use crate::server::vulkan::gpu_hash::hash_quad_slice_chaskey12_cpu;
 use crate::server::vulkan::pipeline::VkFourccInfo;
 use crate::server::vulkan::pipeline::validate_dmabuf_extent;
 use crate::server::vulkan::pipeline::validate_dmabuf_plane_count;
 use crate::server::vulkan::pipeline::vk_format_for_fourcc;
+use crate::server::vulkan::tile_cache_mirror::CACHE_QUALITY_LOSSLESS;
+use crate::server::vulkan::tile_cache_mirror::CACHE_QUALITY_LOSSY;
+use crate::server::vulkan::tile_cache_mirror::MAX_VRAM_CACHE_DELTAS_PER_FRAME;
+use crate::server::vulkan::tile_cache_mirror::VRAM_CACHE_BUFFER_BYTES;
+use crate::server::vulkan::tile_cache_mirror::VRAM_CACHE_SLOT_BYTES;
+use crate::server::vulkan::tile_cache_mirror::VRAM_CACHE_SLOTS;
 use crate::server::vulkan::wc_read::StagingMemoryChoice;
 use crate::server::vulkan::wc_read::copy_from_wc_staging;
 use crate::server::vulkan::wc_read::copy_from_wc_staging_scalar;
@@ -181,12 +206,17 @@ fn try_lavapipe_engine() -> Option<VulkanComputeEngine> {
 
 #[test]
 fn test_shader_abi_layouts_and_bytemuck_roundtrip() {
-    assert_eq!(mem::size_of::<DiffScanPushConstants>(), 32);
+    assert_eq!(mem::size_of::<DiffScanPushConstants>(), 48);
     assert_eq!(mem::size_of::<PackPushConstants>(), 16);
     assert_eq!(mem::size_of::<IndirectDispatchHeader>(), 16);
     assert_eq!(mem::size_of::<DamageRectGpu>(), 16);
-    assert_eq!(mem::size_of::<DirtyQuadMeta>(), 48);
+    assert_eq!(mem::size_of::<DirtyQuadMeta>(), 64);
+    assert_eq!(mem::size_of::<VramCacheSlot>(), 20);
     assert_eq!(DIFF_FLAG_DITHER_10BIT, 1 << 3);
+    assert_eq!(DIFF_FLAG_CACHE_MIRROR_ENABLED, 1 << 4);
+    assert_eq!(DIFF_FLAG_CACHE_REQUIRE_LOSSLESS, 1 << 5);
+    assert_eq!(META_FLAG_CACHE_HIT, 1 << 2);
+    assert_eq!(META_FLAG_HASH_VALID, 1 << 3);
 
     let init = IndirectDispatchHeader::INITIAL;
     assert_eq!(init.group_count_x, 0);
@@ -211,6 +241,10 @@ fn test_shader_abi_layouts_and_bytemuck_roundtrip() {
         flags: META_FLAG_IS_SOLID | META_FLAG_ALL_OPAQUE,
         quad_w: 128,
         quad_h: 128,
+        hash0: 0,
+        hash1: 0,
+        hash2: 0,
+        hash3: 0,
     };
     assert_eq!(meta.solid_pixel(), Some([0x11, 0x22, 0x33, 0xFF]));
     assert!(meta.all_opaque());
@@ -328,6 +362,10 @@ fn test_staging_planning_damage_clamping_and_validation() {
         flags: META_FLAG_IS_SOLID | META_FLAG_ALL_OPAQUE,
         quad_w: 2,
         quad_h: 128,
+        hash0: 0,
+        hash1: 0,
+        hash2: 0,
+        hash3: 0,
     };
     let m_first = DirtyQuadMeta {
         quad_x: 0,
@@ -342,6 +380,10 @@ fn test_staging_planning_damage_clamping_and_validation() {
         flags: 0,
         quad_w: 128,
         quad_h: 128,
+        hash0: 0,
+        hash1: 0,
+        hash2: 0,
+        hash3: 0,
     };
     let patches = plan_dirty_quad_patches(&[m_solid, m_first], 130, 128, 32).unwrap();
     assert_eq!(patches.len(), 2);
@@ -780,6 +822,8 @@ fn test_dmabuf_cpu_backing_apply_vulkan_patches_and_solid_zero_staging() {
             staging_len: full_pixels.len(),
             solid_px: None,
             all_opaque: true,
+            gpu_hash: None,
+            cache_hit: false,
         }],
         packed_pixels: full_pixels.clone(),
     };
@@ -805,6 +849,8 @@ fn test_dmabuf_cpu_backing_apply_vulkan_patches_and_solid_zero_staging() {
             staging_len: 3 * 2 * 4,
             solid_px: None,
             all_opaque: true,
+            gpu_hash: None,
+            cache_hit: false,
         }],
         packed_pixels: vec![0x77u8; 3 * 2 * 4],
     };
@@ -840,6 +886,8 @@ fn test_dmabuf_cpu_backing_apply_vulkan_patches_and_solid_zero_staging() {
             staging_len: 0,
             solid_px: Some([0x12, 0x34, 0x56, 0x00]),
             all_opaque: true,
+            gpu_hash: None,
+            cache_hit: false,
         }],
         packed_pixels: Vec::new(),
     };
@@ -2732,6 +2780,8 @@ fn test_plan_speshka_tile_rects_coalescing_45pct_and_tight_crop() {
             staging_len: (rw as usize) * (rh as usize) * 4,
             solid_px: None,
             all_opaque: true,
+            gpu_hash: None,
+            cache_hit: false,
         };
 
     // 1. Four sibling quads in tile (0, 0) where 3 are full and 1 has 50% (>45%)
@@ -3095,5 +3145,628 @@ fn test_lavapipe_recycled_packed_buffer_reuse_no_realloc() {
     };
     assert_eq!(d2.packed_pixels.as_ptr(), initial_ptr);
     assert_eq!(d2.packed_pixels.capacity(), initial_cap);
+    engine.context().assert_no_validation_errors();
+}
+
+#[test]
+fn test_gpu_chaskey12_hash_key_separation_avalanche_and_domain_bit() {
+    let key1 = GpuTileHashKey::from_words([0x1234_5678, 0x9ABC_DEF0, 0x0F1E_2D3C, 0x4B5A_6978]);
+    let key2 = GpuTileHashKey::from_words([0x1234_5679, 0x9ABC_DEF0, 0x0F1E_2D3C, 0x4B5A_6978]);
+
+    // `17x19` exercises both multi-pixel threads (`x in {0,16}, y in {0,16}`)
+    // and partial trailing block padding; outside Miri also check `(13, 7)` and `(32, 32)`.
+    let dims: &[(u32, u32)] = if cfg!(miri) {
+        &[(17, 19)]
+    } else {
+        &[(13, 7), (17, 19), (32, 32)]
+    };
+    for &(w, h) in dims {
+        let pixels = make_gradient_bgra(w, h, 3, 0x80);
+        let h_frame = hash_quad_chaskey12_cpu(key1, &pixels, w, h, 0, 0, true);
+        let h_slice = hash_quad_slice_chaskey12_cpu(key1, &pixels, w, h, true);
+        assert_eq!(h_frame, h_slice);
+        assert!(h_frame.has_gpu_domain_bit());
+        assert_ne!(h_frame.words()[3] & GPU_HASH_DOMAIN_BIT, 0);
+
+        // Key separation: 1-bit key change produces a completely different hash.
+        let h_key2 = hash_quad_slice_chaskey12_cpu(key2, &pixels, w, h, true);
+        assert_ne!(h_frame, h_key2);
+        assert!(h_key2.has_gpu_domain_bit());
+
+        // Single-bit pixel flip avalanche.
+        let mut flipped = pixels;
+        flipped[0] ^= 0x01;
+        let h_flip = hash_quad_slice_chaskey12_cpu(key1, &flipped, w, h, true);
+        assert_ne!(h_frame, h_flip);
+    }
+
+    // Xrgb8888 ignores garbage alpha bytes; Argb8888 distinguishes alpha.
+    let mut xrgb_a = make_gradient_bgra(17, 17, 9, 0x11);
+    let mut xrgb_b = xrgb_a.clone();
+    for px in xrgb_b.as_chunks_mut::<4>().0 {
+        px[3] = 0xEE;
+    }
+    let hx_a = hash_quad_slice_chaskey12_cpu(key1, &xrgb_a, 17, 17, false);
+    let hx_b = hash_quad_slice_chaskey12_cpu(key1, &xrgb_b, 17, 17, false);
+    assert_eq!(hx_a, hx_b);
+    assert_ne!(
+        hash_quad_slice_chaskey12_cpu(key1, &xrgb_a, 17, 17, true),
+        hash_quad_slice_chaskey12_cpu(key1, &xrgb_b, 17, 17, true),
+    );
+    // Changing a non-alpha byte changes Xrgb8888 too.
+    xrgb_a[2] ^= 1;
+    assert_ne!(
+        hash_quad_slice_chaskey12_cpu(key1, &xrgb_a, 17, 17, false),
+        hx_b,
+    );
+}
+
+#[test]
+fn test_vram_tile_cache_mirror_probe_backward_shift_eviction_and_delta_cap() {
+    assert_eq!(VRAM_CACHE_SLOTS, 16_384);
+    assert_eq!(VRAM_CACHE_SLOT_BYTES, 20);
+    assert_eq!(VRAM_CACHE_BUFFER_BYTES, 320 * 1024);
+    const { assert!(MAX_VRAM_CACHE_DELTAS_PER_FRAME * VRAM_CACHE_SLOT_BYTES <= 1024) };
+
+    let key = GpuTileHashKey::from_words([0xDEAD_BEEF, 0xCAFE_BABE, 0x0123_4567, 0x89AB_CDEF]);
+    let mut mirror = VramTileCacheMirror::with_key_and_capacity(key, true, 64);
+
+    // Force wraparound collision chain at slots 16382, 16383, 0, 1.
+    let mk_hash = |bucket: u32, salt: u32| {
+        GpuTileHash::from_words([bucket, salt, salt ^ 0x5555, 0x1234 | GPU_HASH_DOMAIN_BIT])
+    };
+    let k0 = MirrorQuadKey::new(mk_hash(16_382, 1), true, 128, 128);
+    let k1 = MirrorQuadKey::new(mk_hash(16_382, 2), true, 128, 128);
+    let k2 = MirrorQuadKey::new(mk_hash(16_383, 3), true, 128, 128);
+    let k3 = MirrorQuadKey::new(mk_hash(16_382, 4), true, 128, 128);
+
+    assert_eq!(mirror.insert(k0, CACHE_QUALITY_LOSSY), None);
+    assert_eq!(mirror.insert(k1, CACHE_QUALITY_LOSSLESS), None);
+    assert_eq!(mirror.insert(k2, CACHE_QUALITY_LOSSLESS), None);
+    assert_eq!(mirror.insert(k3, CACHE_QUALITY_LOSSLESS), None);
+    assert_eq!(mirror.occupied(), 4);
+
+    // Quality-rank gating: k0 (Lossy) satisfies Lossy but NOT Lossless until upgraded.
+    assert!(mirror.probe(k0.hash, true, CACHE_QUALITY_LOSSY, 128, 128));
+    assert!(!mirror.probe(k0.hash, true, CACHE_QUALITY_LOSSLESS, 128, 128));
+    assert_eq!(mirror.insert(k0, CACHE_QUALITY_LOSSLESS), None);
+    assert!(mirror.probe(k0.hash, true, CACHE_QUALITY_LOSSLESS, 128, 128));
+    // Alpha/dimension mismatch never hits.
+    assert!(!mirror.probe(k0.hash, false, CACHE_QUALITY_LOSSY, 128, 128));
+    assert!(!mirror.probe(k0.hash, true, CACHE_QUALITY_LOSSY, 64, 128));
+
+    // Backward-shift deletion of k0 (head of wraparound chain) must keep k1, k2, k3 reachable.
+    assert!(mirror.remove(k0));
+    assert!(!mirror.probe(k0.hash, true, CACHE_QUALITY_LOSSY, 128, 128));
+    assert!(mirror.probe(k1.hash, true, CACHE_QUALITY_LOSSLESS, 128, 128));
+    assert!(mirror.probe(k2.hash, true, CACHE_QUALITY_LOSSLESS, 128, 128));
+    assert!(mirror.probe(k3.hash, true, CACHE_QUALITY_LOSSLESS, 128, 128));
+    assert_eq!(mirror.occupied(), 3);
+
+    // Saturating a single 8-slot probe window evicts the LRU slot cleanly.
+    for i in 0..10u32 {
+        let ki = MirrorQuadKey::new(mk_hash(100, i + 10), false, 128, 128);
+        let _ = mirror.insert(ki, CACHE_QUALITY_LOSSLESS);
+    }
+    // Delta batching stays strictly <= 1 KiB with unique slot indices.
+    let batch = mirror.drain_pending_deltas(MAX_VRAM_CACHE_DELTAS_PER_FRAME);
+    assert!(batch.len() * VRAM_CACHE_SLOT_BYTES <= 1024);
+    let mut seen_slots = std::collections::HashSet::new();
+    for d in &batch {
+        assert!(seen_slots.insert(d.slot_idx), "deltas must be deduplicated");
+    }
+
+    // Reset + key rotation clears table and guarantees a distinct key.
+    let rotated = mirror.reset_and_rotate_key(true);
+    assert_ne!(rotated, key);
+    assert_eq!(mirror.occupied(), 0);
+    assert!(!mirror.probe(k1.hash, true, CACHE_QUALITY_LOSSY, 128, 128));
+
+    // HostQuadMirror enforces byte budget and reports evicted keys.
+    let mut host_cache = HostQuadMirror::new(2 * 16 * 16 * 4);
+    let hk1 = MirrorQuadKey::new(mk_hash(1, 1), true, 16, 16);
+    let hk2 = MirrorQuadKey::new(mk_hash(2, 2), true, 16, 16);
+    let hk3 = MirrorQuadKey::new(mk_hash(3, 3), true, 16, 16);
+    assert!(host_cache.insert(hk1, vec![1u8; 1024]).is_empty());
+    assert!(host_cache.insert(hk2, vec![2u8; 1024]).is_empty());
+    // Touch hk1 so hk2 is LRU.
+    assert!(host_cache.get(&hk1).is_some());
+    let evicted = host_cache.insert(hk3, vec![3u8; 1024]);
+    assert_eq!(evicted, vec![hk2]);
+    assert_eq!(host_cache.used_bytes(), 2048);
+    assert!(host_cache.contains(&hk1));
+    assert!(!host_cache.contains(&hk2));
+    assert!(host_cache.contains(&hk3));
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_gpu_chaskey12_cpu_parity_across_formats_and_edges() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+    let key = GpuTileHashKey::from_words([0xA1B2_C3D4, 0xE5F6_0718, 0x293A_4B5C, 0x6D7E_8F90]);
+    engine.configure_tile_cache_mirror_for_test(key, true);
+
+    // 1. Edge-clipped 300x190 Argb8888 (quads: 128x128, 128x128, 44x128, 128x62, 128x62, 44x62).
+    let (w, h) = (300u32, 190u32);
+    let argb_frame = make_gradient_bgra(w, h, 23, 0x9A);
+    let VulkanFrameOutcome::Dirty(d_argb) = engine
+        .process_cpu_pixels_with_cache_for_test(
+            WlSurfaceId(960),
+            1,
+            w,
+            h,
+            &argb_frame,
+            BufferFormat::Argb8888,
+            true,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("argb frame must be Dirty");
+    };
+    assert_eq!(d_argb.patches.len(), 6);
+    for patch in &d_argb.patches {
+        assert!(!patch.cache_hit);
+        let gpu_hash = patch.gpu_hash.expect("full non-solid quad must be hashed");
+        let cpu_hash =
+            hash_quad_chaskey12_cpu(key, &argb_frame, w, h, patch.quad_x, patch.quad_y, true);
+        assert_eq!(
+            gpu_hash, cpu_hash,
+            "GPU Chaskey-12 hash must match CPU reference bit-for-bit on Argb8888 quad ({},{}) {}x{}",
+            patch.quad_x, patch.quad_y, patch.quad_w, patch.quad_h
+        );
+    }
+
+    // 2. Xrgb8888 with non-0xFF garbage alpha in input + Y-invert: GPU hash must
+    //    match CPU hash on canonicalized top-down shadow pixels bit-for-bit.
+    let (xw, yh) = (270u32, 140u32);
+    let xrgb_top_down = make_gradient_bgra(xw, yh, 41, 0x37);
+    let xrgb_y_inv = flip_rows_bgra(&xrgb_top_down, xw, yh);
+    let VulkanFrameOutcome::Dirty(d_xrgb) = engine
+        .process_cpu_pixels_for_test(
+            WlSurfaceId(961),
+            1,
+            xw,
+            yh,
+            &xrgb_y_inv,
+            false,
+            BufferFormat::Xrgb8888,
+            true,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("xrgb y-inv frame must be Dirty");
+    };
+    for patch in &d_xrgb.patches {
+        let gpu_hash = patch.gpu_hash.expect("xrgb quad must be hashed");
+        let cpu_hash = hash_quad_chaskey12_cpu(
+            key,
+            &xrgb_top_down,
+            xw,
+            yh,
+            patch.quad_x,
+            patch.quad_y,
+            false,
+        );
+        assert_eq!(
+            gpu_hash, cpu_hash,
+            "GPU Chaskey-12 hash must match CPU reference on Y-inverted Xrgb8888 quad ({},{})",
+            patch.quad_x, patch.quad_y
+        );
+    }
+
+    // 3. 10-bit A2R10G10B10 IGN-dithered frame: GPU hash matches CPU hash of
+    //    the exact dithered shadow pixels read back from VRAM.
+    let (w10, h10) = (160u32, 140u32);
+    let mut raw10 = Vec::with_capacity((w10 * h10 * 4) as usize);
+    for y in 0..h10 {
+        for x in 0..w10 {
+            let r10 = (x * 6) & 0x3FF;
+            let g10 = (y * 7) & 0x3FF;
+            let b10 = ((x + y) * 3) & 0x3FF;
+            let word = (3u32 << 30) | (r10 << 20) | (g10 << 10) | b10;
+            raw10.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    let sid10 = WlSurfaceId(962);
+    let VulkanFrameOutcome::Dirty(d10) = engine
+        .process_cpu_pixels_with_vk_format_for_test(
+            sid10,
+            1,
+            w10,
+            h10,
+            &raw10,
+            vk::Format::A2R10G10B10_UNORM_PACK32,
+            true,
+            BufferFormat::Xrgb8888,
+            false,
+            true,
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("10-bit frame must be Dirty");
+    };
+    let (_, shadow10) = engine.readback_shadow_for_test(sid10).unwrap();
+    for patch in &d10.patches {
+        let gpu_hash = patch.gpu_hash.expect("10-bit quad must be hashed");
+        let cpu_hash =
+            hash_quad_chaskey12_cpu(key, &shadow10, w10, h10, patch.quad_x, patch.quad_y, false);
+        assert_eq!(
+            gpu_hash, cpu_hash,
+            "GPU Chaskey-12 hash must match dithered shadow CPU reference on 10-bit quad ({},{})",
+            patch.quad_x, patch.quad_y
+        );
+    }
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_vram_tile_cache_tab_switch_90pct_readback_cut_and_eviction_recovery() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+    let sid = WlSurfaceId(970);
+    let (w, h) = (1920u32, 1080u32);
+    let meta = make_metadata(w, h, BufferFormat::Argb8888);
+    let full_frame_bytes = (w as usize) * (h as usize) * 4;
+
+    let key = GpuTileHashKey::random();
+    let mut mirror = VramTileCacheMirror::with_key_and_capacity(key, true, 4096);
+    let mut host_cache = HostQuadMirror::new(64 * 1024 * 1024);
+    engine.configure_tile_cache_mirror_for_test(key, true);
+
+    let tab_a = render_document_view(w, h, 0, 0);
+    // Construct Tab B with unique content per 128x128 quad (unlike periodic 256-px gradients).
+    let mut tab_b = render_document_view(w, h, 517, 943);
+    for qy in 0..h.div_ceil(128) {
+        for qx in 0..w.div_ceil(128) {
+            let tag = [
+                ((qx * 17 + 11) & 0xFF) as u8,
+                ((qy * 29 + 37) & 0xFF) as u8,
+                (((qx * 7) ^ (qy * 13)) & 0xFF) as u8,
+                0xFF,
+            ];
+            set_pixel(&mut tab_b, w, qx * 128 + 3, qy * 128 + 5, tag);
+        }
+    }
+    let mut shadow_cpu = vec![0u8; full_frame_bytes];
+
+    let sync_mirror_from_frame = |engine: &mut VulkanComputeEngine,
+                                  mirror: &mut VramTileCacheMirror,
+                                  host_cache: &mut HostQuadMirror,
+                                  shadow: &[u8],
+                                  frame: &VulkanDirtyFrame,
+                                  quality: u8| {
+        for patch in &frame.patches {
+            if !patch.cache_hit
+                && patch.solid_px.is_none()
+                && let Some(hash) = patch.gpu_hash
+            {
+                let quad_px = extract_quad_pixels_from_buffer(
+                    shadow,
+                    meta,
+                    patch.quad_x,
+                    patch.quad_y,
+                    patch.quad_w,
+                    patch.quad_h,
+                )
+                .unwrap();
+                let mk = MirrorQuadKey::new(hash, true, patch.quad_w, patch.quad_h);
+                for ev in host_cache.insert(mk, quad_px) {
+                    mirror.remove(ev);
+                }
+                if let Some(ev) = mirror.insert(mk, quality) {
+                    host_cache.remove(&ev);
+                }
+            }
+        }
+        while mirror.pending_delta_count() > 0 {
+            let deltas = mirror.drain_pending_deltas(MAX_VRAM_CACHE_DELTAS_PER_FRAME);
+            assert!(deltas.len() * VRAM_CACHE_SLOT_BYTES <= 1024);
+            engine.queue_tile_cache_deltas_for_test(deltas);
+        }
+    };
+
+    // 1. Frame 1: Cold Tab A (all 135 quads miss and populate the mirror).
+    let VulkanFrameOutcome::Dirty(d_a1) = engine
+        .process_cpu_pixels_with_cache_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &tab_a,
+            BufferFormat::Argb8888,
+            true,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("Tab A cold frame must be Dirty");
+    };
+    let missing_a1 =
+        apply_vulkan_frame_with_cache_in_place(&mut shadow_cpu, meta, &d_a1, &mut host_cache)
+            .unwrap();
+    assert!(missing_a1.is_empty());
+    assert_eq!(shadow_cpu, tab_a);
+    sync_mirror_from_frame(
+        &mut engine,
+        &mut mirror,
+        &mut host_cache,
+        &shadow_cpu,
+        &d_a1,
+        CACHE_QUALITY_LOSSLESS,
+    );
+
+    // 2. Frame 2: Switch to Tab B (uploads <= 1 KiB batches to the 320 KiB VRAM table).
+    let VulkanFrameOutcome::Dirty(d_b) = engine
+        .process_cpu_pixels_with_cache_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &tab_b,
+            BufferFormat::Argb8888,
+            false,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("Tab B frame must be Dirty");
+    };
+    let missing_b =
+        apply_vulkan_frame_with_cache_in_place(&mut shadow_cpu, meta, &d_b, &mut host_cache)
+            .unwrap();
+    assert!(missing_b.is_empty());
+    assert_eq!(shadow_cpu, tab_b);
+    sync_mirror_from_frame(
+        &mut engine,
+        &mut mirror,
+        &mut host_cache,
+        &shadow_cpu,
+        &d_b,
+        CACHE_QUALITY_LOSSLESS,
+    );
+    // Drain the queued <= 1 KiB batches across idle frames (0 B pixel transfer each).
+    for _ in 0..8 {
+        let out = engine
+            .process_cpu_pixels_with_cache_for_test(
+                sid,
+                1,
+                w,
+                h,
+                &tab_b,
+                BufferFormat::Argb8888,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(out, VulkanFrameOutcome::Unchanged);
+    }
+
+    // 3. Frame 3: Switch back to Tab A with one mutated status-bar quad (0, 0).
+    let mut tab_a_mut = tab_a.clone();
+    for dy in 0..128u32 {
+        for dx in 0..128u32 {
+            set_pixel(
+                &mut tab_a_mut,
+                w,
+                dx,
+                dy,
+                [((dx * 3) & 0xFF) as u8, ((dy * 5) & 0xFF) as u8, 0xEE, 0xFF],
+            );
+        }
+    }
+    let VulkanFrameOutcome::Dirty(d_a2) = engine
+        .process_cpu_pixels_with_cache_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &tab_a_mut,
+            BufferFormat::Argb8888,
+            false,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("Tab A switch-back must be Dirty");
+    };
+    let cache_hits = d_a2.patches.iter().filter(|p| p.cache_hit).count();
+    let staging_bytes = d_a2.packed_pixels.len();
+    let reduction_pct = (1.0 - (staging_bytes as f64 / full_frame_bytes as f64)) * 100.0;
+    println!(
+        "68.6.A 1080p tab-switch: {cache_hits}/{} cache hits, staging={staging_bytes} B vs full={full_frame_bytes} B ({reduction_pct:.2}% reduction)",
+        d_a2.patches.len()
+    );
+    assert!(
+        cache_hits >= 130,
+        "expected >= 130/135 VRAM cache hits on Tab A switch-back, got {cache_hits}"
+    );
+    assert!(
+        staging_bytes * 10 <= full_frame_bytes,
+        "Tab A switch-back staging {staging_bytes} B must achieve >= 90% reduction vs {full_frame_bytes} B"
+    );
+    let missing_a2 =
+        apply_vulkan_frame_with_cache_in_place(&mut shadow_cpu, meta, &d_a2, &mut host_cache)
+            .unwrap();
+    assert!(missing_a2.is_empty());
+    assert_eq!(shadow_cpu, tab_a_mut);
+
+    // 4. Eviction-race recovery: drop 2 Tab B quads from `host_cache` only
+    //    (leaving VRAM mirror warm) and switch back to Tab B; recover ONLY those
+    //    2 rects via `readback_shadow_rects_for_test` and verify bit-exact pixels.
+    let evict_q0 = MirrorQuadKey::new(
+        hash_quad_chaskey12_cpu(key, &tab_b, w, h, 2, 3, true),
+        true,
+        128,
+        128,
+    );
+    let evict_q1 = MirrorQuadKey::new(
+        hash_quad_chaskey12_cpu(key, &tab_b, w, h, 5, 4, true),
+        true,
+        128,
+        128,
+    );
+    host_cache.remove(&evict_q0);
+    host_cache.remove(&evict_q1);
+
+    let VulkanFrameOutcome::Dirty(d_b2) = engine
+        .process_cpu_pixels_with_cache_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &tab_b,
+            BufferFormat::Argb8888,
+            false,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("Tab B switch-back must be Dirty");
+    };
+    assert_eq!(
+        d_b2.packed_pixels.len(),
+        0,
+        "100% VRAM cache hit on Tab B must transfer 0 staging bytes"
+    );
+    let missing_rects =
+        apply_vulkan_frame_with_cache_in_place(&mut shadow_cpu, meta, &d_b2, &mut host_cache)
+            .unwrap();
+    assert_eq!(missing_rects.len(), 2);
+    let (rb_meta, recovered_bufs) = engine
+        .readback_shadow_rects_for_test(sid, &missing_rects)
+        .unwrap();
+    assert_eq!(rb_meta, meta);
+    for (rect, buf) in missing_rects.iter().zip(recovered_bufs.iter()) {
+        splice_rect_pixels_into_buffer(&mut shadow_cpu, meta, *rect, buf).unwrap();
+    }
+    assert_eq!(shadow_cpu, tab_b);
+
+    // 5. Quality-rank gating: insert a 256x128 surface at CACHE_QUALITY_LOSSY.
+    //    `require_lossless = true` must miss (0 hits); `require_lossless = false` must hit!
+    let sid_q = WlSurfaceId(971);
+    let q_frame1 = make_gradient_bgra(256, 128, 12, 0xFF);
+    let q_frame2 = make_gradient_bgra(256, 128, 99, 0xFF);
+    let VulkanFrameOutcome::Dirty(dq1) = engine
+        .process_cpu_pixels_with_cache_for_test(
+            sid_q,
+            1,
+            256,
+            128,
+            &q_frame1,
+            BufferFormat::Argb8888,
+            true,
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("dq1 must be Dirty");
+    };
+    for p in &dq1.patches {
+        let mk = MirrorQuadKey::new(p.gpu_hash.unwrap(), true, p.quad_w, p.quad_h);
+        mirror.insert(mk, CACHE_QUALITY_LOSSY);
+    }
+    let deltas = mirror.drain_pending_deltas(MAX_VRAM_CACHE_DELTAS_PER_FRAME);
+    engine.queue_tile_cache_deltas_for_test(deltas);
+    let _ = engine
+        .process_cpu_pixels_with_cache_for_test(
+            sid_q,
+            1,
+            256,
+            128,
+            &q_frame2,
+            BufferFormat::Argb8888,
+            false,
+            false,
+        )
+        .unwrap();
+    let VulkanFrameOutcome::Dirty(dq_lossless) = engine
+        .process_cpu_pixels_with_cache_for_test(
+            sid_q,
+            1,
+            256,
+            128,
+            &q_frame1,
+            BufferFormat::Argb8888,
+            false,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("dq_lossless must be Dirty");
+    };
+    assert_eq!(
+        dq_lossless.patches.iter().filter(|p| p.cache_hit).count(),
+        0,
+        "Lossy-only VRAM mirror entry must not satisfy a require_lossless frame"
+    );
+    let _ = engine
+        .process_cpu_pixels_with_cache_for_test(
+            sid_q,
+            1,
+            256,
+            128,
+            &q_frame2,
+            BufferFormat::Argb8888,
+            false,
+            false,
+        )
+        .unwrap();
+    let VulkanFrameOutcome::Dirty(dq_lossy) = engine
+        .process_cpu_pixels_with_cache_for_test(
+            sid_q,
+            1,
+            256,
+            128,
+            &q_frame1,
+            BufferFormat::Argb8888,
+            false,
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("dq_lossy must be Dirty");
+    };
+    assert_eq!(
+        dq_lossy.patches.iter().filter(|p| p.cache_hit).count(),
+        2,
+        "Lossy VRAM mirror entries must hit when require_lossless = false"
+    );
+    assert_eq!(dq_lossy.packed_pixels.len(), 0);
+
+    // 6. Reset + CSPRNG key rotation clears VRAM table -> 0 hits on previously cached frame.
+    let new_key = mirror.reset_and_rotate_key(true);
+    assert_ne!(new_key, key);
+    engine.configure_tile_cache_mirror_for_test(new_key, true);
+    let VulkanFrameOutcome::Dirty(d_after_reset) = engine
+        .process_cpu_pixels_with_cache_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &tab_a,
+            BufferFormat::Argb8888,
+            false,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("post-reset frame must be Dirty");
+    };
+    assert_eq!(
+        d_after_reset.patches.iter().filter(|p| p.cache_hit).count(),
+        0,
+        "VRAM cache reset + key rotation must yield 0 stale cache hits"
+    );
     engine.context().assert_no_validation_errors();
 }

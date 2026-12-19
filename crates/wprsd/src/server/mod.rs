@@ -2459,6 +2459,14 @@ pub struct WprsServerState {
     /// Logical negotiated tile cache config (remains up to date even while
     /// `tile_cache` is checked out to `"wprsd-encode"`).
     tile_cache_config: TileCacheConfig,
+    /// Host mirror of the `320 KiB` open-addressed GPU VRAM tile-cache table
+    /// (`68.6.A`), rotated and cleared in lockstep with `tile_cache`.
+    #[cfg(feature = "vulkan")]
+    pub(crate) vram_tile_cache: vulkan::VramTileCacheMirror,
+    /// Bounded host-side LRU pixel mirror enabling `0 B` PCIe hydration of
+    /// `META_FLAG_CACHE_HIT` quadrants into `SyncedSurfaceBuffer.shadow`.
+    #[cfg(feature = "vulkan")]
+    pub(crate) host_quad_mirror: vulkan::HostQuadMirror,
     /// Server-minted 128-bit identifier for the current RAM tile-cache session.
     pub(crate) tile_cache_session_id: [u8; 16],
     /// Monotonic cache sequence number last cleanly committed to `tile_cache`
@@ -2786,6 +2794,10 @@ impl WprsServerState {
                 tile_cache
             }),
             tile_cache_config: TileCacheConfig::DISABLED,
+            #[cfg(feature = "vulkan")]
+            vram_tile_cache: vulkan::VramTileCacheMirror::new(false),
+            #[cfg(feature = "vulkan")]
+            host_quad_mirror: vulkan::HostQuadMirror::new(0),
             tile_cache_session_id: [0u8; 16],
             tile_cache_committed_seq: 0,
             tile_cache_next_seq: 0,
@@ -4147,6 +4159,21 @@ impl WprsServerState {
         self.discard_in_flight_shadow_for(surface_id);
     }
 
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn reset_vulkan_tile_cache_mirror(&mut self, config: TileCacheConfig) {
+        let enabled = config.is_enabled();
+        let new_key = self.vram_tile_cache.reset_and_rotate_key(enabled);
+        let mirror_bytes = if enabled {
+            usize::try_from(config.l2_budget_bytes).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        self.host_quad_mirror.reconfigure(mirror_bytes);
+        if let Some(backend) = self.dmabuf_backend.as_ref() {
+            backend.reset_vulkan_tile_cache_mirror(new_key, enabled);
+        }
+    }
+
     pub(crate) fn reset_tile_cache_for_peer(&mut self) {
         self.tile_cache_committed_seq = 0;
         if let Some(session) = self.session.as_mut() {
@@ -4162,6 +4189,8 @@ impl WprsServerState {
                 PendingTileCacheOp::ResetForPeer,
             );
         }
+        #[cfg(feature = "vulkan")]
+        self.reset_vulkan_tile_cache_mirror(self.tile_cache_config);
     }
 
     pub(crate) fn reconfigure_tile_cache(&mut self, config: TileCacheConfig) {
@@ -4181,6 +4210,8 @@ impl WprsServerState {
                 PendingTileCacheOp::Reconfigure(clamped),
             );
         }
+        #[cfg(feature = "vulkan")]
+        self.reset_vulkan_tile_cache_mirror(clamped);
     }
 
     pub(crate) fn verify_and_prune_tile_cache_ack(&mut self, cache_seq: u64, client_digest: u64) {

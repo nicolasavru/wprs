@@ -168,17 +168,29 @@ use crate::server::link_estimator::degraded_epoch_tick;
 use crate::server::presentation;
 use crate::server::presentation::PresentationFeedbackBatch;
 #[cfg(feature = "vulkan")]
+use crate::server::vulkan::MirrorQuadKey;
+#[cfg(feature = "vulkan")]
 use crate::server::vulkan::VulkanDirtyFrame;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::VulkanFrameOutcome;
 #[cfg(feature = "vulkan")]
-use crate::server::vulkan::abi::apply_vulkan_frame_in_place;
+use crate::server::vulkan::abi::apply_vulkan_frame_with_cache_in_place;
 #[cfg(feature = "vulkan")]
-use crate::server::vulkan::abi::build_pixels_from_vulkan_patches;
+use crate::server::vulkan::abi::build_pixels_from_vulkan_patches_with_cache;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::abi::extract_quad_pixels_from_buffer;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::abi::is_full_coverage_vulkan_frame;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::abi::plan_speshka_tile_rects_from_vulkan_patches;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::abi::splice_rect_pixels_into_buffer;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::tile_cache_mirror::CACHE_QUALITY_LOSSLESS;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::tile_cache_mirror::CACHE_QUALITY_LOSSY;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::tile_cache_mirror::MAX_VRAM_CACHE_DELTAS_PER_FRAME;
 #[cfg(feature = "av1")]
 use crate::video;
 #[cfg(feature = "av1")]
@@ -1600,6 +1612,7 @@ struct PreparedEncodeInputs {
 enum VulkanEncodeOutcome {
     Encoded(EncodeBufferOutcome),
     NeedsShadowReadback,
+    NeedsShadowRectsReadback(Vec<DmabufReadRect>),
 }
 
 #[cfg(feature = "dmabuf")]
@@ -3054,6 +3067,11 @@ impl WprsServerState {
                 #[cfg(feature = "vulkan")]
                 damage_rects,
                 #[cfg(feature = "vulkan")]
+                require_lossless: matches!(
+                    self.compression_mode,
+                    CompressionMode::Lossless | CompressionMode::Video
+                ),
+                #[cfg(feature = "vulkan")]
                 release_point: worker_release_point,
             })
             .location(loc!())?;
@@ -3101,6 +3119,88 @@ impl WprsServerState {
         Ok(job_id)
     }
 
+    /// Dispatches a targeted VRAM shadow readback for only `rects` (recovers
+    /// rare in-flight `HostQuadMirror` eviction races without reading back the
+    /// entire surface).
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn dispatch_vulkan_shadow_rects_readback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        metadata: BufferMetadata,
+        rects: Vec<DmabufReadRect>,
+    ) -> Result<u64> {
+        let backend = self
+            .dmabuf_backend
+            .as_ref()
+            .context(loc!(), "DMA-BUF backend is not initialized.")?;
+        let job_id = self
+            .next_dmabuf_job_id
+            .checked_add(1)
+            .expect("dmabuf job_id counter overflowed u64");
+        self.next_dmabuf_job_id = job_id;
+        backend
+            .enqueue_vulkan_shadow_rects_readback(job_id, surface_id, generation, metadata, rects)
+            .location(loc!())?;
+        self.gles_readbacks_dispatched += 1;
+        self.in_flight_dmabuf_readbacks.insert(
+            job_id,
+            InFlightDmabufReadback {
+                surface_id,
+                _release: None,
+            },
+        );
+        Ok(job_id)
+    }
+
+    /// Records newly encoded full/heavy non-solid GPU-hashed quadrants into
+    /// `host_quad_mirror` and `vram_tile_cache`, uploading `<= 1 KiB` of
+    /// deduplicated slot deltas to the Vulkan worker (`68.6.A`).
+    #[cfg(feature = "vulkan")]
+    fn record_vulkan_quads_in_tile_cache_mirror(
+        &mut self,
+        pixels: &[u8],
+        metadata: BufferMetadata,
+        frame: &VulkanDirtyFrame,
+        quality_rank: u8,
+    ) {
+        if !self.vram_tile_cache.is_enabled() {
+            return;
+        }
+        let has_alpha = metadata.format.has_alpha();
+        for patch in &frame.patches {
+            if patch.cache_hit || patch.solid_px.is_some() {
+                continue;
+            }
+            let Some(gpu_hash) = patch.gpu_hash else {
+                continue;
+            };
+            let Ok(quad_pixels) = extract_quad_pixels_from_buffer(
+                pixels,
+                metadata,
+                patch.quad_x,
+                patch.quad_y,
+                patch.quad_w,
+                patch.quad_h,
+            ) else {
+                continue;
+            };
+            let key = MirrorQuadKey::new(gpu_hash, has_alpha, patch.quad_w, patch.quad_h);
+            for evicted in self.host_quad_mirror.insert(key, quad_pixels) {
+                self.vram_tile_cache.remove(evicted);
+            }
+            if let Some(evicted) = self.vram_tile_cache.insert(key, quality_rank) {
+                self.host_quad_mirror.remove(&evicted);
+            }
+        }
+        let deltas = self
+            .vram_tile_cache
+            .drain_pending_deltas(MAX_VRAM_CACHE_DELTAS_PER_FRAME);
+        if let Some(backend) = self.dmabuf_backend.as_ref() {
+            backend.update_vulkan_tile_cache_mirror(deltas);
+        }
+    }
+
     #[cfg(feature = "vulkan")]
     fn try_splice_vulkan_frame_into_synced_shadow(
         &mut self,
@@ -3135,8 +3235,60 @@ impl WprsServerState {
         if raw.len() < expected_len {
             return false;
         }
-        if apply_vulkan_frame_in_place(raw, metadata, frame).is_err() {
+        match apply_vulkan_frame_with_cache_in_place(
+            raw,
+            metadata,
+            frame,
+            &mut self.host_quad_mirror,
+        ) {
+            Ok(missing) if missing.is_empty() => {
+                synced.last_active = Instant::now();
+                true
+            },
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn try_splice_vulkan_rects_into_synced_shadow(
+        &mut self,
+        surface_id: WlSurfaceId,
+        metadata: BufferMetadata,
+        rects: &[(DmabufReadRect, Vec<u8>)],
+    ) -> bool {
+        let expected_len = match metadata.validate().ok().and_then(|px| px.checked_mul(4)) {
+            Some(len) => len,
+            None => return false,
+        };
+        let Some(session) = self.session.as_mut() else {
             return false;
+        };
+        let Some(synced) = session
+            .surfaces
+            .get_mut(&surface_id)
+            .and_then(|s| s.synced_buffer.as_mut())
+        else {
+            return false;
+        };
+        if synced.metadata != metadata {
+            return false;
+        }
+        if synced.shadow.is_compressed() {
+            let Some(compressor) = self.compressor.as_mut() else {
+                return false;
+            };
+            synced.shadow.ensure_raw_mut(compressor, expected_len);
+        }
+        let raw = synced.shadow.pixels_mut();
+        if raw.len() < expected_len {
+            return false;
+        }
+        for (rect, pixels) in rects {
+            if splice_rect_pixels_into_buffer(&mut raw[..expected_len], metadata, *rect, pixels)
+                .is_err()
+            {
+                return false;
+            }
         }
         synced.last_active = Instant::now();
         true
@@ -3311,8 +3463,13 @@ impl WprsServerState {
         };
         if needs_cpu_pipeline {
             if is_full_coverage_vulkan_frame(metadata, frame) {
-                let pixels = match build_pixels_from_vulkan_patches(metadata, frame) {
-                    Ok(p) => p,
+                let pixels = match build_pixels_from_vulkan_patches_with_cache(
+                    metadata,
+                    frame,
+                    &mut self.host_quad_mirror,
+                ) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => return VulkanEncodeOutcome::NeedsShadowReadback,
                     Err(err) => {
                         return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err));
                     },
@@ -3341,21 +3498,39 @@ impl WprsServerState {
                         })
                 };
                 if let Some(pixels) = next_pixels.as_mut() {
-                    if let Err(err) = apply_vulkan_frame_in_place(pixels, metadata, frame) {
-                        return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err));
-                    }
-                    return VulkanEncodeOutcome::Encoded(self.encode_and_send_cpu_buffer(
-                        speshka::buffer_pointer::BufferPointer::from_slice(pixels),
+                    match apply_vulkan_frame_with_cache_in_place(
+                        pixels,
                         metadata,
-                        surface_state,
-                        ScanDamage::Full,
-                    ));
+                        frame,
+                        &mut self.host_quad_mirror,
+                    ) {
+                        Ok(missing) if missing.is_empty() => {
+                            return VulkanEncodeOutcome::Encoded(self.encode_and_send_cpu_buffer(
+                                speshka::buffer_pointer::BufferPointer::from_slice(pixels),
+                                metadata,
+                                surface_state,
+                                ScanDamage::Full,
+                            ));
+                        },
+                        Ok(_) => return VulkanEncodeOutcome::NeedsShadowReadback,
+                        Err(err) => {
+                            return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err));
+                        },
+                    }
                 }
             }
             return VulkanEncodeOutcome::NeedsShadowReadback;
         }
 
         let inputs = self.prepare_encode_inputs(surface_state);
+        let quality_rank = if matches!(
+            inputs.encode_params.mode,
+            CompressionMode::Lossless | CompressionMode::Video
+        ) {
+            CACHE_QUALITY_LOSSLESS
+        } else {
+            CACHE_QUALITY_LOSSY
+        };
         let full_opaque_override =
             metadata.format == BufferFormat::Argb8888 && opaque_region.is_fully_opaque();
 
@@ -3367,7 +3542,7 @@ impl WprsServerState {
 
         if has_matching_synced {
             let mut synced = inputs.prev_synced.expect("checked matching synced above");
-            {
+            let missing_rects = {
                 let compressor = self
                     .compressor
                     .as_mut()
@@ -3378,13 +3553,31 @@ impl WprsServerState {
                         .normalize_alpha_to_opaque(compressor, expected_len);
                 }
                 let dst = synced.shadow.ensure_raw_mut(compressor, expected_len);
-                if let Err(err) = apply_vulkan_frame_in_place(dst, metadata, frame) {
-                    self.session_mut().set_synced_buffer(surface_id, synced);
-                    return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err));
+                match apply_vulkan_frame_with_cache_in_place(
+                    dst,
+                    metadata,
+                    frame,
+                    &mut self.host_quad_mirror,
+                ) {
+                    Ok(missing) => missing,
+                    Err(err) => {
+                        self.session_mut().set_synced_buffer(surface_id, synced);
+                        return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err));
+                    },
                 }
-            }
+            };
             synced.shadow.set_opaque_override(full_opaque_override);
             synced.last_active = Instant::now();
+            if !missing_rects.is_empty() {
+                self.session_mut().set_synced_buffer(surface_id, synced);
+                return VulkanEncodeOutcome::NeedsShadowRectsReadback(missing_rects);
+            }
+            self.record_vulkan_quads_in_tile_cache_mirror(
+                synced.shadow.pixels(),
+                metadata,
+                frame,
+                quality_rank,
+            );
             surface_state.buffer = Some(BufferAssignment::New(metadata));
 
             let send_full = force_full_encode || inputs.force_full_speshka;
@@ -3508,8 +3701,18 @@ impl WprsServerState {
         }
 
         if is_full_coverage_vulkan_frame(metadata, frame) {
-            let pixels = match build_pixels_from_vulkan_patches(metadata, frame) {
-                Ok(p) => p,
+            let pixels = match build_pixels_from_vulkan_patches_with_cache(
+                metadata,
+                frame,
+                &mut self.host_quad_mirror,
+            ) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    if let Some(prev) = inputs.prev_synced {
+                        self.session_mut().set_synced_buffer(surface_id, prev);
+                    }
+                    return VulkanEncodeOutcome::NeedsShadowReadback;
+                },
                 Err(err) => {
                     if let Some(prev) = inputs.prev_synced {
                         self.session_mut().set_synced_buffer(surface_id, prev);
@@ -3517,6 +3720,7 @@ impl WprsServerState {
                     return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err));
                 },
             };
+            self.record_vulkan_quads_in_tile_cache_mirror(&pixels, metadata, frame, quality_rank);
             #[cfg(feature = "av1")]
             if inputs.prev_dims != Some((metadata.width as u32, metadata.height as u32))
                 && let Some(surface_entry) = self.session_mut().surfaces.get_mut(&surface_id)
@@ -3635,6 +3839,8 @@ impl WprsServerState {
         let mut vulkan_dirty_frame: Option<VulkanDirtyFrame> = None;
         #[cfg(feature = "vulkan")]
         let mut vulkan_shadow_full_pixels: Option<Vec<u8>> = None;
+        #[cfg(feature = "vulkan")]
+        let mut vulkan_shadow_rects: Option<Vec<(DmabufReadRect, Vec<u8>)>> = None;
         let completion = compositor::with_states(&surface, |surface_data| {
             let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                 recycle_dmabuf_payload_buffer(self, done_payload.take());
@@ -3726,6 +3932,20 @@ impl WprsServerState {
                         Some(AppliedReadback::Full)
                     }
                 },
+                #[cfg(feature = "vulkan")]
+                Ok(DmabufReadbackPayload::VulkanShadowRects { rects }) => {
+                    if !tracked.dmabuf.complete_vulkan_readback(
+                        done.job_id,
+                        done.generation,
+                        done.metadata,
+                    ) {
+                        Some(AppliedReadback::Stale)
+                    } else {
+                        tracked.pending_damage.mark_full();
+                        vulkan_shadow_rects = Some(rects);
+                        Some(AppliedReadback::Rects(Vec::new()))
+                    }
+                },
                 Err(err) => {
                     warn!(?err, "GPU dmabuf readback failed on worker thread.");
                     if !tracked
@@ -3790,6 +4010,19 @@ impl WprsServerState {
                     tracked.dmabuf.vulkan_shadow_desynced = true;
                     tracked.pending_damage.mark_full();
                     recycled_buf = Some(pixels);
+                }
+                #[cfg(feature = "vulkan")]
+                if let Some(rects) = vulkan_shadow_rects.take() {
+                    if tracked.dmabuf.vulkan_shadow_desynced
+                        || !self.try_splice_vulkan_rects_into_synced_shadow(
+                            surface_id,
+                            done.metadata,
+                            &rects,
+                        )
+                    {
+                        tracked.dmabuf.vulkan_shadow_desynced = true;
+                    }
+                    tracked.pending_damage.mark_full();
                 }
                 if is_paused {
                     tracked.pending_damage.mark_full();
@@ -3973,6 +4206,19 @@ impl WprsServerState {
                     tracked.pending_damage.mark_full();
                     recycled_buf = Some(pixels);
                 }
+                #[cfg(feature = "vulkan")]
+                if let Some(rects) = vulkan_shadow_rects.take() {
+                    if tracked.dmabuf.vulkan_shadow_desynced
+                        || !self.try_splice_vulkan_rects_into_synced_shadow(
+                            surface_id,
+                            done.metadata,
+                            &rects,
+                        )
+                    {
+                        tracked.dmabuf.vulkan_shadow_desynced = true;
+                    }
+                    tracked.pending_damage.mark_full();
+                }
                 if is_paused {
                     tracked.pending_damage.mark_full();
                     tracked.dirty = true;
@@ -3997,8 +4243,9 @@ impl WprsServerState {
 
             let had_prior_damage = !was_committed || !tracked.pending_damage.is_none();
             #[cfg(feature = "vulkan")]
-            let has_vulkan_pixels =
-                vulkan_dirty_frame.is_some() || vulkan_shadow_full_pixels.is_some();
+            let has_vulkan_pixels = vulkan_dirty_frame.is_some()
+                || vulkan_shadow_full_pixels.is_some()
+                || vulkan_shadow_rects.is_some();
             #[cfg(not(feature = "vulkan"))]
             let has_vulkan_pixels = false;
             let has_pixel_damage = had_prior_damage || has_vulkan_pixels;
@@ -4021,6 +4268,40 @@ impl WprsServerState {
                     }
                     recycled_buf = Some(pixels);
                     Some(out)
+                } else if let Some(rects) = vulkan_shadow_rects.take() {
+                    if !tracked.dmabuf.vulkan_shadow_desynced
+                        && self.try_splice_vulkan_rects_into_synced_shadow(
+                            surface_id,
+                            done.metadata,
+                            &rects,
+                        )
+                        && let Some(out) = self.encode_and_send_existing_synced_shadow(
+                            surface_id,
+                            done.metadata,
+                            &mut tracked.state,
+                        )
+                    {
+                        Some(out)
+                    } else {
+                        tracked.dmabuf.vulkan_shadow_desynced = true;
+                        match self.dispatch_vulkan_shadow_readback(
+                            surface_id,
+                            tracked.dmabuf.generation,
+                            done.metadata,
+                        ) {
+                            Ok(job_id) => {
+                                tracked.dmabuf.readback_in_flight = Some(job_id);
+                                tracked.pending_damage.mark_full();
+                                tracked.pending_buffer_delta = pending_buffer_delta;
+                                tracked.dirty = true;
+                                return ReadbackCompletion::DeferredOrChained;
+                            },
+                            Err(err) => {
+                                warn!(?err, "Failed dispatching Vulkan VRAM shadow readback.");
+                                return ReadbackCompletion::Failed;
+                            },
+                        }
+                    }
                 } else if let Some(frame) = vulkan_dirty_frame.take() {
                     let out = self.encode_and_send_vulkan_frame(
                         done.metadata,
@@ -4052,6 +4333,29 @@ impl WprsServerState {
                                 },
                                 Err(err) => {
                                     warn!(?err, "Failed dispatching Vulkan VRAM shadow readback.");
+                                    return ReadbackCompletion::Failed;
+                                },
+                            }
+                        },
+                        VulkanEncodeOutcome::NeedsShadowRectsReadback(rects) => {
+                            match self.dispatch_vulkan_shadow_rects_readback(
+                                surface_id,
+                                tracked.dmabuf.generation,
+                                done.metadata,
+                                rects,
+                            ) {
+                                Ok(job_id) => {
+                                    tracked.dmabuf.readback_in_flight = Some(job_id);
+                                    tracked.pending_damage.mark_full();
+                                    tracked.pending_buffer_delta = pending_buffer_delta;
+                                    tracked.dirty = true;
+                                    return ReadbackCompletion::DeferredOrChained;
+                                },
+                                Err(err) => {
+                                    warn!(
+                                        ?err,
+                                        "Failed dispatching Vulkan VRAM shadow rect readback."
+                                    );
                                     return ReadbackCompletion::Failed;
                                 },
                             }

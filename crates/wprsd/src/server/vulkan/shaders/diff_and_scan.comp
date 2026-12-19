@@ -25,8 +25,17 @@ const uint FLAG_HAS_ALPHA = 1u << 0u;
 const uint FLAG_FORCE_FULL = 1u << 1u;
 const uint FLAG_Y_INVERT = 1u << 2u;
 const uint FLAG_DITHER_10BIT = 1u << 3u;
+const uint FLAG_CACHE_MIRROR_ENABLED = 1u << 4u;
+const uint FLAG_CACHE_REQUIRE_LOSSLESS = 1u << 5u;
+
 const uint META_FLAG_IS_SOLID = 1u << 0u;
 const uint META_FLAG_ALL_OPAQUE = 1u << 1u;
+const uint META_FLAG_CACHE_HIT = 1u << 2u;
+const uint META_FLAG_HASH_VALID = 1u << 3u;
+
+const uint GPU_HASH_DOMAIN_BIT = 1u << 31u;
+const uint VRAM_CACHE_SLOT_MASK = 16383u;
+const uint VRAM_CACHE_MAX_PROBE = 8u;
 
 struct DirtyQuadMeta {
     uint quad_x;
@@ -41,6 +50,10 @@ struct DirtyQuadMeta {
     uint flags;
     uint quad_w;
     uint quad_h;
+    uint hash0;
+    uint hash1;
+    uint hash2;
+    uint hash3;
 };
 
 struct DamageRectGpu {
@@ -65,6 +78,14 @@ struct MotionResultGpu {
     uint coherent_motion;
 };
 
+struct VramCacheSlot {
+    uint hash0;
+    uint hash1;
+    uint hash2;
+    uint hash3;
+    uint meta;
+};
+
 layout(push_constant) uniform DiffScanPushConstants {
     uint width;
     uint height;
@@ -74,6 +95,10 @@ layout(push_constant) uniform DiffScanPushConstants {
     uint damage_rect_count;
     uint max_dirty_quads;
     uint staging_capacity_bytes;
+    uint hash_key0;
+    uint hash_key1;
+    uint hash_key2;
+    uint hash_key3;
 } pc;
 
 layout(set = 0, binding = 0) uniform sampler2D src_tex;
@@ -102,6 +127,10 @@ layout(set = 0, binding = 5, std430) readonly buffer MeControlBuffer {
     MotionResultGpu motion;
 } me_ctrl;
 
+layout(set = 0, binding = 6, std430) readonly buffer VramCacheBuffer {
+    VramCacheSlot vram_cache_slots[];
+};
+
 shared uint s_dirty[256];
 shared uint s_min_x[256];
 shared uint s_min_y[256];
@@ -109,6 +138,26 @@ shared uint s_max_x[256];
 shared uint s_max_y[256];
 shared uint s_or_px[256];
 shared uint s_and_px[256];
+shared uvec4 s_hash[256];
+
+uint rotl32(uint x, uint n) {
+    return (x << n) | (x >> (32u - n));
+}
+
+void chaskey12(inout uint v0, inout uint v1, inout uint v2, inout uint v3) {
+    for (int r = 0; r < 12; ++r) {
+        v0 += v1;
+        v1 = rotl32(v1, 5u) ^ v0;
+        v0 = rotl32(v0, 16u);
+        v2 += v3;
+        v3 = rotl32(v3, 8u) ^ v2;
+        v0 += v3;
+        v3 = rotl32(v3, 13u) ^ v0;
+        v2 += v1;
+        v1 = rotl32(v1, 7u) ^ v2;
+        v2 = rotl32(v2, 16u);
+    }
+}
 
 uint pack_bgra8(vec4 c, uint gx, uint gy, bool dither_10bit) {
     float bias = 0.5;
@@ -144,6 +193,30 @@ bool pixel_in_damage(uint gx, uint gy) {
     return false;
 }
 
+bool probe_vram_cache(uvec4 h, bool has_alpha, uint required_quality, uint qw, uint qh) {
+    uint bucket = h.x & VRAM_CACHE_SLOT_MASK;
+    for (uint probe = 0u; probe < VRAM_CACHE_MAX_PROBE; ++probe) {
+        uint idx = (bucket + probe) & VRAM_CACHE_SLOT_MASK;
+        VramCacheSlot slot = vram_cache_slots[idx];
+        if ((slot.meta & 1u) == 0u) {
+            return false;
+        }
+        if (slot.hash0 == h.x && slot.hash1 == h.y && slot.hash2 == h.z && slot.hash3 == h.w) {
+            bool slot_alpha = ((slot.meta >> 1u) & 1u) != 0u;
+            uint slot_quality = (slot.meta >> 2u) & 3u;
+            uint slot_qw = (slot.meta >> 4u) & 0x1FFu;
+            uint slot_qh = (slot.meta >> 13u) & 0x1FFu;
+            if (slot_alpha == has_alpha
+                && slot_qw == qw
+                && slot_qh == qh
+                && slot_quality >= required_quality) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void main() {
     uint qx = gl_WorkGroupID.x;
     uint qy = gl_WorkGroupID.y;
@@ -163,6 +236,7 @@ void main() {
     bool force_full = (pc.flags & FLAG_FORCE_FULL) != 0u;
     bool y_invert = (pc.flags & FLAG_Y_INVERT) != 0u;
     bool dither_10bit = (pc.flags & FLAG_DITHER_10BIT) != 0u;
+    bool cache_enabled = (pc.flags & FLAG_CACHE_MIRROR_ENABLED) != 0u;
     // When VRAM CopyRect shifted `shadow_img` in-place, scan the full frame so
     // any non-scrolling overlay or newly exposed region is verified bit-exact.
     uint eff_damage_count = (me_ctrl.motion.valid != 0u) ? 0u : pc.damage_rect_count;
@@ -255,21 +329,128 @@ void main() {
         barrier();
     }
 
-    if (tid == 0u && s_dirty[0] != 0u) {
-        uint min_x = s_min_x[0];
-        uint min_y = s_min_y[0];
-        uint max_x = s_max_x[0];
-        uint max_y = s_max_y[0];
-        uint or_px = s_or_px[0];
-        uint and_px = s_and_px[0];
-        bool is_solid = (or_px == and_px);
-        bool all_opaque = ((and_px >> 24u) == 0xFFu);
+    // Dynamically uniform across all 256 invocations in this workgroup.
+    bool is_dirty = (s_dirty[0] != 0u);
+    if (!is_dirty) {
+        return;
+    }
 
+    uint min_x = s_min_x[0];
+    uint min_y = s_min_y[0];
+    uint max_x = s_max_x[0];
+    uint max_y = s_max_y[0];
+    uint or_px = s_or_px[0];
+    uint and_px = s_and_px[0];
+    bool is_solid = (or_px == and_px);
+    uint crop_w = max_x - min_x + 1u;
+    uint crop_h = max_y - min_y + 1u;
+    // Hash only dirty non-solid quads that speshka encodes as full cacheable
+    // quadrants (> 45% dirty area, matching CROP_MAX_AREA_PCT).
+    bool heavy_or_full = (crop_w * crop_h * 100u) > (qw * qh * 45u);
+    bool should_hash = cache_enabled && !is_solid && heavy_or_full;
+
+    if (should_hash) {
+        uint v0 = pc.hash_key0 ^ tid;
+        uint v1 = pc.hash_key1 ^ GPU_HASH_DOMAIN_BIT;
+        uint v2 = pc.hash_key2 ^ ((qw << 16u) | qh);
+        uint v3 = pc.hash_key3 ^ (has_alpha ? 1u : 0u);
+
+        uint b0 = 0u;
+        uint b1 = 0u;
+        uint b2 = 0u;
+        uint b3 = 0u;
+        uint blk_len = 0u;
+
+        for (uint dy = ly; dy < qh; dy += 16u) {
+            int sy = int(qy0 + dy);
+            for (uint dx = lx; dx < qw; dx += 16u) {
+                uint raw_px = imageLoad(shadow_img, ivec2(int(qx0 + dx), sy)).x;
+                uint canon_px = has_alpha ? raw_px : (raw_px | 0xFF000000u);
+                if (blk_len == 0u) {
+                    b0 = canon_px;
+                } else if (blk_len == 1u) {
+                    b1 = canon_px;
+                } else if (blk_len == 2u) {
+                    b2 = canon_px;
+                } else {
+                    b3 = canon_px;
+                }
+                blk_len += 1u;
+                if (blk_len == 4u) {
+                    v0 ^= b0;
+                    v1 ^= b1;
+                    v2 ^= b2;
+                    v3 ^= b3;
+                    chaskey12(v0, v1, v2, v3);
+                    b0 = 0u;
+                    b1 = 0u;
+                    b2 = 0u;
+                    b3 = 0u;
+                    blk_len = 0u;
+                }
+            }
+        }
+        if (blk_len > 0u) {
+            v0 ^= b0;
+            v1 ^= b1;
+            v2 ^= b2;
+            v3 ^= b3 ^ (0x80000000u | blk_len);
+            chaskey12(v0, v1, v2, v3);
+        }
+
+        s_hash[tid] = uvec4(v0, v1, v2, v3);
+        barrier();
+
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                uvec4 a = s_hash[tid];
+                uvec4 b = s_hash[tid + stride];
+                a.x ^= b.x ^ pc.hash_key0 ^ stride;
+                a.y ^= b.y ^ pc.hash_key1;
+                a.z ^= b.z ^ pc.hash_key2;
+                a.w ^= b.w ^ pc.hash_key3;
+                chaskey12(a.x, a.y, a.z, a.w);
+                s_hash[tid] = a;
+            }
+            barrier();
+        }
+    }
+
+    if (tid == 0u) {
+        bool all_opaque = ((and_px >> 24u) == 0xFFu);
+        uvec4 quad_hash = uvec4(0u);
+        bool cache_hit = false;
+
+        if (should_hash) {
+            uvec4 root = s_hash[0];
+            uint h0 = root.x ^ pc.hash_key0;
+            uint h1 = root.y ^ pc.hash_key1;
+            uint h2 = root.z ^ pc.hash_key2;
+            uint h3 = root.w ^ pc.hash_key3;
+            chaskey12(h0, h1, h2, h3);
+            quad_hash = uvec4(
+                h0 ^ pc.hash_key0,
+                h1 ^ pc.hash_key1,
+                h2 ^ pc.hash_key2,
+                (h3 ^ pc.hash_key3) | GPU_HASH_DOMAIN_BIT
+            );
+            uint required_quality = ((pc.flags & FLAG_CACHE_REQUIRE_LOSSLESS) != 0u) ? 1u : 0u;
+            cache_hit = probe_vram_cache(quad_hash, has_alpha, required_quality, qw, qh);
+        }
+
+        uint out_min_x = min_x;
+        uint out_min_y = min_y;
+        uint out_max_x = max_x;
+        uint out_max_y = max_y;
         uint byte_len = 0u;
         uint staging_offset = 0u;
-        if (!is_solid) {
-            uint crop_w = max_x - min_x + 1u;
-            uint crop_h = max_y - min_y + 1u;
+
+        if (cache_hit) {
+            out_min_x = 0u;
+            out_min_y = 0u;
+            out_max_x = qw - 1u;
+            out_max_y = qh - 1u;
+        } else if (!is_solid) {
             byte_len = crop_w * crop_h * 4u;
             // Align each packed entry to 32 bytes for AVX2 vmovntdqa WC loads.
             uint aligned_bytes = (byte_len + 31u) & ~31u;
@@ -289,19 +470,29 @@ void main() {
             if (all_opaque) {
                 meta_flags |= META_FLAG_ALL_OPAQUE;
             }
+            if (should_hash) {
+                meta_flags |= META_FLAG_HASH_VALID;
+            }
+            if (cache_hit) {
+                meta_flags |= META_FLAG_CACHE_HIT;
+            }
             dirty_quads[slot] = DirtyQuadMeta(
                 qx,
                 qy,
-                min_x,
-                min_y,
-                max_x,
-                max_y,
+                out_min_x,
+                out_min_y,
+                out_max_x,
+                out_max_y,
                 staging_offset,
                 byte_len,
                 solid_px,
                 meta_flags,
                 qw,
-                qh
+                qh,
+                quad_hash.x,
+                quad_hash.y,
+                quad_hash.z,
+                quad_hash.w
             );
         }
     }
