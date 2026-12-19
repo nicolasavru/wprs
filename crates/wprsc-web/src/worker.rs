@@ -185,6 +185,13 @@ pub fn parse_worker_tile_batch(batch: &[u8]) -> Result<Vec<(u32, TileRect, &[u8]
     }
     let count = u32::from_le_bytes([batch[0], batch[1], batch[2], batch[3]]) as usize;
     let mut pos = 4usize;
+    let max_possible = (batch.len() - pos) / WORKER_JOB_HEADER_LEN;
+    if count > max_possible {
+        bail!(
+            "Worker tile batch count {count} exceeds maximum {max_possible} for {} bytes.",
+            batch.len()
+        );
+    }
     let mut jobs = Vec::with_capacity(count);
     for _ in 0..count {
         if batch.len() - pos < WORKER_JOB_HEADER_LEN {
@@ -292,11 +299,13 @@ impl TileDecodeWorker {
         let h = u32::from_le_bytes([job[16], job[17], job[18], job[19]]);
         let has_alpha = job[20] != 0;
         let payload_len = u32::from_le_bytes([job[24], job[25], job[26], job[27]]) as usize;
-        if job.len() != WORKER_JOB_HEADER_LEN + payload_len {
+        let expected_len = WORKER_JOB_HEADER_LEN
+            .checked_add(payload_len)
+            .context("Worker tile job length overflow.")?;
+        if job.len() != expected_len {
             bail!(
-                "Worker tile job length {} != header + payload_len ({}).",
+                "Worker tile job length {} != header + payload_len ({expected_len}).",
                 job.len(),
-                WORKER_JOB_HEADER_LEN + payload_len
             );
         }
 

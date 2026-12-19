@@ -25,7 +25,7 @@ pub(crate) mod reconnect_backoff;
 pub(crate) mod row_bands;
 pub mod systemd;
 pub mod time;
-pub(crate) mod types;
+pub mod types;
 pub mod utils;
 pub(crate) mod xdg_dialog;
 pub mod xwayland_xdg_shell;

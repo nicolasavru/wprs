@@ -24,7 +24,7 @@ use wprs_protocol::serialization::VideoCodec;
 
 /// Verified 128x128 8-bit 4:2:0 Main-profile single-IDR AV1 OBU used by
 /// `VulkanVideoDecodeContext::try_new` startup decode self-testing (`SM2`).
-pub(crate) const PROBE_IDR_128X128_AV1: &[u8] = &[
+pub const PROBE_IDR_128X128_AV1: &[u8] = &[
     0x12, 0x00, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x03, 0x37, 0xFF, 0xE2, 0x57, 0xC8, 0x02, 0x32, 0x18,
     0x10, 0x00, 0x8D, 0xA0, 0x81, 0xC7, 0x0C, 0x30, 0x40, 0x00, 0x80, 0x00, 0x92, 0xBF, 0x84, 0xC6,
     0xA0, 0x73, 0xFD, 0xC3, 0x62, 0x2B, 0x35, 0x80,
@@ -32,7 +32,7 @@ pub(crate) const PROBE_IDR_128X128_AV1: &[u8] = &[
 
 /// Verified 128x128 8-bit 4:2:0 Main-profile single-IDR H.264 Annex-B access
 /// unit (SPS + PPS + IDR slice) used by startup decode self-testing (`SM2`).
-pub(crate) const PROBE_IDR_128X128_H264: &[u8] = &[
+pub const PROBE_IDR_128X128_H264: &[u8] = &[
     0x00, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x40, 0x1E, 0xDA, 0x08, 0x11, 0xB0, 0x11, 0x00, 0x00, 0x03,
     0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x3C, 0x0F, 0x16, 0x2E, 0xA0, 0x00, 0x00, 0x00, 0x01, 0x68,
     0xEF, 0x02, 0x92, 0xC8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3F, 0xFE, 0x7B, 0xEC, 0xAD, 0x00,
@@ -42,7 +42,7 @@ pub(crate) const PROBE_IDR_128X128_H264: &[u8] = &[
 
 /// Verified 128x128 8-bit 4:2:0 Main-profile single-IDR H.265 Annex-B access
 /// unit (VPS + SPS + PPS + IDR slice) used by startup decode self-testing (`SM2`).
-pub(crate) const PROBE_IDR_128X128_H265: &[u8] = &[
+pub const PROBE_IDR_128X128_H265: &[u8] = &[
     0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
     0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1E, 0xBA, 0x02, 0x40, 0x00, 0x00, 0x00, 0x01,
     0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
@@ -124,29 +124,29 @@ impl_zero_bitfield_flags_padded!(
 
 /// Bounds-checked MSB-first bit reader for AV1 OBUs and H.264/H.265 RBSPs.
 #[derive(Clone, Debug)]
-pub(crate) struct BitReader<'a> {
+pub struct BitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
 }
 
 impl<'a> BitReader<'a> {
     #[inline]
-    pub(crate) fn new(data: &'a [u8]) -> Self {
+    pub fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
     }
 
     #[inline]
-    pub(crate) fn bit_pos(&self) -> usize {
+    pub fn bit_pos(&self) -> usize {
         self.bit_pos
     }
 
     #[inline]
-    pub(crate) fn byte_pos(&self) -> usize {
+    pub fn byte_pos(&self) -> usize {
         self.bit_pos / 8
     }
 
     #[inline]
-    pub(crate) fn bits_remaining(&self) -> usize {
+    pub fn bits_remaining(&self) -> usize {
         self.data
             .len()
             .saturating_mul(8)
@@ -156,7 +156,7 @@ impl<'a> BitReader<'a> {
     /// Returns `true` when RBSP syntax elements remain before the final
     /// `rbsp_stop_one_bit` (`1` followed only by `0` padding bits), per H.264
     /// §7.2 `more_rbsp_data()` (`V4`).
-    pub(crate) fn more_rbsp_data(&self) -> bool {
+    pub fn more_rbsp_data(&self) -> bool {
         let total_bits = self.data.len().saturating_mul(8);
         if self.bit_pos >= total_bits {
             return false;
@@ -364,7 +364,7 @@ fn tile_log2(blk_size: u32, target: u32) -> u32 {
 }
 
 /// Reads an AV1 unsigned LEB128 integer (up to 8 bytes) starting at `offset`.
-fn read_leb128(buf: &[u8], offset: usize) -> Result<(usize, usize)> {
+pub fn read_leb128(buf: &[u8], offset: usize) -> Result<(usize, usize)> {
     let mut value = 0u64;
     for i in 0..8 {
         let byte = *buf
@@ -398,7 +398,7 @@ const AV1_PRIMARY_REF_NONE: u8 = 7;
 /// Owned parsed AV1 sequence header capable of producing a valid
 /// `native::StdVideoAV1SequenceHeader` borrowing from `self`.
 #[derive(Clone)]
-pub(crate) struct ParsedAv1SeqHeader {
+pub struct ParsedAv1SeqHeader {
     pub(crate) raw_bytes: Vec<u8>,
     pub(crate) seq_flags: native::StdVideoAV1SequenceHeaderFlags,
     pub(crate) seq_profile: native::StdVideoAV1Profile,
@@ -468,12 +468,12 @@ impl ParsedAv1SeqHeader {
     }
 
     #[inline]
-    pub(crate) fn max_width(&self) -> u32 {
+    pub fn max_width(&self) -> u32 {
         u32::from(self.max_frame_width_minus_1) + 1
     }
 
     #[inline]
-    pub(crate) fn max_height(&self) -> u32 {
+    pub fn max_height(&self) -> u32 {
         u32::from(self.max_frame_height_minus_1) + 1
     }
 }
@@ -481,15 +481,15 @@ impl ParsedAv1SeqHeader {
 /// Persistent AV1 virtual reference-slot metadata needed while parsing
 /// subsequent inter-frame headers (spec §7.20).
 #[derive(Clone, Debug)]
-pub(crate) struct Av1RefSlotMeta {
-    pub(crate) valid: bool,
-    pub(crate) order_hint: u8,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) loop_filter_ref_deltas: [i8; 8],
-    pub(crate) loop_filter_mode_deltas: [i8; 2],
-    pub(crate) segmentation: native::StdVideoAV1Segmentation,
-    pub(crate) gm_params: [[i32; 6]; 8],
+pub struct Av1RefSlotMeta {
+    pub valid: bool,
+    pub order_hint: u8,
+    pub width: u32,
+    pub height: u32,
+    pub loop_filter_ref_deltas: [i8; 8],
+    pub loop_filter_mode_deltas: [i8; 2],
+    pub segmentation: native::StdVideoAV1Segmentation,
+    pub gm_params: [[i32; 6]; 8],
 }
 
 impl Default for Av1RefSlotMeta {
@@ -522,18 +522,18 @@ fn default_av1_gm_params() -> [[i32; 6]; 8] {
 
 /// 8-slot AV1 logical reference-frame state tracked across frames.
 #[derive(Clone, Default)]
-pub(crate) struct Av1ParseContext {
-    pub(crate) seq_header: Option<ParsedAv1SeqHeader>,
-    pub(crate) ref_slots: [Av1RefSlotMeta; 8],
+pub struct Av1ParseContext {
+    pub seq_header: Option<ParsedAv1SeqHeader>,
+    pub ref_slots: [Av1RefSlotMeta; 8],
 }
 
 impl Av1ParseContext {
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.seq_header = None;
         self.ref_slots = std::array::from_fn(|_| Av1RefSlotMeta::default());
     }
 
-    pub(crate) fn commit_frame(&mut self, frame: &ParsedAv1Frame) {
+    pub fn commit_frame(&mut self, frame: &ParsedAv1Frame) {
         if let Some(seq) = &frame.new_seq_header {
             self.seq_header = Some(seq.clone());
         }
@@ -559,48 +559,48 @@ impl Av1ParseContext {
 }
 
 /// Owned parsed AV1 frame ready for `vkCmdDecodeVideoKHR`.
-pub(crate) struct ParsedAv1Frame {
-    pub(crate) new_seq_header: Option<ParsedAv1SeqHeader>,
-    pub(crate) frame_header_offset: u32,
-    pub(crate) frame_width: u32,
-    pub(crate) frame_height: u32,
-    pub(crate) flags: native::StdVideoDecodeAV1PictureInfoFlags,
-    pub(crate) frame_type: native::StdVideoAV1FrameType,
-    pub(crate) is_keyframe: bool,
-    pub(crate) current_frame_id: u32,
-    pub(crate) order_hint: u8,
-    pub(crate) primary_ref_frame: u8,
-    pub(crate) refresh_frame_flags: u8,
-    pub(crate) interpolation_filter: native::StdVideoAV1InterpolationFilter,
-    pub(crate) tx_mode: native::StdVideoAV1TxMode,
-    pub(crate) delta_q_res: u8,
-    pub(crate) delta_lf_res: u8,
-    pub(crate) skip_mode_frame: [u8; 2],
-    pub(crate) coded_denom: u8,
-    pub(crate) ref_frame_sign_bias: u8,
-    pub(crate) ref_order_hint: [u8; 8],
-    pub(crate) ref_frame_idx: [u8; 7],
-    pub(crate) expected_frame_id: [u32; 8],
-    pub(crate) tile_flags: native::StdVideoAV1TileInfoFlags,
-    pub(crate) tile_cols: u8,
-    pub(crate) tile_rows: u8,
-    pub(crate) context_update_tile_id: u16,
-    pub(crate) tile_size_bytes_minus_1: u8,
-    pub(crate) mi_col_starts: Vec<u16>,
-    pub(crate) mi_row_starts: Vec<u16>,
-    pub(crate) width_in_sbs_minus_1: Vec<u16>,
-    pub(crate) height_in_sbs_minus_1: Vec<u16>,
-    pub(crate) quantization: native::StdVideoAV1Quantization,
-    pub(crate) segmentation: native::StdVideoAV1Segmentation,
-    pub(crate) loop_filter: native::StdVideoAV1LoopFilter,
-    pub(crate) cdef: native::StdVideoAV1CDEF,
-    pub(crate) loop_restoration: native::StdVideoAV1LoopRestoration,
-    pub(crate) global_motion: native::StdVideoAV1GlobalMotion,
-    pub(crate) film_grain: native::StdVideoAV1FilmGrain,
-    pub(crate) tile_offsets: Vec<u32>,
-    pub(crate) tile_sizes: Vec<u32>,
-    pub(crate) disable_frame_end_update_cdf: bool,
-    pub(crate) segmentation_enabled: bool,
+pub struct ParsedAv1Frame {
+    pub new_seq_header: Option<ParsedAv1SeqHeader>,
+    pub frame_header_offset: u32,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub flags: native::StdVideoDecodeAV1PictureInfoFlags,
+    pub frame_type: native::StdVideoAV1FrameType,
+    pub is_keyframe: bool,
+    pub current_frame_id: u32,
+    pub order_hint: u8,
+    pub primary_ref_frame: u8,
+    pub refresh_frame_flags: u8,
+    pub interpolation_filter: native::StdVideoAV1InterpolationFilter,
+    pub tx_mode: native::StdVideoAV1TxMode,
+    pub delta_q_res: u8,
+    pub delta_lf_res: u8,
+    pub skip_mode_frame: [u8; 2],
+    pub coded_denom: u8,
+    pub ref_frame_sign_bias: u8,
+    pub ref_order_hint: [u8; 8],
+    pub ref_frame_idx: [u8; 7],
+    pub expected_frame_id: [u32; 8],
+    pub tile_flags: native::StdVideoAV1TileInfoFlags,
+    pub tile_cols: u8,
+    pub tile_rows: u8,
+    pub context_update_tile_id: u16,
+    pub tile_size_bytes_minus_1: u8,
+    pub mi_col_starts: Vec<u16>,
+    pub mi_row_starts: Vec<u16>,
+    pub width_in_sbs_minus_1: Vec<u16>,
+    pub height_in_sbs_minus_1: Vec<u16>,
+    pub quantization: native::StdVideoAV1Quantization,
+    pub segmentation: native::StdVideoAV1Segmentation,
+    pub loop_filter: native::StdVideoAV1LoopFilter,
+    pub cdef: native::StdVideoAV1CDEF,
+    pub loop_restoration: native::StdVideoAV1LoopRestoration,
+    pub global_motion: native::StdVideoAV1GlobalMotion,
+    pub film_grain: native::StdVideoAV1FilmGrain,
+    pub tile_offsets: Vec<u32>,
+    pub tile_sizes: Vec<u32>,
+    pub disable_frame_end_update_cdf: bool,
+    pub segmentation_enabled: bool,
 }
 
 impl ParsedAv1Frame {
@@ -927,7 +927,7 @@ fn av1_get_relative_dist(a: u8, b: u8, enable_order_hint: bool, order_hint_bits:
 
 /// Derives all 7 AV1 inter reference slot indices (`LAST..=ALTREF`) from
 /// `last_frame_idx` and `gold_frame_idx` per AV1 §7.8 `set_frame_refs()` (`V5`).
-pub(crate) fn av1_set_frame_refs(
+pub fn av1_set_frame_refs(
     order_hint: u8,
     order_hint_bits: u8,
     ref_order_hint: &[u8; 8],
@@ -1101,10 +1101,7 @@ fn parse_av1_tile_group_into(
 /// Parses an AV1 access unit (`payload` from [`wprs_protocol::serialization::VideoFrame`])
 /// into a [`ParsedAv1Frame`] containing exact `StdVideoDecodeAV1PictureInfo`
 /// fields and tile byte offsets/sizes relative to `payload`.
-pub(crate) fn parse_av1_access_unit(
-    payload: &[u8],
-    ctx: &Av1ParseContext,
-) -> Result<ParsedAv1Frame> {
+pub fn parse_av1_access_unit(payload: &[u8], ctx: &Av1ParseContext) -> Result<ParsedAv1Frame> {
     if payload.is_empty() {
         bail!("Empty AV1 bitstream payload.");
     }
@@ -2192,7 +2189,7 @@ fn parse_av1_loop_restoration(
     Ok((lr, uses_lr, uses_chroma_lr))
 }
 
-fn parse_av1_global_motion(
+pub fn parse_av1_global_motion(
     br: &mut BitReader<'_>,
     frame_is_intra: bool,
     allow_high_precision_mv: bool,
@@ -2208,7 +2205,7 @@ fn parse_av1_global_motion(
         return Ok(gm);
     }
     let prev_params = if primary_ref_frame < 7 {
-        let prev_slot = usize::from(ref_frame_idx[usize::from(primary_ref_frame)]);
+        let prev_slot = usize::from(ref_frame_idx[usize::from(primary_ref_frame)] & 7);
         if ref_slots[prev_slot].valid {
             ref_slots[prev_slot].gm_params
         } else {
@@ -2338,14 +2335,14 @@ fn parse_av1_film_grain(
 /// A single Annex-B NAL unit sliced from `payload`, preserving its start-code
 /// byte offset in the original bitstream buffer (`annex_b_offset`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct AnnexBNalu<'a> {
-    pub(crate) annex_b_offset: usize,
-    pub(crate) nalu_bytes: &'a [u8],
+pub struct AnnexBNalu<'a> {
+    pub annex_b_offset: usize,
+    pub nalu_bytes: &'a [u8],
 }
 
 /// Splits an Annex-B byte stream (`00 00 01` or `00 00 00 01` start codes) into
 /// individual NAL units with exact byte offsets in `payload`.
-pub(crate) fn split_annex_b_nalus(payload: &[u8]) -> Result<Vec<AnnexBNalu<'_>>> {
+pub fn split_annex_b_nalus(payload: &[u8]) -> Result<Vec<AnnexBNalu<'_>>> {
     let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
     while i + 3 <= payload.len() {
@@ -2382,7 +2379,7 @@ pub(crate) fn split_annex_b_nalus(payload: &[u8]) -> Result<Vec<AnnexBNalu<'_>>>
 }
 
 /// Removes `00 00 03` emulation-prevention bytes from a NAL payload into RBSP.
-pub(crate) fn unescape_rbsp(nal_body: &[u8]) -> Vec<u8> {
+pub fn unescape_rbsp(nal_body: &[u8]) -> Vec<u8> {
     let mut rbsp = Vec::with_capacity(nal_body.len());
     let mut zeros = 0u32;
     for &b in nal_body {
@@ -2406,25 +2403,25 @@ pub(crate) fn unescape_rbsp(nal_body: &[u8]) -> Vec<u8> {
 
 /// Owned H.264 SPS producing `native::StdVideoH264SequenceParameterSet`.
 #[derive(Clone)]
-pub(crate) struct ParsedH264Sps {
-    pub(crate) raw_bytes: Vec<u8>,
-    pub(crate) flags: native::StdVideoH264SpsFlags,
-    pub(crate) profile_idc: native::StdVideoH264ProfileIdc,
-    pub(crate) level_idc: native::StdVideoH264LevelIdc,
-    pub(crate) chroma_format_idc: native::StdVideoH264ChromaFormatIdc,
-    pub(crate) seq_parameter_set_id: u8,
-    pub(crate) bit_depth_luma_minus8: u8,
-    pub(crate) bit_depth_chroma_minus8: u8,
-    pub(crate) log2_max_frame_num_minus4: u8,
-    pub(crate) pic_order_cnt_type: native::StdVideoH264PocType,
-    pub(crate) log2_max_pic_order_cnt_lsb_minus4: u8,
-    pub(crate) max_num_ref_frames: u8,
-    pub(crate) pic_width_in_mbs_minus1: u32,
-    pub(crate) pic_height_in_map_units_minus1: u32,
-    pub(crate) frame_crop_left_offset: u32,
-    pub(crate) frame_crop_right_offset: u32,
-    pub(crate) frame_crop_top_offset: u32,
-    pub(crate) frame_crop_bottom_offset: u32,
+pub struct ParsedH264Sps {
+    pub raw_bytes: Vec<u8>,
+    pub flags: native::StdVideoH264SpsFlags,
+    pub profile_idc: native::StdVideoH264ProfileIdc,
+    pub level_idc: native::StdVideoH264LevelIdc,
+    pub chroma_format_idc: native::StdVideoH264ChromaFormatIdc,
+    pub seq_parameter_set_id: u8,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+    pub log2_max_frame_num_minus4: u8,
+    pub pic_order_cnt_type: native::StdVideoH264PocType,
+    pub log2_max_pic_order_cnt_lsb_minus4: u8,
+    pub max_num_ref_frames: u8,
+    pub pic_width_in_mbs_minus1: u32,
+    pub pic_height_in_map_units_minus1: u32,
+    pub frame_crop_left_offset: u32,
+    pub frame_crop_right_offset: u32,
+    pub frame_crop_top_offset: u32,
+    pub frame_crop_bottom_offset: u32,
 }
 
 impl ParsedH264Sps {
@@ -2458,7 +2455,7 @@ impl ParsedH264Sps {
         }
     }
 
-    pub(crate) fn coded_extent(&self) -> (u32, u32) {
+    pub fn coded_extent(&self) -> (u32, u32) {
         (
             (self.pic_width_in_mbs_minus1 + 1) * 16,
             (self.pic_height_in_map_units_minus1 + 1) * 16,
@@ -2468,28 +2465,28 @@ impl ParsedH264Sps {
 
 /// Owned H.264 PPS producing `native::StdVideoH264PictureParameterSet`.
 #[derive(Clone)]
-pub(crate) struct ParsedH264Pps {
-    pub(crate) raw_bytes: Vec<u8>,
-    pub(crate) pps: native::StdVideoH264PictureParameterSet,
+pub struct ParsedH264Pps {
+    pub raw_bytes: Vec<u8>,
+    pub pps: native::StdVideoH264PictureParameterSet,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct H264ParseContext {
-    pub(crate) sps: Option<ParsedH264Sps>,
-    pub(crate) pps: Option<ParsedH264Pps>,
+pub struct H264ParseContext {
+    pub sps: Option<ParsedH264Sps>,
+    pub pps: Option<ParsedH264Pps>,
     /// H.264 §8.2.1.1 previous reference `PicOrderCntMsb` (POC type 0).
-    pub(crate) prev_pic_order_cnt_msb: i32,
+    pub prev_pic_order_cnt_msb: i32,
     /// H.264 §8.2.1.1 previous reference `pic_order_cnt_lsb` (POC type 0).
-    pub(crate) prev_pic_order_cnt_lsb: u32,
+    pub prev_pic_order_cnt_lsb: u32,
     /// H.264 §8.2.1.3 previous `frame_num` (POC type 2).
-    pub(crate) prev_frame_num: u16,
+    pub prev_frame_num: u16,
     /// H.264 §8.2.1.3 previous `FrameNumOffset` (POC type 2).
-    pub(crate) prev_frame_num_offset: i32,
-    pub(crate) has_prev_frame: bool,
+    pub prev_frame_num_offset: i32,
+    pub has_prev_frame: bool,
 }
 
 impl H264ParseContext {
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.sps = None;
         self.pps = None;
         self.prev_pic_order_cnt_msb = 0;
@@ -2500,7 +2497,7 @@ impl H264ParseContext {
     }
 
     /// Commits POC / `FrameNumOffset` unwrapping state after decoding `frame` (`V2`).
-    pub(crate) fn commit_frame(&mut self, frame: &ParsedH264Frame) {
+    pub fn commit_frame(&mut self, frame: &ParsedH264Frame) {
         if let Some(sps) = &frame.new_sps {
             self.sps = Some(sps.clone());
         }
@@ -2525,18 +2522,18 @@ impl H264ParseContext {
     }
 }
 
-pub(crate) struct ParsedH264Frame {
-    pub(crate) new_sps: Option<ParsedH264Sps>,
-    pub(crate) new_pps: Option<ParsedH264Pps>,
-    pub(crate) std_pic_info: native::StdVideoDecodeH264PictureInfo,
-    pub(crate) is_idr: bool,
-    pub(crate) is_reference: bool,
-    pub(crate) frame_num: u16,
-    pub(crate) frame_num_offset: i32,
-    pub(crate) poc_msb: i32,
-    pub(crate) poc_lsb: u32,
-    pub(crate) poc: i32,
-    pub(crate) slice_offsets: Vec<u32>,
+pub struct ParsedH264Frame {
+    pub new_sps: Option<ParsedH264Sps>,
+    pub new_pps: Option<ParsedH264Pps>,
+    pub std_pic_info: native::StdVideoDecodeH264PictureInfo,
+    pub is_idr: bool,
+    pub is_reference: bool,
+    pub frame_num: u16,
+    pub frame_num_offset: i32,
+    pub poc_msb: i32,
+    pub poc_lsb: u32,
+    pub poc: i32,
+    pub slice_offsets: Vec<u32>,
 }
 
 fn h264_level_from_raw(raw: u32) -> native::StdVideoH264LevelIdc {
@@ -2563,7 +2560,7 @@ fn h264_level_from_raw(raw: u32) -> native::StdVideoH264LevelIdc {
     }
 }
 
-fn parse_h264_sps(nal_body: &[u8]) -> Result<ParsedH264Sps> {
+pub fn parse_h264_sps(nal_body: &[u8]) -> Result<ParsedH264Sps> {
     let rbsp = unescape_rbsp(nal_body);
     let mut br = BitReader::new(&rbsp);
     let profile_idc = br.read_bits(8)?;
@@ -2617,6 +2614,19 @@ fn parse_h264_sps(nal_body: &[u8]) -> Result<ParsedH264Sps> {
     flags.set_gaps_in_frame_num_value_allowed_flag(br.read_bits(1)?);
     let pic_width_in_mbs_minus1 = br.read_ue()?;
     let pic_height_in_map_units_minus1 = br.read_ue()?;
+    if pic_width_in_mbs_minus1
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(16))
+        .is_none()
+        || pic_height_in_map_units_minus1
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(16))
+            .is_none()
+    {
+        bail!(
+            "H.264 SPS coded dimensions overflow u32 ({pic_width_in_mbs_minus1}, {pic_height_in_map_units_minus1})."
+        );
+    }
     let frame_mbs_only = br.read_bool()?;
     flags.set_frame_mbs_only_flag(u32::from(frame_mbs_only));
     if !frame_mbs_only {
@@ -2653,7 +2663,7 @@ fn parse_h264_sps(nal_body: &[u8]) -> Result<ParsedH264Sps> {
     })
 }
 
-fn parse_h264_pps(nal_body: &[u8]) -> Result<ParsedH264Pps> {
+pub fn parse_h264_pps(nal_body: &[u8]) -> Result<ParsedH264Pps> {
     let rbsp = unescape_rbsp(nal_body);
     let mut br = BitReader::new(&rbsp);
     let pic_parameter_set_id = br.read_ue()? as u8;
@@ -2705,10 +2715,7 @@ fn parse_h264_pps(nal_body: &[u8]) -> Result<ParsedH264Pps> {
 
 /// Parses an H.264 Annex-B access unit into SPS/PPS updates, picture info, and
 /// slice byte offsets relative to `payload`.
-pub(crate) fn parse_h264_access_unit(
-    payload: &[u8],
-    ctx: &H264ParseContext,
-) -> Result<ParsedH264Frame> {
+pub fn parse_h264_access_unit(payload: &[u8], ctx: &H264ParseContext) -> Result<ParsedH264Frame> {
     let nalus = split_annex_b_nalus(payload)?;
     let mut new_sps = None;
     let mut new_pps = None;
@@ -2883,7 +2890,7 @@ pub(crate) fn parse_h264_access_unit(
 // ===========================================================================
 
 #[derive(Clone)]
-pub(crate) struct ParsedH265Vps {
+pub struct ParsedH265Vps {
     pub(crate) raw_bytes: Vec<u8>,
     pub(crate) flags: native::StdVideoH265VpsFlags,
     pub(crate) vps_id: u8,
@@ -2912,12 +2919,12 @@ impl ParsedH265Vps {
 }
 
 #[derive(Clone)]
-pub(crate) struct ParsedH265Sps {
-    pub(crate) raw_bytes: Vec<u8>,
-    pub(crate) flags: native::StdVideoH265SpsFlags,
-    pub(crate) chroma_format_idc: native::StdVideoH265ChromaFormatIdc,
-    pub(crate) pic_width_in_luma_samples: u32,
-    pub(crate) pic_height_in_luma_samples: u32,
+pub struct ParsedH265Sps {
+    pub raw_bytes: Vec<u8>,
+    pub flags: native::StdVideoH265SpsFlags,
+    pub chroma_format_idc: native::StdVideoH265ChromaFormatIdc,
+    pub pic_width_in_luma_samples: u32,
+    pub pic_height_in_luma_samples: u32,
     pub(crate) sps_video_parameter_set_id: u8,
     pub(crate) sps_max_sub_layers_minus1: u8,
     pub(crate) sps_seq_parameter_set_id: u8,
@@ -2992,27 +2999,27 @@ impl ParsedH265Sps {
 }
 
 #[derive(Clone)]
-pub(crate) struct ParsedH265Pps {
-    pub(crate) raw_bytes: Vec<u8>,
-    pub(crate) pps: native::StdVideoH265PictureParameterSet,
-    pub(crate) num_extra_slice_header_bits: u8,
-    pub(crate) output_flag_present: bool,
+pub struct ParsedH265Pps {
+    pub raw_bytes: Vec<u8>,
+    pub pps: native::StdVideoH265PictureParameterSet,
+    pub num_extra_slice_header_bits: u8,
+    pub output_flag_present: bool,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct H265ParseContext {
-    pub(crate) vps: Option<ParsedH265Vps>,
-    pub(crate) sps: Option<ParsedH265Sps>,
-    pub(crate) pps: Option<ParsedH265Pps>,
+pub struct H265ParseContext {
+    pub vps: Option<ParsedH265Vps>,
+    pub sps: Option<ParsedH265Sps>,
+    pub pps: Option<ParsedH265Pps>,
     /// HEVC §8.3.1 `prevPicOrderCntMsb` from the last TemporalId 0 non-RASL/RADL/SLNR picture.
-    pub(crate) prev_tid0_pic_order_cnt_msb: i32,
+    pub prev_tid0_pic_order_cnt_msb: i32,
     /// HEVC §8.3.1 `prevPicOrderCntLsb` from the last TemporalId 0 non-RASL/RADL/SLNR picture.
-    pub(crate) prev_tid0_pic_order_cnt_lsb: u32,
-    pub(crate) has_prev_tid0: bool,
+    pub prev_tid0_pic_order_cnt_lsb: u32,
+    pub has_prev_tid0: bool,
 }
 
 impl H265ParseContext {
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.vps = None;
         self.sps = None;
         self.pps = None;
@@ -3022,7 +3029,7 @@ impl H265ParseContext {
     }
 
     /// Commits HEVC §8.3.1 POC MSB/LSB unwrapping state after decoding `frame` (`V2`).
-    pub(crate) fn commit_frame(&mut self, frame: &ParsedH265Frame) {
+    pub fn commit_frame(&mut self, frame: &ParsedH265Frame) {
         if let Some(vps) = &frame.new_vps {
             self.vps = Some(vps.clone());
         }
@@ -3044,26 +3051,26 @@ impl H265ParseContext {
     }
 }
 
-pub(crate) struct ParsedH265Frame {
-    pub(crate) new_vps: Option<ParsedH265Vps>,
-    pub(crate) new_sps: Option<ParsedH265Sps>,
-    pub(crate) new_pps: Option<ParsedH265Pps>,
-    pub(crate) std_pic_info: native::StdVideoDecodeH265PictureInfo,
-    pub(crate) is_idr: bool,
-    pub(crate) is_reference: bool,
-    pub(crate) updates_tid0_poc: bool,
-    pub(crate) poc_msb: i32,
-    pub(crate) poc_lsb: u32,
-    pub(crate) poc: i32,
+pub struct ParsedH265Frame {
+    pub new_vps: Option<ParsedH265Vps>,
+    pub new_sps: Option<ParsedH265Sps>,
+    pub new_pps: Option<ParsedH265Pps>,
+    pub std_pic_info: native::StdVideoDecodeH265PictureInfo,
+    pub is_idr: bool,
+    pub is_reference: bool,
+    pub updates_tid0_poc: bool,
+    pub poc_msb: i32,
+    pub poc_lsb: u32,
+    pub poc: i32,
     /// Active `RefPicSetStCurrBefore` POCs decoded from the slice's short-term RPS (`V3`).
-    pub(crate) rps_curr_before_pocs: Vec<i32>,
+    pub rps_curr_before_pocs: Vec<i32>,
     /// Active `RefPicSetStCurrAfter` POCs decoded from the slice's short-term RPS (`V3`).
-    pub(crate) rps_curr_after_pocs: Vec<i32>,
+    pub rps_curr_after_pocs: Vec<i32>,
     /// Active `RefPicSetStFoll` POCs decoded from the slice's short-term RPS (`V3`).
-    pub(crate) rps_foll_pocs: Vec<i32>,
+    pub rps_foll_pocs: Vec<i32>,
     /// `true` when `rps_*_pocs` came from an explicit non-inter-predicted short-term RPS.
-    pub(crate) has_explicit_rps: bool,
-    pub(crate) slice_segment_offsets: Vec<u32>,
+    pub has_explicit_rps: bool,
+    pub slice_segment_offsets: Vec<u32>,
 }
 
 fn h265_level_from_raw(raw: u32) -> native::StdVideoH265LevelIdc {
@@ -3187,7 +3194,7 @@ fn parse_h265_short_term_rps(
     Ok(rps)
 }
 
-fn parse_h265_vps(nal_body: &[u8]) -> Result<ParsedH265Vps> {
+pub fn parse_h265_vps(nal_body: &[u8]) -> Result<ParsedH265Vps> {
     let rbsp = unescape_rbsp(nal_body);
     let mut br = BitReader::new(&rbsp);
     let vps_id = br.read_bits(4)? as u8;
@@ -3226,7 +3233,7 @@ fn parse_h265_vps(nal_body: &[u8]) -> Result<ParsedH265Vps> {
     })
 }
 
-fn parse_h265_sps(nal_body: &[u8]) -> Result<ParsedH265Sps> {
+pub fn parse_h265_sps(nal_body: &[u8]) -> Result<ParsedH265Sps> {
     let rbsp = unescape_rbsp(nal_body);
     let mut br = BitReader::new(&rbsp);
     let sps_video_parameter_set_id = br.read_bits(4)? as u8;
@@ -3242,6 +3249,11 @@ fn parse_h265_sps(nal_body: &[u8]) -> Result<ParsedH265Sps> {
     }
     let pic_width_in_luma_samples = br.read_ue()?;
     let pic_height_in_luma_samples = br.read_ue()?;
+    if pic_width_in_luma_samples == 0 || pic_height_in_luma_samples == 0 {
+        bail!(
+            "H.265 SPS picture dimensions must be non-zero ({pic_width_in_luma_samples}x{pic_height_in_luma_samples})."
+        );
+    }
     let conf_win = br.read_bool()?;
     flags.set_conformance_window_flag(u32::from(conf_win));
     let (conf_l, conf_r, conf_t, conf_b) = if conf_win {
@@ -3336,7 +3348,7 @@ fn parse_h265_sps(nal_body: &[u8]) -> Result<ParsedH265Sps> {
     })
 }
 
-fn parse_h265_pps(nal_body: &[u8]) -> Result<ParsedH265Pps> {
+pub fn parse_h265_pps(nal_body: &[u8]) -> Result<ParsedH265Pps> {
     let rbsp = unescape_rbsp(nal_body);
     let mut br = BitReader::new(&rbsp);
     let pps_id = br.read_ue()? as u8;
@@ -3465,10 +3477,7 @@ fn parse_h265_pps(nal_body: &[u8]) -> Result<ParsedH265Pps> {
 
 /// Parses an H.265 Annex-B access unit into VPS/SPS/PPS updates, picture info,
 /// and slice segment byte offsets relative to `payload`.
-pub(crate) fn parse_h265_access_unit(
-    payload: &[u8],
-    ctx: &H265ParseContext,
-) -> Result<ParsedH265Frame> {
+pub fn parse_h265_access_unit(payload: &[u8], ctx: &H265ParseContext) -> Result<ParsedH265Frame> {
     let nalus = split_annex_b_nalus(payload)?;
     let mut new_vps = None;
     let mut new_sps = None;
@@ -3704,7 +3713,7 @@ pub(crate) fn parse_h265_access_unit(
 /// SPS `coded_extent`, or H.265 SPS `pic_{width,height}_in_luma_samples`) so
 /// `VulkanVideoDecoderSession` sizes `max_coded_extent` / DPB / exported NV12
 /// slots to cover server-side encoder alignment padding (`SM1`).
-pub(crate) fn peek_bitstream_coded_extent(codec: VideoCodec, payload: &[u8]) -> Option<(u32, u32)> {
+pub fn peek_bitstream_coded_extent(codec: VideoCodec, payload: &[u8]) -> Option<(u32, u32)> {
     match codec {
         VideoCodec::Av1 => {
             let mut pos = 0usize;

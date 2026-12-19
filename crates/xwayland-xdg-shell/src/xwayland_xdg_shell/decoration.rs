@@ -38,14 +38,14 @@ use crate::xwayland_xdg_shell::xsurface_from_client_surface;
 /// Window-decoration and window-management capabilities derived from an X11
 /// window's `_MOTIF_WM_HINTS` property.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(crate) struct MotifDecorationPolicy {
-    pub(crate) wants_wm_decorations: bool,
-    pub(crate) resizable: bool,
-    pub(crate) movable: bool,
-    pub(crate) allow_minimize: bool,
-    pub(crate) allow_maximize: bool,
-    pub(crate) allow_menu: bool,
-    pub(crate) allow_close: bool,
+pub struct MotifDecorationPolicy {
+    pub wants_wm_decorations: bool,
+    pub resizable: bool,
+    pub movable: bool,
+    pub allow_minimize: bool,
+    pub allow_maximize: bool,
+    pub allow_menu: bool,
+    pub allow_close: bool,
 }
 
 const ALL_MWM_DECOR_PARTS: MwmDecorationsHint = MwmDecorationsHint::BORDER
@@ -84,7 +84,7 @@ pub(crate) fn effective_mwm_functions(functions: Option<MwmFunctionsHint>) -> Mw
 impl MotifDecorationPolicy {
     /// Evaluates `_MOTIF_WM_HINTS`, honoring Motif `MWM_DECOR_ALL` /
     /// `MWM_FUNC_ALL` exclusion semantics.
-    pub(crate) fn from_hints(hints: &MwmHints) -> Self {
+    pub fn from_hints(hints: &MwmHints) -> Self {
         let decor = effective_mwm_decorations(hints.decorations);
         let funcs = effective_mwm_functions(hints.functions);
         Self {
@@ -112,7 +112,7 @@ impl MotifDecorationPolicy {
         policy
     }
 
-    pub(crate) fn filter_wm_capabilities(
+    pub fn filter_wm_capabilities(
         &self,
         mut capabilities: WindowManagerCapabilities,
     ) -> WindowManagerCapabilities {
@@ -128,7 +128,7 @@ impl MotifDecorationPolicy {
         capabilities
     }
 
-    pub(crate) fn allows_frame_action(&self, action: &FrameAction) -> bool {
+    pub fn allows_frame_action(&self, action: &FrameAction) -> bool {
         match action {
             FrameAction::Move => self.movable,
             FrameAction::Resize(_) => self.resizable,

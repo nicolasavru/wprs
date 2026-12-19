@@ -26,6 +26,7 @@ default-members = [
     "crates/wprs-web-session",
 ]
 exclude = [
+    "fuzz",
     "wlcs",
     "fidofwd",
     "audiofwd",

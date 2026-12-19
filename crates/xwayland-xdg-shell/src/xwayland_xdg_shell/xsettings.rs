@@ -295,7 +295,7 @@ impl XftSettings {
 
 /// Wire byte order used by the XSETTINGS 0.5 binary property format.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum XSettingsByteOrder {
+pub enum XSettingsByteOrder {
     LsbFirst,
     MsbFirst,
 }
@@ -340,8 +340,7 @@ impl XSettingsByteOrder {
 
 /// Typed value stored in an [`XSettingsStore`].
 #[derive(Debug, Clone, Eq, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum XSettingsValue {
+pub enum XSettingsValue {
     Integer(i32),
     String(String),
     Color([u16; 4]),
@@ -370,7 +369,7 @@ const fn pad4(len: usize) -> usize {
 /// Deterministic, sorted XSETTINGS 0.5 state table tracking per-key
 /// `last_change_serial` and bumping the global serial once per mutated batch.
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
-pub(crate) struct XSettingsStore {
+pub struct XSettingsStore {
     serial: u32,
     entries: BTreeMap<String, XSettingsEntry>,
 }
@@ -384,7 +383,7 @@ impl XSettingsStore {
     /// Synchronizes all keys in `desired` (inserting/updating `Some`, removing
     /// `None`). Returns `true` when at least one entry changed and increments
     /// `serial` once for the batch.
-    pub(crate) fn sync_entries(&mut self, desired: &[(&str, Option<XSettingsValue>)]) -> bool {
+    pub fn sync_entries(&mut self, desired: &[(&str, Option<XSettingsValue>)]) -> bool {
         let next_serial = self.serial.wrapping_add(1);
         let mut changed = false;
         for (name, value) in desired {
@@ -419,7 +418,7 @@ impl XSettingsStore {
     }
 
     /// Encodes the store in XSETTINGS 0.5 binary format using `byte_order`.
-    pub(crate) fn encode(&self, byte_order: XSettingsByteOrder) -> Vec<u8> {
+    pub fn encode(&self, byte_order: XSettingsByteOrder) -> Vec<u8> {
         let mut out = Vec::with_capacity(12 + self.entries.len() * 32);
         out.push(byte_order.as_byte());
         out.extend_from_slice(&[0u8; 3]);
@@ -474,7 +473,7 @@ fn sanitize_xresource_value(value: &str) -> String {
 /// Merges `entries` (`(key, value)`) into an existing `RESOURCE_MANAGER`
 /// string, replacing and deduplicating matching keys while preserving unrelated
 /// user properties, comments, and blank lines.
-pub(crate) fn merge_resource_manager(existing: &str, entries: &[(&str, &str)]) -> String {
+pub fn merge_resource_manager(existing: &str, entries: &[(&str, &str)]) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut replaced = vec![false; entries.len()];
     for line in existing.lines() {

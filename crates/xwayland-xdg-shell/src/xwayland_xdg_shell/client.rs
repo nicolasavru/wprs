@@ -369,7 +369,7 @@ fn configure_popup_positioner(
 /// surface of logical dimensions `(width, height)`, returning `(0, 0, 0, 0)`
 /// whenever the extents are non-positive or would reduce the visible window
 /// geometry width or height below 1 pixel.
-pub(crate) fn validated_gtk_frame_extents(
+pub fn validated_gtk_frame_extents(
     left: i32,
     right: i32,
     top: i32,
@@ -391,7 +391,7 @@ pub(crate) fn validated_gtk_frame_extents(
 /// border delta `(dx, dy)` (positive when adding `AdwaitaFrame` borders,
 /// negative when subtracting `_GTK_FRAME_EXTENTS` shadow insets), preserving
 /// `0` as "unconstrained" and clamping adjusted positive axes to `>= 1`.
-pub(crate) fn adjust_xdg_size_hints_delta(
+pub fn adjust_xdg_size_hints_delta(
     min_size: Option<(u32, u32)>,
     max_size: Option<(u32, u32)>,
     dx: i32,
@@ -497,7 +497,7 @@ pub(crate) fn window_decorations_for_mode(mode: DecorationMode) -> WindowDecorat
 /// / `set_max_size`: clamps negatives to `0` and ensures a non-zero max bound is
 /// never smaller than the corresponding min bound (which is an xdg-shell
 /// protocol error).
-pub(crate) fn sanitize_xdg_size_hints(
+pub fn sanitize_xdg_size_hints(
     min_size: Option<(i32, i32)>,
     max_size: Option<(i32, i32)>,
 ) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
