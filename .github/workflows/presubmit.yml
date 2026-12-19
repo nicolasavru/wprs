@@ -34,7 +34,7 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake nasm libegl1 libegl-mesa0 libgles2 dbus-daemon pipewire-bin
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake nasm libegl1 libegl-mesa0 libgles2 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers dbus-daemon pipewire-bin
       - run: cargo build --workspace --locked --bins --all-features
       - run: cargo test --workspace --locked --all-features
       - run: cargo test -p wprs-replay --examples --locked
@@ -103,7 +103,7 @@ jobs:
         with:
           toolchain: nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme llvm libegl1 libegl-mesa0 libgles2 pipewire-bin
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme llvm libegl1 libegl-mesa0 libgles2 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers pipewire-bin
       # `crates/speshka/build.rs` and `crates/wprsd/build.rs` detect
       # `-Z sanitizer=address` in CARGO_ENCODED_RUSTFLAGS and compile their C
       # shims with `-fsanitize=address,undefined -fno-sanitize-recover=all`.
@@ -119,8 +119,8 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=0:allow_user_segv_handler=1:symbolize=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          cargo +nightly build --workspace --locked --target x86_64-unknown-linux-gnu --bins
-          cargo +nightly test --workspace --locked --target x86_64-unknown-linux-gnu --lib
+          cargo +nightly build --workspace --locked --target x86_64-unknown-linux-gnu --bins --all-features
+          cargo +nightly test --workspace --locked --target x86_64-unknown-linux-gnu --lib --all-features
           cargo +nightly test -p wprs-e2e --locked --target x86_64-unknown-linux-gnu --test e2e -- --test-threads=4
       - name: LSan (non-Wayland-backend unit tests & C shims)
         env:
@@ -367,7 +367,7 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake libegl1 libegl-mesa0 libgles2 dbus-daemon pipewire-bin
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake libegl1 libegl-mesa0 libgles2 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers dbus-daemon pipewire-bin
       - run: cargo build --workspace --locked --bins --all-features
       - run: cargo test --workspace --locked --all-features
       - run: cargo test -p wprs-replay --examples --locked

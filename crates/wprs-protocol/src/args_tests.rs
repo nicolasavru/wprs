@@ -386,6 +386,8 @@ fn test_dmabuf_mode_and_render_node_cli_and_ron_parsing() {
     for (s, expected) in [
         ("auto", DmabufMode::Auto),
         ("on", DmabufMode::On),
+        ("gles", DmabufMode::Gles),
+        ("vulkan", DmabufMode::Vulkan),
         ("off", DmabufMode::Off),
     ] {
         assert_eq!(DmabufMode::from_str(s).unwrap(), expected);
@@ -402,7 +404,9 @@ fn test_dmabuf_mode_and_render_node_cli_and_ron_parsing() {
             expected
         );
     }
-    for bad in ["", "true", "false", "Auto", "ON", "disabled", "yes"] {
+    for bad in [
+        "", "true", "false", "Auto", "ON", "GLES", "Vulkan", "disabled", "yes",
+    ] {
         assert!(DmabufMode::from_str(bad).is_err());
     }
     assert!(ron::from_str::<DmabufMode>("Bogus").is_err());
@@ -420,6 +424,16 @@ fn test_dmabuf_mode_and_render_node_cli_and_ron_parsing() {
     assert_eq!(
         opts.from_str::<Wrapper>("(dmabuf: \"on\")").unwrap().dmabuf,
         Some(DmabufMode::On)
+    );
+    assert_eq!(
+        opts.from_str::<Wrapper>("(dmabuf: Gles)").unwrap().dmabuf,
+        Some(DmabufMode::Gles)
+    );
+    assert_eq!(
+        opts.from_str::<Wrapper>("(dmabuf: \"vulkan\")")
+            .unwrap()
+            .dmabuf,
+        Some(DmabufMode::Vulkan)
     );
     assert_eq!(
         opts.from_str::<Wrapper>("(dmabuf: Off)").unwrap().dmabuf,
@@ -440,6 +454,22 @@ fn test_dmabuf_mode_and_render_node_cli_and_ron_parsing() {
     assert_eq!(
         mode_opts.run_inner(&["--dmabuf", "on"][..]).unwrap(),
         Some(DmabufMode::On)
+    );
+    assert_eq!(
+        mode_opts.run_inner(&["--dmabuf", "gles"][..]).unwrap(),
+        Some(DmabufMode::Gles)
+    );
+    assert_eq!(
+        mode_opts
+            .run_inner(&["--dmabuf-backend", "vulkan"][..])
+            .unwrap(),
+        Some(DmabufMode::Vulkan)
+    );
+    assert_eq!(
+        mode_opts
+            .run_inner(&["--dmabuf-backend", "gles"][..])
+            .unwrap(),
+        Some(DmabufMode::Gles)
     );
     assert_eq!(
         mode_opts.run_inner(&["--dmabuf", "off"][..]).unwrap(),
