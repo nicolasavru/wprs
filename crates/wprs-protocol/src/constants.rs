@@ -36,3 +36,30 @@ pub const MAX_DORMANT_COMPRESS_PER_TICK: usize = 2;
 /// as WAN-constrained for progressive idle-sharpening budgets and `16 KiB`
 /// outbound `Bulk` transfer chunking.
 pub const WAN_CONSTRAINED_MIN_RTT: Duration = Duration::from_millis(10);
+
+/// Maximum permitted byte length of a `Request::ServerInfo` JSON payload
+/// accepted by `wprsc` from `wprsd`.
+pub const MAX_SERVER_INFO_JSON_BYTES: usize = 128 * 1024;
+
+/// Maximum file payload bytes carried per wire `FileDropMessage::FileChunk`.
+pub const FILE_DND_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum number of files permitted in a single cross-machine file drop.
+pub const MAX_FILE_DND_FILE_COUNT: usize = 32;
+
+/// Maximum size in bytes of any individual dropped file (64 MiB).
+pub const MAX_FILE_DND_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum aggregate size in bytes across all files in a single drop (128 MiB).
+pub const MAX_FILE_DND_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum accepted length in bytes for both raw and canonicalized open-URL
+/// strings.
+pub const MAX_OPEN_URL_LEN: usize = 8192;
+
+/// Maximum length in bytes of an `OpenUrlResult` error message transmitted over
+/// the wire or returned over a control socket.
+pub const MAX_OPEN_URL_ERROR_LEN: usize = 512;
+
+/// Maximum permitted byte length of a runtime log filter specification.
+pub const MAX_LOG_FILTER_BYTES: usize = 4096;

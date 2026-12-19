@@ -87,19 +87,10 @@ pub const MIME_GNOME_COPIED_FILES: &str = "x-special/gnome-copied-files";
 /// Maximum raw URI-list bytes read from a drag source pipe before parsing (64 KiB).
 pub const MAX_FILE_DND_URI_LIST_BYTES: usize = 64 * 1024;
 
-/// Maximum file payload bytes carried per wire [`FileDropMessage::FileChunk`]
-/// (64 KiB, yielding to `High`/`Normal` traffic at every chunk boundary and
-/// staying well below `ObjectDecompressor`'s 64 MiB frame cap).
-pub const FILE_DND_CHUNK_BYTES: usize = 64 * 1024;
-
-/// Maximum number of files permitted in a single cross-machine file drop.
-pub const MAX_FILE_DND_FILE_COUNT: usize = 32;
-
-/// Maximum size in bytes of any individual dropped file (64 MiB).
-pub const MAX_FILE_DND_FILE_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Maximum aggregate size in bytes across all files in a single drop (128 MiB).
-pub const MAX_FILE_DND_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+pub use crate::constants::FILE_DND_CHUNK_BYTES;
+pub use crate::constants::MAX_FILE_DND_FILE_BYTES;
+pub use crate::constants::MAX_FILE_DND_FILE_COUNT;
+pub use crate::constants::MAX_FILE_DND_TOTAL_BYTES;
 
 /// Maximum aggregate staged bytes retained across completed drops before LRU
 /// eviction (256 MiB).

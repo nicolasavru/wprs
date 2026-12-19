@@ -3398,3 +3398,251 @@ fn test_raw_buffer_bounded_tile_channel_backpressure() {
     producer.join().unwrap();
     assert!(done.load(Ordering::Acquire));
 }
+
+#[test]
+fn test_peek_raw_buffer_header_len_all_sections_and_partial_prefixes() {
+    let header = RawBufferHeader {
+        frame_seq: 42,
+        client: 7,
+        surface: 9,
+        metadata: BufferMetadata {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: BufferFormat::Argb8888,
+        },
+        incremental: true,
+        copy_rects: vec![CopyRect {
+            src_x: 0,
+            src_y: 16,
+            dst_x: 0,
+            dst_y: 0,
+            w: 128,
+            h: 128,
+        }],
+        reset_tile_cache: Some(TileCacheConfig::new(1024 * 1024, 64).unwrap()),
+        dict_ops: vec![
+            BandDictOp::Define {
+                dict_id: 3,
+                kind: BandDictKind::RawContent,
+                meta: BandDictMeta {
+                    dict_bg: [10, 20, 30],
+                    dict_pad_h: 8,
+                },
+                data: EncodedBytes::Uncompressed(vec![0xAB; 32]),
+            },
+            BandDictOp::Retire { dict_id: 2 },
+        ],
+        cache_seq: 11,
+        tile_rects: vec![
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+            TileRect {
+                x: 128,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+        ],
+    };
+    let mut wire = Vec::new();
+    header.framed_write(&mut wire).unwrap();
+
+    // Every strict prefix returns Ok(None); exact and with trailing bytes return exact len.
+    for prefix_len in 0..wire.len() {
+        assert_eq!(
+            peek_raw_buffer_header_len(&wire[..prefix_len]).unwrap(),
+            None,
+            "prefix_len={prefix_len}"
+        );
+    }
+    assert_eq!(peek_raw_buffer_header_len(&wire).unwrap(), Some(wire.len()));
+    let mut with_tail = wire.clone();
+    with_tail.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(
+        peek_raw_buffer_header_len(&with_tail).unwrap(),
+        Some(wire.len())
+    );
+
+    // Invalid flags fail immediately without needing the rest of the header.
+    let mut bad_flags = wire.clone();
+    bad_flags[37] = 0x80;
+    assert!(peek_raw_buffer_header_len(&bad_flags[..RAW_BUFFER_HEADER_LEN]).is_err());
+
+    // CopyRects flag without incremental fails immediately.
+    let mut bad_copy = wire.clone();
+    bad_copy[37] = HEADER_FLAG_COPY_RECTS;
+    assert!(peek_raw_buffer_header_len(&bad_copy[..RAW_BUFFER_HEADER_LEN]).is_err());
+}
+
+#[test]
+fn test_peek_compressed_tile_len_all_payload_variants() {
+    let rect_small = TileRect {
+        x: 0,
+        y: 0,
+        w: 32,
+        h: 32,
+    };
+    let rect_split = TileRect {
+        x: 0,
+        y: 0,
+        w: 256,
+        h: 256,
+    };
+    let tile_rects = [rect_small, rect_split];
+    let n_px = 32 * 32;
+    let is_rep_stateless = vec![0u8; 32usize.div_ceil(8)];
+    let plan = BandRepRowPlan::from_wire_bytes(32, 32, &is_rep_stateless).unwrap();
+    let band_stream = vec![0x55u8; plan.min_stream_len];
+    let dict_plan = BandRepRowPlan::from_wire_bytes_dict_bounds(32, 32, &is_rep_stateless).unwrap();
+    let dict_stream = vec![0x66u8; dict_plan.min_stream_len];
+
+    let tiles = vec![
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: Some(CachePut::small(7)),
+            payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0x80])),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: Some(CachePut::main(9)),
+            payload: TilePayload::Leaf(LeafPayload::Palette {
+                has_alpha: true,
+                palette: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                data: EncodedBytes::Uncompressed(vec![0u8; packed_palette_indices_len(n_px, 2)]),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::AosZstd {
+                predictors: vec![0u8; 32usize.div_ceil(4)],
+                color: EncodedBytes::Uncompressed(vec![0u8; n_px * 3]),
+                alpha: AlphaChannel::Constant(0x7F),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                quality: JpegQuality::new(80).unwrap(),
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                alpha: AlphaChannel::Uncompressed(vec![0xCC; n_px]),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                dict_id: 0,
+                is_rep: is_rep_stateless.clone(),
+                fallback_bg: plan.needs_fallback_bg.then_some([1, 2, 3]),
+                color: EncodedBytes::Uncompressed(band_stream),
+                alpha: AlphaChannel::Omitted,
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                dict_id: 5,
+                is_rep: is_rep_stateless,
+                fallback_bg: None,
+                color: EncodedBytes::Uncompressed(dict_stream),
+                alpha: AlphaChannel::Constant(0xAA),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::StripRans {
+                data: vec![0x42; 16],
+                alpha: AlphaChannel::Omitted,
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::CacheHit(CacheHitRef {
+                slot_id: 12,
+                region: CacheHitRegion::Full,
+            }),
+        },
+        CompressedTile {
+            tile_idx: 1,
+            cache_put: Some(CachePut::small(15)),
+            payload: TilePayload::Split(vec![
+                SubTile {
+                    rect: TileRect {
+                        x: 0,
+                        y: 0,
+                        w: 128,
+                        h: 256,
+                    },
+                    payload: LeafPayload::Solid([10, 20, 30, 0xFF]),
+                },
+                SubTile {
+                    rect: TileRect {
+                        x: 128,
+                        y: 0,
+                        w: 128,
+                        h: 256,
+                    },
+                    payload: LeafPayload::Solid([40, 50, 60, 0x90]),
+                },
+            ]),
+        },
+    ];
+
+    for (idx, tile) in tiles.iter().enumerate() {
+        let rect = tile_rects[tile.tile_idx as usize];
+        let mut wire = Vec::new();
+        tile.write_framed(rect, true, &mut wire).unwrap();
+        // Check a representative spread of truncated prefixes (fast under Miri).
+        for prefix_len in [
+            0,
+            1,
+            3,
+            4,
+            5,
+            wire.len() / 2,
+            wire.len().saturating_sub(2),
+            wire.len() - 1,
+        ] {
+            if prefix_len < wire.len() {
+                assert_eq!(
+                    peek_compressed_tile_len(&wire[..prefix_len], &tile_rects, true).unwrap(),
+                    None,
+                    "case {idx} prefix_len={prefix_len}"
+                );
+            }
+        }
+        assert_eq!(
+            peek_compressed_tile_len(&wire, &tile_rects, true).unwrap(),
+            Some(wire.len()),
+            "case {idx} exact len"
+        );
+        let mut with_tail = wire.clone();
+        with_tail.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            peek_compressed_tile_len(&with_tail, &tile_rects, true).unwrap(),
+            Some(wire.len()),
+            "case {idx} with tail"
+        );
+    }
+
+    // Out-of-bounds tile_idx and invalid tag fail immediately.
+    assert!(peek_compressed_tile_len(&99u32.to_be_bytes(), &tile_rects, true).is_err());
+    let mut bad_tag = 0u32.to_be_bytes().to_vec();
+    bad_tag.push(0x3F);
+    assert!(peek_compressed_tile_len(&bad_tag, &tile_rects, true).is_err());
+}

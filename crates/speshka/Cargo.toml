@@ -10,7 +10,6 @@ build = "build.rs"
 anyhow.workspace = true
 bytemuck.workspace = true
 bytes.workspace = true
-crossbeam-channel.workspace = true
 enum-as-inner.workspace = true
 hashbrown.workspace = true
 num_enum.workspace = true
@@ -18,9 +17,15 @@ static_assertions.workspace = true
 tracing.workspace = true
 turbojpeg-sys = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
+zune-jpeg = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+anyhow = { workspace = true, features = ["std"] }
+crossbeam-channel.workspace = true
 getrandom.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tracing = { workspace = true, features = ["release_max_level_off"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
@@ -41,6 +46,10 @@ encode = ["dep:zstd"]
 decode = ["dep:zstd"]
 # Enables opt-in hybrid TextSafe TurboJPEG encoding/decoding via `jpeg_dqt_shim.c`.
 jpeg = ["dep:turbojpeg-sys", "dep:cc"]
+# Enables pure-Rust abbreviated JPEG tile decoding (`zune-jpeg`) alongside `decode`.
+pure-rust-decode = ["decode", "dep:zune-jpeg"]
+# Convenience umbrella for `wasm32-unknown-unknown` builds (C `libzstd` + `zune-jpeg`).
+wasm = ["pure-rust-decode"]
 
 [lints]
 workspace = true

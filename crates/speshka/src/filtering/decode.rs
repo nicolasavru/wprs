@@ -52,9 +52,7 @@ use crate::filtering::view::DisjointImageMut;
 use crate::filtering::view::TileViewMut;
 use crate::format::AlphaChannel;
 use crate::format::BandDictMeta;
-use crate::format::BandDictOp;
 use crate::format::BufferFormat;
-use crate::format::BufferMetadata;
 use crate::format::CacheHitRegion;
 use crate::format::CompressedTile;
 use crate::format::CompressedTiles;
@@ -63,15 +61,14 @@ use crate::format::JpegQuality;
 use crate::format::LeafPayload;
 use crate::format::RawBufferHeader;
 use crate::format::TILE_PIXELS;
-use crate::format::TileCacheConfig;
 use crate::format::TileOverlayKind;
 use crate::format::TileOverlaySpan;
 use crate::format::TilePayload;
 use crate::format::TileRect;
+use crate::format::ValidatedHeader;
 use crate::format::ValidatedTileStream;
 use crate::format::validate_raw_buffer_header;
 use crate::format::validate_split_rects;
-use crate::format::validate_tile_rects;
 use crate::prelude::*;
 use crate::sharding_compression::DecompressorWorkerState;
 use crate::sharding_compression::ShardingDecompressor;
@@ -239,7 +236,7 @@ pub(super) fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
     }
 }
 
-#[cfg(feature = "jpeg")]
+#[cfg(any(feature = "jpeg", feature = "pure-rust-decode"))]
 #[inline(always)]
 unsafe fn decode_jpeg_alpha_rows_with<K: AosKernel, const STREAM: bool, const CONST_ALPHA: bool>(
     kernel: K,
@@ -401,7 +398,7 @@ pub(super) fn decode_alpha_rows_in_place(
     }
 }
 
-#[cfg(feature = "jpeg")]
+#[cfg(any(feature = "jpeg", feature = "pure-rust-decode"))]
 struct DecodeJpegAlphaRows<'a, const STREAM: bool, const CONST_ALPHA: bool> {
     a_filt: &'a [u8],
     const_alpha: u8,
@@ -411,7 +408,7 @@ struct DecodeJpegAlphaRows<'a, const STREAM: bool, const CONST_ALPHA: bool> {
     alpha_row_b: &'a mut Vec<u8>,
 }
 
-#[cfg(feature = "jpeg")]
+#[cfg(any(feature = "jpeg", feature = "pure-rust-decode"))]
 impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
     for DecodeJpegAlphaRows<'_, STREAM, CONST_ALPHA>
 {
@@ -449,7 +446,7 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
     }
 }
 
-#[cfg(feature = "jpeg")]
+#[cfg(any(feature = "jpeg", feature = "pure-rust-decode"))]
 #[inline(never)]
 fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
@@ -600,7 +597,7 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     Ok(stream_rows)
 }
 
-#[cfg(not(feature = "jpeg"))]
+#[cfg(not(any(feature = "jpeg", feature = "pure-rust-decode")))]
 fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     _tier: arch::Tier,
     _allow_stream: bool,
@@ -610,7 +607,7 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     _dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     _state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
-    bail!("JPEG tile decoding requires the `jpeg` feature")
+    bail!("JPEG tile decoding requires the `jpeg` or `pure-rust-decode` feature")
 }
 
 /// # Safety
@@ -2084,32 +2081,57 @@ unsafe fn run_step2_hits(
     Ok(())
 }
 
-/// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel using
-/// the specified SIMD `tier`. When `output_buf` is `None`, runs in puts-only
-/// lockstep mode applying cache resets, `CacheHit` frequency bumps, and
-/// `CachePut` L2 admissions into `tile_cache` without touching any surface
-/// buffer.
-///
-/// # Safety
-/// Caller must have validated `metadata` and verified every rect in
-/// `tile_rects` via [`validate_tile_rects`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
+/// Execution mode for [`unfilter_tiles_parallel_with_tier`], encoding the
+/// required output buffer and [`ClientTileCache`] invariants in the type system.
+pub(crate) enum TileDecodeMode<'buf, 'cache> {
+    /// Decodes all non-hit tiles into `output_buf`, resolves `CacheHit`s, and
+    /// commits S3-FIFO state when `tile_cache` is `Some`.
+    Full {
+        output_buf: &'buf mut [u8],
+        tile_cache: Option<&'cache mut ClientTileCache>,
+    },
+    /// Applies header cache resets, validates `CacheHit`s, and commits
+    /// `CachePut` L2 admissions without touching any pixel buffer.
+    PutsOnly {
+        tile_cache: &'cache mut ClientTileCache,
+    },
+    /// Skips decoding non-hit tiles (already decoded externally into
+    /// `output_buf`), captures `CachePut`s, resolves `CacheHit`s into
+    /// `output_buf`, and commits S3-FIFO state in lockstep.
+    CacheHitsAndPutsOnly {
+        output_buf: &'buf mut [u8],
+        tile_cache: &'cache mut ClientTileCache,
+    },
+}
+
+/// Decodes a validated set of pairwise-disjoint tiles in parallel using the
+/// specified SIMD `tier` and [`TileDecodeMode`].
+pub(crate) fn unfilter_tiles_parallel_with_tier<'a>(
     tier: arch::Tier,
     decompressor: &mut ShardingDecompressor,
-    metadata: BufferMetadata,
+    validated: ValidatedHeader<'_>,
     output_stride: usize,
-    reset_tile_cache: Option<TileCacheConfig>,
-    dict_ops: &[BandDictOp],
-    tile_rects: &[TileRect],
-    output_buf: Option<&mut [u8]>,
-    mut tile_cache: Option<&mut ClientTileCache>,
+    mode: TileDecodeMode<'_, '_>,
     next_tile: impl Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
 ) -> Result<()> {
-    let puts_only = output_buf.is_none();
-    if puts_only && tile_cache.is_none() {
-        bail!("Puts-only decode requires ClientTileCache.");
-    }
+    let metadata = validated.metadata();
+    let reset_tile_cache = validated.reset_tile_cache();
+    let dict_ops = validated.dict_ops();
+    let tile_rects = validated.tile_rects();
+    let skip_non_hit_decode = !matches!(mode, TileDecodeMode::Full { .. });
+    let resolve_hits_into_frame = !matches!(mode, TileDecodeMode::PutsOnly { .. });
+    let (output_buf, mut tile_cache) = match mode {
+        TileDecodeMode::Full {
+            output_buf,
+            tile_cache,
+        } => (Some(output_buf), tile_cache),
+        TileDecodeMode::PutsOnly { tile_cache } => (None, Some(tile_cache)),
+        TileDecodeMode::CacheHitsAndPutsOnly {
+            output_buf,
+            tile_cache,
+        } => (Some(output_buf), Some(tile_cache)),
+    };
+
     if let Some(cache) = tile_cache.as_deref_mut() {
         cache
             .apply_header_ops(reset_tile_cache, dict_ops)
@@ -2138,9 +2160,9 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
             let stride_px = output_stride / 4;
             let aos: &mut [Vec4u8] = bytemuck::cast_slice_mut(&mut buf[..output_byte_len]);
             // SAFETY: Every decode path writes initialized `Vec4u8` pixels only.
-            unsafe { DisjointImageMut::from_slice(aos, stride_px).as_uninit() }
+            Some(unsafe { DisjointImageMut::from_slice(aos, stride_px).as_uninit() })
         },
-        None => DisjointImageMut::dangling(),
+        None => None,
     };
 
     let n_tiles = tile_rects.len();
@@ -2153,9 +2175,10 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
     }
 
     let has_alpha = metadata.format == BufferFormat::Argb8888;
-    // Every `tile_rects` entry was validated in-bounds and pairwise disjoint
-    // upfront; an atomic slot per index rejects duplicate or out-of-range
-    // `tile_idx` without mutex contention before any worker writes `frame`.
+    // `ValidatedHeader` proves every `tile_rects` entry is in-bounds and
+    // pairwise disjoint; an atomic slot per index rejects duplicate or
+    // out-of-range `tile_idx` without mutex contention before any worker writes
+    // `frame`.
     let claimed: Vec<AtomicBool> = (0..n_tiles).map(|_| AtomicBool::new(false)).collect();
     let completed = AtomicUsize::new(0);
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
@@ -2188,10 +2211,10 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
         });
         let next_tile_dyn: &TileSource<'a, '_> = &next_tile;
 
-        if puts_only {
+        if skip_non_hit_decode {
             let ctx = cache_ctx
                 .as_ref()
-                .expect("validated ClientTileCache for puts_only above");
+                .expect("PutsOnly and CacheHitsAndPutsOnly always provide ClientTileCache");
             decompressor.pool.execute(n_tiles, |_| {
                 while let Some(item) = next_tile_dyn() {
                     match validate_and_record_puts_only_tile(
@@ -2211,8 +2234,10 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
                 }
             });
         } else {
+            let frame = frame.expect("Full mode always provides output_buf");
             decompressor.pool.execute(n_tiles, |state| {
-                // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
+                // SAFETY: `ValidatedHeader` proved `tile_rects` are in-bounds
+                // within `frame` and pairwise disjoint.
                 unsafe {
                     if has_alpha {
                         tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<true> {
@@ -2295,13 +2320,11 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
                     cache,
                     pending_slots: &pending_slots,
                 };
-                if puts_only {
-                    pending_guard
-                        .cache
-                        .validate_puts_only_hits(&hit_refs)
-                        .location(loc!())
-                } else {
-                    // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
+                if resolve_hits_into_frame {
+                    let frame =
+                        frame.expect("Full and CacheHitsAndPutsOnly always provide output_buf");
+                    // SAFETY: `ValidatedHeader` proved `tile_rects` are
+                    // in-bounds within `frame` and pairwise disjoint.
                     unsafe {
                         run_step2_hits(
                             tier,
@@ -2315,6 +2338,11 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
                             hit_count,
                         )
                     }
+                } else {
+                    pending_guard
+                        .cache
+                        .validate_puts_only_hits(&hit_refs)
+                        .location(loc!())
                 }
             };
             step2_res?;
@@ -2334,38 +2362,45 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
     Ok(())
 }
 
-/// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel.
-///
-/// # Safety
-/// Caller must have validated `metadata` and verified every rect in
-/// `tile_rects` via [`validate_tile_rects`].
-#[allow(clippy::too_many_arguments)]
-unsafe fn unfilter_tiles_parallel<'a>(
+/// Decodes a validated set of pairwise-disjoint tiles in parallel using the
+/// detected SIMD tier.
+fn unfilter_tiles_parallel<'a>(
     decompressor: &mut ShardingDecompressor,
-    metadata: BufferMetadata,
+    validated: ValidatedHeader<'_>,
     output_stride: usize,
-    reset_tile_cache: Option<TileCacheConfig>,
-    dict_ops: &[BandDictOp],
-    tile_rects: &[TileRect],
-    output_buf: Option<&mut [u8]>,
-    tile_cache: Option<&mut ClientTileCache>,
+    mode: TileDecodeMode<'_, '_>,
     next_tile: impl Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
 ) -> Result<()> {
-    // SAFETY: Caller upholds `unfilter_tiles_parallel_with_tier` invariants.
-    unsafe {
-        unfilter_tiles_parallel_with_tier(
-            arch::Tier::detect(),
-            decompressor,
-            metadata,
-            output_stride,
-            reset_tile_cache,
-            dict_ops,
-            tile_rects,
-            output_buf,
-            tile_cache,
-            next_tile,
-        )
+    unfilter_tiles_parallel_with_tier(
+        arch::Tier::detect(),
+        decompressor,
+        validated,
+        output_stride,
+        mode,
+        next_tile,
+    )
+}
+
+fn unfilter_tile_slice(
+    decompressor: &mut ShardingDecompressor,
+    validated: ValidatedHeader<'_>,
+    tiles: &[CompressedTile],
+    output_stride: usize,
+    mode: TileDecodeMode<'_, '_>,
+) -> Result<()> {
+    if tiles.len() != validated.tile_rects().len() {
+        bail!(
+            "tiles len {} != tile_rects len {}",
+            tiles.len(),
+            validated.tile_rects().len(),
+        );
     }
+    let n_tiles = tiles.len();
+    let next_idx = AtomicUsize::new(0);
+    unfilter_tiles_parallel(decompressor, validated, output_stride, mode, || {
+        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+        (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles[i])))
+    })
 }
 
 #[inline]
@@ -2422,22 +2457,17 @@ pub fn decompress_and_unfilter_streaming_with_stride(
     output_stride: usize,
     tile_cache: Option<&mut ClientTileCache>,
 ) -> Result<()> {
-    let header = &validated.stream.header;
-    let tiles_rx = &validated.stream.tiles;
-    // SAFETY: `ValidatedTileStream::new` validated `metadata` and `tile_rects`.
-    unsafe {
-        unfilter_tiles_parallel(
-            decompressor,
-            header.metadata,
-            output_stride,
-            header.reset_tile_cache,
-            &header.dict_ops,
-            &header.tile_rects,
-            Some(output_buf),
+    let tiles_rx = validated.tiles();
+    unfilter_tiles_parallel(
+        decompressor,
+        validated.validated_header(),
+        output_stride,
+        TileDecodeMode::Full {
+            output_buf,
             tile_cache,
-            || tiles_rx.recv().ok().map(|r| r.map(Cow::Owned)),
-        )
-    }
+        },
+        || tiles_rx.recv().ok().map(|r| r.map(Cow::Owned)),
+    )
 }
 
 /// Optional per-tile debug overlay spans and/or raw wire tiles captured while
@@ -2461,47 +2491,43 @@ pub fn decompress_and_unfilter_streaming_with_stride_observed(
     capture_overlay: bool,
     capture_tiles: bool,
 ) -> Result<TileDecodeCapture> {
-    let header = &validated.stream.header;
-    let tiles_rx = &validated.stream.tiles;
+    let header = validated.validated_header();
+    let tiles_rx = validated.tiles();
+    let tile_rects = header.tile_rects();
     let spans = Mutex::new(Vec::with_capacity(if capture_overlay {
-        header.tile_rects.len()
+        tile_rects.len()
     } else {
         0
     }));
     let recorded = Mutex::new(Vec::with_capacity(if capture_tiles {
-        header.tile_rects.len()
+        tile_rects.len()
     } else {
         0
     }));
-    // SAFETY: `ValidatedTileStream::new` validated `metadata` and
-    // `validate_tile_rects(tile_rects, width, height)`.
-    unsafe {
-        unfilter_tiles_parallel(
-            decompressor,
-            header.metadata,
-            output_stride,
-            header.reset_tile_cache,
-            &header.dict_ops,
-            &header.tile_rects,
-            Some(output_buf),
+    unfilter_tiles_parallel(
+        decompressor,
+        header,
+        output_stride,
+        TileDecodeMode::Full {
+            output_buf,
             tile_cache,
-            || {
-                let item = tiles_rx.recv().ok()?;
-                if let Ok(tile) = &item {
-                    if capture_overlay {
-                        record_tile_overlay_spans(tile, &header.tile_rects, &spans);
-                    }
-                    if capture_tiles {
-                        recorded
-                            .lock()
-                            .expect("recorded tile mutex poisoned")
-                            .push(tile.clone());
-                    }
+        },
+        || {
+            let item = tiles_rx.recv().ok()?;
+            if let Ok(tile) = &item {
+                if capture_overlay {
+                    record_tile_overlay_spans(tile, tile_rects, &spans);
                 }
-                Some(item.map(Cow::Owned))
-            },
-        )
-    }?;
+                if capture_tiles {
+                    recorded
+                        .lock()
+                        .expect("recorded tile mutex poisoned")
+                        .push(tile.clone());
+                }
+            }
+            Some(item.map(Cow::Owned))
+        },
+    )?;
     Ok(TileDecodeCapture {
         overlay_spans: spans.into_inner().expect("overlay span mutex poisoned"),
         recorded_tiles: recorded.into_inner().expect("recorded tile mutex poisoned"),
@@ -2546,35 +2572,17 @@ pub fn decompress_and_unfilter_tiles_with_stride(
     output_stride: usize,
     tile_cache: Option<&mut ClientTileCache>,
 ) -> Result<()> {
-    validate_raw_buffer_header(header).location(loc!())?;
-    if tiles.len() != header.tile_rects.len() {
-        bail!(
-            "tiles len {} != tile_rects len {}",
-            tiles.len(),
-            header.tile_rects.len(),
-        );
-    }
-
-    let n_tiles = tiles.len();
-    let next_idx = AtomicUsize::new(0);
-    // SAFETY: `validate_raw_buffer_header(header)` validated `header.metadata`
-    // and `validate_tile_rects(&header.tile_rects, width, height)`.
-    unsafe {
-        unfilter_tiles_parallel(
-            decompressor,
-            header.metadata,
-            output_stride,
-            header.reset_tile_cache,
-            &header.dict_ops,
-            &header.tile_rects,
-            Some(output_buf),
+    let validated = validate_raw_buffer_header(header).location(loc!())?;
+    unfilter_tile_slice(
+        decompressor,
+        validated,
+        tiles,
+        output_stride,
+        TileDecodeMode::Full {
+            output_buf,
             tile_cache,
-            || {
-                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles[i])))
-            },
-        )
-    }
+        },
+    )
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -2584,13 +2592,60 @@ pub fn decompress_and_unfilter_streaming(
     output_buf: &mut [u8],
     tile_cache: Option<&mut ClientTileCache>,
 ) -> Result<()> {
-    let output_stride = validated.stream.header.metadata.stride as usize;
+    let output_stride = validated.metadata().stride as usize;
     decompress_and_unfilter_streaming_with_stride(
         validated,
         decompressor,
         output_buf,
         output_stride,
         tile_cache,
+    )
+}
+
+/// Applies header cache resets, resolves `CacheHit` tiles into `output_buf`,
+/// and commits `CachePut` L2 admissions + S3-FIFO frequency bumps into
+/// `tile_cache` without re-decoding non-hit tiles that were already decoded
+/// externally (for example, by a browser Web Worker pool).
+#[instrument(skip_all, level = "debug")]
+pub fn resolve_cache_hits_and_commit_with_stride(
+    header: &RawBufferHeader,
+    tiles: &[CompressedTile],
+    decompressor: &mut ShardingDecompressor,
+    output_buf: &mut [u8],
+    output_stride: usize,
+    tile_cache: &mut ClientTileCache,
+) -> Result<()> {
+    let validated = validate_raw_buffer_header(header).location(loc!())?;
+    unfilter_tile_slice(
+        decompressor,
+        validated,
+        tiles,
+        output_stride,
+        TileDecodeMode::CacheHitsAndPutsOnly {
+            output_buf,
+            tile_cache,
+        },
+    )
+}
+
+/// Applies header cache resets, validates `CacheHit` references, and commits
+/// `CachePut` L2 admissions + S3-FIFO frequency bumps into `tile_cache` from an
+/// in-memory slice of framed [`CompressedTile`]s without touching any surface
+/// buffer.
+#[instrument(skip_all, level = "debug")]
+pub fn decompress_cache_puts_only_tiles(
+    header: &RawBufferHeader,
+    tiles: &[CompressedTile],
+    decompressor: &mut ShardingDecompressor,
+    tile_cache: &mut ClientTileCache,
+) -> Result<()> {
+    let validated = validate_raw_buffer_header(header).location(loc!())?;
+    unfilter_tile_slice(
+        decompressor,
+        validated,
+        tiles,
+        header.metadata.stride as usize,
+        TileDecodeMode::PutsOnly { tile_cache },
     )
 }
 
@@ -2605,22 +2660,15 @@ pub fn decompress_cache_puts_only(
     decompressor: &mut ShardingDecompressor,
     tile_cache: &mut ClientTileCache,
 ) -> Result<()> {
-    let header = &validated.stream.header;
-    let tiles_rx = &validated.stream.tiles;
-    // SAFETY: `ValidatedTileStream::new` validated `metadata` and `tile_rects`.
-    unsafe {
-        unfilter_tiles_parallel(
-            decompressor,
-            header.metadata,
-            header.metadata.stride as usize,
-            header.reset_tile_cache,
-            &header.dict_ops,
-            &header.tile_rects,
-            None,
-            Some(tile_cache),
-            || tiles_rx.recv().ok().map(|r| r.map(Cow::Owned)),
-        )
-    }
+    let header = validated.validated_header();
+    let tiles_rx = validated.tiles();
+    unfilter_tiles_parallel(
+        decompressor,
+        header,
+        header.metadata().stride as usize,
+        TileDecodeMode::PutsOnly { tile_cache },
+        || tiles_rx.recv().ok().map(|r| r.map(Cow::Owned)),
+    )
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -2629,38 +2677,16 @@ pub fn decompress_and_unfilter(
     decompressor: &mut ShardingDecompressor,
     output_buf: &mut [u8],
 ) -> Result<()> {
-    let total_pixels = tiles.metadata.validate().location(loc!())?;
-    total_pixels
-        .checked_mul(4)
-        .context(loc!(), "pixel count overflow")?;
-    let width = tiles.metadata.width as u32;
-    let height = tiles.metadata.height as u32;
-    validate_tile_rects(&tiles.tile_rects, width, height).location(loc!())?;
-    if tiles.tiles.len() != tiles.tile_rects.len() {
-        bail!(
-            "tiles len {} != tile_rects len {}",
-            tiles.tiles.len(),
-            tiles.tile_rects.len(),
-        );
-    }
-
-    let n_tiles = tiles.tiles.len();
-    let next_idx = AtomicUsize::new(0);
-    // SAFETY: Validated `tiles.metadata` and `validate_tile_rects(&tiles.tile_rects)` above.
-    unsafe {
-        unfilter_tiles_parallel(
-            decompressor,
-            tiles.metadata,
-            tiles.metadata.stride as usize,
-            None,
-            &[],
-            &tiles.tile_rects,
-            Some(output_buf),
-            None,
-            || {
-                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles.tiles[i])))
-            },
-        )
-    }
+    let validated =
+        ValidatedHeader::from_tile_layout(tiles.metadata, &tiles.tile_rects).location(loc!())?;
+    unfilter_tile_slice(
+        decompressor,
+        validated,
+        &tiles.tiles,
+        tiles.metadata.stride as usize,
+        TileDecodeMode::Full {
+            output_buf,
+            tile_cache: None,
+        },
+    )
 }

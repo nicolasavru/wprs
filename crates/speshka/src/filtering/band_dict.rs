@@ -1633,11 +1633,7 @@ impl ZstdCDict {
         )?;
         set_cctx_param(guard.0, zstd_sys::ZSTD_cParameter::ZSTD_c_dictIDFlag, 0)?;
 
-        let custom_mem = zstd_sys::ZSTD_customMem {
-            customAlloc: None,
-            customFree: None,
-            opaque: ptr::null_mut(),
-        };
+        let custom_mem = crate::zstd_alloc::zstd_custom_mem();
         // SAFETY: `dict_bytes` is readable for `dict_bytes.len()`, `guard.0` is
         // valid, and `ZSTD_dlm_byCopy` copies the dictionary content internally.
         let ptr = unsafe {
@@ -1716,11 +1712,7 @@ impl ZstdDDict {
                 dict_bytes.len()
             );
         }
-        let custom_mem = zstd_sys::ZSTD_customMem {
-            customAlloc: None,
-            customFree: None,
-            opaque: ptr::null_mut(),
-        };
+        let custom_mem = crate::zstd_alloc::zstd_custom_mem();
         // SAFETY: `dict_bytes` is readable for `dict_bytes.len()` and
         // `ZSTD_dlm_byCopy` copies the dictionary content internally.
         let ptr = unsafe {
@@ -1835,23 +1827,38 @@ pub(crate) fn finalize_band_dict(
 fn compress_wire_dict(raw: &[u8]) -> EncodedBytes {
     #[cfg(all(any(feature = "encode", feature = "decode"), not(miri)))]
     {
-        let bound = zstd::zstd_safe::compress_bound(raw.len());
-        let mut out: Vec<u8> = Vec::with_capacity(bound);
-        // SAFETY: `raw` is readable for `raw.len()` and `out` has capacity `bound`.
-        let rc = unsafe {
-            zstd_sys::ZSTD_compress(
-                out.as_mut_ptr().cast::<c_void>(),
-                bound,
-                raw.as_ptr().cast::<c_void>(),
-                raw.len(),
-                1,
-            )
-        };
-        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
-        if unsafe { zstd_sys::ZSTD_isError(rc) } == 0 && rc < raw.len() && rc <= bound {
-            // SAFETY: `ZSTD_compress` initialized `rc <= bound` bytes.
-            unsafe { out.set_len(rc) };
-            return EncodedBytes::Zstd(out);
+        // SAFETY: `zstd_custom_mem()` provides a valid allocator (16B-aligned on `wasm32`).
+        let cctx =
+            unsafe { zstd_sys::ZSTD_createCCtx_advanced(crate::zstd_alloc::zstd_custom_mem()) };
+        if !cctx.is_null() {
+            struct CCtxGuard(*mut zstd_sys::ZSTD_CCtx);
+            impl Drop for CCtxGuard {
+                fn drop(&mut self) {
+                    // SAFETY: `self.0` was created by `ZSTD_createCCtx_advanced`.
+                    unsafe { zstd_sys::ZSTD_freeCCtx(self.0) };
+                }
+            }
+            let guard = CCtxGuard(cctx);
+            let bound = zstd::zstd_safe::compress_bound(raw.len());
+            let mut out: Vec<u8> = Vec::with_capacity(bound);
+            // SAFETY: `guard.0` is a live `ZSTD_CCtx`, `raw` is readable for
+            // `raw.len()`, and `out` has capacity `bound`.
+            let rc = unsafe {
+                zstd_sys::ZSTD_compressCCtx(
+                    guard.0,
+                    out.as_mut_ptr().cast::<c_void>(),
+                    bound,
+                    raw.as_ptr().cast::<c_void>(),
+                    raw.len(),
+                    1,
+                )
+            };
+            // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+            if unsafe { zstd_sys::ZSTD_isError(rc) } == 0 && rc < raw.len() && rc <= bound {
+                // SAFETY: `ZSTD_compressCCtx` initialized `rc <= bound` bytes.
+                unsafe { out.set_len(rc) };
+                return EncodedBytes::Zstd(out);
+            }
         }
     }
     EncodedBytes::Uncompressed(raw.to_vec())
@@ -1884,11 +1891,27 @@ fn decompress_wire_dict(encoded: &EncodedBytes) -> Result<Vec<u8>> {
                         "band dict frame content size {frame_size} outside 1..={MAX_BAND_DICT_RAW_BYTES}"
                     );
                 }
+                // SAFETY: `zstd_custom_mem()` provides a valid allocator (16B-aligned on `wasm32`).
+                let dctx = unsafe {
+                    zstd_sys::ZSTD_createDCtx_advanced(crate::zstd_alloc::zstd_custom_mem())
+                };
+                if dctx.is_null() {
+                    bail!("zstd: ZSTD_createDCtx_advanced failed for band dict");
+                }
+                struct DCtxGuard(*mut zstd_sys::ZSTD_DCtx);
+                impl Drop for DCtxGuard {
+                    fn drop(&mut self) {
+                        // SAFETY: `self.0` was created by `ZSTD_createDCtx_advanced`.
+                        unsafe { zstd_sys::ZSTD_freeDCtx(self.0) };
+                    }
+                }
+                let guard = DCtxGuard(dctx);
                 let mut out = vec![0u8; frame_size];
-                // SAFETY: `data` is readable for `data.len()` and `out` is
-                // writable for `frame_size` bytes.
+                // SAFETY: `guard.0` is a live `ZSTD_DCtx`, `data` is readable
+                // for `data.len()`, and `out` is writable for `frame_size` bytes.
                 let rc = unsafe {
-                    zstd_sys::ZSTD_decompress(
+                    zstd_sys::ZSTD_decompressDCtx(
+                        guard.0,
                         out.as_mut_ptr().cast::<c_void>(),
                         frame_size,
                         data.as_ptr().cast::<c_void>(),

@@ -25,9 +25,6 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-#[cfg(feature = "encode")]
-use zstd::zstd_safe;
-
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::MIN_2D_BAND_HEIGHT;
 use crate::filtering::RowDiffKernel;
@@ -453,34 +450,6 @@ pub const MIN_DORMANT_COMPRESS_BYTES: usize = 1024 * 1024;
 /// while exposing 4 chunks on 1 MiB, 32 chunks on 1080p, and 127 chunks on 4K
 /// for balanced work-stealing across up to 16 workers.
 const DORMANT_COMPRESS_CHUNK_BYTES: usize = 256 * 1024;
-
-/// [`zstd_safe::WriteBuf`] adapter writing directly into uninitialized
-/// `MaybeUninit<u8>` spare capacity without pre-zeroing.
-struct UninitWriteBuf<'a>(&'a mut [MaybeUninit<u8>]);
-
-// SAFETY: `zstd_safe::WriteBuf::write_from` only writes up to `capacity()`
-// bytes into `as_mut_ptr()` without reading uninitialized memory; callers
-// verify the returned byte count equals the full slice before assuming init.
-#[cfg(feature = "encode")]
-unsafe impl zstd_safe::WriteBuf for UninitWriteBuf<'_> {
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        &[]
-    }
-
-    #[inline]
-    fn capacity(&self) -> usize {
-        self.0.len()
-    }
-
-    #[inline]
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.0.as_mut_ptr().cast::<u8>()
-    }
-
-    #[inline]
-    unsafe fn filled_until(&mut self, _n: usize) {}
-}
 
 #[derive(Clone)]
 pub(crate) struct CompressedShadow {
@@ -1417,7 +1386,7 @@ impl ShadowBuffer {
             max_compressed,
             &mut compressor.pool,
             |state, chunk, scratch| {
-                let bound = zstd_safe::compress_bound(chunk.len());
+                let bound = crate::format::zstd_compress_bound(chunk.len());
                 scratch.clear();
                 scratch.reserve(bound);
                 state
@@ -1483,19 +1452,16 @@ impl ShadowBuffer {
         let ShadowStorage::Compressed(compressed) = &self.storage else {
             return;
         };
-        // SAFETY: `zstd::bulk::Decompressor::decompress_to_buffer` writes exact
-        // decompressed bytes into `UninitWriteBuf(dst)` and returns `Ok(n)` only
-        // after initializing `dst[..n]` (`n <= dst.len()`).
+        // SAFETY: `WorkerZstdDecompressor::decompress_to_uninit` writes exact
+        // decompressed bytes into `dst` and returns `Ok(n)` only after
+        // initializing `dst[..n]` (`n <= dst.len()`).
         let raw = unsafe {
             parallel_decompress_chunks_uninit_with(
                 compressed,
                 &mut compressor.pool,
                 |state, src, dst| {
                     let decompressor = state.shadow_decompressor()?;
-                    let mut wb = UninitWriteBuf(dst);
-                    decompressor
-                        .decompress_to_buffer(src, &mut wb)
-                        .location(loc!())
+                    decompressor.decompress_to_uninit(src, dst).location(loc!())
                 },
             )
         }
@@ -1721,14 +1687,14 @@ impl SlotDirty {
         max_y: u8,
         has_quad_hash: bool,
     ) -> u32 {
-        debug_assert!(min_x < max_x && max_x as usize <= SUBTILE_W);
-        debug_assert!(min_y < max_y && max_y as usize <= SUBTILE_H);
+        assert!(min_x < max_x && max_x as usize <= SUBTILE_W);
+        assert!(min_y < max_y && max_y as usize <= SUBTILE_H);
         let raw = u32::from(min_x)
             | (u32::from(has_quad_hash) << 7)
             | (u32::from(max_x) << 8)
             | (u32::from(min_y) << 16)
             | (u32::from(max_y) << 24);
-        debug_assert!(raw != Self::CLEAN_RAW && raw != Self::FULL_RAW);
+        assert!(raw != Self::CLEAN_RAW && raw != Self::FULL_RAW);
         raw
     }
 
@@ -2067,8 +2033,10 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
 
     let base_off = y0 * stride + x_bytes;
     // SAFETY: Validated `last_end <= src.len()` and `h > 0 && w > 0`, so
-    // `(0, 0)`, `(w / 2, h / 2)`, and `(w - 1, h - 1)` are all strictly in-bounds.
+    // `base_off` is in-bounds within `src`.
     let base = unsafe { src.ptr().add(base_off) };
+    // SAFETY: Validated `last_end <= src.len()` and `h > 0 && w > 0`, so
+    // `(0, 0)` and `(w / 2, h / 2)` are readable `u32` pixels inside `src`.
     let (first_raw, mid_raw) = unsafe {
         (
             base.cast::<u32>().read_unaligned(),
@@ -2078,10 +2046,14 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
         )
     };
     let (first_word, mut solid, mut all_opaque) =
-        tile_hash::probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || unsafe {
-            base.add((h - 1) * stride + (w - 1) * 4)
-                .cast::<u32>()
-                .read_unaligned()
+        tile_hash::probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || {
+            // SAFETY: Validated `last_end <= src.len()` and `h > 0 && w > 0`, so
+            // `(w - 1, h - 1)` is a readable `u32` pixel inside `src`.
+            unsafe {
+                base.add((h - 1) * stride + (w - 1) * 4)
+                    .cast::<u32>()
+                    .read_unaligned()
+            }
         });
     let pf_rows = stride > row_bytes && stride >= prefetch::MIN_PAGE_STRIDE_BYTES;
     if !solid && (!HAS_ALPHA || !all_opaque) {
@@ -3568,7 +3540,7 @@ impl<'a> WorkStealIter<'a> {
     #[inline(always)]
     pub(crate) fn new(buckets: &'a [WorkBucket], worker_idx: usize) -> Self {
         let p = buckets.len();
-        debug_assert!(p <= 1 || worker_idx < p);
+        assert!(p <= 1 || worker_idx < p);
         let start_w = if p <= 1 { 0 } else { worker_idx };
         Self {
             buckets,

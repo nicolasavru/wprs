@@ -204,8 +204,7 @@ where
         .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE)
 }
 
-/// Maximum permitted byte length of a runtime log filter specification.
-pub const MAX_LOG_FILTER_BYTES: usize = 4096;
+pub use crate::constants::MAX_LOG_FILTER_BYTES;
 
 fn level_filter_str(level: LevelFilter) -> &'static str {
     match level {

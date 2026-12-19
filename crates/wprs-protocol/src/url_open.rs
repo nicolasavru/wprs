@@ -21,15 +21,9 @@ use std::net::Ipv6Addr;
 use url::Host;
 use url::Url;
 
+pub use crate::constants::MAX_OPEN_URL_ERROR_LEN;
+pub use crate::constants::MAX_OPEN_URL_LEN;
 use crate::prelude::*;
-
-/// Maximum accepted length in bytes for both raw and canonicalized open-URL
-/// strings.
-pub const MAX_OPEN_URL_LEN: usize = 8192;
-
-/// Maximum length in bytes of an `OpenUrlResult` error message transmitted over
-/// the wire or returned over a control socket.
-pub const MAX_OPEN_URL_ERROR_LEN: usize = 512;
 
 /// Minimum TCP port eligible for automatic loopback forwarding (`>= 1024` so
 /// privileged system ports are never forwarded).

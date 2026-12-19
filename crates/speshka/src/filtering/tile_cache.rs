@@ -4220,6 +4220,7 @@ pub struct ClientTileCache {
     recycled_256k_count: AtomicUsize,
     band_dicts: ClientBandDictTable,
     state_digest: u64,
+    hasher: TileHashBuildHasher,
 }
 
 impl Default for ClientTileCache {
@@ -4260,6 +4261,7 @@ impl ClientTileCache {
             recycled_256k_count: AtomicUsize::new(0),
             band_dicts: ClientBandDictTable::new(),
             state_digest: 0,
+            hasher: TileHashBuildHasher::new(),
         }
     }
 
@@ -4931,7 +4933,7 @@ impl ClientTileCache {
         let mut direct_l2_hits = Vec::new();
         let mut deferred_same_slot_hits = Vec::new();
         let mut promoted_this_frame: HashMap<u32, u32, TileHashBuildHasher> =
-            HashMap::with_hasher(TileHashBuildHasher::new());
+            HashMap::with_hasher(self.hasher);
 
         for (tile_idx, hit_ref, source, slot_w, slot_h, src_x, src_y) in decoded_hits {
             match source {

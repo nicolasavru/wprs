@@ -27,13 +27,20 @@ use std::str::FromStr;
 
 use bytes::Buf;
 use bytes::BufMut;
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::Receiver;
+#[cfg(not(target_arch = "wasm32"))]
+use crossbeam_channel::TryRecvError;
 use enum_as_inner::EnumAsInner;
 use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
 use static_assertions::const_assert;
 use static_assertions::const_assert_eq;
 
+#[cfg(target_arch = "wasm32")]
+use crate::channel::Receiver;
+#[cfg(target_arch = "wasm32")]
+use crate::channel::TryRecvError;
 use crate::filtering::scroll::FrameHints;
 use crate::prelude::*;
 
@@ -454,8 +461,13 @@ pub const DEFAULT_TILE_CACHE_L1_BYTES: usize = DEFAULT_TILE_CACHE_L1_MIB as usiz
 /// Default compressed S3-FIFO L2 tile cache budget in bytes (`256 MiB`).
 pub const DEFAULT_TILE_CACHE_L2_BYTES: usize = DEFAULT_TILE_CACHE_L2_MIB as usize * 1024 * 1024;
 
-/// Hard upper bound on client-local raw L1 tile cache budget in bytes (`4 GiB`).
-pub const MAX_TILE_CACHE_L1_BYTES: usize = MAX_TILE_CACHE_L1_MIB as usize * 1024 * 1024;
+/// Hard upper bound on client-local raw L1 tile cache budget in bytes (`4 GiB`
+/// on 64-bit targets, `1 GiB` on 32-bit targets).
+pub const MAX_TILE_CACHE_L1_BYTES: usize = if usize::BITS >= 64 {
+    (MAX_TILE_CACHE_L1_MIB as usize).saturating_mul(1024 * 1024)
+} else {
+    1024 * 1024 * 1024
+};
 
 /// Hard upper bound on negotiated compressed L2 tile cache budget in bytes (`1 GiB`).
 pub const MAX_TILE_CACHE_L2_BYTES: usize = MAX_TILE_CACHE_L2_MIB as usize * 1024 * 1024;
@@ -3579,6 +3591,23 @@ where
     W: Write,
     F: FnMut(&mut W) -> Result<TileInterleaveAction>,
 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(notify_rx) = *high_notify
+            && matches!(notify_rx.try_recv(), Err(TryRecvError::Disconnected))
+        {
+            *high_notify = None;
+        }
+        if drain_high_and_flush(stream, drain_high)? == TileInterleaveAction::Displaced {
+            return Ok(None);
+        }
+        tiles
+            .recv()
+            .map(Some)
+            .context(loc!(), "tile sender dropped before sending all tiles")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     loop {
         let Some(notify_rx) = *high_notify else {
             return tiles
@@ -3587,8 +3616,8 @@ where
                 .context(loc!(), "tile sender dropped before sending all tiles");
         };
         match notify_rx.try_recv() {
-            Ok(()) | Err(crossbeam_channel::TryRecvError::Empty) => {},
-            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+            Ok(()) | Err(TryRecvError::Empty) => {},
+            Err(TryRecvError::Disconnected) => {
                 *high_notify = None;
                 if drain_high_and_flush(stream, drain_high)? == TileInterleaveAction::Displaced {
                     return Ok(None);
@@ -3712,10 +3741,10 @@ impl StreamingCompressedTiles {
 
             let tile = match self.tiles.try_recv() {
                 Ok(tile) => tile,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                Err(TryRecvError::Disconnected) => {
                     bail!("tile sender dropped before sending all tiles");
                 },
-                Err(crossbeam_channel::TryRecvError::Empty) => {
+                Err(TryRecvError::Empty) => {
                     let Some(tile) = recv_tile_or_interleave(
                         &self.tiles,
                         stream,
@@ -3873,9 +3902,15 @@ impl CompressedTileStream {
         let frame_wire_budget = max_frame_wire_bytes(header.metadata.width, header.metadata.height);
         let tile_rects = header.tile_rects.clone();
         let n_tiles = tile_rects.len();
+        #[cfg(not(target_arch = "wasm32"))]
         let (tiles_tx, tiles_rx) = match tile_channel_capacity {
             Some(cap) => crossbeam_channel::bounded(cap),
             None => crossbeam_channel::unbounded(),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (tiles_tx, tiles_rx) = {
+            let _ = tile_channel_capacity;
+            crate::channel::unbounded()
         };
         let mut on_complete = Some(on_complete);
         if n_tiles == 0
@@ -3883,6 +3918,7 @@ impl CompressedTileStream {
         {
             cb();
         }
+        #[cfg(not(target_arch = "wasm32"))]
         on_stream(Self {
             header,
             tiles: tiles_rx,
@@ -3943,6 +3979,15 @@ impl CompressedTileStream {
             // consumer dropped `tiles_rx` early so unread tile bytes cannot
             // desynchronize the next `MessageType` on the socket.
             _ = tiles_tx.send(Ok(tile));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            drop(tiles_tx);
+            on_stream(Self {
+                header,
+                tiles: tiles_rx,
+            })
+            .location(loc!())?;
         }
         Ok(TileStreamReadOutcome::Completed)
     }
@@ -4137,10 +4182,63 @@ pub fn validate_tile_rects(tile_rects: &[TileRect], width: u32, height: u32) -> 
     Ok(total_pixels)
 }
 
+/// Proof that a [`RawBufferHeader`] (or [`CompressedTiles`] layout) has passed
+/// [`BufferMetadata::validate`], pixel byte-length overflow validation, and
+/// [`validate_tile_rects`] pairwise-disjointness validation.
+#[derive(Debug, Copy, Clone)]
+pub struct ValidatedHeader<'a> {
+    // Safety invariant: `metadata.validate()`, `total_pixels.checked_mul(4)`,
+    // and `validate_tile_rects(tile_rects, width, height)` succeeded.
+    metadata: BufferMetadata,
+    reset_tile_cache: Option<TileCacheConfig>,
+    dict_ops: &'a [BandDictOp],
+    tile_rects: &'a [TileRect],
+}
+
+impl<'a> ValidatedHeader<'a> {
+    pub(crate) fn from_tile_layout(
+        metadata: BufferMetadata,
+        tile_rects: &'a [TileRect],
+    ) -> Result<Self> {
+        let total_pixels = metadata.validate().location(loc!())?;
+        total_pixels
+            .checked_mul(4)
+            .context(loc!(), "pixel count overflow")?;
+        validate_tile_rects(tile_rects, metadata.width as u32, metadata.height as u32)
+            .location(loc!())?;
+        Ok(Self {
+            metadata,
+            reset_tile_cache: None,
+            dict_ops: &[],
+            tile_rects,
+        })
+    }
+
+    #[inline]
+    pub(crate) const fn metadata(&self) -> BufferMetadata {
+        self.metadata
+    }
+
+    #[inline]
+    pub(crate) const fn reset_tile_cache(&self) -> Option<TileCacheConfig> {
+        self.reset_tile_cache
+    }
+
+    #[inline]
+    pub(crate) const fn dict_ops(&self) -> &'a [BandDictOp] {
+        self.dict_ops
+    }
+
+    #[inline]
+    pub(crate) const fn tile_rects(&self) -> &'a [TileRect] {
+        self.tile_rects
+    }
+}
+
 /// Validates metadata, tile-count bounds, cache reset config, band-dictionary
 /// operations, copy-rect geometry, and tile-rect coverage for a
-/// [`RawBufferHeader`].
-pub fn validate_raw_buffer_header(header: &RawBufferHeader) -> Result<()> {
+/// [`RawBufferHeader`], returning a [`ValidatedHeader`] proof token.
+pub fn validate_raw_buffer_header(header: &RawBufferHeader) -> Result<ValidatedHeader<'_>> {
     let total_pixels = header.metadata.validate().location(loc!())?;
     total_pixels
         .checked_mul(4)
@@ -4176,7 +4274,522 @@ pub fn validate_raw_buffer_header(header: &RawBufferHeader) -> Result<()> {
     if !header.incremental && covered_pixels != u64::from(width) * u64::from(height) {
         bail!("non-incremental frame covers {covered_pixels} pixels, expected {width}x{height}",);
     }
-    Ok(())
+    Ok(ValidatedHeader {
+        metadata: header.metadata,
+        reset_tile_cache: header.reset_tile_cache,
+        dict_ops: &header.dict_ops,
+        tile_rects: &header.tile_rects,
+    })
+}
+
+/// Returns the exact serialized byte length of a [`RawBufferHeader`] starting
+/// at `buf[0]` without allocating, or `Ok(None)` when `buf` is incomplete.
+/// Rejects invalid flags, dimensions, or count bounds immediately.
+pub fn peek_raw_buffer_header_len(buf: &[u8]) -> Result<Option<usize>> {
+    if buf.len() < RAW_BUFFER_HEADER_LEN {
+        return Ok(None);
+    }
+    let mut cur = &buf[..RAW_BUFFER_HEADER_LEN];
+    let prefix = FrameHeaderPrefix::get_from(&mut cur).location(loc!())?;
+    let flags = cur.get_u8();
+    if (flags & !HEADER_FLAGS_VALID) != 0 {
+        bail!("invalid RawBufferHeader flags: {flags}");
+    }
+    if (flags & HEADER_FLAG_COPY_RECTS) != 0 && (flags & HEADER_FLAG_INCREMENTAL) == 0 {
+        bail!("invalid RawBufferHeader flags: {flags} (CopyRects require incremental)");
+    }
+    let n_tiles = cur.get_u32() as usize;
+    let width_u32 = prefix.metadata.width as u32;
+    let height_u32 = prefix.metadata.height as u32;
+    validate_tile_count(n_tiles, width_u32, height_u32).location(loc!())?;
+
+    let mut pos = RAW_BUFFER_HEADER_LEN;
+    if (flags & HEADER_FLAG_COPY_RECTS) != 0 {
+        let Some(&count_u8) = buf.get(pos) else {
+            return Ok(None);
+        };
+        let count = usize::from(count_u8);
+        if count == 0 || count > MAX_COPY_RECTS {
+            bail!("invalid copy_rects count {count}: expected 1..={MAX_COPY_RECTS}");
+        }
+        pos += 1 + count * COPY_RECT_LEN;
+        if buf.len() < pos {
+            return Ok(None);
+        }
+    }
+    if (flags & HEADER_FLAG_RESET_TILE_CACHE) != 0 {
+        pos += TileCacheConfig::WIRE_LEN;
+        if buf.len() < pos {
+            return Ok(None);
+        }
+    }
+    if (flags & HEADER_FLAG_BAND_DICT_OPS) != 0 {
+        let Some(&n_ops_u8) = buf.get(pos) else {
+            return Ok(None);
+        };
+        let n_ops = usize::from(n_ops_u8);
+        if n_ops == 0 || n_ops > MAX_HEADER_BAND_DICT_OPS {
+            bail!("invalid BandDictOp count {n_ops}: expected 1..={MAX_HEADER_BAND_DICT_OPS}");
+        }
+        pos += 1;
+        for _ in 0..n_ops {
+            let Some(&raw_tag) = buf.get(pos) else {
+                return Ok(None);
+            };
+            let tag: BandDictOpTag = decode_tag(raw_tag, "BandDictOp")?;
+            pos += 1;
+            match tag {
+                BandDictOpTag::DefineRaw | BandDictOpTag::DefineFull => {
+                    let Some(meta_bytes) = buf.get(pos..).and_then(|s| s.first_chunk::<8>()) else {
+                        return Ok(None);
+                    };
+                    let dict_id = u32::from_be_bytes([
+                        meta_bytes[0],
+                        meta_bytes[1],
+                        meta_bytes[2],
+                        meta_bytes[3],
+                    ]);
+                    if dict_id == 0 {
+                        bail!(
+                            "Invalid BandDictOp::Define dict_id 0 (reserved for stateless mode)."
+                        );
+                    }
+                    BandDictMeta {
+                        dict_bg: [meta_bytes[4], meta_bytes[5], meta_bytes[6]],
+                        dict_pad_h: meta_bytes[7],
+                    }
+                    .validate()
+                    .location(loc!())?;
+                    pos += 8;
+                    let Some(next) =
+                        peek_encoded_bytes_range_len(buf, pos, 1, MAX_BAND_DICT_RAW_BYTES)?
+                    else {
+                        return Ok(None);
+                    };
+                    pos = next;
+                },
+                BandDictOpTag::Retire => {
+                    let Some(dict_id) = peek_u32(buf, pos) else {
+                        return Ok(None);
+                    };
+                    if dict_id == 0 {
+                        bail!("Invalid BandDictOp::Retire dict_id 0.");
+                    }
+                    pos += 4;
+                },
+            }
+        }
+    }
+    if (flags & HEADER_FLAG_CACHE_SEQ) != 0 {
+        let Some(seq_bytes) = buf.get(pos..).and_then(|s| s.first_chunk::<8>()) else {
+            return Ok(None);
+        };
+        if u64::from_be_bytes(*seq_bytes) == 0 {
+            bail!("invalid RawBufferHeader cache_seq: 0 with HEADER_FLAG_CACHE_SEQ set");
+        }
+        pos += 8;
+    }
+    let tile_bytes = n_tiles
+        .checked_mul(TileRect::wire_len_for_frame(width_u32, height_u32))
+        .context(loc!(), "RawBufferHeader tile_rects byte length overflow")?;
+    let total = pos
+        .checked_add(tile_bytes)
+        .context(loc!(), "RawBufferHeader byte length overflow")?;
+    if buf.len() < total {
+        Ok(None)
+    } else {
+        Ok(Some(total))
+    }
+}
+
+#[inline]
+fn peek_u24(buf: &[u8], pos: usize) -> Option<u32> {
+    let bytes = buf.get(pos..)?.first_chunk::<3>()?;
+    Some(u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]))
+}
+
+#[inline]
+fn peek_u32(buf: &[u8], pos: usize) -> Option<u32> {
+    let bytes = buf.get(pos..)?.first_chunk::<4>()?;
+    Some(u32::from_be_bytes(*bytes))
+}
+
+fn peek_encoded_bytes_len(
+    buf: &[u8],
+    pos: usize,
+    expected_uncompressed_len: usize,
+) -> Result<Option<usize>> {
+    let Some(&raw_tag) = buf.get(pos) else {
+        return Ok(None);
+    };
+    let tag: CompressionTag = decode_tag(raw_tag, "EncodedBytes")?;
+    let Some(len_u32) = peek_u32(buf, pos + 1) else {
+        return Ok(None);
+    };
+    let len = len_u32 as usize;
+    match tag {
+        CompressionTag::Uncompressed => {
+            validate_exact_len(len, expected_uncompressed_len, "uncompressed payload")?;
+        },
+        CompressionTag::Zstd => {
+            validate_zstd_len(len, expected_uncompressed_len, "zstd payload")?;
+        },
+    }
+    let end = pos
+        .checked_add(5)
+        .and_then(|p| p.checked_add(len))
+        .context(loc!(), "EncodedBytes byte length overflow")?;
+    if buf.len() < end {
+        Ok(None)
+    } else {
+        Ok(Some(end))
+    }
+}
+
+fn peek_encoded_bytes_range_len(
+    buf: &[u8],
+    pos: usize,
+    min_uncompressed_len: usize,
+    max_uncompressed_len: usize,
+) -> Result<Option<usize>> {
+    let Some(&raw_tag) = buf.get(pos) else {
+        return Ok(None);
+    };
+    let tag: CompressionTag = decode_tag(raw_tag, "EncodedBytes")?;
+    let Some(len_u32) = peek_u32(buf, pos + 1) else {
+        return Ok(None);
+    };
+    let len = len_u32 as usize;
+    match tag {
+        CompressionTag::Uncompressed => {
+            if !(min_uncompressed_len..=max_uncompressed_len).contains(&len) {
+                bail!(
+                    "uncompressed payload len {len} outside {min_uncompressed_len}..={max_uncompressed_len}"
+                );
+            }
+        },
+        CompressionTag::Zstd => {
+            if len == 0 {
+                bail!("empty zstd payload");
+            }
+            validate_zstd_len(len, max_uncompressed_len, "zstd payload")?;
+        },
+    }
+    let end = pos
+        .checked_add(5)
+        .and_then(|p| p.checked_add(len))
+        .context(loc!(), "EncodedBytes byte length overflow")?;
+    if buf.len() < end {
+        Ok(None)
+    } else {
+        Ok(Some(end))
+    }
+}
+
+fn peek_alpha_channel_len(buf: &[u8], pos: usize, expected_pixels: usize) -> Result<Option<usize>> {
+    let Some(&raw_tag) = buf.get(pos) else {
+        return Ok(None);
+    };
+    let tag: AlphaChannelTag = decode_tag(raw_tag, "AlphaChannel")?;
+    match tag {
+        AlphaChannelTag::Constant => {
+            if buf.len() < pos + 2 {
+                Ok(None)
+            } else {
+                Ok(Some(pos + 2))
+            }
+        },
+        AlphaChannelTag::Uncompressed => {
+            let Some(len_u32) = peek_u32(buf, pos + 1) else {
+                return Ok(None);
+            };
+            let len = len_u32 as usize;
+            validate_exact_len(len, expected_pixels, "uncompressed alpha")?;
+            let end = pos
+                .checked_add(5)
+                .and_then(|p| p.checked_add(len))
+                .context(loc!(), "AlphaChannel byte length overflow")?;
+            if buf.len() < end {
+                Ok(None)
+            } else {
+                Ok(Some(end))
+            }
+        },
+        AlphaChannelTag::Zstd => {
+            let Some(len_u32) = peek_u32(buf, pos + 1) else {
+                return Ok(None);
+            };
+            let len = len_u32 as usize;
+            validate_zstd_len(len, expected_pixels, "zstd alpha")?;
+            let end = pos
+                .checked_add(5)
+                .and_then(|p| p.checked_add(len))
+                .context(loc!(), "AlphaChannel byte length overflow")?;
+            if buf.len() < end {
+                Ok(None)
+            } else {
+                Ok(Some(end))
+            }
+        },
+    }
+}
+
+fn peek_leaf_body_len(
+    buf: &[u8],
+    mut pos: usize,
+    tag: PayloadTag,
+    rect: TileRect,
+    pixels: usize,
+    has_alpha: bool,
+) -> Result<Option<usize>> {
+    if tag.has_alpha() && !has_alpha {
+        bail!("unexpected translucent {tag:?} payload on Xrgb8888 buffer");
+    }
+    match tag {
+        PayloadTag::SolidOpaque => {
+            if buf.len() < pos + 3 {
+                Ok(None)
+            } else {
+                Ok(Some(pos + 3))
+            }
+        },
+        PayloadTag::SolidAlpha => {
+            if buf.len() < pos + 4 {
+                Ok(None)
+            } else {
+                Ok(Some(pos + 4))
+            }
+        },
+        PayloadTag::PaletteOpaque | PayloadTag::PaletteAlpha => {
+            let Some(&n_colors_minus_2) = buf.get(pos) else {
+                return Ok(None);
+            };
+            if n_colors_minus_2 > 254 {
+                bail!("invalid palette count tag: {n_colors_minus_2}");
+            }
+            let n_colors = usize::from(n_colors_minus_2) + 2;
+            let entry_bytes = if tag.has_alpha() { 4 } else { 3 };
+            pos += 1 + n_colors * entry_bytes;
+            if buf.len() < pos {
+                return Ok(None);
+            }
+            let expected_len = packed_palette_indices_len(pixels, n_colors);
+            peek_encoded_bytes_len(buf, pos, expected_len)
+        },
+        PayloadTag::AosOpaque | PayloadTag::AosAlpha => {
+            pos += (rect.h as usize).div_ceil(4);
+            if buf.len() < pos {
+                return Ok(None);
+            }
+            let Some(next) = peek_encoded_bytes_len(buf, pos, pixels * 3)? else {
+                return Ok(None);
+            };
+            pos = next;
+            if tag.has_alpha() {
+                peek_alpha_channel_len(buf, pos, pixels)
+            } else {
+                Ok(Some(pos))
+            }
+        },
+        PayloadTag::JpegOpaque | PayloadTag::JpegAlpha => {
+            let Some(&q) = buf.get(pos) else {
+                return Ok(None);
+            };
+            JpegQuality::new(q).location(loc!())?;
+            let Some(len_u32) = peek_u32(buf, pos + 1) else {
+                return Ok(None);
+            };
+            let len = len_u32 as usize;
+            let max_bytes = max_jpeg_bytes(pixels);
+            if len == 0 || len > max_bytes {
+                bail!("invalid JPEG payload len {len} (expected 1..={max_bytes})");
+            }
+            pos = pos
+                .checked_add(5)
+                .and_then(|p| p.checked_add(len))
+                .context(loc!(), "JPEG payload byte length overflow")?;
+            if buf.len() < pos {
+                return Ok(None);
+            }
+            if tag.has_alpha() {
+                peek_alpha_channel_len(buf, pos, pixels)
+            } else {
+                Ok(Some(pos))
+            }
+        },
+        PayloadTag::BandRepRowOpaque
+        | PayloadTag::BandRepRowAlpha
+        | PayloadTag::BandRepRowDictOpaque
+        | PayloadTag::BandRepRowDictAlpha => {
+            let th = rect.h as usize;
+            if th > TILE_H {
+                bail!("BandRepRow tile height {th} exceeds TILE_H ({TILE_H})");
+            }
+            let dict_id = if tag.has_band_dict() {
+                let Some(id) = peek_u32(buf, pos) else {
+                    return Ok(None);
+                };
+                if id == 0 {
+                    bail!("invalid BandRepRowDict payload: dict_id must be non-zero");
+                }
+                pos += 4;
+                id
+            } else {
+                0
+            };
+            let is_rep_len = th.div_ceil(8);
+            let Some(is_rep) = buf.get(pos..pos + is_rep_len) else {
+                return Ok(None);
+            };
+            pos += is_rep_len;
+            let plan = if dict_id != 0 {
+                BandRepRowPlan::from_wire_bytes_dict_bounds(rect.w as usize, th, is_rep)
+                    .location(loc!())?
+            } else {
+                let plan = BandRepRowPlan::from_wire_bytes(rect.w as usize, th, is_rep)
+                    .location(loc!())?;
+                if plan.needs_fallback_bg {
+                    pos += 3;
+                    if buf.len() < pos {
+                        return Ok(None);
+                    }
+                }
+                plan
+            };
+            let Some(next) =
+                peek_encoded_bytes_range_len(buf, pos, plan.min_stream_len, plan.max_stream_len)?
+            else {
+                return Ok(None);
+            };
+            pos = next;
+            if tag.has_alpha() {
+                peek_alpha_channel_len(buf, pos, pixels)
+            } else {
+                Ok(Some(pos))
+            }
+        },
+        PayloadTag::StripRansOpaque | PayloadTag::StripRansAlpha => {
+            if !is_valid_strip_rans_rect(rect) {
+                bail!("invalid StripRans tile dimensions {}x{}", rect.w, rect.h);
+            }
+            let Some(len_u32) = peek_u32(buf, pos) else {
+                return Ok(None);
+            };
+            let len = len_u32 as usize;
+            let max_bytes = max_strip_rans_bytes(rect);
+            if len == 0 || len > max_bytes {
+                bail!("invalid StripRans payload len {len} (expected 1..={max_bytes})");
+            }
+            pos = pos
+                .checked_add(4)
+                .and_then(|p| p.checked_add(len))
+                .context(loc!(), "StripRans payload byte length overflow")?;
+            if buf.len() < pos {
+                return Ok(None);
+            }
+            if tag.has_alpha() {
+                peek_alpha_channel_len(buf, pos, pixels)
+            } else {
+                Ok(Some(pos))
+            }
+        },
+        PayloadTag::Split | PayloadTag::CacheHit => {
+            bail!("invalid nested LeafPayload tag: {tag:?}")
+        },
+    }
+}
+
+/// Returns the exact serialized byte length of a framed [`CompressedTile`]
+/// starting at `buf[0]` (immediately after [`TileStreamMarker::Tile`]) without
+/// allocating, or `Ok(None)` when `buf` does not yet hold the complete tile.
+/// Rejects invalid `tile_idx`, tags, and payload length bounds immediately.
+pub fn peek_compressed_tile_len(
+    buf: &[u8],
+    tile_rects: &[TileRect],
+    has_alpha: bool,
+) -> Result<Option<usize>> {
+    let Some(tile_idx) = peek_u32(buf, 0) else {
+        return Ok(None);
+    };
+    let rect = tile_rect_at(tile_rects, tile_idx).location(loc!())?;
+    let pixels = rect.checked_pixels().location(loc!())?;
+    let Some(&raw_tag) = buf.get(4) else {
+        return Ok(None);
+    };
+    let is_put = (raw_tag & PAYLOAD_FLAG_CACHE_PUT) != 0;
+    let admit_main = (raw_tag & PAYLOAD_FLAG_CACHE_PUT_MAIN) != 0;
+    if admit_main && !is_put {
+        bail!("invalid TilePayload tag {raw_tag:#04x}: CACHE_PUT_MAIN without CACHE_PUT");
+    }
+    let tag: PayloadTag = decode_tag(raw_tag & !PAYLOAD_FLAGS_CACHE_PUT, "TilePayload")?;
+    let mut pos = 5usize;
+    if tag == PayloadTag::CacheHit {
+        if is_put {
+            bail!("CacheHit payload cannot also carry CachePut flag");
+        }
+        let Some(packed) = peek_u24(buf, pos) else {
+            return Ok(None);
+        };
+        let hit_ref = CacheHitRef::from_u24(packed).location(loc!())?;
+        hit_ref.validate_for_rect(rect).location(loc!())?;
+        return Ok(Some(pos + 3));
+    }
+    if is_put {
+        let Some(slot_id) = peek_u24(buf, pos) else {
+            return Ok(None);
+        };
+        validate_cache_slot_id(slot_id).location(loc!())?;
+        pos += 3;
+    }
+    match tag {
+        PayloadTag::Split => {
+            if !is_splittable_rect(rect) {
+                bail!("unexpected Split payload on non-splittable tile {rect:?}");
+            }
+            let Some(&n_sub_u8) = buf.get(pos) else {
+                return Ok(None);
+            };
+            let n_sub = usize::from(n_sub_u8);
+            if !(2..=MAX_SPLIT_SUBTILES).contains(&n_sub) {
+                bail!("invalid Split sub-tile count {n_sub}: expected 2..={MAX_SPLIT_SUBTILES}");
+            }
+            pos += 1;
+            for _ in 0..n_sub {
+                if buf.len() < pos + SUBTILE_RECT_WIRE_LEN + 1 {
+                    return Ok(None);
+                }
+                let dx = u32::from(buf[pos]);
+                let dy = u32::from(buf[pos + 1]);
+                let sub_w = u32::from(buf[pos + 2]) + 1;
+                let sub_h = u32::from(buf[pos + 3]) + 1;
+                let sub_rect = TileRect {
+                    x: rect
+                        .x
+                        .checked_add(dx)
+                        .context(loc!(), "SubTile x overflow")?,
+                    y: rect
+                        .y
+                        .checked_add(dy)
+                        .context(loc!(), "SubTile y overflow")?,
+                    w: sub_w,
+                    h: sub_h,
+                };
+                let sub_px = sub_rect.checked_pixels().location(loc!())?;
+                let sub_tag: PayloadTag =
+                    decode_tag(buf[pos + SUBTILE_RECT_WIRE_LEN], "LeafPayload")?;
+                pos += SUBTILE_RECT_WIRE_LEN + 1;
+                let Some(next) =
+                    peek_leaf_body_len(buf, pos, sub_tag, sub_rect, sub_px, has_alpha)?
+                else {
+                    return Ok(None);
+                };
+                pos = next;
+            }
+            Ok(Some(pos))
+        },
+        PayloadTag::CacheHit => unreachable!("CacheHit handled above"),
+        leaf_tag => peek_leaf_body_len(buf, pos, leaf_tag, rect, pixels, has_alpha),
+    }
 }
 
 /// Returns a 64-byte-aligned row stride (in bytes) for `width_px` 4-byte
@@ -4210,7 +4823,9 @@ pub fn padded_shm_stride(metadata: BufferMetadata) -> i32 {
 }
 
 pub struct ValidatedTileStream {
-    pub(crate) stream: CompressedTileStream,
+    // Safety invariant: `stream.header` passed `validate_raw_buffer_header` in
+    // `ValidatedTileStream::new` and is never exposed mutably afterwards.
+    stream: CompressedTileStream,
 }
 
 impl ValidatedTileStream {
@@ -4221,6 +4836,21 @@ impl ValidatedTileStream {
 
     pub fn header(&self) -> &RawBufferHeader {
         &self.stream.header
+    }
+
+    #[inline]
+    pub(crate) fn validated_header(&self) -> ValidatedHeader<'_> {
+        ValidatedHeader {
+            metadata: self.stream.header.metadata,
+            reset_tile_cache: self.stream.header.reset_tile_cache,
+            dict_ops: &self.stream.header.dict_ops,
+            tile_rects: &self.stream.header.tile_rects,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tiles(&self) -> &Receiver<Result<CompressedTile>> {
+        &self.stream.tiles
     }
 
     pub fn metadata(&self) -> BufferMetadata {

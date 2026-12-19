@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use zstd::bulk::Compressor;
+use zstd::zstd_safe;
+
 use super::*;
 
 #[test]
@@ -683,4 +686,58 @@ fn test_video_enum_discriminants_and_invalid_tags() {
     for bad in [2u8, 128, 255] {
         assert!(VideoColorSpace::try_from(bad).is_err());
     }
+}
+
+#[test]
+fn test_peek_object_payload_len_uncompressed_zstd_and_errors() {
+    // Uncompressed payload: 5-byte prefix + body.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&12u32.to_be_bytes());
+    raw.push(u8::from(CompressionTag::Uncompressed));
+    raw.extend_from_slice(&[0xAB; 12]);
+    for prefix_len in 0..raw.len() {
+        assert_eq!(peek_object_payload_len(&raw[..prefix_len]).unwrap(), None);
+    }
+    assert_eq!(peek_object_payload_len(&raw).unwrap(), Some(raw.len()));
+    raw.extend_from_slice(&[1, 2, 3]);
+    assert_eq!(peek_object_payload_len(&raw).unwrap(), Some(17));
+
+    // Zstd payload: 9-byte prefix + compressed bytes.
+    let mut zstd_wire = Vec::new();
+    zstd_wire.extend_from_slice(&8192u32.to_be_bytes());
+    zstd_wire.push(u8::from(CompressionTag::Zstd));
+    zstd_wire.extend_from_slice(&20u32.to_be_bytes());
+    zstd_wire.extend_from_slice(&[0xCD; 20]);
+    for prefix_len in 0..zstd_wire.len() {
+        assert_eq!(
+            peek_object_payload_len(&zstd_wire[..prefix_len]).unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        peek_object_payload_len(&zstd_wire).unwrap(),
+        Some(zstd_wire.len())
+    );
+
+    // Invalid compression tag fails immediately at 5 bytes.
+    let mut bad_tag = 4u32.to_be_bytes().to_vec();
+    bad_tag.push(99);
+    assert!(peek_object_payload_len(&bad_tag).is_err());
+
+    // Oversized uncompressed payload fails immediately at 5 bytes.
+    let mut big_raw = ((MAX_RAW_OBJECT_BYTES + 1) as u32).to_be_bytes().to_vec();
+    big_raw.push(u8::from(CompressionTag::Uncompressed));
+    assert!(peek_object_payload_len(&big_raw).is_err());
+
+    // Oversized zstd uncompressed_size fails at 5 bytes; oversized compressed_len fails at 9 bytes.
+    let mut big_uncomp = ((MAX_OBJECT_UNCOMPRESSED_BYTES + 1) as u32)
+        .to_be_bytes()
+        .to_vec();
+    big_uncomp.push(u8::from(CompressionTag::Zstd));
+    assert!(peek_object_payload_len(&big_uncomp).is_err());
+
+    let mut big_comp = 8192u32.to_be_bytes().to_vec();
+    big_comp.push(u8::from(CompressionTag::Zstd));
+    big_comp.extend_from_slice(&((MAX_OBJECT_COMPRESSED_BYTES + 1) as u32).to_be_bytes());
+    assert!(peek_object_payload_len(&big_comp).is_err());
 }
