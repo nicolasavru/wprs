@@ -1,0 +1,44 @@
+[package]
+name = "xwayland-xdg-shell"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[features]
+default = ["dbus"]
+dbus = ["dep:futures-core", "dep:zbus"]
+tracy = ["dep:tracy-client", "dep:tracing-tracy"]
+tracy-allocator = ["tracy"]
+
+[dependencies]
+anyhow.workspace = true
+bimap.workspace = true
+bpaf.workspace = true
+calloop.workspace = true
+enum-as-inner.workspace = true
+futures-core = { workspace = true, optional = true }
+home.workspace = true
+libc.workspace = true
+nix.workspace = true
+optional_struct.workspace = true
+ron.workspace = true
+sctk-adwaita.workspace = true
+serde.workspace = true
+serde_derive.workspace = true
+serde_json.workspace = true
+smithay = { workspace = true, features = ["xwayland"] }
+smithay-client-toolkit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-tracy = { workspace = true, optional = true }
+tracy-client = { workspace = true, optional = true }
+wayland-server.workspace = true
+x11rb = { workspace = true, features = ["shape", "xfixes"] }
+zbus = { workspace = true, optional = true }
+
+[[bin]]
+name = "xwayland-xdg-shell"
+path = "src/bin/xwayland-xdg-shell/main.rs"
+
+[lints]
+workspace = true
