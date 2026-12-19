@@ -1,0 +1,74 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Compile with:
+//   glslangValidator --target-env vulkan1.2 -V -o copy_rect_shift.spv copy_rect_shift.comp
+
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct MotionResultGpu {
+    uint valid;
+    int dx;
+    int dy;
+    uint src_x;
+    uint src_y;
+    uint dst_x;
+    uint dst_y;
+    uint w;
+    uint h;
+    uint match_ratio_x1000;
+    uint near_match_x1000;
+    uint coherent_motion;
+};
+
+layout(push_constant) uniform CopyRectShiftPushConstants {
+    uint pass;
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
+} pc;
+
+layout(set = 0, binding = 0, r32ui) uniform uimage2D shadow_img;
+layout(set = 0, binding = 1, r32ui) uniform uimage2D scratch_img;
+
+layout(set = 0, binding = 2, std430) readonly buffer MeControlBuffer {
+    uint copy_dispatch_x;
+    uint copy_dispatch_y;
+    uint copy_dispatch_z;
+    uint changed_blocks;
+    MotionResultGpu motion;
+} me_ctrl;
+
+void main() {
+    if (me_ctrl.motion.valid == 0u) {
+        return;
+    }
+    uint lx = gl_GlobalInvocationID.x;
+    uint ly = gl_GlobalInvocationID.y;
+    if (lx >= me_ctrl.motion.w || ly >= me_ctrl.motion.h) {
+        return;
+    }
+
+    if (pc.pass == 0u) {
+        ivec2 src_coord = ivec2(int(me_ctrl.motion.src_x + lx), int(me_ctrl.motion.src_y + ly));
+        uint px = imageLoad(shadow_img, src_coord).x;
+        imageStore(scratch_img, ivec2(int(lx), int(ly)), uvec4(px, 0u, 0u, 0u));
+    } else {
+        uint px = imageLoad(scratch_img, ivec2(int(lx), int(ly))).x;
+        ivec2 dst_coord = ivec2(int(me_ctrl.motion.dst_x + lx), int(me_ctrl.motion.dst_y + ly));
+        imageStore(shadow_img, dst_coord, uvec4(px, 0u, 0u, 0u));
+    }
+}

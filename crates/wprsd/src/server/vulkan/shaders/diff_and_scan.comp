@@ -50,6 +50,21 @@ struct DamageRectGpu {
     uint y1;
 };
 
+struct MotionResultGpu {
+    uint valid;
+    int dx;
+    int dy;
+    uint src_x;
+    uint src_y;
+    uint dst_x;
+    uint dst_y;
+    uint w;
+    uint h;
+    uint match_ratio_x1000;
+    uint near_match_x1000;
+    uint coherent_motion;
+};
+
 layout(push_constant) uniform DiffScanPushConstants {
     uint width;
     uint height;
@@ -78,6 +93,14 @@ layout(set = 0, binding = 3, std430) writeonly buffer DirtyQuadsBuffer {
 layout(set = 0, binding = 4, std430) readonly buffer DamageRectsBuffer {
     DamageRectGpu damage_rects[];
 };
+
+layout(set = 0, binding = 5, std430) readonly buffer MeControlBuffer {
+    uint copy_dispatch_x;
+    uint copy_dispatch_y;
+    uint copy_dispatch_z;
+    uint changed_blocks;
+    MotionResultGpu motion;
+} me_ctrl;
 
 shared uint s_dirty[256];
 shared uint s_min_x[256];
@@ -140,8 +163,11 @@ void main() {
     bool force_full = (pc.flags & FLAG_FORCE_FULL) != 0u;
     bool y_invert = (pc.flags & FLAG_Y_INVERT) != 0u;
     bool dither_10bit = (pc.flags & FLAG_DITHER_10BIT) != 0u;
+    // When VRAM CopyRect shifted `shadow_img` in-place, scan the full frame so
+    // any non-scrolling overlay or newly exposed region is verified bit-exact.
+    uint eff_damage_count = (me_ctrl.motion.valid != 0u) ? 0u : pc.damage_rect_count;
 
-    if (!force_full && pc.damage_rect_count > 0u) {
+    if (!force_full && eff_damage_count > 0u) {
         if (!quad_intersects_damage(qx0, qy0, qx0 + qw, qy0 + qh)) {
             return;
         }
@@ -180,7 +206,7 @@ void main() {
                 local_max_y = max(local_max_y, dy);
             } else {
                 uint old_px = imageLoad(shadow_img, shadow_coord).x;
-                bool check_pixel = (pc.damage_rect_count == 0u) || pixel_in_damage(gx, gy);
+                bool check_pixel = (eff_damage_count == 0u) || pixel_in_damage(gx, gy);
                 if (check_pixel) {
                     vec4 sampled = texelFetch(src_tex, ivec2(int(gx), int(src_y)), 0);
                     uint src_px = pack_bgra8(sampled, gx, gy, dither_10bit);

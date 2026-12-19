@@ -1,0 +1,926 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Compile with:
+//   glslangValidator --target-env vulkan1.2 -V -o me_refine_and_plan.spv me_refine_and_plan.comp
+
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+const uint FLAG_HAS_ALPHA = 1u << 0u;
+const uint FLAG_Y_INVERT = 1u << 2u;
+const uint FLAG_DITHER_10BIT = 1u << 3u;
+const uint PROBE_FLAG_ACTIVE = 1u << 0u;
+const uint PROBE_FLAG_VALID = 1u << 1u;
+
+const uint MIN_COPY_DIM = 128u;
+const uint MIN_COPY_AREA = 32768u;
+const uint MAX_PROBES = 32u;
+
+struct MotionResultGpu {
+    uint valid;
+    int dx;
+    int dy;
+    uint src_x;
+    uint src_y;
+    uint dst_x;
+    uint dst_y;
+    uint w;
+    uint h;
+    uint match_ratio_x1000;
+    uint near_match_x1000;
+    uint coherent_motion;
+};
+
+struct ProbeVoteGpu {
+    int cdx;
+    int cdy;
+    uint sad;
+    uint flags;
+};
+
+layout(push_constant) uniform MeRefinePushConstants {
+    uint width;
+    uint height;
+    uint flags;
+    uint probe_count;
+    uint min_changed_blocks;
+    uint has_hint;
+    int hint_dx;
+    int hint_dy;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D src_tex;
+layout(set = 0, binding = 1, r32ui) uniform readonly uimage2D shadow_img;
+
+layout(set = 0, binding = 2, std430) readonly buffer ProbeVotesBuffer {
+    ProbeVoteGpu probe_votes[];
+};
+
+layout(set = 0, binding = 3, std430) buffer MeControlBuffer {
+    uint copy_dispatch_x;
+    uint copy_dispatch_y;
+    uint copy_dispatch_z;
+    uint changed_blocks;
+    MotionResultGpu motion;
+} me_ctrl;
+
+shared ProbeVoteGpu s_probes[MAX_PROBES];
+shared uint s_samp_x[256];
+shared uint s_samp_y[256];
+shared uint s_samp_px[256];
+shared uint s_samp_px_r[256];
+shared uint s_samp_px_d[256];
+shared uint s_samp_valid[256];
+
+shared uint s_red_a[256];
+shared uint s_red_b[256];
+shared uint s_red_c[256];
+shared uint s_red_d[256];
+shared uint s_red_e[256];
+
+shared uint s_strip_good[256];
+shared uint s_strip_moved[256];
+
+shared uint s_has_coarse;
+shared int s_coarse_dx;
+shared int s_coarse_dy;
+shared uint s_num_samples;
+shared uint s_cand_found;
+shared int s_win_dx;
+shared int s_win_dy;
+shared uint s_coarse_x0;
+shared uint s_coarse_x1;
+shared uint s_dst_x0;
+shared uint s_dst_x1;
+shared uint s_dst_y0;
+shared uint s_dst_y1;
+shared uint s_region_ok;
+
+uint fetch_src_bgra(uint gx, uint gy, bool y_invert, bool dither_10bit) {
+    uint src_y = y_invert ? (pc.height - 1u - gy) : gy;
+    vec4 c = texelFetch(src_tex, ivec2(int(gx), int(src_y)), 0);
+    float bias = 0.5;
+    if (dither_10bit) {
+        bias = fract(52.9829189 * fract(0.06711056 * float(gx) + 0.00583715 * float(gy)));
+    }
+    uint b = uint(clamp(clamp(c.b, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    uint g = uint(clamp(clamp(c.g, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    uint r = uint(clamp(clamp(c.r, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    uint a = uint(clamp(c.a, 0.0, 1.0) * 255.0 + 0.5);
+    return b | (g << 8u) | (r << 16u) | (a << 24u);
+}
+
+bool pixels_near_rgb(uint a, uint b, bool has_alpha) {
+    int db = abs(int(a & 0xFFu) - int(b & 0xFFu));
+    int dg = abs(int((a >> 8u) & 0xFFu) - int((b >> 8u) & 0xFFu));
+    int dr = abs(int((a >> 16u) & 0xFFu) - int((b >> 16u) & 0xFFu));
+    if (db > 3 || dg > 3 || dr > 3) {
+        return false;
+    }
+    if (has_alpha) {
+        int da = abs(int((a >> 24u) & 0xFFu) - int((b >> 24u) & 0xFFu));
+        return da <= 3;
+    }
+    return true;
+}
+
+void write_rejected(uint tid) {
+    if (tid == 0u) {
+        me_ctrl.copy_dispatch_x = 0u;
+        me_ctrl.copy_dispatch_y = 1u;
+        me_ctrl.copy_dispatch_z = 1u;
+        me_ctrl.motion = MotionResultGpu(0u, 0, 0, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    }
+}
+
+void eval_row_match(
+    uint y,
+    uint x0,
+    uint x1,
+    int dx,
+    int dy,
+    uint cmp_mask,
+    bool y_invert,
+    bool dither_10bit,
+    out uint match_count,
+    out uint moved_match_count
+) {
+    match_count = 0u;
+    moved_match_count = 0u;
+    uint span = x1 - x0;
+    for (uint s = 0u; s < 16u; s++) {
+        uint gx = x0 + ((s * 2u + 1u) * span) / 32u;
+        uint cur_px = fetch_src_bgra(gx, y, y_invert, dither_10bit);
+        uint old_same = imageLoad(shadow_img, ivec2(int(gx), int(y))).x;
+        uint old_shift = imageLoad(shadow_img, ivec2(int(gx) - dx, int(y) - dy)).x;
+        bool exact = ((cur_px & cmp_mask) == (old_shift & cmp_mask));
+        if (exact) {
+            match_count++;
+            if ((cur_px & cmp_mask) != (old_same & cmp_mask)) {
+                moved_match_count++;
+            }
+        }
+    }
+}
+
+void eval_col_match(
+    uint x,
+    uint y0,
+    uint y1,
+    int dx,
+    int dy,
+    uint cmp_mask,
+    bool y_invert,
+    bool dither_10bit,
+    out uint match_count,
+    out uint moved_match_count
+) {
+    match_count = 0u;
+    moved_match_count = 0u;
+    uint span = y1 - y0;
+    for (uint s = 0u; s < 16u; s++) {
+        uint gy = y0 + ((s * 2u + 1u) * span) / 32u;
+        uint cur_px = fetch_src_bgra(x, gy, y_invert, dither_10bit);
+        uint old_same = imageLoad(shadow_img, ivec2(int(x), int(gy))).x;
+        uint old_shift = imageLoad(shadow_img, ivec2(int(x) - dx, int(gy) - dy)).x;
+        bool exact = ((cur_px & cmp_mask) == (old_shift & cmp_mask));
+        if (exact) {
+            match_count++;
+            if ((cur_px & cmp_mask) != (old_same & cmp_mask)) {
+                moved_match_count++;
+            }
+        }
+    }
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+
+    bool has_alpha = (pc.flags & FLAG_HAS_ALPHA) != 0u;
+    bool y_invert = (pc.flags & FLAG_Y_INVERT) != 0u;
+    bool dither_10bit = (pc.flags & FLAG_DITHER_10BIT) != 0u;
+    uint cmp_mask = has_alpha ? 0xFFFFFFFFu : 0x00FFFFFFu;
+
+    uint probe_count = min(pc.probe_count, MAX_PROBES);
+    if (tid < probe_count) {
+        s_probes[tid] = probe_votes[tid];
+    }
+    barrier();
+
+    if (tid == 0u) {
+        s_has_coarse = 0u;
+        s_coarse_dx = 0;
+        s_coarse_dy = 0;
+        s_cand_found = 0u;
+        s_region_ok = 0u;
+
+        bool coarse_eligible = (me_ctrl.changed_blocks >= pc.min_changed_blocks);
+        if (coarse_eligible) {
+            uint active_cnt = 0u;
+            for (uint i = 0u; i < probe_count; i++) {
+                if ((s_probes[i].flags & PROBE_FLAG_ACTIVE) != 0u) {
+                    active_cnt++;
+                }
+            }
+            uint best_cnt = 0u;
+            uint best_avg_sad = 0xFFFFFFFFu;
+            uint best_dist = 0xFFFFFFFFu;
+            int best_mean_dx = 0;
+            int best_mean_dy = 0;
+            for (uint i = 0u; i < probe_count; i++) {
+                if ((s_probes[i].flags & PROBE_FLAG_VALID) == 0u) {
+                    continue;
+                }
+                int ax = s_probes[i].cdx;
+                int ay = s_probes[i].cdy;
+                uint cnt = 0u;
+                uint sum_sad = 0u;
+                int sum_dx = 0;
+                int sum_dy = 0;
+                for (uint j = 0u; j < probe_count; j++) {
+                    if ((s_probes[j].flags & PROBE_FLAG_VALID) == 0u) {
+                        continue;
+                    }
+                    if (abs(s_probes[j].cdx - ax) <= 1 && abs(s_probes[j].cdy - ay) <= 1) {
+                        cnt++;
+                        sum_sad += s_probes[j].sad;
+                        sum_dx += s_probes[j].cdx;
+                        sum_dy += s_probes[j].cdy;
+                    }
+                }
+                if (cnt == 0u) {
+                    continue;
+                }
+                uint avg_sad = sum_sad / cnt;
+                int half_c = int(cnt) / 2;
+                int mean_dx = (sum_dx >= 0) ? ((sum_dx + half_c) / int(cnt))
+                                            : ((sum_dx - half_c) / int(cnt));
+                int mean_dy = (sum_dy >= 0) ? ((sum_dy + half_c) / int(cnt))
+                                            : ((sum_dy - half_c) / int(cnt));
+                uint dist = uint(abs(mean_dx) + abs(mean_dy));
+                if (cnt > best_cnt
+                    || (cnt == best_cnt && avg_sad < best_avg_sad)
+                    || (cnt == best_cnt && avg_sad == best_avg_sad && dist < best_dist)) {
+                    best_cnt = cnt;
+                    best_avg_sad = avg_sad;
+                    best_dist = dist;
+                    best_mean_dx = mean_dx;
+                    best_mean_dy = mean_dy;
+                }
+            }
+            if (best_cnt >= 2u && best_cnt * 3u >= active_cnt) {
+                s_has_coarse = 1u;
+                s_coarse_dx = best_mean_dx * 8;
+                s_coarse_dy = best_mean_dy * 8;
+            }
+        }
+    }
+    barrier();
+
+    bool try_hint = (pc.has_hint != 0u && me_ctrl.changed_blocks >= 16u);
+    bool try_small_axial = (me_ctrl.changed_blocks >= pc.min_changed_blocks);
+    if (s_has_coarse == 0u && !try_hint && !try_small_axial) {
+        write_rejected(tid);
+        return;
+    }
+
+    // Collect up to 256 changed sample pixels across a 16x16 frame grid,
+    // strongly preferring high-contrast edge pixels (`cur != right` or
+    // `cur != down`) so 1x refinement pins exact (dx, dy) without locking
+    // onto flat-interior offsets.
+    uint cell_x0 = (lx * (pc.width - 1u)) / 16u;
+    uint cell_x1 = max(cell_x0 + 1u, ((lx + 1u) * (pc.width - 1u)) / 16u);
+    uint cell_y0 = (ly * (pc.height - 1u)) / 16u;
+    uint cell_y1 = max(cell_y0 + 1u, ((ly + 1u) * (pc.height - 1u)) / 16u);
+    uint cw = cell_x1 - cell_x0;
+    uint ch = cell_y1 - cell_y0;
+
+    uint found_x = 0u;
+    uint found_y = 0u;
+    uint found_px = 0u;
+    uint found_px_r = 0u;
+    uint found_px_d = 0u;
+    uint found_valid = 0u;
+    uint found_is_edge = 0u;
+    for (uint sy = 0u; sy < 4u && found_is_edge == 0u; sy++) {
+        uint jitter_y = (lx * 5u + sy * 7u) % max(ch, 1u);
+        uint gy = cell_y0 + ((sy * ch) / 4u + jitter_y) % ch;
+        for (uint sx = 0u; sx < 4u; sx++) {
+            uint jitter_x = (ly * 11u + sx * 13u) % max(cw, 1u);
+            uint gx = cell_x0 + ((sx * cw) / 4u + jitter_x) % cw;
+            uint cur_px = fetch_src_bgra(gx, gy, y_invert, dither_10bit);
+            uint old_px = imageLoad(shadow_img, ivec2(int(gx), int(gy))).x;
+            if ((cur_px & cmp_mask) != (old_px & cmp_mask)) {
+                uint px_r = fetch_src_bgra(gx + 1u, gy, y_invert, dither_10bit);
+                uint px_d = fetch_src_bgra(gx, gy + 1u, y_invert, dither_10bit);
+                bool is_edge = ((cur_px & cmp_mask) != (px_r & cmp_mask))
+                    || ((cur_px & cmp_mask) != (px_d & cmp_mask));
+                if (found_valid == 0u || is_edge) {
+                    found_x = gx;
+                    found_y = gy;
+                    found_px = cur_px;
+                    found_px_r = px_r;
+                    found_px_d = px_d;
+                    found_valid = 1u;
+                    if (is_edge) {
+                        found_is_edge = 1u;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    s_samp_x[tid] = found_x;
+    s_samp_y[tid] = found_y;
+    s_samp_px[tid] = found_px;
+    s_samp_px_r[tid] = found_px_r;
+    s_samp_px_d[tid] = found_px_d;
+    s_samp_valid[tid] = found_valid;
+    barrier();
+
+    if (tid == 0u) {
+        uint n = 0u;
+        for (uint i = 0u; i < 256u; i++) {
+            if (s_samp_valid[i] != 0u) {
+                s_samp_x[n] = s_samp_x[i];
+                s_samp_y[n] = s_samp_y[i];
+                s_samp_px[n] = s_samp_px[i];
+                s_samp_px_r[n] = s_samp_px_r[i];
+                s_samp_px_d[n] = s_samp_px_d[i];
+                n++;
+            }
+        }
+        s_num_samples = n;
+    }
+    barrier();
+
+    uint num_samples = s_num_samples;
+    if (num_samples < 8u) {
+        write_rejected(tid);
+        return;
+    }
+
+    // Evaluate 17x17 exact 1x refinement around coarse consensus + 5x5 hint
+    // neighborhood + +/-16 px axial smooth-scroll candidates (handles 120 Hz
+    // sub-block shifts like dy = -12 even when 1/8-scale luma blurs across cells).
+    uint num_coarse_cands = (s_has_coarse != 0u) ? 289u : 0u;
+    uint num_hint_cands = try_hint ? 25u : 0u;
+    uint num_axial_cands = try_small_axial ? 66u : 0u;
+    uint total_cands = num_coarse_cands + num_hint_cands + num_axial_cands;
+    int max_dx = int(pc.width) - int(MIN_COPY_DIM);
+    int max_dy = int(pc.height) - int(MIN_COPY_DIM);
+    uint eval_count = min(num_samples, 64u);
+
+    uint best_score = 0u;
+    uint best_exact = 0u;
+    uint best_dist = 0xFFFFFFFFu;
+    int best_dx = 0;
+    int best_dy = 0;
+
+    for (uint ci = tid; ci < total_cands; ci += 256u) {
+        int cdx;
+        int cdy;
+        if (ci < num_coarse_cands) {
+            cdx = s_coarse_dx + int(ci % 17u) - 8;
+            cdy = s_coarse_dy + int(ci / 17u) - 8;
+        } else if (ci < num_coarse_cands + num_hint_cands) {
+            uint hi = ci - num_coarse_cands;
+            cdx = pc.hint_dx + int(hi % 5u) - 2;
+            cdy = pc.hint_dy + int(hi / 5u) - 2;
+        } else {
+            uint ai = ci - num_coarse_cands - num_hint_cands;
+            if (ai < 33u) {
+                cdx = 0;
+                cdy = int(ai) - 16;
+            } else {
+                cdx = int(ai - 33u) - 16;
+                cdy = 0;
+            }
+        }
+        if ((cdx == 0 && cdy == 0) || abs(cdx) > max_dx || abs(cdy) > max_dy) {
+            continue;
+        }
+
+        uint tested = 0u;
+        uint exact = 0u;
+        uint near_m = 0u;
+        for (uint k = 0u; k < eval_count; k++) {
+            uint idx = (k * num_samples) / eval_count;
+            int sx = int(s_samp_x[idx]) - cdx;
+            int sy = int(s_samp_y[idx]) - cdy;
+            if (sx < 0 || sy < 0 || sx + 1 >= int(pc.width) || sy + 1 >= int(pc.height)) {
+                continue;
+            }
+            tested++;
+            uint old_px = imageLoad(shadow_img, ivec2(sx, sy)).x;
+            uint old_r = imageLoad(shadow_img, ivec2(sx + 1, sy)).x;
+            uint old_d = imageLoad(shadow_img, ivec2(sx, sy + 1)).x;
+            uint cur_px = s_samp_px[idx];
+            uint cur_r = s_samp_px_r[idx];
+            uint cur_d = s_samp_px_d[idx];
+            if ((old_px & cmp_mask) == (cur_px & cmp_mask)
+                && (old_r & cmp_mask) == (cur_r & cmp_mask)
+                && (old_d & cmp_mask) == (cur_d & cmp_mask)) {
+                exact++;
+                near_m++;
+            } else if (pixels_near_rgb(cur_px, old_px, has_alpha)
+                && pixels_near_rgb(cur_r, old_r, has_alpha)
+                && pixels_near_rgb(cur_d, old_d, has_alpha)) {
+                near_m++;
+            }
+        }
+        if (tested < 8u || (exact * 2u < tested && near_m * 4u < tested * 3u)) {
+            continue;
+        }
+        uint exact_x1000 = (exact * 1000u) / tested;
+        uint near_x1000 = (near_m * 1000u) / tested;
+        uint score = exact_x1000 * 1024u + near_x1000;
+        uint dist = uint(abs(cdx) + abs(cdy));
+        if (score > best_score
+            || (score == best_score && exact > best_exact)
+            || (score == best_score && exact == best_exact && dist < best_dist)) {
+            best_score = score;
+            best_exact = exact;
+            best_dist = dist;
+            best_dx = cdx;
+            best_dy = cdy;
+        }
+    }
+
+    s_red_a[tid] = best_score;
+    s_red_b[tid] = best_exact;
+    s_red_c[tid] = best_dist;
+    s_red_d[tid] = uint(best_dx);
+    s_red_e[tid] = uint(best_dy);
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            uint other = tid + stride;
+            uint o_score = s_red_a[other];
+            uint o_exact = s_red_b[other];
+            uint o_dist = s_red_c[other];
+            if (o_score > s_red_a[tid]
+                || (o_score == s_red_a[tid] && o_exact > s_red_b[tid])
+                || (o_score == s_red_a[tid] && o_exact == s_red_b[tid] && o_dist < s_red_c[tid])) {
+                s_red_a[tid] = o_score;
+                s_red_b[tid] = o_exact;
+                s_red_c[tid] = o_dist;
+                s_red_d[tid] = s_red_d[other];
+                s_red_e[tid] = s_red_e[other];
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        if (s_red_a[0] > 0u) {
+            s_cand_found = 1u;
+            s_win_dx = int(s_red_d[0]);
+            s_win_dy = int(s_red_e[0]);
+        }
+    }
+    barrier();
+
+    if (s_cand_found == 0u) {
+        write_rejected(tid);
+        return;
+    }
+
+    int dx = s_win_dx;
+    int dy = s_win_dy;
+    uint dom_x0 = uint(max(0, dx));
+    uint dom_x1 = uint(min(int(pc.width), int(pc.width) + dx));
+    uint dom_y0 = uint(max(0, dy));
+    uint dom_y1 = uint(min(int(pc.height), int(pc.height) + dy));
+    if (dom_x1 <= dom_x0
+        || dom_y1 <= dom_y0
+        || (dom_x1 - dom_x0) < MIN_COPY_DIM
+        || (dom_y1 - dom_y0) < MIN_COPY_DIM) {
+        write_rejected(tid);
+        return;
+    }
+    uint dom_w = dom_x1 - dom_x0;
+    uint dom_h = dom_y1 - dom_y0;
+
+    // Step 5a: 16x16 coarse cell scan over valid destination domain to locate
+    // the horizontal moving core (excluding static sidebars/headers).
+    uint gx0 = dom_x0 + (lx * dom_w) / 16u;
+    uint gx1 = max(gx0 + 1u, dom_x0 + ((lx + 1u) * dom_w) / 16u);
+    uint gy0 = dom_y0 + (ly * dom_h) / 16u;
+    uint gy1 = max(gy0 + 1u, dom_y0 + ((ly + 1u) * dom_h) / 16u);
+    uint gcw = gx1 - gx0;
+    uint gch = gy1 - gy0;
+
+    uint cell_exact = 0u;
+    uint cell_changed_exact = 0u;
+    for (uint sy = 0u; sy < 4u; sy++) {
+        uint py = gy0 + ((sy * 2u + 1u) * gch) / 8u;
+        for (uint sx = 0u; sx < 4u; sx++) {
+            uint px = gx0 + ((sx * 2u + 1u) * gcw) / 8u;
+            uint cur_px = fetch_src_bgra(px, py, y_invert, dither_10bit);
+            uint old_same = imageLoad(shadow_img, ivec2(int(px), int(py))).x;
+            uint old_shift = imageLoad(shadow_img, ivec2(int(px) - dx, int(py) - dy)).x;
+            if ((cur_px & cmp_mask) == (old_shift & cmp_mask)) {
+                cell_exact++;
+                if ((cur_px & cmp_mask) != (old_same & cmp_mask)) {
+                    cell_changed_exact++;
+                }
+            }
+        }
+    }
+    bool cell_moving = (cell_exact >= 12u && cell_changed_exact > 0u);
+    s_red_a[tid] = cell_moving ? gx0 : pc.width;
+    s_red_b[tid] = cell_moving ? gx1 : 0u;
+    s_red_c[tid] = cell_moving ? 1u : 0u;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            uint other = tid + stride;
+            s_red_a[tid] = min(s_red_a[tid], s_red_a[other]);
+            s_red_b[tid] = max(s_red_b[tid], s_red_b[other]);
+            s_red_c[tid] += s_red_c[other];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        if (s_red_c[0] > 0u && s_red_b[0] > s_red_a[0]) {
+            s_coarse_x0 = s_red_a[0];
+            s_coarse_x1 = s_red_b[0];
+            s_region_ok = 1u;
+        } else {
+            // Fall back to full domain for near-exact coherent_motion telemetry.
+            s_coarse_x0 = dom_x0;
+            s_coarse_x1 = dom_x1;
+            s_region_ok = 0u;
+        }
+    }
+    barrier();
+
+    // Step 5b: 256 vertical strips across [dom_y0, dom_y1) + exact 1-px edge
+    // refinement to lock onto static header/footer borders cleanly.
+    uint num_ystrips = min(dom_h, 256u);
+    if (tid < num_ystrips) {
+        uint sy0 = dom_y0 + (tid * dom_h) / num_ystrips;
+        uint sy1 = max(sy0 + 1u, dom_y0 + ((tid + 1u) * dom_h) / num_ystrips);
+        uint y_mid = (sy0 + sy1) >> 1u;
+        uint m_cnt;
+        uint mov_cnt;
+        eval_row_match(
+            y_mid,
+            s_coarse_x0,
+            s_coarse_x1,
+            dx,
+            dy,
+            cmp_mask,
+            y_invert,
+            dither_10bit,
+            m_cnt,
+            mov_cnt
+        );
+        s_strip_good[tid] = (m_cnt >= 12u) ? 1u : 0u;
+        s_strip_moved[tid] = (m_cnt >= 12u && mov_cnt > 0u) ? 1u : 0u;
+    } else {
+        s_strip_good[tid] = 0u;
+        s_strip_moved[tid] = 0u;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint best_s0 = 0u;
+        uint best_s1 = 0u;
+        uint best_moved = 0u;
+        uint best_len = 0u;
+        uint i = 0u;
+        while (i < num_ystrips) {
+            if (s_strip_good[i] == 0u) {
+                i++;
+                continue;
+            }
+            uint start = i;
+            uint moved = 0u;
+            while (i < num_ystrips && s_strip_good[i] != 0u) {
+                moved += s_strip_moved[i];
+                i++;
+            }
+            uint end = i;
+            uint len = end - start;
+            if (moved > best_moved || (moved == best_moved && len > best_len)) {
+                best_moved = moved;
+                best_len = len;
+                best_s0 = start;
+                best_s1 = end;
+            }
+        }
+        if (best_len > 0u && s_region_ok != 0u) {
+            uint y0_refined = dom_y0 + (best_s0 * dom_h) / num_ystrips;
+            if (best_s0 > 0u) {
+                uint scan_lo = dom_y0 + ((best_s0 - 1u) * dom_h) / num_ystrips;
+                uint scan_hi = dom_y0 + ((best_s0 + 1u) * dom_h) / num_ystrips;
+                y0_refined = scan_hi;
+                for (uint y = scan_lo; y < scan_hi; y++) {
+                    uint m_cnt;
+                    uint mov_cnt;
+                    eval_row_match(
+                        y,
+                        s_coarse_x0,
+                        s_coarse_x1,
+                        dx,
+                        dy,
+                        cmp_mask,
+                        y_invert,
+                        dither_10bit,
+                        m_cnt,
+                        mov_cnt
+                    );
+                    if (m_cnt >= 12u) {
+                        y0_refined = y;
+                        break;
+                    }
+                }
+            }
+            uint y1_refined = dom_y0 + (best_s1 * dom_h) / num_ystrips;
+            if (best_s1 < num_ystrips) {
+                uint scan_lo = dom_y0 + ((best_s1 - 1u) * dom_h) / num_ystrips;
+                uint scan_hi = dom_y0 + ((best_s1 + 1u) * dom_h) / num_ystrips;
+                y1_refined = scan_lo;
+                for (uint y = scan_hi; y > scan_lo; y--) {
+                    uint m_cnt;
+                    uint mov_cnt;
+                    eval_row_match(
+                        y - 1u,
+                        s_coarse_x0,
+                        s_coarse_x1,
+                        dx,
+                        dy,
+                        cmp_mask,
+                        y_invert,
+                        dither_10bit,
+                        m_cnt,
+                        mov_cnt
+                    );
+                    if (m_cnt >= 12u) {
+                        y1_refined = y;
+                        break;
+                    }
+                }
+            }
+            s_dst_y0 = y0_refined;
+            s_dst_y1 = y1_refined;
+        } else {
+            s_dst_y0 = dom_y0;
+            s_dst_y1 = dom_y1;
+            s_region_ok = 0u;
+        }
+    }
+    barrier();
+
+    // Step 5c: 256 horizontal strips across [dom_x0, dom_x1) + exact 1-px edge
+    // refinement to lock onto static sidebar borders cleanly.
+    uint num_xstrips = min(dom_w, 256u);
+    if (s_region_ok != 0u && s_dst_y1 > s_dst_y0 && tid < num_xstrips) {
+        uint sx0 = dom_x0 + (tid * dom_w) / num_xstrips;
+        uint sx1 = max(sx0 + 1u, dom_x0 + ((tid + 1u) * dom_w) / num_xstrips);
+        uint x_mid = (sx0 + sx1) >> 1u;
+        uint m_cnt;
+        uint mov_cnt;
+        eval_col_match(
+            x_mid,
+            s_dst_y0,
+            s_dst_y1,
+            dx,
+            dy,
+            cmp_mask,
+            y_invert,
+            dither_10bit,
+            m_cnt,
+            mov_cnt
+        );
+        s_strip_good[tid] = (m_cnt >= 12u) ? 1u : 0u;
+        s_strip_moved[tid] = (m_cnt >= 12u && mov_cnt > 0u) ? 1u : 0u;
+    } else {
+        s_strip_good[tid] = 0u;
+        s_strip_moved[tid] = 0u;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        if (s_region_ok != 0u && s_dst_y1 > s_dst_y0) {
+            uint best_s0 = 0u;
+            uint best_s1 = 0u;
+            uint best_moved = 0u;
+            uint best_len = 0u;
+            uint i = 0u;
+            while (i < num_xstrips) {
+                if (s_strip_good[i] == 0u) {
+                    i++;
+                    continue;
+                }
+                uint start = i;
+                uint moved = 0u;
+                while (i < num_xstrips && s_strip_good[i] != 0u) {
+                    moved += s_strip_moved[i];
+                    i++;
+                }
+                uint end = i;
+                uint len = end - start;
+                if (moved > best_moved || (moved == best_moved && len > best_len)) {
+                    best_moved = moved;
+                    best_len = len;
+                    best_s0 = start;
+                    best_s1 = end;
+                }
+            }
+            if (best_len > 0u) {
+                uint x0_refined = dom_x0 + (best_s0 * dom_w) / num_xstrips;
+                if (best_s0 > 0u) {
+                    uint scan_lo = dom_x0 + ((best_s0 - 1u) * dom_w) / num_xstrips;
+                    uint scan_hi = dom_x0 + ((best_s0 + 1u) * dom_w) / num_xstrips;
+                    x0_refined = scan_hi;
+                    for (uint x = scan_lo; x < scan_hi; x++) {
+                        uint m_cnt;
+                        uint mov_cnt;
+                        eval_col_match(
+                            x,
+                            s_dst_y0,
+                            s_dst_y1,
+                            dx,
+                            dy,
+                            cmp_mask,
+                            y_invert,
+                            dither_10bit,
+                            m_cnt,
+                            mov_cnt
+                        );
+                        if (m_cnt >= 12u) {
+                            x0_refined = x;
+                            break;
+                        }
+                    }
+                }
+                uint x1_refined = dom_x0 + (best_s1 * dom_w) / num_xstrips;
+                if (best_s1 < num_xstrips) {
+                    uint scan_lo = dom_x0 + ((best_s1 - 1u) * dom_w) / num_xstrips;
+                    uint scan_hi = dom_x0 + ((best_s1 + 1u) * dom_w) / num_xstrips;
+                    x1_refined = scan_lo;
+                    for (uint x = scan_hi; x > scan_lo; x--) {
+                        uint m_cnt;
+                        uint mov_cnt;
+                        eval_col_match(
+                            x - 1u,
+                            s_dst_y0,
+                            s_dst_y1,
+                            dx,
+                            dy,
+                            cmp_mask,
+                            y_invert,
+                            dither_10bit,
+                            m_cnt,
+                            mov_cnt
+                        );
+                        if (m_cnt >= 12u) {
+                            x1_refined = x;
+                            break;
+                        }
+                    }
+                }
+                s_dst_x0 = x0_refined;
+                s_dst_x1 = x1_refined;
+            } else {
+                s_dst_x0 = dom_x0;
+                s_dst_x1 = dom_x1;
+                s_region_ok = 0u;
+            }
+        } else {
+            s_dst_x0 = dom_x0;
+            s_dst_x1 = dom_x1;
+            s_region_ok = 0u;
+        }
+    }
+    barrier();
+
+    // Step 5d: Final 16x16 verification grid over the candidate CopyRect (or
+    // full domain for coherent_motion telemetry).
+    uint vx0 = (s_region_ok != 0u && s_dst_x1 > s_dst_x0) ? s_dst_x0 : dom_x0;
+    uint vx1 = (s_region_ok != 0u && s_dst_x1 > s_dst_x0) ? s_dst_x1 : dom_x1;
+    uint vy0 = (s_region_ok != 0u && s_dst_y1 > s_dst_y0) ? s_dst_y0 : dom_y0;
+    uint vy1 = (s_region_ok != 0u && s_dst_y1 > s_dst_y0) ? s_dst_y1 : dom_y1;
+    uint vw = vx1 - vx0;
+    uint vh = vy1 - vy0;
+
+    uint px = vx0 + ((lx * 2u + 1u) * vw) / 32u;
+    uint py = vy0 + ((ly * 2u + 1u) * vh) / 32u;
+    uint cur_px = fetch_src_bgra(px, py, y_invert, dither_10bit);
+    uint old_same = imageLoad(shadow_img, ivec2(int(px), int(py))).x;
+    uint old_shift = imageLoad(shadow_img, ivec2(int(px) - dx, int(py) - dy)).x;
+
+    bool exact = ((cur_px & cmp_mask) == (old_shift & cmp_mask));
+    bool near_m = exact || pixels_near_rgb(cur_px, old_shift, has_alpha);
+    bool changed = ((cur_px & cmp_mask) != (old_same & cmp_mask));
+
+    s_red_a[tid] = exact ? 1u : 0u;
+    s_red_b[tid] = near_m ? 1u : 0u;
+    s_red_c[tid] = changed ? 1u : 0u;
+    s_red_d[tid] = (changed && exact) ? 1u : 0u;
+    s_red_e[tid] = (changed && near_m) ? 1u : 0u;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            uint other = tid + stride;
+            s_red_a[tid] += s_red_a[other];
+            s_red_b[tid] += s_red_b[other];
+            s_red_c[tid] += s_red_c[other];
+            s_red_d[tid] += s_red_d[other];
+            s_red_e[tid] += s_red_e[other];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint sum_exact = s_red_a[0];
+        uint sum_near = s_red_b[0];
+        uint sum_changed = s_red_c[0];
+        uint sum_changed_exact = s_red_d[0];
+        uint sum_changed_near = s_red_e[0];
+
+        uint match_x1000 = (sum_exact * 1000u) / 256u;
+        uint near_x1000 = (sum_near * 1000u) / 256u;
+        bool is_coherent = (sum_near >= 192u
+            && sum_changed_near >= 8u
+            && sum_changed_near * 100u >= sum_changed * 75u);
+
+        int src_xi = int(vx0) - dx;
+        int src_yi = int(vy0) - dy;
+        bool bounds_ok = (s_region_ok != 0u
+            && vw >= MIN_COPY_DIM
+            && vh >= MIN_COPY_DIM
+            && vw * vh >= MIN_COPY_AREA
+            && src_xi >= 0
+            && src_yi >= 0
+            && uint(src_xi) + vw <= pc.width
+            && uint(src_yi) + vh <= pc.height
+            && vx0 + vw <= pc.width
+            && vy0 + vh <= pc.height);
+
+        bool copy_valid = (bounds_ok
+            && sum_exact >= 192u
+            && sum_changed_exact >= 8u
+            && sum_changed_exact * 100u >= sum_changed * 75u);
+
+        if (copy_valid) {
+            me_ctrl.copy_dispatch_x = (vw + 15u) / 16u;
+            me_ctrl.copy_dispatch_y = (vh + 15u) / 16u;
+            me_ctrl.copy_dispatch_z = 1u;
+            me_ctrl.motion = MotionResultGpu(
+                1u,
+                dx,
+                dy,
+                uint(src_xi),
+                uint(src_yi),
+                vx0,
+                vy0,
+                vw,
+                vh,
+                match_x1000,
+                near_x1000,
+                1u
+            );
+        } else {
+            me_ctrl.copy_dispatch_x = 0u;
+            me_ctrl.copy_dispatch_y = 1u;
+            me_ctrl.copy_dispatch_z = 1u;
+            me_ctrl.motion = MotionResultGpu(
+                0u,
+                is_coherent ? dx : 0,
+                is_coherent ? dy : 0,
+                0u,
+                0u,
+                0u,
+                0u,
+                0u,
+                0u,
+                match_x1000,
+                near_x1000,
+                is_coherent ? 1u : 0u
+            );
+        }
+    }
+}

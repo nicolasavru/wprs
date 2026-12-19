@@ -19,6 +19,7 @@ use smithay::backend::allocator::Format;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::Modifier;
 use smithay::backend::allocator::format::FormatSet;
+use speshka::format::CopyRect;
 use wprs_protocol::serialization::geometry::Rectangle;
 use wprs_protocol::serialization::wayland::BufferFormat;
 use wprs_protocol::serialization::wayland::BufferMetadata;
@@ -36,16 +37,26 @@ use crate::server::vulkan::VulkanDirtyFrame;
 use crate::server::vulkan::VulkanDirtyPatch;
 #[cfg(not(miri))]
 use crate::server::vulkan::VulkanFrameOutcome;
+use crate::server::vulkan::VulkanMotionSummary;
+use crate::server::vulkan::abi::CoarseMePushConstants;
+use crate::server::vulkan::abi::CopyRectShiftPushConstants;
 use crate::server::vulkan::abi::DIFF_FLAG_DITHER_10BIT;
 use crate::server::vulkan::abi::DamageRectGpu;
 use crate::server::vulkan::abi::DiffScanPushConstants;
 use crate::server::vulkan::abi::DirtyQuadMeta;
+use crate::server::vulkan::abi::DownsampleLumaPushConstants;
 use crate::server::vulkan::abi::ImageImportCache;
 use crate::server::vulkan::abi::IndirectDispatchHeader;
 use crate::server::vulkan::abi::MAX_DAMAGE_RECTS;
+use crate::server::vulkan::abi::MAX_ME_PROBES;
+use crate::server::vulkan::abi::ME_MIN_DIM;
 use crate::server::vulkan::abi::META_FLAG_ALL_OPAQUE;
 use crate::server::vulkan::abi::META_FLAG_IS_SOLID;
+use crate::server::vulkan::abi::MeControlBuffer;
+use crate::server::vulkan::abi::MeRefinePushConstants;
+use crate::server::vulkan::abi::MotionResultGpu;
 use crate::server::vulkan::abi::PackPushConstants;
+use crate::server::vulkan::abi::ProbeVoteGpu;
 #[cfg(not(miri))]
 use crate::server::vulkan::abi::QUAD_H;
 #[cfg(not(miri))]
@@ -53,12 +64,15 @@ use crate::server::vulkan::abi::QUAD_W;
 use crate::server::vulkan::abi::STAGING_ENTRY_ALIGN;
 use crate::server::vulkan::abi::align_staging_bytes;
 use crate::server::vulkan::abi::clamp_damage_rects_for_gpu;
+use crate::server::vulkan::abi::luma_grid_dims;
 use crate::server::vulkan::abi::matches_drm_device;
 use crate::server::vulkan::abi::max_staging_bytes_for_frame;
+use crate::server::vulkan::abi::plan_coarse_me_grid;
 use crate::server::vulkan::abi::plan_dirty_quad_patches;
 use crate::server::vulkan::abi::quad_grid_dims;
 use crate::server::vulkan::abi::scan_quad_cpu_reference;
 use crate::server::vulkan::abi::validate_dirty_quad_meta;
+use crate::server::vulkan::abi::validate_motion_result;
 use crate::server::vulkan::context::INTEL_VENDOR_ID;
 use crate::server::vulkan::context::select_compute_queue_family;
 use crate::server::vulkan::context::should_skip_driver;
@@ -752,6 +766,8 @@ fn test_dmabuf_cpu_backing_apply_vulkan_patches_and_solid_zero_staging() {
     let meta = make_metadata(8, 6, BufferFormat::Argb8888);
     let full_pixels = make_gradient_bgra(8, 6, 1, 0xFF);
     let full_frame = VulkanDirtyFrame {
+        copy_rect: None,
+        motion: VulkanMotionSummary::default(),
         patches: vec![VulkanDirtyPatch {
             quad_x: 0,
             quad_y: 0,
@@ -770,6 +786,8 @@ fn test_dmabuf_cpu_backing_apply_vulkan_patches_and_solid_zero_staging() {
 
     // Partial coverage on fresh full-frame construction must fail loudly.
     let partial_frame = VulkanDirtyFrame {
+        copy_rect: None,
+        motion: VulkanMotionSummary::default(),
         patches: vec![VulkanDirtyPatch {
             quad_x: 0,
             quad_y: 0,
@@ -808,6 +826,8 @@ fn test_dmabuf_cpu_backing_apply_vulkan_patches_and_solid_zero_staging() {
     // Solid full-frame patch with 0 staging bytes (`20.6.A`) + Xrgb8888 alpha normalization.
     let resized_meta = make_metadata(4, 4, BufferFormat::Xrgb8888);
     let solid_frame = VulkanDirtyFrame {
+        copy_rect: None,
+        motion: VulkanMotionSummary::default(),
         patches: vec![VulkanDirtyPatch {
             quad_x: 0,
             quad_y: 0,
@@ -2035,5 +2055,659 @@ fn test_lavapipe_failed_import_format_cache_and_no_destroy_thrash() {
     engine.destroy_surface(sid);
     engine.destroy_surface(sid);
     assert_eq!(engine.destroy_surface_count(), 0);
+    engine.context().assert_no_validation_errors();
+}
+
+// ---------------------------------------------------------------------------
+// Commit 2 (`68.1.A`): Coarse Motion Estimation + Indirect VRAM CopyRect Shift
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_me_abi_layout_grid_plan_and_motion_validation() {
+    assert_eq!(mem::size_of::<DownsampleLumaPushConstants>(), 32);
+    assert_eq!(mem::size_of::<CoarseMePushConstants>(), 48);
+    assert_eq!(mem::size_of::<MeRefinePushConstants>(), 32);
+    assert_eq!(mem::size_of::<CopyRectShiftPushConstants>(), 16);
+    assert_eq!(mem::size_of::<ProbeVoteGpu>(), 16);
+    assert_eq!(mem::size_of::<MotionResultGpu>(), 48);
+    assert_eq!(mem::size_of::<MeControlBuffer>(), 64);
+
+    // Below ME_MIN_DIM -> disabled cleanly.
+    assert!(luma_grid_dims(ME_MIN_DIM - 1, ME_MIN_DIM).is_none());
+    assert!(plan_coarse_me_grid(200, 300).is_none());
+
+    // 4K luma pyramid: 480x270 = 129,600 B (~126.6 KiB).
+    let plan_4k = plan_coarse_me_grid(3840, 2160).unwrap();
+    assert_eq!((plan_4k.luma_w, plan_4k.luma_h), (480, 270));
+    assert_eq!(plan_4k.luma_bytes, 480 * 270);
+    assert_eq!((plan_4k.probe_w, plan_4k.probe_h), (16, 16));
+    assert_eq!(plan_4k.search_r, 16);
+    assert_eq!(plan_4k.probe_count, MAX_ME_PROBES);
+
+    // Minimum ME size (256x256): switches to 8x8 probes with safe halo bounds.
+    let plan_min = plan_coarse_me_grid(256, 256).unwrap();
+    assert_eq!((plan_min.probe_w, plan_min.probe_h), (8, 8));
+    assert!(plan_min.probe_w + 2 * plan_min.search_r <= plan_min.luma_w);
+    assert!(plan_min.probe_h + 2 * plan_min.search_r <= plan_min.luma_h);
+    assert_eq!(plan_min.probe_count, 16);
+
+    // Valid CopyRect validation.
+    let mut ctrl = MeControlBuffer::INITIAL;
+    ctrl.motion = MotionResultGpu {
+        valid: 1,
+        dx: 24,
+        dy: -36,
+        src_x: 0,
+        src_y: 36,
+        dst_x: 24,
+        dst_y: 0,
+        w: 1000,
+        h: 732,
+        match_ratio_x1000: 992,
+        near_match_x1000: 1000,
+        coherent_motion: 1,
+    };
+    let (cr, summary) = validate_motion_result(&ctrl, 1024, 768).unwrap();
+    assert_eq!(
+        cr,
+        Some(CopyRect {
+            src_x: 0,
+            src_y: 36,
+            dst_x: 24,
+            dst_y: 0,
+            w: 1000,
+            h: 732,
+        })
+    );
+    assert!(summary.coherent_motion);
+    assert_eq!((summary.dx, summary.dy), (24, -36));
+
+    // Mismatched displacement must fail loudly.
+    ctrl.motion.dx = 12;
+    assert!(validate_motion_result(&ctrl, 1024, 768).is_err());
+
+    // Out-of-bounds CopyRect must fail loudly.
+    ctrl.motion.dx = 24;
+    ctrl.motion.w = 1024;
+    assert!(validate_motion_result(&ctrl, 1024, 768).is_err());
+}
+
+/// Generates a non-periodic desktop/text-like RGBA/BGRA procedural document
+/// canvas sampled at arbitrary world coordinate `(wx, wy)` so scrolling or
+/// 2D panning by `(dx, dy)` shifts real non-repeating visual features cleanly.
+#[cfg(not(miri))]
+fn sample_procedural_document_pixel(wx: i32, wy: i32) -> [u8; 4] {
+    // Mix coordinates with a deterministic avalanche hash on 16x16 blocks +
+    // fine local glyph strokes so neither 8x8 luma nor 1x pixels alias periodically.
+    let bx = wx.div_euclid(16) as u32;
+    let by = wy.div_euclid(16) as u32;
+    let lx = wx.rem_euclid(16) as u32;
+    let ly = wy.rem_euclid(16) as u32;
+
+    let mut h = bx.wrapping_mul(0x9E37_79B1) ^ by.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+
+    let is_stroke = ((lx == 2 || lx == 7 || ly == 3 || ly == 11) && ((h & 3) != 0))
+        || ((lx + ly + (h & 7)).is_multiple_of(5) && ((h & 4) != 0));
+    if is_stroke {
+        let b = (30 + (h & 0x7F)) as u8;
+        let g = (40 + ((h >> 8) & 0x7F)) as u8;
+        let r = (50 + ((h >> 16) & 0x7F)) as u8;
+        [b, g, r, 0xFF]
+    } else {
+        let base = (200 + ((h >> 24) & 0x2F)) as u8;
+        [
+            base,
+            base.wrapping_sub(((h >> 4) & 0x1F) as u8),
+            base.wrapping_sub(((h >> 12) & 0x1F) as u8),
+            0xFF,
+        ]
+    }
+}
+
+#[cfg(not(miri))]
+fn render_document_view(width: u32, height: u32, origin_x: i32, origin_y: i32) -> Vec<u8> {
+    let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let px = sample_procedural_document_pixel(origin_x + x as i32, origin_y + y as i32);
+            set_pixel(&mut buf, width, x, y, px);
+        }
+    }
+    buf
+}
+
+#[cfg(not(miri))]
+fn draw_static_hud_region(buf: &mut [u8], width: u32, x0: u32, y0: u32, w: u32, h: u32, seed: u32) {
+    for y in y0..(y0 + h) {
+        for x in x0..(x0 + w) {
+            let v = (x.wrapping_mul(19) ^ y.wrapping_mul(37) ^ seed) & 0xFF;
+            let px = [
+                (20 + (v & 0x3F)) as u8,
+                (35 + ((v >> 1) & 0x3F)) as u8,
+                (60 + ((v >> 2) & 0x3F)) as u8,
+                0xFF,
+            ];
+            set_pixel(buf, width, x, y, px);
+        }
+    }
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_coarse_me_vertical_scroll_dy128_and_dy12() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+    let sid = WlSurfaceId(900);
+    let (w, h) = (1920u32, 1080u32);
+    let meta = make_metadata(w, h, BufferFormat::Xrgb8888);
+    let full_frame_bytes = (w as usize) * (h as usize) * 4;
+
+    // Frame 1: initial viewport at world (0, 0).
+    let frame1 = render_document_view(w, h, 0, 0);
+    let VulkanFrameOutcome::Dirty(d1) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame1,
+            false,
+            BufferFormat::Xrgb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("frame1 must be Dirty");
+    };
+    assert_eq!(d1.copy_rect, None);
+    let mut backing = DmabufCpuBacking::new_from_vulkan_patches(meta, &d1).unwrap();
+    assert_eq!(backing.pixels(), frame1.as_slice());
+
+    // Frame 2: scroll down by 128 px (content moves UP -> dy = -128).
+    let frame2 = render_document_view(w, h, 0, 128);
+    let VulkanFrameOutcome::Dirty(d2) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame2,
+            false,
+            BufferFormat::Xrgb8888,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("frame2 scroll must be Dirty");
+    };
+    let cr2 = d2
+        .copy_rect
+        .expect("dy=-128 vertical scroll must emit VRAM CopyRect");
+    assert_eq!((cr2.dx(), cr2.dy()), (0, -128));
+    assert_eq!(
+        cr2,
+        CopyRect {
+            src_x: 0,
+            src_y: 128,
+            dst_x: 0,
+            dst_y: 0,
+            w,
+            h: h - 128,
+        }
+    );
+    // At 1080p, dy=128 exposes only 128/1080 = 11.85% of pixels (~8.4x cut).
+    assert!(
+        d2.packed_pixels.len() * 8 <= full_frame_bytes,
+        "dy=-128 staging bytes {} should be <= 1/8 of full frame {}",
+        d2.packed_pixels.len(),
+        full_frame_bytes
+    );
+    backing.apply_vulkan_patches(meta, &d2, None).unwrap();
+    assert_eq!(backing.pixels(), frame2.as_slice());
+
+    // Frame 3: smooth 120 Hz scroll down by 12 px (dy = -12).
+    let frame3 = render_document_view(w, h, 0, 140);
+    let VulkanFrameOutcome::Dirty(d3) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame3,
+            false,
+            BufferFormat::Xrgb8888,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("frame3 smooth scroll must be Dirty");
+    };
+    let cr3 = d3
+        .copy_rect
+        .expect("dy=-12 smooth scroll must emit VRAM CopyRect");
+    assert_eq!((cr3.dx(), cr3.dy()), (0, -12));
+    // At 1080p, dy=-12 exposes only 12/1080 = 1.11% of pixels (~90x cut!).
+    assert!(
+        d3.packed_pixels.len() * 50 <= full_frame_bytes,
+        "dy=-12 staging bytes {} should be <= 1/50 of full frame {}",
+        d3.packed_pixels.len(),
+        full_frame_bytes
+    );
+    backing.apply_vulkan_patches(meta, &d3, None).unwrap();
+    assert_eq!(backing.pixels(), frame3.as_slice());
+
+    // Frame 4: reverse scroll UP by 96 px (content moves DOWN -> dy = +96).
+    let frame4 = render_document_view(w, h, 0, 44);
+    let VulkanFrameOutcome::Dirty(d4) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame4,
+            false,
+            BufferFormat::Xrgb8888,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("frame4 reverse scroll must be Dirty");
+    };
+    let cr4 = d4
+        .copy_rect
+        .expect("dy=+96 reverse scroll must emit VRAM CopyRect");
+    assert_eq!((cr4.dx(), cr4.dy()), (0, 96));
+    assert!(d4.packed_pixels.len() * 10 <= full_frame_bytes);
+    backing.apply_vulkan_patches(meta, &d4, None).unwrap();
+    assert_eq!(backing.pixels(), frame4.as_slice());
+
+    eprintln!(
+        "ME 1080p scroll staging bytes: full={full_frame_bytes}, dy=-128 -> {} ({:.1}x cut), dy=-12 -> {} ({:.1}x cut), dy=+96 -> {} ({:.1}x cut)",
+        d2.packed_pixels.len(),
+        full_frame_bytes as f64 / d2.packed_pixels.len().max(1) as f64,
+        d3.packed_pixels.len(),
+        full_frame_bytes as f64 / d3.packed_pixels.len().max(1) as f64,
+        d4.packed_pixels.len(),
+        full_frame_bytes as f64 / d4.packed_pixels.len().max(1) as f64,
+    );
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_coarse_me_horizontal_pan_and_2d_diagonal_pan() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+    let sid = WlSurfaceId(901);
+    let (w, h) = (1024u32, 768u32);
+    let meta = make_metadata(w, h, BufferFormat::Argb8888);
+    let full_frame_bytes = (w as usize) * (h as usize) * 4;
+
+    let frame1 = render_document_view(w, h, 200, 200);
+    let VulkanFrameOutcome::Dirty(d1) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame1,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("frame1 must be Dirty");
+    };
+    let mut backing = DmabufCpuBacking::new_from_vulkan_patches(meta, &d1).unwrap();
+
+    // Horizontal pan: content moves RIGHT by +48 px (origin_x decreases by 48).
+    let frame2 = render_document_view(w, h, 152, 200);
+    let VulkanFrameOutcome::Dirty(d2) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame2,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("horizontal pan must be Dirty");
+    };
+    let cr2 = d2.copy_rect.unwrap_or_else(|| {
+        panic!(
+            "dx=+48 horizontal pan must emit VRAM CopyRect (motion={:?}, patches={})",
+            d2.motion,
+            d2.patches.len()
+        )
+    });
+    assert_eq!((cr2.dx(), cr2.dy()), (48, 0));
+    assert!(
+        d2.packed_pixels.len() * 15 <= full_frame_bytes,
+        "dx=+48 staging {} should be <= 1/15 of full frame {full_frame_bytes}",
+        d2.packed_pixels.len()
+    );
+    backing.apply_vulkan_patches(meta, &d2, None).unwrap();
+    assert_eq!(backing.pixels(), frame2.as_slice());
+
+    // 2D diagonal pan: content moves (dx = +24, dy = -36) (origin moves (-24, +36)).
+    let frame3 = render_document_view(w, h, 128, 236);
+    let VulkanFrameOutcome::Dirty(d3) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame3,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("2D diagonal pan must be Dirty");
+    };
+    let cr3 = d3.copy_rect.unwrap_or_else(|| {
+        panic!(
+            "(dx=+24, dy=-36) diagonal pan must emit VRAM CopyRect (motion={:?}, patches={})",
+            d3.motion,
+            d3.patches.len()
+        )
+    });
+    assert_eq!((cr3.dx(), cr3.dy()), (24, -36));
+    assert!(
+        d3.packed_pixels.len() * 10 <= full_frame_bytes,
+        "2D pan staging {} should be <= 1/10 of full frame {full_frame_bytes}",
+        d3.packed_pixels.len()
+    );
+    backing.apply_vulkan_patches(meta, &d3, None).unwrap();
+    assert_eq!(backing.pixels(), frame3.as_slice());
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_coarse_me_hud_overlay_scroll_and_exact_pixels() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+    let sid = WlSurfaceId(902);
+    let (w, h) = (1024u32, 768u32);
+    let meta = make_metadata(w, h, BufferFormat::Xrgb8888);
+    let full_frame_bytes = (w as usize) * (h as usize) * 4;
+
+    let build_hud_frame = |scroll_y: i32| {
+        let mut img = render_document_view(w, h, 0, scroll_y);
+        // Static top header [0, 96)
+        draw_static_hud_region(&mut img, w, 0, 0, w, 96, 0x1111);
+        // Static left sidebar [0, 160)
+        draw_static_hud_region(&mut img, w, 0, 96, 160, h - 96, 0x2222);
+        // Static floating HUD badge inside the scrolling viewport
+        draw_static_hud_region(&mut img, w, 520, 320, 96, 48, 0x3333);
+        img
+    };
+
+    let frame1 = build_hud_frame(0);
+    let VulkanFrameOutcome::Dirty(d1) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame1,
+            false,
+            BufferFormat::Xrgb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("HUD frame1 must be Dirty");
+    };
+    let mut backing = DmabufCpuBacking::new_from_vulkan_patches(meta, &d1).unwrap();
+
+    // Scroll viewport down by 64 px (dy = -64) while header, sidebar, and
+    // floating badge stay fixed.
+    let frame2 = build_hud_frame(64);
+    let VulkanFrameOutcome::Dirty(d2) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame2,
+            false,
+            BufferFormat::Xrgb8888,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("HUD scroll frame2 must be Dirty");
+    };
+    let cr = d2
+        .copy_rect
+        .expect("HUD-overlay scroll must emit VRAM CopyRect");
+    assert_eq!((cr.dx(), cr.dy()), (0, -64));
+    // Static header (y < 96) and static sidebar (x < 160) must be excluded.
+    assert!(
+        cr.dst_y >= 96,
+        "CopyRect must exclude static top header: {cr:?}"
+    );
+    assert!(
+        cr.dst_x >= 160,
+        "CopyRect must exclude static left sidebar: {cr:?}"
+    );
+    // Dramatic staging reduction vs full viewport readback.
+    assert!(
+        d2.packed_pixels.len() * 6 <= full_frame_bytes,
+        "HUD scroll staging {} should be <= 1/6 of full frame {full_frame_bytes}",
+        d2.packed_pixels.len()
+    );
+    backing.apply_vulkan_patches(meta, &d2, None).unwrap();
+    // Reconstructed pixels (including the floating badge!) MUST be 100% bit-exact.
+    assert_eq!(backing.pixels(), frame2.as_slice());
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+fn flip_rows_bgra(src: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let row_bytes = (width as usize) * 4;
+    let mut out = vec![0u8; src.len()];
+    for y in 0..(height as usize) {
+        let src_start = (height as usize - 1 - y) * row_bytes;
+        let dst_start = y * row_bytes;
+        out[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&src[src_start..src_start + row_bytes]);
+    }
+    out
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_coarse_me_non_scroll_rejection_and_velocity_hint_y_invert() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+    let sid = WlSurfaceId(903);
+    let (w, h) = (640u32, 512u32);
+    let meta = make_metadata(w, h, BufferFormat::Argb8888);
+
+    // 1. Random uncorrelated frame change -> MUST reject CopyRect (None).
+    let frame1 = render_document_view(w, h, 0, 0);
+    let VulkanFrameOutcome::Dirty(d1) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame1,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("frame1 must be Dirty");
+    };
+    let mut backing = DmabufCpuBacking::new_from_vulkan_patches(meta, &d1).unwrap();
+
+    // Unrelated pseudo-random frame.
+    let mut noise = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut state = 0x1234_5678u32;
+    for px in noise.as_chunks_mut::<4>().0 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *px = [
+            (state & 0xFF) as u8,
+            ((state >> 8) & 0xFF) as u8,
+            ((state >> 16) & 0xFF) as u8,
+            0xFF,
+        ];
+    }
+    let VulkanFrameOutcome::Dirty(d_noise) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &noise,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("noise frame must be Dirty");
+    };
+    assert_eq!(
+        d_noise.copy_rect, None,
+        "random noise must not emit CopyRect"
+    );
+    assert!(!d_noise.motion.coherent_motion);
+    backing.apply_vulkan_patches(meta, &d_noise, None).unwrap();
+    assert_eq!(backing.pixels(), noise.as_slice());
+
+    // 2. Small local edit (typing / cursor blink) -> early-out, no CopyRect.
+    let mut small_edit = noise;
+    for y in 100..112 {
+        for x in 100..112 {
+            set_pixel(&mut small_edit, w, x, y, [0xFA, 0xCE, 0xB0, 0xFF]);
+        }
+    }
+    let VulkanFrameOutcome::Dirty(d_edit) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &small_edit,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("small edit must be Dirty");
+    };
+    assert_eq!(d_edit.copy_rect, None);
+    backing.apply_vulkan_patches(meta, &d_edit, None).unwrap();
+    assert_eq!(backing.pixels(), small_edit.as_slice());
+
+    // 3. Y-inverted scroll + partial damage rect override (verifying bit-exactness
+    //    when GPU CopyRect ignores stale partial damage rects).
+    let sid_y = WlSurfaceId(904);
+    let top_down_1 = render_document_view(w, h, 0, 0);
+    let y_inv_1 = flip_rows_bgra(&top_down_1, w, h);
+    let VulkanFrameOutcome::Dirty(dy1) = engine
+        .process_cpu_pixels_for_test(
+            sid_y,
+            1,
+            w,
+            h,
+            &y_inv_1,
+            false,
+            BufferFormat::Argb8888,
+            true,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("y-inv frame1 must be Dirty");
+    };
+    let mut backing_y = DmabufCpuBacking::new_from_vulkan_patches(meta, &dy1).unwrap();
+    assert_eq!(backing_y.pixels(), top_down_1.as_slice());
+
+    let top_down_2 = render_document_view(w, h, 0, 64);
+    let y_inv_2 = flip_rows_bgra(&top_down_2, w, h);
+    let tiny_stale_damage = [Rectangle::new(0, 0, 32, 32)];
+    let VulkanFrameOutcome::Dirty(dy2) = engine
+        .process_cpu_pixels_for_test(
+            sid_y,
+            1,
+            w,
+            h,
+            &y_inv_2,
+            false,
+            BufferFormat::Argb8888,
+            true,
+            false,
+            Some(&tiny_stale_damage),
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("y-inv scroll must be Dirty");
+    };
+    let cr_y = dy2
+        .copy_rect
+        .expect("Y-inverted vertical scroll must emit CopyRect");
+    assert_eq!((cr_y.dx(), cr_y.dy()), (0, -64));
+    backing_y.apply_vulkan_patches(meta, &dy2, None).unwrap();
+    assert_eq!(backing_y.pixels(), top_down_2.as_slice());
     engine.context().assert_no_validation_errors();
 }

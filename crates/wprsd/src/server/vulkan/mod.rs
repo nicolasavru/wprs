@@ -26,6 +26,7 @@ pub mod wc_read;
 
 pub use abi::VulkanDirtyFrame;
 pub use abi::VulkanDirtyPatch;
+pub use abi::VulkanMotionSummary;
 pub(crate) use context::VulkanComputeContext;
 pub(crate) use pipeline::VulkanComputeEngine;
 pub use pipeline::VulkanFrameOutcome;

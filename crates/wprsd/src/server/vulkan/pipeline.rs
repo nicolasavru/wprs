@@ -47,6 +47,8 @@ use wprs_protocol::serialization::wayland::WlSurfaceId;
 
 use crate::server::dmabuf::WprsSyncobjPoint;
 use crate::server::dmabuf::wait_sync_file_fd;
+use crate::server::vulkan::abi::CoarseMePushConstants;
+use crate::server::vulkan::abi::CopyRectShiftPushConstants;
 use crate::server::vulkan::abi::DIFF_FLAG_DITHER_10BIT;
 use crate::server::vulkan::abi::DIFF_FLAG_FORCE_FULL;
 use crate::server::vulkan::abi::DIFF_FLAG_HAS_ALPHA;
@@ -54,22 +56,35 @@ use crate::server::vulkan::abi::DIFF_FLAG_Y_INVERT;
 use crate::server::vulkan::abi::DamageRectGpu;
 use crate::server::vulkan::abi::DiffScanPushConstants;
 use crate::server::vulkan::abi::DirtyQuadMeta;
+use crate::server::vulkan::abi::DownsampleLumaPushConstants;
 use crate::server::vulkan::abi::ImageImportCache;
 use crate::server::vulkan::abi::IndirectDispatchHeader;
 use crate::server::vulkan::abi::MAX_DAMAGE_RECTS;
 use crate::server::vulkan::abi::MAX_IMPORT_CACHE_ENTRIES;
+use crate::server::vulkan::abi::MAX_ME_PROBES;
+use crate::server::vulkan::abi::MeControlBuffer;
+use crate::server::vulkan::abi::MeRefinePushConstants;
 use crate::server::vulkan::abi::PackPushConstants;
+use crate::server::vulkan::abi::ProbeVoteGpu;
 use crate::server::vulkan::abi::VulkanDirtyFrame;
+use crate::server::vulkan::abi::VulkanMotionSummary;
 use crate::server::vulkan::abi::clamp_damage_rects_for_gpu;
+use crate::server::vulkan::abi::luma_grid_dims;
 use crate::server::vulkan::abi::max_staging_bytes_for_frame;
+use crate::server::vulkan::abi::plan_coarse_me_grid;
 use crate::server::vulkan::abi::plan_dirty_quad_patches;
 use crate::server::vulkan::abi::quad_grid_dims;
+use crate::server::vulkan::abi::validate_motion_result;
 use crate::server::vulkan::context::VulkanComputeContext;
 use crate::server::vulkan::wc_read::read_staging_bytes;
 use crate::server::vulkan::wc_read::select_staging_memory_type;
 
 const DIFF_AND_SCAN_SPV: &[u8] = include_bytes!("shaders/diff_and_scan.spv");
 const PACK_DIRTY_TILES_SPV: &[u8] = include_bytes!("shaders/pack_dirty_tiles.spv");
+const DOWNSAMPLE_LUMA8_SPV: &[u8] = include_bytes!("shaders/downsample_luma8.spv");
+const COARSE_ME_VOTE_SPV: &[u8] = include_bytes!("shaders/coarse_me_vote.spv");
+const ME_REFINE_AND_PLAN_SPV: &[u8] = include_bytes!("shaders/me_refine_and_plan.spv");
+const COPY_RECT_SHIFT_SPV: &[u8] = include_bytes!("shaders/copy_rect_shift.spv");
 const VULKAN_FENCE_TIMEOUT_NS: u64 = 30_000_000_000;
 const MAX_DMABUF_MEMORY_PLANES: usize = 4;
 
@@ -525,19 +540,201 @@ impl HostMappedBuffer {
     }
 }
 
+/// Device-local Vulkan storage buffer used for `1/8`-scale luma pyramids
+/// (`prev_luma_buf` / `curr_luma_buf`) and intermediate coarse-ME probe votes.
+struct DeviceLocalBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: usize,
+}
+
+impl DeviceLocalBuffer {
+    fn new(ctx: &VulkanComputeContext, size: usize, usage: vk::BufferUsageFlags) -> Result<Self> {
+        let size = size.max(16);
+        let mut buf = Self {
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            size,
+        };
+        let init_res: Result<()> = (|| {
+            let buf_info = vk::BufferCreateInfo::default()
+                .size(size as vk::DeviceSize)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            // SAFETY: `ctx.device` is live and `size` is positive.
+            buf.buffer = unsafe { ctx.device.create_buffer(&buf_info, None) }
+                .context(loc!(), "Failed to create device-local Vulkan buffer.")?;
+
+            // SAFETY: `buf.buffer` belongs to `ctx.device`.
+            let reqs = unsafe { ctx.device.get_buffer_memory_requirements(buf.buffer) };
+            let mem_type_idx =
+                find_device_local_memory_type(reqs.memory_type_bits, ctx.memory_types()).context(
+                    loc!(),
+                    "No suitable Vulkan memory type for device-local buffer.",
+                )?;
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(reqs.size)
+                .memory_type_index(mem_type_idx);
+            // SAFETY: `mem_type_idx` satisfies `reqs`.
+            buf.memory = unsafe { ctx.device.allocate_memory(&alloc_info, None) }
+                .context(loc!(), "Failed to allocate device-local Vulkan memory.")?;
+            // SAFETY: `buf.memory` satisfies `reqs` for `buf.buffer` at offset 0.
+            unsafe { ctx.device.bind_buffer_memory(buf.buffer, buf.memory, 0) }
+                .context(loc!(), "Failed to bind device-local Vulkan buffer memory.")?;
+            Ok(())
+        })();
+        if let Err(err) = init_res {
+            buf.destroy(&ctx.device);
+            return Err(err);
+        }
+        Ok(buf)
+    }
+
+    fn destroy(self, device: &ash::Device) {
+        // SAFETY: caller ensures the GPU is idle with respect to this buffer;
+        // non-null handles are destroyed in reverse order once.
+        unsafe {
+            if !self.buffer.is_null() {
+                device.destroy_buffer(self.buffer, None);
+            }
+            if !self.memory.is_null() {
+                device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+/// Shared engine-wide VRAM scratch image (`B8G8R8A8_UNORM` viewed as `R32_UINT`)
+/// lazily allocated on the first ME-eligible incremental frame for overlap-safe
+/// two-pass VRAM `CopyRect` shadow shifting (`copy_rect_shift.comp`).
+struct ScratchShadowImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    r32ui_view: vk::ImageView,
+    width: u32,
+    height: u32,
+    layout: vk::ImageLayout,
+}
+
+impl ScratchShadowImage {
+    fn new(ctx: &VulkanComputeContext, width: u32, height: u32) -> Result<Self> {
+        let mut scratch = Self {
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            r32ui_view: vk::ImageView::null(),
+            width,
+            height,
+            layout: vk::ImageLayout::UNDEFINED,
+        };
+        let init_res: Result<()> = (|| {
+            let view_formats = [vk::Format::B8G8R8A8_UNORM, vk::Format::R32_UINT];
+            let mut format_list =
+                vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+            let image_info = vk::ImageCreateInfo::default()
+                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::B8G8R8A8_UNORM)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::STORAGE)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut format_list);
+            // SAFETY: `ctx.device` is live, `width`/`height` are positive, and
+            // `B8G8R8A8_UNORM` + `R32_UINT` are format-compatible 32-bit formats.
+            scratch.image = unsafe { ctx.device.create_image(&image_info, None) }
+                .context(loc!(), "Failed to create VRAM scroll scratch image.")?;
+            // SAFETY: `scratch.image` belongs to `ctx.device`.
+            let reqs = unsafe { ctx.device.get_image_memory_requirements(scratch.image) };
+            let mem_type_idx =
+                find_device_local_memory_type(reqs.memory_type_bits, ctx.memory_types()).context(
+                    loc!(),
+                    "No suitable Vulkan memory type for VRAM scroll scratch image.",
+                )?;
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(scratch.image);
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(reqs.size)
+                .memory_type_index(mem_type_idx)
+                .push_next(&mut dedicated);
+            // SAFETY: `mem_type_idx` satisfies `reqs` and `scratch.image` is live.
+            scratch.memory = unsafe { ctx.device.allocate_memory(&alloc_info, None) }
+                .context(loc!(), "Failed to allocate VRAM scroll scratch memory.")?;
+            // SAFETY: `scratch.memory` satisfies `reqs` for `scratch.image`.
+            unsafe {
+                ctx.device
+                    .bind_image_memory(scratch.image, scratch.memory, 0)
+            }
+            .context(loc!(), "Failed to bind VRAM scroll scratch image memory.")?;
+            let mut view_usage =
+                vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(scratch.image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R32_UINT)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .push_next(&mut view_usage);
+            // SAFETY: `scratch.image` includes `R32_UINT` in its mutable format list.
+            scratch.r32ui_view = unsafe { ctx.device.create_image_view(&view_info, None) }
+                .context(
+                    loc!(),
+                    "Failed to create R32_UINT view for VRAM scroll scratch.",
+                )?;
+            Ok(())
+        })();
+        if let Err(err) = init_res {
+            scratch.destroy(&ctx.device);
+            return Err(err);
+        }
+        Ok(scratch)
+    }
+
+    fn destroy(self, device: &ash::Device) {
+        // SAFETY: caller guarantees the GPU is idle with respect to this image;
+        // non-null handles are destroyed in reverse order once.
+        unsafe {
+            if !self.r32ui_view.is_null() {
+                device.destroy_image_view(self.r32ui_view, None);
+            }
+            if !self.image.is_null() {
+                device.destroy_image(self.image, None);
+            }
+            if !self.memory.is_null() {
+                device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
 /// Per-surface VRAM shadow image (`VK_FORMAT_B8G8R8A8_UNORM`,
 /// `STORAGE | TRANSFER_DST | TRANSFER_SRC`, viewed as `VK_FORMAT_R32_UINT` for
-/// compute `uimage2D` read/write).
+/// compute `uimage2D` read/write), paired with a `1/8`-scale packed luma
+/// pyramid buffer (`126 KiB` at 4K) for GPU coarse motion estimation.
 struct SurfaceShadowImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
     r32ui_view: vk::ImageView,
+    prev_luma_buf: Option<DeviceLocalBuffer>,
+    luma_bytes: usize,
     width: u32,
     height: u32,
     format: BufferFormat,
     generation: u64,
     layout: vk::ImageLayout,
     initialized: bool,
+    last_motion: Option<(i32, i32)>,
 }
 
 impl SurfaceShadowImage {
@@ -552,12 +749,15 @@ impl SurfaceShadowImage {
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             r32ui_view: vk::ImageView::null(),
+            prev_luma_buf: None,
+            luma_bytes: 0,
             width,
             height,
             format,
             generation,
             layout: vk::ImageLayout::UNDEFINED,
             initialized: false,
+            last_motion: None,
         };
 
         let init_res: Result<()> = (|| {
@@ -635,6 +835,15 @@ impl SurfaceShadowImage {
                 "Failed to create R32_UINT storage view for VRAM shadow.",
             )?;
 
+            if let Some((_, _, _, luma_bytes)) = luma_grid_dims(width, height) {
+                shadow.prev_luma_buf = Some(DeviceLocalBuffer::new(
+                    ctx,
+                    luma_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                )?);
+                shadow.luma_bytes = luma_bytes;
+            }
+
             Ok(())
         })();
 
@@ -645,7 +854,10 @@ impl SurfaceShadowImage {
         Ok(shadow)
     }
 
-    fn destroy(self, device: &ash::Device) {
+    fn destroy(mut self, device: &ash::Device) {
+        if let Some(buf) = self.prev_luma_buf.take() {
+            buf.destroy(device);
+        }
         // SAFETY: caller guarantees the GPU is idle with respect to this
         // surface's shadow image; non-null handles are destroyed in reverse order once.
         unsafe {
@@ -1145,6 +1357,49 @@ fn import_dmabuf_vk_image(
     Ok(imported)
 }
 
+fn binding_layout(
+    binding: u32,
+    descriptor_type: vk::DescriptorType,
+) -> vk::DescriptorSetLayoutBinding<'static> {
+    vk::DescriptorSetLayoutBinding::default()
+        .binding(binding)
+        .descriptor_type(descriptor_type)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+}
+
+fn create_compute_set_layout(
+    device: &ash::Device,
+    bindings: &[vk::DescriptorSetLayoutBinding<'_>],
+    label: &str,
+) -> Result<vk::DescriptorSetLayout> {
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings);
+    // SAFETY: `device` is live and `bindings` matches the corresponding SPIR-V shader.
+    unsafe { device.create_descriptor_set_layout(&info, None) }.with_context(loc!(), || {
+        format!("Failed to create {label} descriptor set layout.")
+    })
+}
+
+fn create_compute_pipeline_layout(
+    device: &ash::Device,
+    set_layout: vk::DescriptorSetLayout,
+    push_constant_size: usize,
+    label: &str,
+) -> Result<vk::PipelineLayout> {
+    let pc_ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .offset(0)
+        .size(push_constant_size as u32)];
+    let set_layouts = [set_layout];
+    let info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(&set_layouts)
+        .push_constant_ranges(&pc_ranges);
+    // SAFETY: `set_layout` belongs to `device` and `push_constant_size <= 128`.
+    unsafe { device.create_pipeline_layout(&info, None) }.with_context(loc!(), || {
+        format!("Failed to create {label} pipeline layout.")
+    })
+}
+
 fn create_compute_pipeline(
     device: &ash::Device,
     spv_bytes: &[u8],
@@ -1178,22 +1433,42 @@ fn create_compute_pipeline(
     }
 }
 
-/// Complete Vulkan compute DMA-BUF diff/scan/pack engine owned exclusively by
-/// the readback worker thread (or test harness).
+/// Complete Vulkan compute DMA-BUF diff/scan/pack + coarse motion estimation
+/// engine owned exclusively by the readback worker thread (or test harness).
 pub(crate) struct VulkanComputeEngine {
     diff_set_layout: vk::DescriptorSetLayout,
     pack_set_layout: vk::DescriptorSetLayout,
+    downsample_set_layout: vk::DescriptorSetLayout,
+    coarse_me_set_layout: vk::DescriptorSetLayout,
+    refine_set_layout: vk::DescriptorSetLayout,
+    copy_shift_set_layout: vk::DescriptorSetLayout,
     diff_pipeline_layout: vk::PipelineLayout,
     pack_pipeline_layout: vk::PipelineLayout,
+    downsample_pipeline_layout: vk::PipelineLayout,
+    coarse_me_pipeline_layout: vk::PipelineLayout,
+    refine_pipeline_layout: vk::PipelineLayout,
+    copy_shift_pipeline_layout: vk::PipelineLayout,
     diff_pipeline: vk::Pipeline,
     pack_pipeline: vk::Pipeline,
+    downsample_pipeline: vk::Pipeline,
+    coarse_me_pipeline: vk::Pipeline,
+    refine_pipeline: vk::Pipeline,
+    copy_shift_pipeline: vk::Pipeline,
     descriptor_pool: vk::DescriptorPool,
     diff_set: vk::DescriptorSet,
     pack_set: vk::DescriptorSet,
+    downsample_set: vk::DescriptorSet,
+    coarse_me_set: vk::DescriptorSet,
+    refine_set: vk::DescriptorSet,
+    copy_shift_set: vk::DescriptorSet,
     indirect_buf: Option<HostMappedBuffer>,
     damage_buf: Option<HostMappedBuffer>,
     dirty_meta_buf: Option<HostMappedBuffer>,
     staging_buf: Option<HostMappedBuffer>,
+    me_control_buf: Option<HostMappedBuffer>,
+    curr_luma_buf: Option<DeviceLocalBuffer>,
+    me_probes_buf: Option<DeviceLocalBuffer>,
+    scroll_scratch: Option<ScratchShadowImage>,
     dirty_meta_cap: usize,
     staging_cap_bytes: usize,
     poisoned: bool,
@@ -1215,17 +1490,37 @@ impl VulkanComputeEngine {
         let mut engine = Self {
             diff_set_layout: vk::DescriptorSetLayout::null(),
             pack_set_layout: vk::DescriptorSetLayout::null(),
+            downsample_set_layout: vk::DescriptorSetLayout::null(),
+            coarse_me_set_layout: vk::DescriptorSetLayout::null(),
+            refine_set_layout: vk::DescriptorSetLayout::null(),
+            copy_shift_set_layout: vk::DescriptorSetLayout::null(),
             diff_pipeline_layout: vk::PipelineLayout::null(),
             pack_pipeline_layout: vk::PipelineLayout::null(),
+            downsample_pipeline_layout: vk::PipelineLayout::null(),
+            coarse_me_pipeline_layout: vk::PipelineLayout::null(),
+            refine_pipeline_layout: vk::PipelineLayout::null(),
+            copy_shift_pipeline_layout: vk::PipelineLayout::null(),
             diff_pipeline: vk::Pipeline::null(),
             pack_pipeline: vk::Pipeline::null(),
+            downsample_pipeline: vk::Pipeline::null(),
+            coarse_me_pipeline: vk::Pipeline::null(),
+            refine_pipeline: vk::Pipeline::null(),
+            copy_shift_pipeline: vk::Pipeline::null(),
             descriptor_pool: vk::DescriptorPool::null(),
             diff_set: vk::DescriptorSet::null(),
             pack_set: vk::DescriptorSet::null(),
+            downsample_set: vk::DescriptorSet::null(),
+            coarse_me_set: vk::DescriptorSet::null(),
+            refine_set: vk::DescriptorSet::null(),
+            copy_shift_set: vk::DescriptorSet::null(),
             indirect_buf: None,
             damage_buf: None,
             dirty_meta_buf: None,
             staging_buf: None,
+            me_control_buf: None,
+            curr_luma_buf: None,
+            me_probes_buf: None,
+            scroll_scratch: None,
             dirty_meta_cap: 0,
             staging_cap_bytes: 0,
             poisoned: false,
@@ -1239,110 +1534,98 @@ impl VulkanComputeEngine {
         };
 
         let diff_bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(3)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(4)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            binding_layout(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+            binding_layout(1, vk::DescriptorType::STORAGE_IMAGE),
+            binding_layout(2, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(3, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(4, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(5, vk::DescriptorType::STORAGE_BUFFER),
         ];
-        let diff_layout_info =
-            vk::DescriptorSetLayoutCreateInfo::default().bindings(&diff_bindings);
-        // SAFETY: `engine.ctx.device` is live and `diff_bindings` matches `diff_and_scan.comp`.
-        engine.diff_set_layout = unsafe {
-            engine
-                .ctx
-                .device
-                .create_descriptor_set_layout(&diff_layout_info, None)
-        }
-        .context(
-            loc!(),
-            "Failed to create diff_and_scan descriptor set layout.",
-        )?;
+        engine.diff_set_layout =
+            create_compute_set_layout(&engine.ctx.device, &diff_bindings, "diff_and_scan")?;
 
         let pack_bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            binding_layout(0, vk::DescriptorType::STORAGE_IMAGE),
+            binding_layout(1, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(2, vk::DescriptorType::STORAGE_BUFFER),
         ];
-        let pack_layout_info =
-            vk::DescriptorSetLayoutCreateInfo::default().bindings(&pack_bindings);
-        // SAFETY: `engine.ctx.device` is live and `pack_bindings` matches `pack_dirty_tiles.comp`.
-        engine.pack_set_layout = unsafe {
-            engine
-                .ctx
-                .device
-                .create_descriptor_set_layout(&pack_layout_info, None)
-        }
-        .context(
-            loc!(),
-            "Failed to create pack_dirty_tiles descriptor set layout.",
+        engine.pack_set_layout =
+            create_compute_set_layout(&engine.ctx.device, &pack_bindings, "pack_dirty_tiles")?;
+
+        let downsample_bindings = [
+            binding_layout(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+            binding_layout(1, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(2, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(3, vk::DescriptorType::STORAGE_BUFFER),
+        ];
+        engine.downsample_set_layout = create_compute_set_layout(
+            &engine.ctx.device,
+            &downsample_bindings,
+            "downsample_luma8",
         )?;
 
-        let diff_pc_ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .offset(0)
-            .size(mem::size_of::<DiffScanPushConstants>() as u32)];
-        let diff_set_layouts = [engine.diff_set_layout];
-        let diff_pl_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&diff_set_layouts)
-            .push_constant_ranges(&diff_pc_ranges);
-        // SAFETY: `engine.diff_set_layout` belongs to `engine.ctx.device`.
-        engine.diff_pipeline_layout = unsafe {
-            engine
-                .ctx
-                .device
-                .create_pipeline_layout(&diff_pl_info, None)
-        }
-        .context(loc!(), "Failed to create diff_and_scan pipeline layout.")?;
+        let coarse_me_bindings = [
+            binding_layout(0, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(1, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(2, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(3, vk::DescriptorType::STORAGE_BUFFER),
+        ];
+        engine.coarse_me_set_layout =
+            create_compute_set_layout(&engine.ctx.device, &coarse_me_bindings, "coarse_me_vote")?;
 
-        let pack_pc_ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .offset(0)
-            .size(mem::size_of::<PackPushConstants>() as u32)];
-        let pack_set_layouts = [engine.pack_set_layout];
-        let pack_pl_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&pack_set_layouts)
-            .push_constant_ranges(&pack_pc_ranges);
-        // SAFETY: `engine.pack_set_layout` belongs to `engine.ctx.device`.
-        engine.pack_pipeline_layout = unsafe {
-            engine
-                .ctx
-                .device
-                .create_pipeline_layout(&pack_pl_info, None)
-        }
-        .context(loc!(), "Failed to create pack_dirty_tiles pipeline layout.")?;
+        let refine_bindings = [
+            binding_layout(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+            binding_layout(1, vk::DescriptorType::STORAGE_IMAGE),
+            binding_layout(2, vk::DescriptorType::STORAGE_BUFFER),
+            binding_layout(3, vk::DescriptorType::STORAGE_BUFFER),
+        ];
+        engine.refine_set_layout =
+            create_compute_set_layout(&engine.ctx.device, &refine_bindings, "me_refine_and_plan")?;
+
+        let copy_shift_bindings = [
+            binding_layout(0, vk::DescriptorType::STORAGE_IMAGE),
+            binding_layout(1, vk::DescriptorType::STORAGE_IMAGE),
+            binding_layout(2, vk::DescriptorType::STORAGE_BUFFER),
+        ];
+        engine.copy_shift_set_layout =
+            create_compute_set_layout(&engine.ctx.device, &copy_shift_bindings, "copy_rect_shift")?;
+
+        engine.diff_pipeline_layout = create_compute_pipeline_layout(
+            &engine.ctx.device,
+            engine.diff_set_layout,
+            mem::size_of::<DiffScanPushConstants>(),
+            "diff_and_scan",
+        )?;
+        engine.pack_pipeline_layout = create_compute_pipeline_layout(
+            &engine.ctx.device,
+            engine.pack_set_layout,
+            mem::size_of::<PackPushConstants>(),
+            "pack_dirty_tiles",
+        )?;
+        engine.downsample_pipeline_layout = create_compute_pipeline_layout(
+            &engine.ctx.device,
+            engine.downsample_set_layout,
+            mem::size_of::<DownsampleLumaPushConstants>(),
+            "downsample_luma8",
+        )?;
+        engine.coarse_me_pipeline_layout = create_compute_pipeline_layout(
+            &engine.ctx.device,
+            engine.coarse_me_set_layout,
+            mem::size_of::<CoarseMePushConstants>(),
+            "coarse_me_vote",
+        )?;
+        engine.refine_pipeline_layout = create_compute_pipeline_layout(
+            &engine.ctx.device,
+            engine.refine_set_layout,
+            mem::size_of::<MeRefinePushConstants>(),
+            "me_refine_and_plan",
+        )?;
+        engine.copy_shift_pipeline_layout = create_compute_pipeline_layout(
+            &engine.ctx.device,
+            engine.copy_shift_set_layout,
+            mem::size_of::<CopyRectShiftPushConstants>(),
+            "copy_rect_shift",
+        )?;
 
         engine.diff_pipeline = create_compute_pipeline(
             &engine.ctx.device,
@@ -1354,35 +1637,66 @@ impl VulkanComputeEngine {
             PACK_DIRTY_TILES_SPV,
             engine.pack_pipeline_layout,
         )?;
+        engine.downsample_pipeline = create_compute_pipeline(
+            &engine.ctx.device,
+            DOWNSAMPLE_LUMA8_SPV,
+            engine.downsample_pipeline_layout,
+        )?;
+        engine.coarse_me_pipeline = create_compute_pipeline(
+            &engine.ctx.device,
+            COARSE_ME_VOTE_SPV,
+            engine.coarse_me_pipeline_layout,
+        )?;
+        engine.refine_pipeline = create_compute_pipeline(
+            &engine.ctx.device,
+            ME_REFINE_AND_PLAN_SPV,
+            engine.refine_pipeline_layout,
+        )?;
+        engine.copy_shift_pipeline = create_compute_pipeline(
+            &engine.ctx.device,
+            COPY_RECT_SHIFT_SPV,
+            engine.copy_shift_pipeline_layout,
+        )?;
 
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1),
+                .descriptor_count(3),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(2),
+                .descriptor_count(5),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(5),
+                .descriptor_count(16),
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(2)
+            .max_sets(6)
             .pool_sizes(&pool_sizes);
-        // SAFETY: `engine.ctx.device` is live and `pool_sizes` covers both descriptor sets.
+        // SAFETY: `engine.ctx.device` is live and `pool_sizes` covers all 6 descriptor sets.
         engine.descriptor_pool =
             unsafe { engine.ctx.device.create_descriptor_pool(&pool_info, None) }
                 .context(loc!(), "Failed to create Vulkan descriptor pool.")?;
 
-        let both_layouts = [engine.diff_set_layout, engine.pack_set_layout];
+        let all_layouts = [
+            engine.diff_set_layout,
+            engine.pack_set_layout,
+            engine.downsample_set_layout,
+            engine.coarse_me_set_layout,
+            engine.refine_set_layout,
+            engine.copy_shift_set_layout,
+        ];
         let set_alloc_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(engine.descriptor_pool)
-            .set_layouts(&both_layouts);
-        // SAFETY: `engine.descriptor_pool` has capacity for both layouts.
+            .set_layouts(&all_layouts);
+        // SAFETY: `engine.descriptor_pool` has capacity for all 6 layouts.
         let sets = unsafe { engine.ctx.device.allocate_descriptor_sets(&set_alloc_info) }
             .context(loc!(), "Failed to allocate Vulkan descriptor sets.")?;
         engine.diff_set = sets[0];
         engine.pack_set = sets[1];
+        engine.downsample_set = sets[2];
+        engine.coarse_me_set = sets[3];
+        engine.refine_set = sets[4];
+        engine.copy_shift_set = sets[5];
 
         engine.indirect_buf = Some(HostMappedBuffer::new(
             &engine.ctx,
@@ -1394,6 +1708,18 @@ impl VulkanComputeEngine {
         engine.damage_buf = Some(HostMappedBuffer::new(
             &engine.ctx,
             MAX_DAMAGE_RECTS * mem::size_of::<DamageRectGpu>(),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?);
+        engine.me_control_buf = Some(HostMappedBuffer::new(
+            &engine.ctx,
+            mem::size_of::<MeControlBuffer>(),
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::INDIRECT_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST,
+        )?);
+        engine.me_probes_buf = Some(DeviceLocalBuffer::new(
+            &engine.ctx,
+            (MAX_ME_PROBES as usize) * mem::size_of::<ProbeVoteGpu>(),
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?);
         engine.ensure_frame_buffers(64, 256 * 1024)?;
@@ -1640,6 +1966,55 @@ impl VulkanComputeEngine {
             shadow.format = format;
             shadow.generation = generation;
             shadow.initialized = false;
+            shadow.last_motion = None;
+        }
+        Ok(())
+    }
+
+    fn ensure_me_buffers(&mut self, min_luma_bytes: usize) -> Result<()> {
+        if self.poisoned {
+            bail!("Cannot allocate ME buffers on poisoned Vulkan compute engine.");
+        }
+        let needed = min_luma_bytes.max(1024);
+        if self
+            .curr_luma_buf
+            .as_ref()
+            .is_none_or(|buf| buf.size < needed)
+        {
+            let cap = needed.checked_next_power_of_two().unwrap_or(needed);
+            let new_buf = DeviceLocalBuffer::new(
+                &self.ctx,
+                cap,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            )?;
+            if let Some(old) = self.curr_luma_buf.replace(new_buf) {
+                old.destroy(&self.ctx.device);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_scroll_scratch(&mut self, width: u32, height: u32) -> Result<()> {
+        if self.poisoned {
+            bail!("Cannot allocate scroll scratch image on poisoned Vulkan compute engine.");
+        }
+        let needs_alloc = match self.scroll_scratch.as_ref() {
+            Some(existing) => existing.width < width || existing.height < height,
+            None => true,
+        };
+        if needs_alloc {
+            let new_w = self
+                .scroll_scratch
+                .as_ref()
+                .map_or(width, |s| s.width.max(width));
+            let new_h = self
+                .scroll_scratch
+                .as_ref()
+                .map_or(height, |s| s.height.max(height));
+            let created = ScratchShadowImage::new(&self.ctx, new_w, new_h)?;
+            if let Some(old) = self.scroll_scratch.replace(created) {
+                old.destroy(&self.ctx.device);
+            }
         }
         Ok(())
     }
@@ -1806,6 +2181,22 @@ impl VulkanComputeEngine {
         let shadow_image = shadow.image;
         let shadow_view = shadow.r32ui_view;
         let shadow_old_layout = shadow.layout;
+        let shadow_prev_luma_buf = shadow.prev_luma_buf.as_ref().map(|b| b.buffer);
+        let shadow_luma_bytes = shadow.luma_bytes;
+        let shadow_last_motion = if effective_force_full {
+            None
+        } else {
+            shadow.last_motion
+        };
+
+        let me_plan = plan_coarse_me_grid(width, height).filter(|_| shadow_prev_luma_buf.is_some());
+        if let Some(plan) = me_plan {
+            self.ensure_me_buffers(plan.luma_bytes).map_err(pre_err)?;
+            if !effective_force_full {
+                self.ensure_scroll_scratch(width, height).map_err(pre_err)?;
+            }
+        }
+        let run_me_search = me_plan.is_some() && !effective_force_full;
 
         let clamped_damage = if effective_force_full {
             None
@@ -1831,6 +2222,14 @@ impl VulkanComputeEngine {
             .as_ref()
             .expect("dirty_meta_buf initialized");
         let staging_buf = self.staging_buf.as_ref().expect("staging_buf initialized");
+        let me_control_buf = self
+            .me_control_buf
+            .as_ref()
+            .expect("me_control_buf initialized");
+        let me_probes_buf = self
+            .me_probes_buf
+            .as_ref()
+            .expect("me_probes_buf initialized");
 
         let src_sample_layout = if src_is_external_dmabuf {
             vk::ImageLayout::GENERAL
@@ -1860,8 +2259,35 @@ impl VulkanComputeEngine {
             .buffer(staging_buf.buffer)
             .offset(0)
             .range(vk::WHOLE_SIZE)];
+        let me_control_info = [vk::DescriptorBufferInfo::default()
+            .buffer(me_control_buf.buffer)
+            .offset(0)
+            .range(mem::size_of::<MeControlBuffer>() as vk::DeviceSize)];
+        let me_probes_info = [vk::DescriptorBufferInfo::default()
+            .buffer(me_probes_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
 
-        let writes = [
+        let prev_luma_info = shadow_prev_luma_buf.map(|buffer| {
+            [vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(0)
+                .range(vk::WHOLE_SIZE)]
+        });
+        let curr_luma_info = self.curr_luma_buf.as_ref().map(|buf| {
+            [vk::DescriptorBufferInfo::default()
+                .buffer(buf.buffer)
+                .offset(0)
+                .range(vk::WHOLE_SIZE)]
+        });
+        let scratch_img_info = self.scroll_scratch.as_ref().map(|s| {
+            [vk::DescriptorImageInfo::default()
+                .image_view(s.r32ui_view)
+                .image_layout(vk::ImageLayout::GENERAL)]
+        });
+
+        let mut writes = Vec::with_capacity(24);
+        writes.extend_from_slice(&[
             vk::WriteDescriptorSet::default()
                 .dst_set(self.diff_set)
                 .dst_binding(0)
@@ -1888,6 +2314,11 @@ impl VulkanComputeEngine {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&damage_info),
             vk::WriteDescriptorSet::default()
+                .dst_set(self.diff_set)
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&me_control_info),
+            vk::WriteDescriptorSet::default()
                 .dst_set(self.pack_set)
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
@@ -1902,8 +2333,94 @@ impl VulkanComputeEngine {
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&staging_info),
-        ];
-        // SAFETY: no command buffer using `diff_set` or `pack_set` is currently
+        ]);
+        if me_plan.is_some() {
+            let prev_info = prev_luma_info.as_ref().expect("prev_luma_buf present");
+            let curr_info = curr_luma_info.as_ref().expect("curr_luma_buf present");
+            writes.extend_from_slice(&[
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.downsample_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&src_img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.downsample_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(prev_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.downsample_set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(curr_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.downsample_set)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&me_control_info),
+            ]);
+            if run_me_search {
+                let scratch_info = scratch_img_info.as_ref().expect("scroll_scratch present");
+                writes.extend_from_slice(&[
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.coarse_me_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(prev_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.coarse_me_set)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(curr_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.coarse_me_set)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&me_control_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.coarse_me_set)
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&me_probes_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.refine_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&src_img_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.refine_set)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&shadow_img_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.refine_set)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&me_probes_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.refine_set)
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&me_control_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.copy_shift_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&shadow_img_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.copy_shift_set)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(scratch_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.copy_shift_set)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&me_control_info),
+                ]);
+            }
+        }
+        // SAFETY: no command buffer using these descriptor sets is currently
         // pending execution, and every referenced handle is live on `ctx.device`.
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
 
@@ -1962,13 +2479,21 @@ impl VulkanComputeEngine {
             .map_err(pre_err)?;
 
         let init_header = IndirectDispatchHeader::INITIAL;
-        // SAFETY: `indirect_buf` has `TRANSFER_DST` usage and size >= 16 bytes.
+        let init_me_ctrl = MeControlBuffer::INITIAL;
+        // SAFETY: `indirect_buf` and `me_control_buf` have `TRANSFER_DST` usage
+        // and sizes matching their respective structs (<= 64 bytes).
         unsafe {
             self.ctx.device.cmd_update_buffer(
                 cmd,
                 indirect_buf.buffer,
                 0,
                 bytemuck::bytes_of(&init_header),
+            );
+            self.ctx.device.cmd_update_buffer(
+                cmd,
+                me_control_buf.buffer,
+                0,
+                bytemuck::bytes_of(&init_me_ctrl),
             );
         }
 
@@ -1979,7 +2504,7 @@ impl VulkanComputeEngine {
             base_array_layer: 0,
             layer_count: 1,
         };
-        let mut pre_image_barriers = Vec::with_capacity(2);
+        let mut pre_image_barriers = Vec::with_capacity(3);
         if src_is_external_dmabuf {
             // Acquire external DMA-BUF ownership in `GENERAL` layout (never
             // `UNDEFINED`, which allows the driver to discard pixel contents).
@@ -2008,11 +2533,32 @@ impl VulkanComputeEngine {
                     .subresource_range(subresource),
             );
         }
+        if run_me_search
+            && let Some(scratch) = self.scroll_scratch.as_ref()
+            && scratch.layout != vk::ImageLayout::GENERAL
+        {
+            pre_image_barriers.push(
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                    .old_layout(scratch.layout)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(scratch.image)
+                    .subresource_range(subresource),
+            );
+        }
         let pre_mem_barriers = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-        // SAFETY: `cmd` is recording; barriers synchronize `cmd_update_buffer`
-        // and image layouts before `diff_and_scan.comp`.
+        let compute_rw_barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+
+        // SAFETY: `cmd` is recording; every pipeline, descriptor set, push
+        // constant, and buffer/image barrier matches the shader ABI and keeps
+        // all read/write hazards strictly synchronized within one submission.
         unsafe {
             self.ctx.device.cmd_pipeline_barrier(
                 cmd,
@@ -2023,6 +2569,224 @@ impl VulkanComputeEngine {
                 &[],
                 &pre_image_barriers,
             );
+
+            if let Some(plan) = me_plan {
+                let ds_pc = DownsampleLumaPushConstants {
+                    width,
+                    height,
+                    luma_w: plan.luma_w,
+                    luma_h: plan.luma_h,
+                    luma_stride_words: plan.luma_stride_words,
+                    flags,
+                    reserved0: 0,
+                    reserved1: 0,
+                };
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.downsample_pipeline,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.downsample_pipeline_layout,
+                    0,
+                    &[self.downsample_set],
+                    &[],
+                );
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.downsample_pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&ds_pc),
+                );
+                self.ctx.device.cmd_dispatch(
+                    cmd,
+                    plan.luma_w.div_ceil(8),
+                    plan.luma_h.div_ceil(8),
+                    1,
+                );
+
+                if run_me_search {
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &compute_rw_barrier,
+                        &[],
+                        &[],
+                    );
+
+                    let coarse_pc = CoarseMePushConstants {
+                        luma_w: plan.luma_w,
+                        luma_h: plan.luma_h,
+                        luma_stride_words: plan.luma_stride_words,
+                        probe_w: plan.probe_w,
+                        probe_h: plan.probe_h,
+                        search_r: plan.search_r,
+                        probe_cols: plan.probe_cols,
+                        probe_rows: plan.probe_rows,
+                        min_changed_blocks: plan.min_changed_blocks,
+                        reserved0: 0,
+                        reserved1: 0,
+                        reserved2: 0,
+                    };
+                    self.ctx.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.coarse_me_pipeline,
+                    );
+                    self.ctx.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.coarse_me_pipeline_layout,
+                        0,
+                        &[self.coarse_me_set],
+                        &[],
+                    );
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.coarse_me_pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::bytes_of(&coarse_pc),
+                    );
+                    self.ctx.device.cmd_dispatch(cmd, plan.probe_count, 1, 1);
+
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &compute_rw_barrier,
+                        &[],
+                        &[],
+                    );
+
+                    let (has_hint, hint_dx, hint_dy) = match shadow_last_motion {
+                        Some((dx, dy)) => (1u32, dx, dy),
+                        None => (0u32, 0i32, 0i32),
+                    };
+                    let refine_pc = MeRefinePushConstants {
+                        width,
+                        height,
+                        flags,
+                        probe_count: plan.probe_count,
+                        min_changed_blocks: plan.min_changed_blocks,
+                        has_hint,
+                        hint_dx,
+                        hint_dy,
+                    };
+                    self.ctx.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.refine_pipeline,
+                    );
+                    self.ctx.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.refine_pipeline_layout,
+                        0,
+                        &[self.refine_set],
+                        &[],
+                    );
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.refine_pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::bytes_of(&refine_pc),
+                    );
+                    self.ctx.device.cmd_dispatch(cmd, 1, 1, 1);
+
+                    let pre_copy_barrier = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::INDIRECT_COMMAND_READ
+                                | vk::AccessFlags::SHADER_READ
+                                | vk::AccessFlags::SHADER_WRITE,
+                        )];
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::DRAW_INDIRECT
+                            | vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &pre_copy_barrier,
+                        &[],
+                        &[],
+                    );
+
+                    let pass0_pc = CopyRectShiftPushConstants {
+                        pass: 0,
+                        reserved0: 0,
+                        reserved1: 0,
+                        reserved2: 0,
+                    };
+                    let pass1_pc = CopyRectShiftPushConstants {
+                        pass: 1,
+                        reserved0: 0,
+                        reserved1: 0,
+                        reserved2: 0,
+                    };
+                    self.ctx.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.copy_shift_pipeline,
+                    );
+                    self.ctx.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.copy_shift_pipeline_layout,
+                        0,
+                        &[self.copy_shift_set],
+                        &[],
+                    );
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.copy_shift_pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::bytes_of(&pass0_pc),
+                    );
+                    self.ctx
+                        .device
+                        .cmd_dispatch_indirect(cmd, me_control_buf.buffer, 0);
+
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &compute_rw_barrier,
+                        &[],
+                        &[],
+                    );
+
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.copy_shift_pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::bytes_of(&pass1_pc),
+                    );
+                    self.ctx
+                        .device
+                        .cmd_dispatch_indirect(cmd, me_control_buf.buffer, 0);
+
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &compute_rw_barrier,
+                        &[],
+                        &[],
+                    );
+                }
+            }
 
             self.ctx.device.cmd_bind_pipeline(
                 cmd,
@@ -2046,11 +2810,23 @@ impl VulkanComputeEngine {
             );
             self.ctx.device.cmd_dispatch(cmd, quad_cols, quad_rows, 1);
 
+            let mid_dst_access = if me_plan.is_some() {
+                vk::AccessFlags::INDIRECT_COMMAND_READ
+                    | vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::TRANSFER_READ
+            } else {
+                vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ
+            };
+            let mid_dst_stage = if me_plan.is_some() {
+                vk::PipelineStageFlags::DRAW_INDIRECT
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+            } else {
+                vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER
+            };
             let mid_barriers = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(
-                    vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ,
-                )];
+                .dst_access_mask(mid_dst_access)];
             let release_src_barrier = src_is_external_dmabuf.then(|| {
                 vk::ImageMemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_READ)
@@ -2066,12 +2842,30 @@ impl VulkanComputeEngine {
             self.ctx.device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER,
+                mid_dst_stage,
                 vk::DependencyFlags::empty(),
                 &mid_barriers,
                 &[],
                 release_slice,
             );
+
+            if let Some(prev_luma) = shadow_prev_luma_buf
+                && me_plan.is_some()
+                && shadow_luma_bytes > 0
+            {
+                let curr_luma = self
+                    .curr_luma_buf
+                    .as_ref()
+                    .expect("curr_luma_buf initialized")
+                    .buffer;
+                let copy_region = [vk::BufferCopy::default()
+                    .src_offset(0)
+                    .dst_offset(0)
+                    .size(shadow_luma_bytes as vk::DeviceSize)];
+                self.ctx
+                    .device
+                    .cmd_copy_buffer(cmd, curr_luma, prev_luma, &copy_region);
+            }
 
             self.ctx.device.cmd_bind_pipeline(
                 cmd,
@@ -2132,12 +2926,17 @@ impl VulkanComputeEngine {
             );
         }
 
-        let shadow_mut = self
-            .shadows
-            .get_mut(&surface_id)
-            .expect("surface shadow exists");
-        shadow_mut.layout = vk::ImageLayout::GENERAL;
-        shadow_mut.initialized = true;
+        if run_me_search && let Some(scratch) = self.scroll_scratch.as_mut() {
+            scratch.layout = vk::ImageLayout::GENERAL;
+        }
+        {
+            let shadow_mut = self
+                .shadows
+                .get_mut(&surface_id)
+                .expect("surface shadow exists");
+            shadow_mut.layout = vk::ImageLayout::GENERAL;
+            shadow_mut.initialized = true;
+        }
 
         // SAFETY: `self.ctx.fence` signaled above and `post_barriers` flushed
         // shader writes to `HOST_READ`.
@@ -2149,7 +2948,36 @@ impl VulkanComputeEngine {
         }
         .map_err(post_err)?;
 
-        if header.group_count_x == 0 {
+        let (copy_rect, motion) = if run_me_search {
+            // SAFETY: `me_refine_and_plan.comp` wrote `me_control_buf` before
+            // `post_barriers` and `self.ctx.fence` signaled above.
+            let me_ctrl: MeControlBuffer = unsafe {
+                self.me_control_buf
+                    .as_ref()
+                    .expect("me_control_buf initialized")
+                    .read_pod(&self.ctx.device)
+            }
+            .map_err(post_err)?;
+            validate_motion_result(&me_ctrl, width, height).map_err(post_err)?
+        } else {
+            (None, VulkanMotionSummary::default())
+        };
+
+        {
+            let shadow_mut = self
+                .shadows
+                .get_mut(&surface_id)
+                .expect("surface shadow exists");
+            shadow_mut.last_motion = if let Some(cr) = copy_rect {
+                Some((cr.dx() as i32, cr.dy() as i32))
+            } else if motion.coherent_motion && (motion.dx != 0 || motion.dy != 0) {
+                Some((motion.dx, motion.dy))
+            } else {
+                None
+            };
+        }
+
+        if header.group_count_x == 0 && copy_rect.is_none() {
             return Ok(VulkanFrameOutcome::Unchanged);
         }
 
@@ -2189,6 +3017,8 @@ impl VulkanComputeEngine {
         }
 
         Ok(VulkanFrameOutcome::Dirty(VulkanDirtyFrame {
+            copy_rect,
+            motion,
             patches,
             packed_pixels,
         }))
@@ -2642,6 +3472,18 @@ impl Drop for VulkanComputeEngine {
         for (_, shadow) in self.shadows.drain() {
             shadow.destroy(&self.ctx.device);
         }
+        if let Some(scratch) = self.scroll_scratch.take() {
+            scratch.destroy(&self.ctx.device);
+        }
+        if let Some(buf) = self.curr_luma_buf.take() {
+            buf.destroy(&self.ctx.device);
+        }
+        if let Some(buf) = self.me_probes_buf.take() {
+            buf.destroy(&self.ctx.device);
+        }
+        if let Some(buf) = self.me_control_buf.take() {
+            buf.destroy(&self.ctx.device);
+        }
         if let Some(buf) = self.staging_buf.take() {
             buf.destroy(&self.ctx.device);
         }
@@ -2662,31 +3504,43 @@ impl Drop for VulkanComputeEngine {
                     .device
                     .destroy_descriptor_pool(self.descriptor_pool, None);
             }
-            if !self.pack_pipeline.is_null() {
-                self.ctx.device.destroy_pipeline(self.pack_pipeline, None);
+            for pipeline in [
+                self.copy_shift_pipeline,
+                self.refine_pipeline,
+                self.coarse_me_pipeline,
+                self.downsample_pipeline,
+                self.pack_pipeline,
+                self.diff_pipeline,
+            ] {
+                if !pipeline.is_null() {
+                    self.ctx.device.destroy_pipeline(pipeline, None);
+                }
             }
-            if !self.diff_pipeline.is_null() {
-                self.ctx.device.destroy_pipeline(self.diff_pipeline, None);
+            for layout in [
+                self.copy_shift_pipeline_layout,
+                self.refine_pipeline_layout,
+                self.coarse_me_pipeline_layout,
+                self.downsample_pipeline_layout,
+                self.pack_pipeline_layout,
+                self.diff_pipeline_layout,
+            ] {
+                if !layout.is_null() {
+                    self.ctx.device.destroy_pipeline_layout(layout, None);
+                }
             }
-            if !self.pack_pipeline_layout.is_null() {
-                self.ctx
-                    .device
-                    .destroy_pipeline_layout(self.pack_pipeline_layout, None);
-            }
-            if !self.diff_pipeline_layout.is_null() {
-                self.ctx
-                    .device
-                    .destroy_pipeline_layout(self.diff_pipeline_layout, None);
-            }
-            if !self.pack_set_layout.is_null() {
-                self.ctx
-                    .device
-                    .destroy_descriptor_set_layout(self.pack_set_layout, None);
-            }
-            if !self.diff_set_layout.is_null() {
-                self.ctx
-                    .device
-                    .destroy_descriptor_set_layout(self.diff_set_layout, None);
+            for set_layout in [
+                self.copy_shift_set_layout,
+                self.refine_set_layout,
+                self.coarse_me_set_layout,
+                self.downsample_set_layout,
+                self.pack_set_layout,
+                self.diff_set_layout,
+            ] {
+                if !set_layout.is_null() {
+                    self.ctx
+                        .device
+                        .destroy_descriptor_set_layout(set_layout, None);
+                }
             }
         }
     }
