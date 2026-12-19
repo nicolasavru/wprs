@@ -93,6 +93,8 @@ export interface WprscWebExports extends WebAssembly.Exports {
     sLo: number,
     sHi: number,
   ): number;
+  wprsc_web_vram_cmds_ptr(handle: number): number;
+  wprsc_web_vram_cmds_len(handle: number): number;
   wprsc_web_video_payload_ptr(handle: number, idLo: number, idHi: number): number;
   wprsc_web_video_payload_len(handle: number, idLo: number, idHi: number): number;
   wprsc_web_release_video_payload(handle: number, idLo: number, idHi: number): number;
@@ -542,6 +544,23 @@ export class WasmClient {
       return null;
     }
     const ptr = this.exports.wprsc_web_surface_pixels_ptr(h, cLo, cHi, sLo, sHi);
+    if (ptr === 0) {
+      return null;
+    }
+    return new Uint8Array(this.exports.memory.buffer, ptr, len);
+  }
+
+  /**
+   * Returns a live zero-copy `Uint8Array` view over the binary WebGPU VRAM
+   * command stream staged by the latest `vram_frame_ready` action.
+   */
+  vramCmdsView(): Uint8Array | null {
+    const h = this.assertAlive();
+    const len = this.exports.wprsc_web_vram_cmds_len(h);
+    if (len === 0) {
+      return null;
+    }
+    const ptr = this.exports.wprsc_web_vram_cmds_ptr(h);
     if (ptr === 0) {
       return null;
     }

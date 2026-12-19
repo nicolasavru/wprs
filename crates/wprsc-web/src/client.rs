@@ -34,17 +34,23 @@ use serde_derive::Serialize;
 use speshka::filtering::ClientTileCache;
 use speshka::filtering::apply_copy_rects_in_place;
 use speshka::filtering::decompress_cache_puts_only_owned_tiles;
+use speshka::filtering::resolve_cache_hit_region;
 use speshka::filtering::resolve_cache_hits_and_commit_owned_with_stride;
 use speshka::filtering::unfilter_single_tile_with_stride;
 use speshka::format::BufferFormat;
+use speshka::format::CacheHitRegion;
 use speshka::format::CompressedTile;
+use speshka::format::CopyRect;
 use speshka::format::DEFAULT_TILE_CACHE_L1_MIB;
 use speshka::format::DEFAULT_TILE_CACHE_L2_MIB;
 use speshka::format::MAX_TILE_CACHE_L1_MIB;
 use speshka::format::MAX_TILE_CACHE_L2_MIB;
 use speshka::format::RawBufferHeader;
+use speshka::format::TILE_H;
+use speshka::format::TILE_W;
 use speshka::format::TileCacheConfig;
 use speshka::format::TilePayload;
+use speshka::format::TileRect;
 use speshka::format::validate_raw_buffer_header;
 use speshka::sharding_compression::ShardingDecompressor;
 use wprs_protocol::serialization::Capabilities;
@@ -125,13 +131,20 @@ use crate::surface::DirtyRect;
 use crate::surface::SurfaceKey;
 use crate::surface::SurfaceStore;
 use crate::surface::ToplevelSummary;
+use crate::surface::TrackedRole;
 use crate::surface::compute_popup_configure;
 use crate::surface::content_type_str;
+use crate::vram_l1::VramCmdEncoder;
+use crate::vram_l1::VramL1Atlas;
+use crate::vram_l1::try_encode_tile_wgsl;
 use crate::worker::apply_worker_decoded_batch;
 use crate::worker::decode_worker_batch_inline;
+use crate::worker::decode_worker_batch_inline_each;
 use crate::worker::encode_worker_dict_sync;
+use crate::worker::for_each_worker_decoded_tile;
 use crate::worker::is_worker_offload_candidate;
 use crate::worker::pack_worker_tile_batch;
+use crate::worker::pack_worker_tile_batch_filtered;
 
 /// Default browser virtual `wl_output` ID.
 const WEB_OUTPUT_ID: u32 = 1;
@@ -178,6 +191,10 @@ pub struct WebClientConfig {
     pub parallel_workers: bool,
     #[serde(default)]
     pub multi_lane: bool,
+    #[serde(default)]
+    pub vram_l1_enabled: bool,
+    #[serde(default)]
+    pub vram_wgsl_enabled: bool,
 }
 
 fn default_viewport_width() -> i32 {
@@ -218,6 +235,8 @@ impl Default for WebClientConfig {
             tile_cache_l1_mib: default_l1_mib(),
             parallel_workers: false,
             multi_lane: false,
+            vram_l1_enabled: false,
+            vram_wgsl_enabled: false,
         }
     }
 }
@@ -292,6 +311,15 @@ pub enum ClientAction {
         height: u32,
         full_upload: bool,
         dirty_rects: Vec<DirtyRect>,
+        layers: Vec<CompositeLayer>,
+    },
+    VramFrameReady {
+        client_id: String,
+        surface_id: String,
+        frame_seq: String,
+        width: u32,
+        height: u32,
+        cmd_len: usize,
         layers: Vec<CompositeLayer>,
     },
     SyncWorkerDicts {
@@ -404,6 +432,12 @@ pub enum ClientInput {
     SetKeymap {
         keymap: String,
     },
+    VramLost {
+        #[serde(default)]
+        vram_l1_enabled: bool,
+        #[serde(default)]
+        vram_wgsl_enabled: bool,
+    },
 }
 
 struct ActiveStreamingFrame {
@@ -414,6 +448,7 @@ struct ActiveStreamingFrame {
     tight_stride: usize,
     puts_only: bool,
     reset_was_some: bool,
+    vram_cmds: Option<VramCmdEncoder>,
     all_tiles: Vec<CompressedTile>,
     pending_chunks: BTreeMap<u32, Vec<u8>>,
     next_chunk_id: u32,
@@ -567,6 +602,40 @@ fn parse_surface_key(client_id: &str, surface_id: &str) -> Result<SurfaceKey> {
     Ok(SurfaceKey::new(ClientId(c), WlSurfaceId(s)))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decode_tile_to_vram_upload(
+    src_rect: TileRect,
+    dst_rect: TileRect,
+    has_alpha: bool,
+    payload: &TilePayload,
+    band_dicts: Option<&speshka::filtering::ClientBandDictTable>,
+    decompressor: &mut ShardingDecompressor,
+    scratch: &mut Vec<u8>,
+    cmds: &mut VramCmdEncoder,
+) -> Result<()> {
+    let n_px = src_rect.checked_pixels()?;
+    let byte_len = n_px
+        .checked_mul(4)
+        .context("VRAM CPU tile upload byte length overflow.")?;
+    let stride = (src_rect.w as usize)
+        .checked_mul(4)
+        .context("VRAM CPU tile upload stride overflow.")?;
+    scratch.clear();
+    scratch.resize(byte_len, 0);
+    unfilter_single_tile_with_stride(
+        src_rect,
+        0,
+        0,
+        has_alpha,
+        payload,
+        band_dicts,
+        decompressor,
+        scratch,
+        stride,
+    )?;
+    cmds.push_upload_cpu_tile(dst_rect, &scratch[..byte_len])
+}
+
 /// Core WASM browser `wprs` client.
 pub struct WebClient {
     config: WebClientConfig,
@@ -576,6 +645,9 @@ pub struct WebClient {
     wire_writer: WireWriter,
     decompressor: ShardingDecompressor,
     tile_cache: ClientTileCache,
+    vram_l1: VramL1Atlas,
+    last_vram_cmds: Vec<u8>,
+    vram_tile_scratch: Vec<u8>,
     tile_cache_session_id: [u8; 16],
     last_cache_seq: u64,
     tile_cache_dirty: bool,
@@ -618,7 +690,11 @@ impl WebClient {
         config.refresh_rate_mhz = sanitize_refresh_rate_mhz(config.refresh_rate_mhz);
 
         let l2_cfg = build_tile_cache_config(config.tile_cache_l2_mib);
-        let l1_bytes = build_l1_bytes(config.tile_cache_l1_mib);
+        let l1_bytes = if config.vram_l1_enabled {
+            0
+        } else {
+            build_l1_bytes(config.tile_cache_l1_mib)
+        };
         let tile_cache = ClientTileCache::with_budgets(l1_bytes, l2_cfg);
         let mut wire_writer = WireWriter::new()?;
         wire_writer.set_multi_lane(config.multi_lane);
@@ -631,6 +707,9 @@ impl WebClient {
             wire_writer,
             decompressor: ShardingDecompressor::new_pure_rust(NonZeroUsize::MIN)?,
             tile_cache,
+            vram_l1: VramL1Atlas::new(),
+            last_vram_cmds: Vec::new(),
+            vram_tile_scratch: Vec::new(),
             tile_cache_session_id: [0u8; 16],
             last_cache_seq: 0,
             tile_cache_dirty: false,
@@ -679,13 +758,21 @@ impl WebClient {
 
         let prev_l2_cfg = build_tile_cache_config(self.config.tile_cache_l2_mib);
         let new_l2_cfg = build_tile_cache_config(config.tile_cache_l2_mib);
-        let new_l1_bytes = build_l1_bytes(config.tile_cache_l1_mib);
+        let new_l1_bytes = if config.vram_l1_enabled {
+            0
+        } else {
+            build_l1_bytes(config.tile_cache_l1_mib)
+        };
         if prev_l2_cfg != new_l2_cfg {
             self.tile_cache = ClientTileCache::with_budgets(new_l1_bytes, new_l2_cfg);
+            self.vram_l1.clear();
             self.tile_cache_session_id = [0u8; 16];
             self.last_cache_seq = 0;
             self.tile_cache_dirty = false;
+        } else if self.config.vram_l1_enabled != config.vram_l1_enabled {
+            self.vram_l1.clear();
         }
+        self.last_vram_cmds.clear();
         self.wire_writer.set_multi_lane(config.multi_lane);
         self.config = config;
 
@@ -754,6 +841,7 @@ impl WebClient {
         } else {
             self.resume_token_sent = false;
             self.tile_cache.clear_and_trim();
+            self.vram_l1.clear();
             self.tile_cache_session_id = [0u8; 16];
             self.last_cache_seq = 0;
             self.tile_cache_dirty = false;
@@ -1115,6 +1203,7 @@ impl WebClient {
                 if caps.tile_cache_resumed {
                     if !self.resume_token_sent || self.tile_cache_dirty {
                         self.tile_cache.clear_and_trim();
+                        self.vram_l1.clear();
                         self.last_cache_seq = 0;
                         self.tile_cache_dirty = false;
                         self.actions.push_back(ClientAction::ProtocolError {
@@ -1123,6 +1212,7 @@ impl WebClient {
                     }
                 } else {
                     self.tile_cache.clear_and_trim();
+                    self.vram_l1.clear();
                     self.last_cache_seq = 0;
                     self.tile_cache_dirty = false;
                 }
@@ -1560,7 +1650,18 @@ impl WebClient {
             } => {
                 let key = SurfaceKey::from_client_surface(client_surface);
                 self.active_cursor_surface = Some((key, hotspot));
-                self.emit_cursor_surface_if_ready(key, hotspot);
+                if let Some(surf) = self.surfaces.get_mut(key)
+                    && surf.vram_resident
+                    && surf.pixels.is_empty()
+                {
+                    surf.vram_resident = false;
+                    self.wire_writer.write_event(&Event::Surface(SurfaceEvent {
+                        surface_id: key.surface,
+                        payload: SurfaceEventPayload::BufferResyncRequested,
+                    }))?;
+                } else {
+                    self.emit_cursor_surface_if_ready(key, hotspot);
+                }
             },
         }
         Ok(())
@@ -1777,6 +1878,16 @@ impl WebClient {
         Ok(true)
     }
 
+    #[inline]
+    fn is_cursor_surface(&self, key: SurfaceKey) -> bool {
+        self.active_cursor_surface
+            .is_some_and(|(cur_key, _)| cur_key == key)
+            || matches!(
+                self.surfaces.get(key).and_then(|s| s.role.as_ref()),
+                Some(TrackedRole::Cursor { .. })
+            )
+    }
+
     fn handle_raw_buffer_start(&mut self, mut header: RawBufferHeader) -> Result<()> {
         if self.active_streaming.is_some() {
             bail!("Received RawBufferStart while another streaming frame is active.");
@@ -1795,7 +1906,11 @@ impl WebClient {
                 .apply_header_ops(header.reset_tile_cache, &header.dict_ops)
             {
                 self.tile_cache_dirty = true;
+                self.vram_l1.clear();
                 return Err(err);
+            }
+            if reset_was_some {
+                self.vram_l1.clear();
             }
             if self.config.parallel_workers {
                 let encoded = encode_worker_dict_sync(reset_was_some, &header.dict_ops)?;
@@ -1814,25 +1929,42 @@ impl WebClient {
             header.dict_ops.clear();
         }
 
+        let use_vram = self.config.vram_l1_enabled && !self.is_cursor_surface(key);
+
         // If an incremental frame arrives for a surface that has no matching
-        // prior CPU buffer, keep connection-wide S3-FIFO state in lockstep via
-        // `puts_only` streaming and request a full keyframe on completion.
+        // prior backing (VRAM texture or CPU buffer), keep connection-wide
+        // S3-FIFO state in lockstep via `puts_only` streaming and request a
+        // full keyframe on completion.
         let puts_only = header.incremental
             && self.surfaces.get(key).is_none_or(|s| {
-                s.pixels.is_empty()
+                let missing_backing = if use_vram {
+                    !s.vram_resident
+                } else {
+                    s.pixels.is_empty()
+                };
+                missing_backing
                     || s.metadata
                         .is_none_or(|prev| prev.width != meta.width || prev.height != meta.height)
             });
 
-        let (size_changed, tight_stride) = if puts_only {
-            (false, meta.stride as usize)
+        let (size_changed, tight_stride, vram_cmds) = if puts_only {
+            (false, meta.stride as usize, None)
+        } else if use_vram {
+            let changed = self.surfaces.ensure_vram_surface(key, meta)?;
+            let mut cmds = VramCmdEncoder::new();
+            if header.incremental {
+                for &copy in &header.copy_rects {
+                    cmds.push_copy_rect(copy)?;
+                }
+            }
+            (changed, (meta.width as usize) * 4, Some(cmds))
         } else {
             let (changed, stride) = self.surfaces.ensure_pixel_buffer(key, meta)?;
             if header.incremental && !header.copy_rects.is_empty() {
                 let surf = self.surfaces.get_mut(key).expect("surface ensured above");
                 apply_copy_rects_in_place(&mut surf.pixels, stride, &header.copy_rects);
             }
-            (changed, stride)
+            (changed, stride, None)
         };
 
         let frame_id = self.next_streaming_frame_id;
@@ -1846,6 +1978,7 @@ impl WebClient {
             tight_stride,
             puts_only,
             reset_was_some,
+            vram_cmds,
             all_tiles: Vec::with_capacity(expected_tiles),
             pending_chunks: BTreeMap::new(),
             next_chunk_id: 1,
@@ -1866,6 +1999,139 @@ impl WebClient {
         let key = active.key;
         let has_alpha = active.header.metadata.format == BufferFormat::Argb8888;
         let tight_stride = active.tight_stride;
+
+        if let Some(cmds) = active.vram_cmds.as_mut() {
+            let wgsl_enabled = self.config.vram_wgsl_enabled;
+            if self.config.parallel_workers {
+                let mut handled = vec![false; chunk_tiles.len()];
+                for (idx, tile) in chunk_tiles.iter().enumerate() {
+                    if matches!(tile.payload, TilePayload::CacheHit(_)) {
+                        handled[idx] = true;
+                        continue;
+                    }
+                    let rect = *active
+                        .header
+                        .tile_rects
+                        .get(tile.tile_idx as usize)
+                        .context("Streaming tile index out of bounds.")?;
+                    if wgsl_enabled {
+                        match try_encode_tile_wgsl(
+                            rect,
+                            rect.x,
+                            rect.y,
+                            has_alpha,
+                            &tile.payload,
+                            Some(self.tile_cache.band_dicts()),
+                            &mut self.decompressor,
+                            cmds,
+                        ) {
+                            Ok(true) => {
+                                handled[idx] = true;
+                                continue;
+                            },
+                            Ok(false) => {},
+                            Err(err) => {
+                                self.tile_cache_dirty = true;
+                                self.vram_l1.clear();
+                                self.active_streaming = None;
+                                return Err(err);
+                            },
+                        }
+                    }
+                    if !is_worker_offload_candidate(&tile.payload, true) {
+                        if let Err(err) = decode_tile_to_vram_upload(
+                            rect,
+                            rect,
+                            has_alpha,
+                            &tile.payload,
+                            Some(self.tile_cache.band_dicts()),
+                            &mut self.decompressor,
+                            &mut self.vram_tile_scratch,
+                            cmds,
+                        ) {
+                            self.tile_cache_dirty = true;
+                            self.vram_l1.clear();
+                            self.active_streaming = None;
+                            return Err(err);
+                        }
+                        handled[idx] = true;
+                    }
+                }
+                let (tile_count, packed_jobs) = pack_worker_tile_batch_filtered(
+                    &active.header.tile_rects,
+                    &chunk_tiles,
+                    has_alpha,
+                    true,
+                    |idx, _| !handled[idx],
+                )?;
+                if tile_count > 0 {
+                    let chunk_id = active.next_chunk_id;
+                    active.next_chunk_id = active.next_chunk_id.wrapping_add(1).max(1);
+                    let batch_len = packed_jobs.len();
+                    let frame_id = active.frame_id;
+                    let frame_seq = active.header.frame_seq;
+                    active.pending_chunks.insert(chunk_id, packed_jobs);
+                    self.actions.push_back(ClientAction::DecodeTileChunk {
+                        frame_id: frame_id.to_string(),
+                        chunk_id,
+                        client_id: key.client.0.to_string(),
+                        surface_id: key.surface.0.to_string(),
+                        frame_seq: frame_seq.to_string(),
+                        tile_count,
+                        batch_len,
+                    });
+                }
+            } else {
+                for tile in &chunk_tiles {
+                    if matches!(tile.payload, TilePayload::CacheHit(_)) {
+                        continue;
+                    }
+                    let rect = *active
+                        .header
+                        .tile_rects
+                        .get(tile.tile_idx as usize)
+                        .context("Streaming tile index out of bounds.")?;
+                    if wgsl_enabled {
+                        match try_encode_tile_wgsl(
+                            rect,
+                            rect.x,
+                            rect.y,
+                            has_alpha,
+                            &tile.payload,
+                            Some(self.tile_cache.band_dicts()),
+                            &mut self.decompressor,
+                            cmds,
+                        ) {
+                            Ok(true) => continue,
+                            Ok(false) => {},
+                            Err(err) => {
+                                self.tile_cache_dirty = true;
+                                self.vram_l1.clear();
+                                self.active_streaming = None;
+                                return Err(err);
+                            },
+                        }
+                    }
+                    if let Err(err) = decode_tile_to_vram_upload(
+                        rect,
+                        rect,
+                        has_alpha,
+                        &tile.payload,
+                        Some(self.tile_cache.band_dicts()),
+                        &mut self.decompressor,
+                        &mut self.vram_tile_scratch,
+                        cmds,
+                    ) {
+                        self.tile_cache_dirty = true;
+                        self.vram_l1.clear();
+                        self.active_streaming = None;
+                        return Err(err);
+                    }
+                }
+            }
+            active.all_tiles.extend(chunk_tiles);
+            return Ok(());
+        }
 
         if self.config.parallel_workers {
             // Fill non-offloadable non-hit tiles (`Solid`, `W2`) directly on the
@@ -2006,21 +2272,36 @@ impl WebClient {
             let key = active.key;
             let meta = active.header.metadata;
             let tight_stride = active.tight_stride;
-            let surf = self
-                .surfaces
-                .get_mut(key)
-                .context("Streaming surface disappeared before chunk completion.")?;
-            if let Err(err) = apply_worker_decoded_batch(
-                decoded_batch,
-                &active.header.tile_rects,
-                &mut surf.pixels,
-                tight_stride,
-                meta.width as u32,
-                meta.height as u32,
-            ) {
-                self.tile_cache_dirty = true;
-                self.active_streaming = None;
-                return Err(err);
+            if let Some(cmds) = active.vram_cmds.as_mut() {
+                if let Err(err) = for_each_worker_decoded_tile(
+                    decoded_batch,
+                    &active.header.tile_rects,
+                    meta.width as u32,
+                    meta.height as u32,
+                    |rect, bgra| cmds.push_upload_cpu_tile(rect, bgra),
+                ) {
+                    self.tile_cache_dirty = true;
+                    self.vram_l1.clear();
+                    self.active_streaming = None;
+                    return Err(err);
+                }
+            } else {
+                let surf = self
+                    .surfaces
+                    .get_mut(key)
+                    .context("Streaming surface disappeared before chunk completion.")?;
+                if let Err(err) = apply_worker_decoded_batch(
+                    decoded_batch,
+                    &active.header.tile_rects,
+                    &mut surf.pixels,
+                    tight_stride,
+                    meta.width as u32,
+                    meta.height as u32,
+                ) {
+                    self.tile_cache_dirty = true;
+                    self.active_streaming = None;
+                    return Err(err);
+                }
             }
             active.wire_ended && active.pending_chunks.is_empty()
         };
@@ -2050,20 +2331,35 @@ impl WebClient {
             };
             let key = active.key;
             let tight_stride = active.tight_stride;
-            let surf = self
-                .surfaces
-                .get_mut(key)
-                .context("Streaming surface disappeared before inline fallback.")?;
-            if let Err(err) = decode_worker_batch_inline(
-                &packed,
-                Some(self.tile_cache.band_dicts()),
-                &mut self.decompressor,
-                &mut surf.pixels,
-                tight_stride,
-            ) {
-                self.tile_cache_dirty = true;
-                self.active_streaming = None;
-                return Err(err);
+            if let Some(cmds) = active.vram_cmds.as_mut() {
+                if let Err(err) = decode_worker_batch_inline_each(
+                    &packed,
+                    Some(self.tile_cache.band_dicts()),
+                    &mut self.decompressor,
+                    &mut self.vram_tile_scratch,
+                    |rect, bgra| cmds.push_upload_cpu_tile(rect, bgra),
+                ) {
+                    self.tile_cache_dirty = true;
+                    self.vram_l1.clear();
+                    self.active_streaming = None;
+                    return Err(err);
+                }
+            } else {
+                let surf = self
+                    .surfaces
+                    .get_mut(key)
+                    .context("Streaming surface disappeared before inline fallback.")?;
+                if let Err(err) = decode_worker_batch_inline(
+                    &packed,
+                    Some(self.tile_cache.band_dicts()),
+                    &mut self.decompressor,
+                    &mut surf.pixels,
+                    tight_stride,
+                ) {
+                    self.tile_cache_dirty = true;
+                    self.active_streaming = None;
+                    return Err(err);
+                }
             }
             active.wire_ended && active.pending_chunks.is_empty()
         };
@@ -2074,8 +2370,169 @@ impl WebClient {
         Ok(())
     }
 
+    fn encode_vram_frame_completion(
+        &mut self,
+        active: &ActiveStreamingFrame,
+        cmds: &mut VramCmdEncoder,
+    ) -> Result<()> {
+        let mut same_frame_puts: BTreeMap<u32, TileRect> = BTreeMap::new();
+        for tile in &active.all_tiles {
+            if let Some(put) = tile.cache_put {
+                let rect = *active
+                    .header
+                    .tile_rects
+                    .get(tile.tile_idx as usize)
+                    .context("VRAM CachePut tile_idx out of bounds.")?;
+                if same_frame_puts.insert(put.slot_id, rect).is_some() {
+                    bail!("Duplicate CachePut slot_id {} in frame.", put.slot_id);
+                }
+            }
+        }
+
+        let wgsl_enabled = self.config.vram_wgsl_enabled;
+        let mut pending_l1_promotes: Vec<(u32, TileRect)> = Vec::new();
+
+        // Pass 1: Resolve all CacheHits before issuing any L1 promotions so a
+        // same-frame promotion can never evict an L1 entry needed by another
+        // CacheHit in this frame.
+        for tile in &active.all_tiles {
+            let TilePayload::CacheHit(hit) = tile.payload else {
+                continue;
+            };
+            let hit_rect = *active
+                .header
+                .tile_rects
+                .get(tile.tile_idx as usize)
+                .context("VRAM CacheHit tile_idx out of bounds.")?;
+
+            if let Some(&put_rect) = same_frame_puts.get(&hit.slot_id) {
+                let (src_x, src_y, rw, rh) =
+                    resolve_cache_hit_region(put_rect.w, put_rect.h, hit.region)?;
+                if rw != hit_rect.w || rh != hit_rect.h {
+                    bail!(
+                        "Same-frame CacheHit region {rw}x{rh} != dst {}x{}.",
+                        hit_rect.w,
+                        hit_rect.h
+                    );
+                }
+                cmds.push_copy_rect(CopyRect {
+                    src_x: put_rect.x + src_x as u32,
+                    src_y: put_rect.y + src_y as u32,
+                    dst_x: hit_rect.x,
+                    dst_y: hit_rect.y,
+                    w: hit_rect.w,
+                    h: hit_rect.h,
+                })?;
+                continue;
+            }
+
+            let Some((slot_w, slot_h, slot_has_alpha, l2_payload)) =
+                self.tile_cache.l2_slot_payload(hit.slot_id)
+            else {
+                bail!("VRAM CacheHit references empty L2 slot {}.", hit.slot_id);
+            };
+            let (src_x, src_y, rw, rh) =
+                resolve_cache_hit_region(u32::from(slot_w), u32::from(slot_h), hit.region)?;
+            if rw != hit_rect.w || rh != hit_rect.h {
+                bail!(
+                    "VRAM CacheHit region {rw}x{rh} != dst {}x{}.",
+                    hit_rect.w,
+                    hit_rect.h
+                );
+            }
+
+            if let Some(atlas_slot) = self.vram_l1.get(hit.slot_id, slot_w, slot_h) {
+                cmds.push_copy_from_l1(
+                    atlas_slot,
+                    src_x as u16,
+                    src_y as u16,
+                    hit_rect.x as u16,
+                    hit_rect.y as u16,
+                    hit_rect.w as u16,
+                    hit_rect.h as u16,
+                );
+                continue;
+            }
+
+            // L2-only hit (evicted from 1,024-slot VRAM L1 or post-device-lost):
+            // decode via WGSL or CPU tile scratch and promote full tiles to VRAM L1.
+            let l2_src_rect = TileRect {
+                x: 0,
+                y: 0,
+                w: u32::from(slot_w),
+                h: u32::from(slot_h),
+            };
+            if hit.region == CacheHitRegion::Full {
+                let encoded_wgsl = if wgsl_enabled {
+                    try_encode_tile_wgsl(
+                        l2_src_rect,
+                        hit_rect.x,
+                        hit_rect.y,
+                        slot_has_alpha,
+                        l2_payload,
+                        Some(self.tile_cache.band_dicts()),
+                        &mut self.decompressor,
+                        cmds,
+                    )?
+                } else {
+                    false
+                };
+                if !encoded_wgsl {
+                    decode_tile_to_vram_upload(
+                        l2_src_rect,
+                        hit_rect,
+                        slot_has_alpha,
+                        l2_payload,
+                        Some(self.tile_cache.band_dicts()),
+                        &mut self.decompressor,
+                        &mut self.vram_tile_scratch,
+                        cmds,
+                    )?;
+                }
+                pending_l1_promotes.push((hit.slot_id, hit_rect));
+            } else {
+                let parent_px = l2_src_rect.checked_pixels()?;
+                let parent_bytes = parent_px
+                    .checked_mul(4)
+                    .context("L2 quadrant parent byte len overflow.")?;
+                let parent_stride = (slot_w as usize) * 4;
+                self.vram_tile_scratch.clear();
+                self.vram_tile_scratch.resize(parent_bytes, 0);
+                unfilter_single_tile_with_stride(
+                    l2_src_rect,
+                    0,
+                    0,
+                    slot_has_alpha,
+                    l2_payload,
+                    Some(self.tile_cache.band_dicts()),
+                    &mut self.decompressor,
+                    &mut self.vram_tile_scratch,
+                    parent_stride,
+                )?;
+                let row_bytes = (rw as usize) * 4;
+                let mut sub_bgra = vec![0u8; row_bytes * (rh as usize)];
+                for row in 0..(rh as usize) {
+                    let s = (src_y + row) * parent_stride + src_x * 4;
+                    sub_bgra[row * row_bytes..(row + 1) * row_bytes]
+                        .copy_from_slice(&self.vram_tile_scratch[s..s + row_bytes]);
+                }
+                cmds.push_upload_cpu_tile(hit_rect, &sub_bgra)?;
+            }
+        }
+
+        // Pass 2: Promote full L2-only hits and new CachePut tiles into the
+        // VRAM L1 texture-array atlas via GPU-local copies.
+        for (slot_id, rect) in pending_l1_promotes.into_iter().chain(same_frame_puts) {
+            if (rect.w as usize) <= TILE_W && (rect.h as usize) <= TILE_H {
+                let atlas_slot = self.vram_l1.put(slot_id, rect.w as u16, rect.h as u16);
+                cmds.push_promote_to_l1(atlas_slot, rect)?;
+            }
+        }
+        Ok(())
+    }
+
     fn complete_streaming_frame(&mut self) -> Result<()> {
-        let Some(active) = self.active_streaming.take() else {
+        let Some(mut active) = self.active_streaming.take() else {
             return Ok(());
         };
         let key = active.key;
@@ -2106,6 +2563,49 @@ impl WebClient {
                 surface_id: key.surface,
                 payload: SurfaceEventPayload::BufferResyncRequested,
             }))?;
+            return self.send_frame_ack(active.header.frame_seq, 0);
+        }
+
+        if let Some(mut cmds) = active.vram_cmds.take() {
+            if let Err(err) = self.encode_vram_frame_completion(&active, &mut cmds) {
+                self.vram_l1.clear();
+                self.tile_cache_dirty = true;
+                return Err(err);
+            }
+
+            // Pass 3: Commit S3-FIFO L2 state in lockstep with `wprsd`.
+            if let Err(err) = decompress_cache_puts_only_owned_tiles(
+                validated,
+                active.all_tiles,
+                &mut self.decompressor,
+                &mut self.tile_cache,
+            ) {
+                self.vram_l1.clear();
+                self.tile_cache_dirty = true;
+                return Err(err);
+            }
+
+            if active.reset_was_some {
+                self.tile_cache_dirty = false;
+            }
+            if active.header.cache_seq > 0 {
+                self.last_cache_seq = active.header.cache_seq;
+            }
+            if let Some(surf) = self.surfaces.get_mut(key) {
+                surf.video_active = false;
+                surf.last_frame_seq = active.header.frame_seq;
+            }
+            self.last_vram_cmds = cmds.finish();
+            let cmd_len = self.last_vram_cmds.len();
+            self.actions.push_back(ClientAction::VramFrameReady {
+                client_id: key.client.0.to_string(),
+                surface_id: key.surface.0.to_string(),
+                frame_seq: active.header.frame_seq.to_string(),
+                width: active.header.metadata.width as u32,
+                height: active.header.metadata.height as u32,
+                cmd_len,
+                layers: self.surfaces.composite_layers(),
+            });
             return self.send_frame_ack(active.header.frame_seq, 0);
         }
 
@@ -2640,6 +3140,23 @@ impl WebClient {
             ClientInput::SetKeymap { keymap } => self
                 .wire_writer
                 .write_event(&Event::KeyboardEvent(KeyboardEvent::Keymap(keymap))),
+            ClientInput::VramLost {
+                vram_l1_enabled,
+                vram_wgsl_enabled,
+            } => {
+                self.vram_l1.clear();
+                self.last_vram_cmds.clear();
+                self.config.vram_l1_enabled = vram_l1_enabled;
+                self.config.vram_wgsl_enabled = vram_l1_enabled && vram_wgsl_enabled;
+                let lost_keys = self.surfaces.mark_all_vram_lost();
+                for key in lost_keys {
+                    self.wire_writer.write_event(&Event::Surface(SurfaceEvent {
+                        surface_id: key.surface,
+                        payload: SurfaceEventPayload::BufferResyncRequested,
+                    }))?;
+                }
+                Ok(())
+            },
         }
     }
 
@@ -2709,6 +3226,19 @@ impl WebClient {
         let key = SurfaceKey::new(ClientId(client_id), WlSurfaceId(surface_id));
         let surf = self.surfaces.get(key)?;
         (!surf.pixels.is_empty()).then_some(&surf.pixels)
+    }
+
+    /// Returns the binary VRAM command stream encoded for the latest
+    /// [`ClientAction::VramFrameReady`].
+    #[inline]
+    pub fn last_vram_cmds(&self) -> &[u8] {
+        &self.last_vram_cmds
+    }
+
+    /// Returns the number of currently occupied VRAM L1 atlas slots.
+    #[inline]
+    pub fn vram_l1_occupied(&self) -> usize {
+        self.vram_l1.occupied_count()
     }
 
     pub fn video_payload(&self, payload_id: u64) -> Option<&[u8]> {

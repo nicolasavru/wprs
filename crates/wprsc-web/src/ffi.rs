@@ -830,6 +830,24 @@ pub extern "C" fn wprsc_web_surface_pixels_len(
     })
 }
 
+/// Returns a read-only pointer to the binary WebGPU VRAM command stream staged
+/// by the most recent `VramFrameReady` action, or null when empty.
+// SAFETY: No other symbol in the final linked artifact shares this name.
+#[unsafe(no_mangle)]
+pub extern "C" fn wprsc_web_vram_cmds_ptr(handle: ClientHandle) -> *const u8 {
+    with_client(handle, ptr::null(), |c| {
+        non_empty_ptr(c.inner.last_vram_cmds())
+    })
+}
+
+/// Returns the byte length of the binary WebGPU VRAM command stream staged by
+/// the most recent `VramFrameReady` action (`0` when empty).
+// SAFETY: No other symbol in the final linked artifact shares this name.
+#[unsafe(no_mangle)]
+pub extern "C" fn wprsc_web_vram_cmds_len(handle: ClientHandle) -> usize {
+    with_client(handle, 0, |c| c.inner.last_vram_cmds().len())
+}
+
 /// Returns a read-only pointer to a queued `VideoFrame` AV1 OBU payload, or
 /// null when missing or empty.
 // SAFETY: No other symbol in the final linked artifact shares this name.
