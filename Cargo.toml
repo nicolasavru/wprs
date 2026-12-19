@@ -66,6 +66,7 @@ inherits = "release-lto"
 
 [workspace.dependencies]
 anyhow = { version = "1.0.105", default-features = false }
+ash = { version = "0.38.0", default-features = false, features = ["loaded"] }
 aws-lc-rs = "1.18.0"
 base64 = "0.23.1"
 bimap = "0.6.3"

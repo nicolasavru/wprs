@@ -1803,19 +1803,30 @@ pub fn xwayland() -> impl Parser<Option<XwaylandBackend>> {
         .optional()
 }
 
-/// CLI/config selector for Linux DMA-BUF (`zwp_linux_dmabuf_v1`) support in
-/// `wprsd`.
+/// CLI/config selector for Linux DMA-BUF (`zwp_linux_dmabuf_v1`) support and
+/// GPU readback backend selection in `wprsd`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub enum DmabufMode {
-    /// Probe hardware DRM render nodes automatically and fall back cleanly to
-    /// headless `wl_shm`-only mode if no hardware GPU / EGL backend is present.
+    /// Probe hardware DRM render nodes automatically (preferring Vulkan 1.2+
+    /// compute when compiled with `vulkan`, skipping virtualized `MESA_VENUS`,
+    /// otherwise EGL/GLES) and fall back cleanly to headless `wl_shm`-only mode
+    /// if no hardware GPU backend is present.
     #[default]
     Auto,
-    /// Require hardware DMA-BUF + EGL/GLES readback; fail startup if
+    /// Require hardware DMA-BUF readback (preferring Vulkan compute when
+    /// available, skipping `MESA_VENUS`, otherwise EGL/GLES); fail startup if
     /// unavailable or compiled without the `dmabuf` feature.
     On,
-    /// Never touch `/dev/dri` or `libEGL.so.1` and never advertise
-    /// `zwp_linux_dmabuf_v1` or `wp_linux_drm_syncobj_manager_v1`.
+    /// Require hardware DMA-BUF with EGL/GLES readback only (never load
+    /// `libvulkan.so.1`); fail startup if unavailable or compiled without the
+    /// `dmabuf` feature.
+    Gles,
+    /// Require hardware DMA-BUF with Vulkan 1.2+ compute readback (including
+    /// virtualized drivers such as `MESA_VENUS`); fail startup if Vulkan
+    /// compute is unavailable or compiled without the `vulkan` feature.
+    Vulkan,
+    /// Never touch `/dev/dri`, `libEGL.so.1`, or `libvulkan.so.1`, and never
+    /// advertise `zwp_linux_dmabuf_v1` or `wp_linux_drm_syncobj_manager_v1`.
     Off,
 }
 
@@ -1825,6 +1836,10 @@ enum DmabufModeNamed {
     Auto,
     #[serde(alias = "on")]
     On,
+    #[serde(alias = "gles")]
+    Gles,
+    #[serde(alias = "vulkan")]
+    Vulkan,
     #[serde(alias = "off")]
     Off,
 }
@@ -1841,6 +1856,8 @@ impl<'de> Deserialize<'de> for DmabufMode {
         match DmabufModeRaw::deserialize(deserializer)? {
             DmabufModeRaw::Named(DmabufModeNamed::Auto) => Ok(Self::Auto),
             DmabufModeRaw::Named(DmabufModeNamed::On) => Ok(Self::On),
+            DmabufModeRaw::Named(DmabufModeNamed::Gles) => Ok(Self::Gles),
+            DmabufModeRaw::Named(DmabufModeNamed::Vulkan) => Ok(Self::Vulkan),
             DmabufModeRaw::Named(DmabufModeNamed::Off) => Ok(Self::Off),
             DmabufModeRaw::String(s) => Self::from_str(&s).map_err(serde::de::Error::custom),
         }
@@ -1852,6 +1869,8 @@ impl fmt::Display for DmabufMode {
         f.write_str(match self {
             Self::Auto => "auto",
             Self::On => "on",
+            Self::Gles => "gles",
+            Self::Vulkan => "vulkan",
             Self::Off => "off",
         })
     }
@@ -1864,13 +1883,17 @@ impl FromStr for DmabufMode {
         match s {
             "auto" => Ok(Self::Auto),
             "on" => Ok(Self::On),
+            "gles" => Ok(Self::Gles),
+            "vulkan" => Ok(Self::Vulkan),
             "off" => Ok(Self::Off),
-            _ => bail!("invalid dmabuf mode {s:?}: expected \"auto\", \"on\", or \"off\""),
+            _ => bail!(
+                "invalid dmabuf mode {s:?}: expected \"auto\", \"on\", \"gles\", \"vulkan\", or \"off\""
+            ),
         }
     }
 }
 
-/// Configuration for `wprsd`'s Linux DMA-BUF + GLES readback subsystem.
+/// Configuration for `wprsd`'s Linux DMA-BUF + GLES/Vulkan readback subsystem.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DmabufConfig {
     pub mode: DmabufMode,
@@ -1888,8 +1911,9 @@ impl DmabufConfig {
 
 pub fn dmabuf() -> impl Parser<Option<DmabufMode>> {
     bpaf::long("dmabuf")
+        .long("dmabuf-backend")
         .argument::<String>("MODE")
-        .help("Linux DMA-BUF support in wprsd: auto (default; hardware DRM render nodes only, headless wl_shm fallback), on (require hardware DMA-BUF), or off.")
+        .help("Linux DMA-BUF backend in wprsd: auto (default; hardware DRM render nodes with Vulkan/GLES auto-selection and headless wl_shm fallback), on (require hardware DMA-BUF), gles (require EGL/GLES only), vulkan (require Vulkan compute), or off.")
         .parse(|s| DmabufMode::from_str(&s))
         .optional()
 }

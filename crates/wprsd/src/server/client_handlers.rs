@@ -2798,13 +2798,15 @@ impl WprsServerState {
                             Err((release, acquire_point)) => {
                                 #[cfg(feature = "dmabuf")]
                                 if self.dmabuf_backend.is_some() {
+                                    let has_matching_backing =
+                                        tracked.dmabuf.has_matching_backing(pending.metadata);
                                     let readback_damage =
                                         tracked.dmabuf.readback_damage.take_rects();
                                     let read_rect = plan_dmabuf_read_rect(
                                         pending.metadata.width,
                                         pending.metadata.height,
                                         readback_damage.as_deref(),
-                                        tracked.dmabuf.has_matching_backing(pending.metadata),
+                                        has_matching_backing,
                                     );
                                     let job_id = self.dispatch_dmabuf_readback(
                                         surface_id,
@@ -2813,9 +2815,12 @@ impl WprsServerState {
                                         acquire_point,
                                         pending.metadata,
                                         read_rect,
+                                        !has_matching_backing,
+                                        readback_damage,
                                         Some(release),
                                     )?;
                                     tracked.dmabuf.readback_in_flight = Some(job_id);
+                                    tracked.dmabuf.had_gpu_readback = true;
                                     return Ok(DeferredFlushOutcome::ReadbackInFlight);
                                 } else {
                                     drop(acquire_point);
@@ -4146,15 +4151,16 @@ impl WprsServerState {
                                         Err((release, acquire_point)) => {
                                             #[cfg(feature = "dmabuf")]
                                             if self.dmabuf_backend.is_some() {
+                                                let has_matching_backing = tracked
+                                                    .dmabuf
+                                                    .has_matching_backing(pending.metadata);
                                                 let readback_damage =
                                                     tracked.dmabuf.readback_damage.take_rects();
                                                 let read_rect = plan_dmabuf_read_rect(
                                                     pending.metadata.width,
                                                     pending.metadata.height,
                                                     readback_damage.as_deref(),
-                                                    tracked
-                                                        .dmabuf
-                                                        .has_matching_backing(pending.metadata),
+                                                    has_matching_backing,
                                                 );
                                                 match self.dispatch_dmabuf_readback(
                                                     surface_id,
@@ -4163,11 +4169,14 @@ impl WprsServerState {
                                                     acquire_point,
                                                     pending.metadata,
                                                     read_rect,
+                                                    !has_matching_backing,
+                                                    readback_damage,
                                                     Some(release),
                                                 ) {
                                                     Ok(job_id) => {
                                                         tracked.dmabuf.readback_in_flight =
                                                             Some(job_id);
+                                                        tracked.dmabuf.had_gpu_readback = true;
                                                         tracked.pending_damage.mark_full();
                                                         tracked.dirty = true;
                                                         self.session_mut()
@@ -4264,10 +4273,13 @@ impl WprsServerState {
                                             acquire_point,
                                             meta,
                                             read_rect,
+                                            true,
+                                            None,
                                             None,
                                         ) {
                                             Ok(job_id) => {
                                                 tracked.dmabuf.readback_in_flight = Some(job_id);
+                                                tracked.dmabuf.had_gpu_readback = true;
                                                 tracked.pending_damage.mark_full();
                                                 tracked.dirty = true;
                                                 self.session_mut()
