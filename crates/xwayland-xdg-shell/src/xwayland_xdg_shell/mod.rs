@@ -22,6 +22,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bimap::BiMap;
+use calloop::LoopSignal;
 use calloop::PostAction;
 use calloop::RegistrationToken;
 #[cfg(feature = "dbus")]
@@ -1221,6 +1222,7 @@ pub struct WprsState {
     portal_settings_watcher: Option<PortalSettingsWatcher>,
     systemd_notifier: SystemdNotifier,
     notified_ready: bool,
+    xwayland_exit_signal: Option<LoopSignal>,
 }
 
 impl PipePumpHost for WprsState {
@@ -1274,6 +1276,7 @@ impl WprsState {
             portal_settings_watcher: None,
             systemd_notifier: SystemdNotifier::default(),
             notified_ready: false,
+            xwayland_exit_signal: None,
         })
     }
 
@@ -1356,6 +1359,7 @@ impl WprsState {
             portal_settings_watcher: None,
             systemd_notifier: SystemdNotifier::default(),
             notified_ready: false,
+            xwayland_exit_signal: None,
         })
     }
 
@@ -1385,6 +1389,12 @@ impl WprsState {
     /// started with `MIT-MAGIC-COOKIE-1` authentication.
     pub fn xauthority_path(&self) -> Option<&Path> {
         self.compositor_state.xauthority_path()
+    }
+
+    /// Stops `signal` if the prebound `Xwayland` child fails or exits so a
+    /// parent lazy-activation supervisor can re-arm its listening socket.
+    pub fn set_xwayland_exit_signal(&mut self, signal: LoopSignal) {
+        self.xwayland_exit_signal = Some(signal);
     }
 
     pub fn new<K, V, I>(
@@ -1777,6 +1787,9 @@ impl WprsState {
         self.compositor_state.randr_primary_output_id = None;
         self.compositor_state.known_x11_windows.clear();
         self.stop_x11_shape_mirror();
+        if let Some(signal) = &self.xwayland_exit_signal {
+            signal.stop();
+        }
     }
 
     fn apply_x11_shape_to_surface(&mut self, client_win: u32) {

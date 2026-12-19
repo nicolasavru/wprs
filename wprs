@@ -2539,6 +2539,7 @@ class Response:
 class Capabilities:
   xwayland: bool
   xwayland_display: int | None = None
+  xwayland_xauthority: str | None = None
 
   @classmethod
   def from_json(cls, s: str) -> 'Capabilities | None':
@@ -2559,7 +2560,21 @@ class Capabilities:
           "Expected non-negative integer or null for 'xwayland_display'."
       )
 
-    return cls(xwayland=xwayland, xwayland_display=xwayland_display)
+    xwayland_xauthority = _require_optional_str(d, 'xwayland_xauthority')
+    if xwayland_xauthority is not None and (
+        not xwayland_xauthority
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in xwayland_xauthority)
+    ):
+      raise ValueError(
+          'Expected non-empty path without control characters for'
+          " 'xwayland_xauthority'."
+      )
+
+    return cls(
+        xwayland=xwayland,
+        xwayland_display=xwayland_display,
+        xwayland_xauthority=xwayland_xauthority,
+    )
 
 
 def _format_wprsc_log_guidance(
@@ -2992,6 +3007,33 @@ def resolve_xwayland_display(
     return ':100'
 
 
+def resolve_xwayland_xauthority(
+    args: argparse.Namespace, caps: Capabilities | None
+) -> str | None:
+  if caps is None or not caps.xwayland_xauthority:
+    return None
+
+  if args.wprsd_xwayland_display is None:
+    return caps.xwayland_xauthority
+
+  if (
+      caps.xwayland_display is not None
+      and args.wprsd_xwayland_display == f':{caps.xwayland_display}'
+  ):
+    return caps.xwayland_xauthority
+
+  return None
+
+
+def _apply_xwayland_env(
+    env: dict[str, str], args: argparse.Namespace, caps: Capabilities
+) -> None:
+  env['DISPLAY'] = resolve_xwayland_display(args, caps)
+  xauthority = resolve_xwayland_xauthority(args, caps)
+  if xauthority is not None:
+    env['XAUTHORITY'] = xauthority
+
+
 def _start_local_command(
     args: argparse.Namespace, caps: Capabilities | None
 ) -> int:
@@ -3013,7 +3055,7 @@ def _start_local_command(
     )
 
   if args.xwayland and caps and caps.xwayland:
-    env['DISPLAY'] = resolve_xwayland_display(args, caps)
+    _apply_xwayland_env(env, args, caps)
   else:
     if args.xwayland:
       print(
@@ -3086,7 +3128,7 @@ def start_remote_command(
 
   if args.xwayland:
     if caps and caps.xwayland:
-      env['DISPLAY'] = resolve_xwayland_display(args, caps)
+      _apply_xwayland_env(env, args, caps)
     else:
       print(
           'Warning: xwayland requested, but wprsd has xwayland disabled.',

@@ -37,8 +37,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::
 use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::zxdg_output_v1;
 
 use super::*;
-use crate::types::Rectangle as SerRect;
 use crate::types::Mode as SerMode;
+use crate::types::Rectangle as SerRect;
 use crate::types::RectangleKind;
 use crate::types::RegionRect;
 use crate::types::Subpixel as SerSubpixel;
@@ -1327,6 +1327,7 @@ fn test_xauthority_file_mode_0600_cleanup_and_live_xwayland_auth_and_wmname() {
             XwaylandOptions {
                 display: None,
                 env: [] as [(&OsStr, &OsStr); 0],
+                listen_fds: Vec::new(),
             },
             Some(xauth),
         )
@@ -1548,5 +1549,243 @@ fn test_xauthority_file_mode_0600_cleanup_and_live_xwayland_auth_and_wmname() {
         !auth_path.exists(),
         "Xauthority file must be deleted on drop."
     );
+    let _ = std::fs::remove_dir(&tmp_dir);
+}
+
+#[test]
+fn test_decode_xauth_cookie_entry_roundtrip_and_malformed_inputs() {
+    let cookie = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ];
+    let encoded = encode_xauth_cookie_entry(cookie);
+    assert_eq!(decode_xauth_cookie_entry(&encoded).unwrap(), cookie);
+
+    // Skips unrelated auth schemes before finding a valid 16-byte cookie.
+    let mut multi = Vec::new();
+    multi.extend_from_slice(&0x0100u16.to_be_bytes());
+    multi.extend_from_slice(&4u16.to_be_bytes());
+    multi.extend_from_slice(b"host");
+    multi.extend_from_slice(&1u16.to_be_bytes());
+    multi.extend_from_slice(b"0");
+    multi.extend_from_slice(&10u16.to_be_bytes());
+    multi.extend_from_slice(b"OTHER-AUTH");
+    multi.extend_from_slice(&4u16.to_be_bytes());
+    multi.extend_from_slice(b"1234");
+    multi.extend_from_slice(&encoded);
+    assert_eq!(decode_xauth_cookie_entry(&multi).unwrap(), cookie);
+
+    // Empty, truncated, and wrong-length cookies fail cleanly.
+    assert!(decode_xauth_cookie_entry(&[]).is_err());
+    for trunc_len in 1..encoded.len() {
+        assert!(
+            decode_xauth_cookie_entry(&encoded[..trunc_len]).is_err(),
+            "Expected truncated entry of len {trunc_len} to fail."
+        );
+    }
+
+    let mut bad_len = Vec::new();
+    bad_len.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    bad_len.extend_from_slice(&0u16.to_be_bytes());
+    bad_len.extend_from_slice(&0u16.to_be_bytes());
+    bad_len.extend_from_slice(&(b"MIT-MAGIC-COOKIE-1".len() as u16).to_be_bytes());
+    bad_len.extend_from_slice(b"MIT-MAGIC-COOKIE-1");
+    bad_len.extend_from_slice(&8u16.to_be_bytes());
+    bad_len.extend_from_slice(&[0u8; 8]);
+    assert!(decode_xauth_cookie_entry(&bad_len).is_err());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xauthority_from_existing_preserves_file_on_drop() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "wprs-xauth-existing-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let owner = XauthorityFile::create_in(&tmp_dir).unwrap();
+    let auth_path = owner.path().to_path_buf();
+    let borrowed = XauthorityFile::from_existing(auth_path.clone()).unwrap();
+    assert_eq!(borrowed.cookie(), owner.cookie());
+    assert_eq!(borrowed.path(), owner.path());
+
+    drop(borrowed);
+    assert!(
+        auth_path.exists(),
+        "Externally loaded XauthorityFile must not unlink the file on drop."
+    );
+
+    drop(owner);
+    assert!(
+        !auth_path.exists(),
+        "Owning XauthorityFile must unlink the file on drop."
+    );
+    let _ = std::fs::remove_dir(&tmp_dir);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_validate_inherited_listen_fd_checks_range_and_socket_type() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixListener;
+
+    for invalid in [-1, 0, 1, 2] {
+        assert!(validate_inherited_listen_fd(invalid).is_err());
+    }
+
+    let (pipe_r, _pipe_w) = crate::pipe_pump::create_nonblocking_read_pipe().unwrap();
+    assert!(
+        validate_inherited_listen_fd(pipe_r.as_raw_fd()).is_err(),
+        "Pipe descriptor must be rejected as --listenfd."
+    );
+
+    let tmp_sock = std::env::temp_dir().join(format!(
+        "wprs-listenfd-val-{}-{:?}.sock",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_file(&tmp_sock);
+    let listener = UnixListener::bind(&tmp_sock).unwrap();
+    assert!(validate_inherited_listen_fd(listener.as_raw_fd()).is_ok());
+    drop(listener);
+    let _ = std::fs::remove_file(&tmp_sock);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_prebound_xwayland_listenfd_and_external_xauth() {
+    use std::ffi::OsStr;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::UnixStream;
+    use std::process::Command;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use nix::fcntl::FcntlArg;
+    use nix::fcntl::FdFlag;
+    use nix::fcntl::fcntl;
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+    use x11rb::rust_connection::DefaultStream;
+    use x11rb::rust_connection::RustConnection;
+
+    if Command::new("Xwayland")
+        .arg("-help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "wprs-prebound-xw-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let owner_xauth = XauthorityFile::create_in(&tmp_dir).unwrap();
+    let auth_path = owner_xauth.path().to_path_buf();
+    let cookie = owner_xauth.cookie();
+
+    let mut chosen = None;
+    for candidate in 500u32..600u32 {
+        let lock_path = PathBuf::from(format!("/tmp/.X{candidate}-lock"));
+        let Ok(mut lock_file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        else {
+            continue;
+        };
+        if writeln!(lock_file, "{:>10}", std::process::id()).is_err() {
+            let _ = std::fs::remove_file(&lock_path);
+            continue;
+        }
+        let sock_path = PathBuf::from(format!("/tmp/.X11-unix/X{candidate}"));
+        let _ = std::fs::remove_file(&sock_path);
+        match UnixListener::bind(&sock_path) {
+            Ok(listener) => {
+                std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                chosen = Some((candidate, lock_path, sock_path, listener));
+                break;
+            },
+            Err(_) => {
+                let _ = std::fs::remove_file(&lock_path);
+            },
+        }
+    }
+    let Some((dpy, lock_path, sock_path, listener)) = chosen else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return;
+    };
+
+    // Parent clears FD_CLOEXEC on the prebound listen socket (matching wprsd).
+    fcntl(&listener, FcntlArg::F_SETFD(FdFlag::empty())).unwrap();
+    let listen_fd = listener.as_raw_fd();
+
+    let borrowed_xauth = XauthorityFile::from_existing(auth_path.clone()).unwrap();
+    let mut event_loop: EventLoop<WprsState> = EventLoop::try_new().unwrap();
+    let mut display: Display<WprsState> = Display::new().unwrap();
+    let mut state = WprsState::new_detached_with_xauth(
+        display.handle(),
+        event_loop.handle(),
+        DecorationBehavior::AlwaysDisabled,
+        XwaylandOptions {
+            display: Some(dpy),
+            env: [] as [(&OsStr, &OsStr); 0],
+            listen_fds: vec![listen_fd],
+        },
+        Some(borrowed_xauth),
+    )
+    .unwrap();
+    state.set_xwayland_exit_signal(event_loop.get_signal());
+
+    // Restore FD_CLOEXEC in the parent after child spawn.
+    fcntl(&listener, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.compositor_state.x11_display_number.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for prebound Xwayland."
+        );
+        display.dispatch_clients(&mut state).unwrap();
+        event_loop
+            .dispatch(Some(Duration::from_millis(10)), &mut state)
+            .unwrap();
+        display.flush_clients().unwrap();
+    }
+    assert_eq!(state.compositor_state.x11_display_number, Some(dpy));
+
+    let (conn, _screen_num) = connect_x11_display(dpy, Some(cookie)).unwrap();
+    drop(conn);
+
+    let raw = UnixStream::connect(&sock_path).unwrap();
+    let (stream, _) = DefaultStream::from_unix_stream(raw).unwrap();
+    assert!(
+        RustConnection::connect_to_stream_with_auth_info(stream, 0, Vec::new(), Vec::new())
+            .is_err(),
+        "Prebound Xwayland with -auth must reject unauthenticated clients."
+    );
+
+    drop(state);
+    drop(event_loop);
+    assert!(
+        auth_path.exists(),
+        "Externally managed Xauthority file must survive xwayland-xdg-shell teardown."
+    );
+    drop(listener);
+    let _ = std::fs::remove_file(&sock_path);
+    let _ = std::fs::remove_file(&lock_path);
+    drop(owner_xauth);
     let _ = std::fs::remove_dir(&tmp_dir);
 }

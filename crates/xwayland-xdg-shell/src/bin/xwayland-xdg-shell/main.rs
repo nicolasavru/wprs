@@ -64,6 +64,24 @@ fn display() -> impl Parser<Option<Option<u32>>> {
         .map(|display| display.map(Some))
 }
 
+fn xauthority() -> impl Parser<Option<Option<PathBuf>>> {
+    bpaf::long("xauthority")
+        .argument::<PathBuf>("PATH")
+        .help("Existing MIT-MAGIC-COOKIE-1 .Xauthority file to pass to Xwayland -auth.")
+        .optional()
+        .map(|path| path.map(Some))
+}
+
+fn listen_fds() -> impl Parser<Option<Vec<i32>>> {
+    bpaf::long("listenfd")
+        .argument::<i32>("FD")
+        .help(
+            "Inherited pre-bound X11 listening socket descriptor (repeatable; requires --display).",
+        )
+        .many()
+        .map(|fds| (!fds.is_empty()).then_some(fds))
+}
+
 fn xwayland_wayland_debug() -> impl Parser<Option<bool>> {
     bpaf::long("xwayland-wayland-debug")
         .argument::<bool>("BOOL")
@@ -86,6 +104,9 @@ xwayland_xdg_shell::define_bin_config! {
         wayland_display: String = "xwayland-xdg-shell-0".to_string() => args::wayland_display(),
         outer_wayland_display: Option<String> = None => outer_wayland_display(),
         display: Option<u32> = None => display(),
+        xauthority: Option<PathBuf> = None => xauthority(),
+        #[serde(skip_serializing)]
+        listen_fds: Vec<i32> = Vec::new() => listen_fds(),
         auto_reconnect: bool = false => args::auto_reconnect(),
         xwayland_wayland_debug: bool = false => xwayland_wayland_debug(),
         decoration_behavior: DecorationBehavior = DecorationBehavior::Auto => decoration_behavior(),
@@ -217,16 +238,27 @@ pub fn main() -> Result<()> {
         .handle()
         .set_default_max_buffer_size(DEFAULT_CLIENT_MAX_BUFFER_SIZE);
 
-    let xauth_dir = xdg_runtime_dir
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    let xauth = XauthorityFile::create_in(&xauth_dir).with_context(loc!(), || {
-        format!(
-            "Failed to create Xauthority cookie file in {}.",
-            xauth_dir.display()
-        )
-    })?;
+    if !config.listen_fds.is_empty() && config.display.is_none() {
+        bail!("--listenfd requires --display <NUM> to identify the pre-bound X11 display.");
+    }
+
+    let xauth = match &config.xauthority {
+        Some(path) => XauthorityFile::from_existing(path.clone()).with_context(loc!(), || {
+            format!("Failed to load Xauthority cookie file {}.", path.display())
+        })?,
+        None => {
+            let xauth_dir = xdg_runtime_dir
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(env::temp_dir);
+            XauthorityFile::create_in(&xauth_dir).with_context(loc!(), || {
+                format!(
+                    "Failed to create Xauthority cookie file in {}.",
+                    xauth_dir.display()
+                )
+            })?
+        },
+    };
     let xwayland_options = XwaylandOptions {
         env: vec![(
             "WAYLAND_DEBUG",
@@ -237,6 +269,7 @@ pub fn main() -> Result<()> {
             },
         )],
         display: config.display,
+        listen_fds: config.listen_fds.clone(),
     };
 
     let mut state = WprsState::new_detached_with_xauth(
@@ -247,6 +280,9 @@ pub fn main() -> Result<()> {
         Some(xauth),
     )
     .location(loc!())?;
+    if !config.listen_fds.is_empty() {
+        state.set_xwayland_exit_signal(event_loop.get_signal());
+    }
     state.set_systemd_notifier(notifier.clone());
     state.start_portal_settings_watcher();
 

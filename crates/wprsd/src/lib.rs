@@ -21,6 +21,7 @@ pub mod serial_map;
 pub mod server;
 pub mod video;
 pub mod xdg_session_protocol;
+pub mod xwayland_listen;
 
 use wprs_protocol::control_server::BuildInfo;
 

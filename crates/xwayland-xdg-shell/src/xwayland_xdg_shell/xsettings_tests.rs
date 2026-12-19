@@ -318,6 +318,7 @@ fn test_xsettings_publisher_live_xwayland_roundtrip() {
         XwaylandOptions {
             display: None,
             env: Vec::<(&str, &str)>::new(),
+            listen_fds: Vec::new(),
         },
         Some(xauth),
     )

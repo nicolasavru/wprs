@@ -5752,6 +5752,7 @@ class CapabilitiesAndXwaylandDisplayTest(_WprsTestCase):
     full_rust_json = json.dumps({
         'xwayland': True,
         'xwayland_display': 101,
+        'xwayland_xauthority': '/run/user/1000/wprsd-xauth.xauth',
         'server_instance_id': [165] * 16,
         'remote_host_id': [60] * 16,
         'tile_cache_session_id': [90] * 16,
@@ -5762,7 +5763,11 @@ class CapabilitiesAndXwaylandDisplayTest(_WprsTestCase):
     })
     self.assertEqual(
         wprs.Capabilities.from_json(full_rust_json),
-        wprs.Capabilities(xwayland=True, xwayland_display=101),
+        wprs.Capabilities(
+            xwayland=True,
+            xwayland_display=101,
+            xwayland_xauthority='/run/user/1000/wprsd-xauth.xauth',
+        ),
     )
 
     display_zero_json = json.dumps({
@@ -5813,6 +5818,9 @@ class CapabilitiesAndXwaylandDisplayTest(_WprsTestCase):
         json.dumps({'xwayland': True, 'xwayland_display': False}),
         json.dumps({'xwayland': True, 'xwayland_display': ':101'}),
         json.dumps({'xwayland': True, 'xwayland_display': -1}),
+        json.dumps({'xwayland': True, 'xwayland_xauthority': 123}),
+        json.dumps({'xwayland': True, 'xwayland_xauthority': ''}),
+        json.dumps({'xwayland': True, 'xwayland_xauthority': '/tmp/bad\npath'}),
     )
     for payload in invalid_payloads:
       with self.subTest(payload=payload):
@@ -6028,6 +6036,106 @@ class CapabilitiesAndXwaylandDisplayTest(_WprsTestCase):
         self.assertEqual(wprs.run(args), 0)
         with open(out_file, 'r', encoding='utf-8') as f:
           self.assertEqual(f.read(), expected_display)
+
+  def test_run_local_and_remote_forward_xwayland_xauthority(self) -> None:
+    xauth_path = '/run/user/1000/wprsd-xauth-101.xauth'
+    caps = wprs.Capabilities(
+        xwayland=True,
+        xwayland_display=101,
+        xwayland_xauthority=xauth_path,
+    )
+    default_args = self.parse_args(['myhost', 'run', 'xclock'])
+    self.assertEqual(
+        wprs.resolve_xwayland_xauthority(default_args, caps), xauth_path
+    )
+    matching_override = self.parse_args(
+        ['--wprsd-xwayland-display=:101', 'myhost', 'run', 'xclock']
+    )
+    self.assertEqual(
+        wprs.resolve_xwayland_xauthority(matching_override, caps), xauth_path
+    )
+    other_override = self.parse_args(
+        ['--wprsd-xwayland-display=:105', 'myhost', 'run', 'xclock']
+    )
+    self.assertIsNone(wprs.resolve_xwayland_xauthority(other_override, caps))
+
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {
+                'PATH': os.environ['PATH'],
+                'XDG_RUNTIME_DIR': self.runtime_dir,
+                'XCURSOR_SIZE': '24',
+                'DISPLAY': ':0',
+                'XAUTHORITY': '/host/old.xauth',
+            },
+            clear=True,
+        )
+    )
+    out_file = os.path.join(self.runtime_dir, 'xauth_env.txt')
+    mock_attach = self.enter_context(
+        mock.patch.object(wprs, 'attach', autospec=True, return_value=caps)
+    )
+    local_args = self.parse_args([
+        'localhost',
+        'run',
+        '--',
+        'sh',
+        '-c',
+        'printf "%s|%s" "$DISPLAY" "$XAUTHORITY" > "$1"',
+        '_',
+        out_file,
+    ])
+    self.assertEqual(wprs.run(local_args), 0)
+    with open(out_file, 'r', encoding='utf-8') as f:
+      self.assertEqual(f.read(), f':101|{xauth_path}')
+
+    remote_dir = self.enter_context(tempfile.TemporaryDirectory())
+    remote_out = os.path.join(remote_dir, 'remote_xauth.txt')
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'remote_socket_dir', autospec=True, return_value=remote_dir
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs.secrets,
+            'token_hex',
+            autospec=True,
+            return_value='feedface01234567',
+        )
+    )
+    real_popen = subprocess.Popen
+
+    def fake_popen(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.Popen[bytes]:
+      return real_popen(['sh', '-c', cmd[-1]])
+
+    self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, side_effect=fake_popen
+        )
+    )
+    mock_attach.return_value = caps
+    remote_args = self.parse_args([
+        'myhost',
+        'run',
+        '--',
+        'sh',
+        '-c',
+        'printf "%s|%s" "$DISPLAY" "$XAUTHORITY" > "$1"',
+        '_',
+        remote_out,
+    ])
+    self.assertEqual(wprs.run(remote_args), 0)
+    with open(remote_out, 'r', encoding='utf-8') as f:
+      self.assertEqual(f.read(), f':101|{xauth_path}')
 
 
 class QueryCapabilitiesRetryAndErrorTest(_WprsTestCase):
@@ -16870,6 +16978,16 @@ class DesktopCommandTest(_WprsTestCase):
 
     self.assertNotIn('Requires=wprsd.socket', unit_text)
 
+    xwayland_unit_path = os.path.join(repo_root, 'xwayland-xdg-shell.service')
+    with open(xwayland_unit_path, 'r', encoding='utf-8') as f:
+      xwayland_unit_text = f.read()
+
+    self.assertIn(
+        'ExecStart=/usr/bin/xwayland-xdg-shell --auto-reconnect\n',
+        xwayland_unit_text,
+    )
+    self.assertNotIn('--display 100', xwayland_unit_text)
+
     if shutil.which('systemd-analyze') is not None:
       true_bin = shutil.which('true') or '/bin/true'
       with tempfile.TemporaryDirectory() as verify_dir:
@@ -16883,6 +17001,13 @@ class DesktopCommandTest(_WprsTestCase):
             (
                 'wprsd.service',
                 [('ExecStart=/usr/bin/wprsd', f'ExecStart={true_bin}')],
+            ),
+            (
+                'xwayland-xdg-shell.service',
+                [(
+                    'ExecStart=/usr/bin/xwayland-xdg-shell',
+                    f'ExecStart={true_bin}',
+                )],
             ),
             ('wprsd.socket', []),
         ):

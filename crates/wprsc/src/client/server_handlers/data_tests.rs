@@ -17905,6 +17905,7 @@ fn test_wprsc_info_ctl_caps_and_pending_server_info_lifecycle() {
         wayland_display: Some("wprs-0".to_string()),
         xwayland_backend: "xwayland-xdg-shell".to_string(),
         xwayland_display: Some(100),
+        xwayland_xauthority: None,
         dmabuf_mode: "off".to_string(),
         dmabuf_backend: "disabled".to_string(),
         dmabuf_explicit_sync: false,

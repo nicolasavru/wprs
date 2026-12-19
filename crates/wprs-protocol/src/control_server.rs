@@ -415,6 +415,8 @@ pub struct WprsdInfo {
     pub wayland_display: Option<String>,
     pub xwayland_backend: String,
     pub xwayland_display: Option<u32>,
+    #[serde(default)]
+    pub xwayland_xauthority: Option<String>,
     pub dmabuf_mode: String,
     pub dmabuf_backend: String,
     pub dmabuf_explicit_sync: bool,

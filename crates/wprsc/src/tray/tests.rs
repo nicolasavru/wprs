@@ -115,6 +115,7 @@ fn sample_server_info() -> WprsdInfo {
         wayland_display: Some("wprs-0".to_string()),
         xwayland_backend: "xwayland-xdg-shell".to_string(),
         xwayland_display: Some(100),
+        xwayland_xauthority: None,
         dmabuf_mode: "auto".to_string(),
         dmabuf_backend: "inactive".to_string(),
         dmabuf_explicit_sync: false,

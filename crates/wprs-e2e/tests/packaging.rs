@@ -187,7 +187,16 @@ mod tests {
         );
         assert!(
             disabled.contains("xwayland-xdg-shell.service"),
-            "xwayland-xdg-shell.service must be disabled by default to avoid :100 conflicts with wprsd.service.",
+            "xwayland-xdg-shell.service must be disabled by default when wprsd manages XWayland.",
+        );
+        let xwayland_unit = read_repo_file("xwayland-xdg-shell.service");
+        assert!(
+            xwayland_unit.contains("ExecStart=/usr/bin/xwayland-xdg-shell --auto-reconnect\n"),
+            "xwayland-xdg-shell.service must rely on dynamic display selection rather than hardcoded --display 100.",
+        );
+        assert!(
+            !xwayland_unit.contains("--display 100"),
+            "xwayland-xdg-shell.service must not hardcode --display 100.",
         );
         assert!(
             disabled.contains("wprs-tray.service"),

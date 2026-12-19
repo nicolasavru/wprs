@@ -34,7 +34,7 @@ fn command_args(cmd: &Command) -> Vec<&OsStr> {
 fn test_wprsd_config_xwayland_ron_and_cli() {
     let default_cfg = WprsdConfig::default();
     assert_eq!(default_cfg.xwayland, XwaylandBackend::XwaylandXdgShell);
-    assert_eq!(default_cfg.xwayland_display, 100);
+    assert_eq!(default_cfg.xwayland_display, None);
     assert_eq!(default_cfg.xwayland_path, None);
     assert!(!default_cfg.xwayland_wayland_debug);
     assert!(default_cfg.xwayland_args.is_empty());
@@ -75,7 +75,7 @@ fn test_wprsd_config_xwayland_ron_and_cli() {
     assert_eq!(empty_cli.xwayland_args, None);
     empty_cli.apply_to(&mut sat_cfg);
     assert_eq!(sat_cfg.xwayland, XwaylandBackend::XwaylandSatellite);
-    assert_eq!(sat_cfg.xwayland_display, 105);
+    assert_eq!(sat_cfg.xwayland_display, Some(105));
     assert_eq!(
         sat_cfg.xwayland_path.as_deref(),
         Some("/opt/bin/xwayland-satellite")
@@ -121,7 +121,7 @@ fn test_wprsd_config_xwayland_ron_and_cli() {
     let mut cli_cfg = WprsdConfig::default();
     cli_opt.apply_to(&mut cli_cfg);
     assert_eq!(cli_cfg.xwayland, XwaylandBackend::XwaylandSatellite);
-    assert_eq!(cli_cfg.xwayland_display, 102);
+    assert_eq!(cli_cfg.xwayland_display, Some(102));
     assert_eq!(
         cli_cfg.xwayland_path.as_deref(),
         Some("/usr/local/bin/xwayland-satellite")
@@ -157,34 +157,49 @@ fn test_build_xwayland_command_all_backends() {
         ..WprsdConfig::default()
     };
     assert!(!disabled.xwayland.is_enabled());
-    assert!(build_xwayland_command_with_exe(&disabled, runtime_dir, None).is_none());
+    assert!(
+        build_xwayland_command_with_exe(&disabled, runtime_dir, None, 100, &[9], None).is_none()
+    );
 
-    // Default XwaylandXdgShell.
+    // Default XwaylandXdgShell with pre-bound listenfd and XAUTHORITY.
+    let xauth_path = Path::new("/run/user/1000/wprsd-xauth.xauth");
     let xdg_default = WprsdConfig::default();
     assert!(xdg_default.xwayland.is_enabled());
-    let cmd = build_xwayland_command_with_exe(&xdg_default, runtime_dir, None).unwrap();
+    let cmd = build_xwayland_command_with_exe(
+        &xdg_default,
+        runtime_dir,
+        None,
+        101,
+        &[11],
+        Some(xauth_path),
+    )
+    .unwrap();
     assert_eq!(cmd.get_program(), OsStr::new("xwayland-xdg-shell"));
-    assert_eq!(
-        command_envs(&cmd),
-        vec![
-            (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("0"))),
-            (OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-0"))),
-            (
-                OsStr::new("XDG_RUNTIME_DIR"),
-                Some(OsStr::new("/run/user/1000"))
-            ),
-        ]
-    );
+    let envs = command_envs(&cmd);
+    assert!(envs.contains(&(OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("0")))));
+    assert!(envs.contains(&(OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-0")))));
+    assert!(envs.contains(&(
+        OsStr::new("XDG_RUNTIME_DIR"),
+        Some(OsStr::new("/run/user/1000"))
+    )));
+    assert!(envs.contains(&(OsStr::new("XAUTHORITY"), Some(xauth_path.as_os_str()))));
     assert_eq!(
         command_args(&cmd),
-        vec![OsStr::new("--display"), OsStr::new("100")]
+        vec![
+            OsStr::new("--display"),
+            OsStr::new("101"),
+            OsStr::new("--listenfd"),
+            OsStr::new("11"),
+            OsStr::new("--xauthority"),
+            xauth_path.as_os_str(),
+        ]
     );
 
     // Customized XwaylandXdgShell.
     let xdg_custom = WprsdConfig {
         wayland_display: "wprs-custom".to_string(),
         xwayland: XwaylandBackend::XwaylandXdgShell,
-        xwayland_display: 107,
+        xwayland_display: Some(107),
         xwayland_path: Some("/custom/xwayland-xdg-shell".to_string()),
         xwayland_wayland_debug: true,
         xwayland_args: vec![
@@ -193,27 +208,38 @@ fn test_build_xwayland_command_all_backends() {
         ],
         ..WprsdConfig::default()
     };
-    let cmd = build_xwayland_command_with_exe(&xdg_custom, runtime_dir, None).unwrap();
+    let cmd = build_xwayland_command_with_exe(
+        &xdg_custom,
+        runtime_dir,
+        None,
+        107,
+        &[12, 13],
+        Some(xauth_path),
+    )
+    .unwrap();
     assert_eq!(cmd.get_program(), OsStr::new("/custom/xwayland-xdg-shell"));
-    assert_eq!(
-        command_envs(&cmd),
-        vec![
-            (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("1"))),
-            (
-                OsStr::new("WAYLAND_DISPLAY"),
-                Some(OsStr::new("wprs-custom"))
-            ),
-            (
-                OsStr::new("XDG_RUNTIME_DIR"),
-                Some(OsStr::new("/run/user/1000"))
-            ),
-        ]
-    );
+    let envs = command_envs(&cmd);
+    assert!(envs.contains(&(OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("1")))));
+    assert!(envs.contains(&(
+        OsStr::new("WAYLAND_DISPLAY"),
+        Some(OsStr::new("wprs-custom"))
+    )));
+    assert!(envs.contains(&(
+        OsStr::new("XDG_RUNTIME_DIR"),
+        Some(OsStr::new("/run/user/1000"))
+    )));
+    assert!(envs.contains(&(OsStr::new("XAUTHORITY"), Some(xauth_path.as_os_str()))));
     assert_eq!(
         command_args(&cmd),
         vec![
             OsStr::new("--display"),
             OsStr::new("107"),
+            OsStr::new("--listenfd"),
+            OsStr::new("12"),
+            OsStr::new("--listenfd"),
+            OsStr::new("13"),
+            OsStr::new("--xauthority"),
+            xauth_path.as_os_str(),
             OsStr::new("--decoration-behavior"),
             OsStr::new("AlwaysEnabled"),
         ]
@@ -225,47 +251,56 @@ fn test_build_xwayland_command_all_backends() {
         ..WprsdConfig::default()
     };
     assert!(sat_default.xwayland.is_enabled());
-    let cmd = build_xwayland_command_with_exe(&sat_default, runtime_dir, None).unwrap();
+    let cmd =
+        build_xwayland_command_with_exe(&sat_default, runtime_dir, None, 100, &[14], None).unwrap();
     assert_eq!(cmd.get_program(), OsStr::new("xwayland-satellite"));
+    let envs = command_envs(&cmd);
+    assert!(envs.contains(&(OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("0")))));
+    assert!(envs.contains(&(OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-0")))));
+    assert!(envs.contains(&(
+        OsStr::new("XDG_RUNTIME_DIR"),
+        Some(OsStr::new("/run/user/1000"))
+    )));
+    assert!(!envs.iter().any(|(k, _)| *k == OsStr::new("XAUTHORITY")));
     assert_eq!(
-        command_envs(&cmd),
+        command_args(&cmd),
         vec![
-            (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("0"))),
-            (OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-0"))),
-            (
-                OsStr::new("XDG_RUNTIME_DIR"),
-                Some(OsStr::new("/run/user/1000"))
-            ),
+            OsStr::new(":100"),
+            OsStr::new("-listenfd"),
+            OsStr::new("14")
         ]
     );
-    assert_eq!(command_args(&cmd), vec![OsStr::new(":100")]);
 
     // Customized XwaylandSatellite.
     let sat_custom = WprsdConfig {
         wayland_display: "wprs-1".to_string(),
         xwayland: XwaylandBackend::XwaylandSatellite,
-        xwayland_display: 103,
+        xwayland_display: Some(103),
         xwayland_path: Some("/opt/xwayland-satellite".to_string()),
         xwayland_wayland_debug: true,
         xwayland_args: vec!["--extra-flag".to_string()],
         ..WprsdConfig::default()
     };
-    let cmd = build_xwayland_command_with_exe(&sat_custom, runtime_dir, None).unwrap();
+    let cmd = build_xwayland_command_with_exe(&sat_custom, runtime_dir, None, 103, &[15, 16], None)
+        .unwrap();
     assert_eq!(cmd.get_program(), OsStr::new("/opt/xwayland-satellite"));
-    assert_eq!(
-        command_envs(&cmd),
-        vec![
-            (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("1"))),
-            (OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-1"))),
-            (
-                OsStr::new("XDG_RUNTIME_DIR"),
-                Some(OsStr::new("/run/user/1000"))
-            ),
-        ]
-    );
+    let envs = command_envs(&cmd);
+    assert!(envs.contains(&(OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("1")))));
+    assert!(envs.contains(&(OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-1")))));
+    assert!(envs.contains(&(
+        OsStr::new("XDG_RUNTIME_DIR"),
+        Some(OsStr::new("/run/user/1000"))
+    )));
     assert_eq!(
         command_args(&cmd),
-        vec![OsStr::new(":103"), OsStr::new("--extra-flag")]
+        vec![
+            OsStr::new(":103"),
+            OsStr::new("-listenfd"),
+            OsStr::new("15"),
+            OsStr::new("-listenfd"),
+            OsStr::new("16"),
+            OsStr::new("--extra-flag"),
+        ]
     );
 }
 
