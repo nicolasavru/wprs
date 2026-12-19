@@ -23,6 +23,7 @@ use crate::client::reconnect::DEFAULT_INITIAL_BACKOFF;
 use crate::client::reconnect::DEFAULT_MAX_BACKOFF;
 use crate::client::reconnect::DEFAULT_STABILITY_WINDOW;
 use crate::client::reconnect::ReconnectBackoff;
+use crate::client::reconnect::should_enter_standby;
 use crate::client::reconnect::should_preserve_windows_on_disconnect;
 use crate::client::reconnect::should_retry_disconnect;
 
@@ -287,5 +288,44 @@ fn test_should_preserve_windows_on_disconnect_matrix() {
         ));
         assert!(!should_preserve_windows_on_disconnect(true, reason, None));
         assert!(!should_preserve_windows_on_disconnect(false, reason, None));
+    }
+}
+
+#[test]
+fn test_should_enter_standby_exhaustive_matrix() {
+    let cases = [
+        (DisconnectReason::Displaced, true, true),
+        (DisconnectReason::Displaced, false, true),
+        (DisconnectReason::AlreadyConnected, true, false),
+        (DisconnectReason::AlreadyConnected, false, true),
+        (DisconnectReason::LocalClose, true, false),
+        (DisconnectReason::LocalClose, false, false),
+        (
+            DisconnectReason::VersionMismatch {
+                client_version: "v1".to_string(),
+                server_version: "v2".to_string(),
+            },
+            true,
+            false,
+        ),
+        (DisconnectReason::StallTimeout, true, false),
+        (DisconnectReason::PeerClosed, true, false),
+        (
+            DisconnectReason::TransportError("io".to_string()),
+            false,
+            false,
+        ),
+    ];
+
+    for (reason, force, expected_when_enabled) in cases {
+        assert_eq!(
+            should_enter_standby(true, force, &reason),
+            expected_when_enabled,
+            "standby_on_displace=true, force={force} for {reason:?}",
+        );
+        assert!(
+            !should_enter_standby(false, force, &reason),
+            "standby_on_displace=false must never enter standby for {reason:?}",
+        );
     }
 }

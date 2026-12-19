@@ -188,6 +188,7 @@ impl WprsClientState {
                 },
                 ToplevelRequestPayload::SetFullscreen(output_id) => {
                     toplevel.fullscreen = Some(xdg_shell::FullscreenState::Set(output_id));
+                    toplevel.pinned_fullscreen_output_id = None;
                     toplevel.on_fullscreen_request(true);
                     let output = output_id
                         .and_then(|id| crate::client::find_output(&self.globals.output_state, id));
@@ -196,6 +197,7 @@ impl WprsClientState {
                 },
                 ToplevelRequestPayload::UnsetFullscreen => {
                     toplevel.fullscreen = Some(xdg_shell::FullscreenState::Unset);
+                    toplevel.pinned_fullscreen_output_id = None;
                     toplevel.on_fullscreen_request(false);
                     toplevel.local_window.unset_fullscreen();
                     fullscreen_changed = true;

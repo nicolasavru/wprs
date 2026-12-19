@@ -225,6 +225,8 @@ fn sample_client_info() -> WprscInfo {
         ungrab_chord: "Ctrl+Alt+Shift+G".to_string(),
         shortcuts_inhibited_toplevels: 0,
         escaped_toplevels: 0,
+        standby: false,
+        output_count: 1,
     }
 }
 
