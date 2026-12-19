@@ -801,6 +801,11 @@ mod threaded_pool {
             }
         }
 
+        #[inline]
+        pub(crate) fn inline_state_mut(&mut self) -> &mut S {
+            &mut self.inline_state
+        }
+
         /// Runs `f` concurrently across the caller thread and up to
         /// `(max_tasks - 1).min(self.n_workers)` background worker threads, passing
         /// each participant its exclusive `&mut S` state. Each worker enters `f` at
@@ -935,6 +940,11 @@ mod wasm_pool {
         #[inline]
         pub fn parallelism(&self) -> usize {
             1
+        }
+
+        #[inline]
+        pub(crate) fn inline_state_mut(&mut self) -> &mut S {
+            &mut self.inline_state
         }
 
         pub fn execute<F>(&mut self, max_tasks: usize, f: F)

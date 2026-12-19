@@ -5,6 +5,7 @@ members = [
     "crates/wprs-protocol",
     "crates/wprsd",
     "crates/wprsc",
+    "crates/wprsc-web",
     "crates/xwayland-xdg-shell",
     "crates/wprs-replay",
     "crates/wprs-shadow",

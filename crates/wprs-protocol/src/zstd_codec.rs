@@ -55,13 +55,16 @@ fn default_custom_mem() -> zstd_sys::ZSTD_customMem {
 }
 
 pub(crate) struct ObjectCompressorBackend {
-    // Safety invariant: non-null, exclusively owned `ZSTD_CCtx` created by
+    // Safety invariant: either null (uninitialized prior to the first
+    // `compress` call) or a non-null, exclusively owned `ZSTD_CCtx` created by
     // `ZSTD_createCCtx_advanced` and freed once in `Drop`.
     cctx: *mut zstd_sys::ZSTD_CCtx,
+    custom_mem: zstd_sys::ZSTD_customMem,
     level: i32,
 }
 
-// SAFETY: `ZSTD_CCtx` has no thread affinity once exclusively owned; all
+// SAFETY: `ZSTD_CCtx` has no thread affinity once exclusively owned,
+// `custom_mem.opaque` is guaranteed null in `new_with_custom_mem`, and all
 // mutations require `&mut self`.
 unsafe impl Send for ObjectCompressorBackend {}
 
@@ -74,30 +77,43 @@ impl ObjectCompressorBackend {
         compression_level: i32,
         custom_mem: zstd_sys::ZSTD_customMem,
     ) -> Result<Self> {
-        // SAFETY: `custom_mem` either uses libzstd defaults (`None/None`) or
-        // `aligned_zstd_alloc`/`aligned_zstd_free` which uphold libzstd's
-        // allocator ABI.
-        let cctx = unsafe { zstd_sys::ZSTD_createCCtx_advanced(custom_mem) };
-        if cctx.is_null() {
-            bail!("ZSTD_createCCtx_advanced returned null.");
-        }
+        assert!(
+            custom_mem.opaque.is_null(),
+            "ObjectCompressorBackend custom_mem.opaque must be null."
+        );
         Ok(Self {
-            cctx,
+            cctx: ptr::null_mut(),
+            custom_mem,
             level: compression_level,
         })
     }
 
+    fn ensure_cctx(&mut self) -> Result<*mut zstd_sys::ZSTD_CCtx> {
+        if self.cctx.is_null() {
+            // SAFETY: `self.custom_mem` either uses libzstd defaults (`None/None`)
+            // or `aligned_zstd_alloc`/`aligned_zstd_free` which uphold libzstd's
+            // allocator ABI.
+            let cctx = unsafe { zstd_sys::ZSTD_createCCtx_advanced(self.custom_mem) };
+            if cctx.is_null() {
+                bail!("ZSTD_createCCtx_advanced returned null.");
+            }
+            self.cctx = cctx;
+        }
+        Ok(self.cctx)
+    }
+
     pub(crate) fn compress(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+        let cctx = self.ensure_cctx()?;
         let bound = zstd_safe::compress_bound(data.len());
         out.clear();
         out.reserve(bound);
         let dst_cap = out.capacity();
-        // SAFETY: `self.cctx` is exclusively owned and valid; `out.as_mut_ptr()`
-        // is writable for `dst_cap >= bound` bytes and `data` is readable for
-        // `data.len()` bytes.
+        // SAFETY: `cctx` is non-null, exclusively owned, and valid;
+        // `out.as_mut_ptr()` is writable for `dst_cap >= bound` bytes and
+        // `data` is readable for `data.len()` bytes.
         let code = unsafe {
             zstd_sys::ZSTD_compressCCtx(
-                self.cctx,
+                cctx,
                 out.as_mut_ptr().cast::<c_void>(),
                 dst_cap,
                 data.as_ptr().cast::<c_void>(),
@@ -121,20 +137,25 @@ impl ObjectCompressorBackend {
 
 impl Drop for ObjectCompressorBackend {
     fn drop(&mut self) {
-        // SAFETY: `self.cctx` is non-null and exclusively owned until drop.
-        unsafe {
-            zstd_sys::ZSTD_freeCCtx(self.cctx);
+        if !self.cctx.is_null() {
+            // SAFETY: `self.cctx` is non-null and exclusively owned until drop.
+            unsafe {
+                zstd_sys::ZSTD_freeCCtx(self.cctx);
+            }
         }
     }
 }
 
 pub(crate) struct ObjectDecompressorBackend {
-    // Safety invariant: non-null, exclusively owned `ZSTD_DCtx` created by
-    // `ZSTD_createDCtx_advanced` and freed once in `Drop`.
+    // Safety invariant: either null (uninitialized prior to the first
+    // `decompress_exact` call) or a non-null, exclusively owned `ZSTD_DCtx`
+    // created by `ZSTD_createDCtx_advanced` and freed once in `Drop`.
     dctx: *mut zstd_sys::ZSTD_DCtx,
+    custom_mem: zstd_sys::ZSTD_customMem,
 }
 
-// SAFETY: `ZSTD_DCtx` has no thread affinity once exclusively owned; all
+// SAFETY: `ZSTD_DCtx` has no thread affinity once exclusively owned,
+// `custom_mem.opaque` is guaranteed null in `new_with_custom_mem`, and all
 // mutations require `&mut self`.
 unsafe impl Send for ObjectDecompressorBackend {}
 
@@ -144,14 +165,28 @@ impl ObjectDecompressorBackend {
     }
 
     fn new_with_custom_mem(custom_mem: zstd_sys::ZSTD_customMem) -> Result<Self> {
-        // SAFETY: `custom_mem` either uses libzstd defaults (`None/None`) or
-        // `aligned_zstd_alloc`/`aligned_zstd_free` which uphold libzstd's
-        // allocator ABI.
-        let dctx = unsafe { zstd_sys::ZSTD_createDCtx_advanced(custom_mem) };
-        if dctx.is_null() {
-            bail!("ZSTD_createDCtx_advanced returned null.");
+        assert!(
+            custom_mem.opaque.is_null(),
+            "ObjectDecompressorBackend custom_mem.opaque must be null."
+        );
+        Ok(Self {
+            dctx: ptr::null_mut(),
+            custom_mem,
+        })
+    }
+
+    fn ensure_dctx(&mut self) -> Result<*mut zstd_sys::ZSTD_DCtx> {
+        if self.dctx.is_null() {
+            // SAFETY: `self.custom_mem` either uses libzstd defaults (`None/None`)
+            // or `aligned_zstd_alloc`/`aligned_zstd_free` which uphold libzstd's
+            // allocator ABI.
+            let dctx = unsafe { zstd_sys::ZSTD_createDCtx_advanced(self.custom_mem) };
+            if dctx.is_null() {
+                bail!("ZSTD_createDCtx_advanced returned null.");
+            }
+            self.dctx = dctx;
         }
-        Ok(Self { dctx })
+        Ok(self.dctx)
     }
 
     #[inline]
@@ -160,11 +195,13 @@ impl ObjectDecompressorBackend {
     }
 
     pub(crate) fn decompress_exact(&mut self, compressed: &[u8], out: &mut [u8]) -> Result<()> {
-        // SAFETY: `self.dctx` is exclusively owned and valid; `out` is writable
-        // for `out.len()` bytes and `compressed` is readable for `compressed.len()`.
+        let dctx = self.ensure_dctx()?;
+        // SAFETY: `dctx` is non-null, exclusively owned, and valid; `out` is
+        // writable for `out.len()` bytes and `compressed` is readable for
+        // `compressed.len()`.
         let code = unsafe {
             zstd_sys::ZSTD_decompressDCtx(
-                self.dctx,
+                dctx,
                 out.as_mut_ptr().cast::<c_void>(),
                 out.len(),
                 compressed.as_ptr().cast::<c_void>(),
@@ -190,9 +227,11 @@ impl ObjectDecompressorBackend {
 
 impl Drop for ObjectDecompressorBackend {
     fn drop(&mut self) {
-        // SAFETY: `self.dctx` is non-null and exclusively owned until drop.
-        unsafe {
-            zstd_sys::ZSTD_freeDCtx(self.dctx);
+        if !self.dctx.is_null() {
+            // SAFETY: `self.dctx` is non-null and exclusively owned until drop.
+            unsafe {
+                zstd_sys::ZSTD_freeDCtx(self.dctx);
+            }
         }
     }
 }

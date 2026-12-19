@@ -4477,30 +4477,28 @@ struct ClientDictSlot {
 /// Client-side session dictionary table tracking active and retired-but-L2-pinned
 /// `ZSTD_DDict` instances in exact lockstep with [`ServerBandDictTable`].
 #[derive(Debug, Default)]
-pub(crate) struct ClientBandDictTable {
+pub struct ClientBandDictTable {
     entries: HashMap<u32, ClientDictSlot>,
     active_count: usize,
 }
 
 impl ClientBandDictTable {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.entries.clear();
         self.active_count = 0;
     }
 
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn active_count(&self) -> usize {
+    pub fn active_count(&self) -> usize {
         self.active_count
     }
 
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn live_count(&self) -> usize {
+    pub fn live_count(&self) -> usize {
         self.entries.len()
     }
 
@@ -4518,7 +4516,7 @@ impl ClientBandDictTable {
 
     /// Applies ordered header [`BandDictOp`] updates strictly before Step-1
     /// tile decoding.
-    pub(crate) fn apply_ops(&mut self, ops: &[BandDictOp]) -> Result<()> {
+    pub fn apply_ops(&mut self, ops: &[BandDictOp]) -> Result<()> {
         if ops.len() > MAX_HEADER_BAND_DICT_OPS {
             bail!(
                 "too many BandDictOps in header ({} > {MAX_HEADER_BAND_DICT_OPS})",
