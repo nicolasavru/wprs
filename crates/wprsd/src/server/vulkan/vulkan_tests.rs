@@ -20,6 +20,7 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::Modifier;
 use smithay::backend::allocator::format::FormatSet;
 use speshka::format::CopyRect;
+use speshka::format::TileRect;
 use wprs_protocol::serialization::geometry::Rectangle;
 use wprs_protocol::serialization::wayland::BufferFormat;
 use wprs_protocol::serialization::wayland::BufferMetadata;
@@ -69,6 +70,7 @@ use crate::server::vulkan::abi::matches_drm_device;
 use crate::server::vulkan::abi::max_staging_bytes_for_frame;
 use crate::server::vulkan::abi::plan_coarse_me_grid;
 use crate::server::vulkan::abi::plan_dirty_quad_patches;
+use crate::server::vulkan::abi::plan_speshka_tile_rects_from_vulkan_patches;
 use crate::server::vulkan::abi::quad_grid_dims;
 use crate::server::vulkan::abi::scan_quad_cpu_reference;
 use crate::server::vulkan::abi::validate_dirty_quad_meta;
@@ -2709,5 +2711,389 @@ fn test_lavapipe_coarse_me_non_scroll_rejection_and_velocity_hint_y_invert() {
     assert_eq!((cr_y.dx(), cr_y.dy()), (0, -64));
     backing_y.apply_vulkan_patches(meta, &dy2, None).unwrap();
     assert_eq!(backing_y.pixels(), top_down_2.as_slice());
+    engine.context().assert_no_validation_errors();
+}
+
+#[test]
+fn test_plan_speshka_tile_rects_coalescing_45pct_and_tight_crop() {
+    let make_patch =
+        |qx: u32, qy: u32, qw: u32, qh: u32, rx: i32, ry: i32, rw: i32, rh: i32| VulkanDirtyPatch {
+            quad_x: qx,
+            quad_y: qy,
+            quad_w: qw,
+            quad_h: qh,
+            rect: DmabufReadRect {
+                x: rx,
+                y: ry,
+                w: rw,
+                h: rh,
+            },
+            staging_offset: 0,
+            staging_len: (rw as usize) * (rh as usize) * 4,
+            solid_px: None,
+            all_opaque: true,
+        };
+
+    // 1. Four sibling quads in tile (0, 0) where 3 are full and 1 has 50% (>45%)
+    //    crop all promote and coalesce into a single 256x256 TileRect.
+    let four_heavy = vec![
+        make_patch(0, 0, 128, 128, 0, 0, 128, 128),
+        make_patch(1, 0, 128, 128, 128, 0, 128, 128),
+        make_patch(0, 1, 128, 128, 0, 128, 128, 128),
+        make_patch(1, 1, 128, 128, 128, 192, 128, 64),
+    ];
+    assert_eq!(
+        plan_speshka_tile_rects_from_vulkan_patches(&four_heavy, 3840, 2160),
+        vec![TileRect {
+            x: 0,
+            y: 0,
+            w: 256,
+            h: 256,
+        }]
+    );
+
+    // 2. A narrow 10x20 edit at x=3000 on 4K preserves exact X/Y bounds instead
+    //    of widening to a full-width 3840-px RowBand stripe.
+    let narrow = vec![make_patch(23, 0, 128, 128, 3000, 50, 10, 20)];
+    assert_eq!(
+        plan_speshka_tile_rects_from_vulkan_patches(&narrow, 3840, 2160),
+        vec![TileRect {
+            x: 3000,
+            y: 50,
+            w: 10,
+            h: 20,
+        }]
+    );
+
+    // 3. Mixed tile: 3 full siblings + 1 tight <=45% crop (40%) do NOT coalesce
+    //    into 256x256; the 3 full quads stay full 128x128 and the 4th stays tight.
+    let mixed = vec![
+        make_patch(0, 0, 128, 128, 0, 0, 128, 128),
+        make_patch(1, 0, 128, 128, 128, 0, 128, 128),
+        make_patch(0, 1, 128, 128, 0, 128, 128, 128),
+        make_patch(1, 1, 128, 128, 140, 140, 64, 100), // 6400 / 16384 = 39.1% <= 45%
+    ];
+    assert_eq!(
+        plan_speshka_tile_rects_from_vulkan_patches(&mixed, 512, 512),
+        vec![
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+            TileRect {
+                x: 128,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+            TileRect {
+                x: 0,
+                y: 128,
+                w: 128,
+                h: 128,
+            },
+            TileRect {
+                x: 140,
+                y: 140,
+                w: 64,
+                h: 100,
+            },
+        ]
+    );
+
+    // 4. Right/bottom edge-clipped tile (300x200 => right edge 44x200 has 2 quads)
+    //    coalesces cleanly into TileRect(256, 0, 44, 200).
+    let edge = vec![
+        make_patch(2, 0, 44, 128, 256, 0, 44, 128),
+        make_patch(2, 1, 44, 72, 256, 128, 44, 72),
+    ];
+    assert_eq!(
+        plan_speshka_tile_rects_from_vulkan_patches(&edge, 300, 200),
+        vec![TileRect {
+            x: 256,
+            y: 0,
+            w: 44,
+            h: 200,
+        }]
+    );
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_direct_quad_tight_pcie_45pct_cpu_promotion_and_coalescing() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+    let sid = WlSurfaceId(950);
+    let (w, h) = (512u32, 256u32);
+    let mut frame1 = make_gradient_bgra(w, h, 17, 0xFF);
+
+    let VulkanFrameOutcome::Dirty(_) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame1,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("frame1 must be Dirty");
+    };
+
+    // Frame 2:
+    // - Tile (0, 0) [0..256, 0..256]: mutate 60% of each of its 4 quads (>45%)
+    //   so GPU staging readback stays tight while `plan_speshka_tile_rects`
+    //   promotes and coalesces all 4 into one 256x256 TileRect.
+    // - Tile (1, 0) [256..512, 0..256]: mutate a narrow 10x16 box at (400, 30)
+    //   (<=45%), preserving exact X/Y bounds.
+    let mut frame2 = frame1.clone();
+    for (qx, qy) in [(0u32, 0u32), (1, 0), (0, 1), (1, 1)] {
+        for dy in 0..78u32 {
+            for dx in 0..128u32 {
+                set_pixel(
+                    &mut frame2,
+                    w,
+                    qx * 128 + dx,
+                    qy * 128 + dy,
+                    [
+                        ((qx * 40 + dx) & 0xFF) as u8,
+                        ((qy * 60 + dy) & 0xFF) as u8,
+                        0xCC,
+                        0xFF,
+                    ],
+                );
+            }
+        }
+    }
+    for dy in 0..16u32 {
+        for dx in 0..10u32 {
+            set_pixel(&mut frame2, w, 400 + dx, 30 + dy, [0x11, 0xEE, 0x22, 0xFF]);
+        }
+    }
+
+    let VulkanFrameOutcome::Dirty(d2) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame2,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("frame2 must be Dirty");
+    };
+    assert_eq!(d2.patches.len(), 5);
+    // GPU staging stays tight (4 * 128 * 78 * 4 + 10 * 16 * 4 = 160,384 B,
+    // strictly smaller than widening tile (0,0) to 256*256*4 = 262,144 B).
+    assert!(
+        d2.packed_pixels.len() < 200_000,
+        "GPU staging {} should stay tight without widening unchanged rows",
+        d2.packed_pixels.len()
+    );
+
+    let planned = plan_speshka_tile_rects_from_vulkan_patches(&d2.patches, w, h);
+    assert_eq!(
+        planned,
+        vec![
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 256,
+                h: 256,
+            },
+            TileRect {
+                x: 400,
+                y: 30,
+                w: 10,
+                h: 16,
+            },
+        ]
+    );
+    crate::server::vulkan::abi::apply_vulkan_frame_in_place(
+        &mut frame1,
+        make_metadata(w, h, BufferFormat::Argb8888),
+        &d2,
+    )
+    .unwrap();
+    assert_eq!(frame1, frame2);
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_readback_shadow_exact_and_xrgb_alpha_post_copyrect() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+    let (w, h) = (640u32, 384u32);
+
+    // 1. Argb8888 surface: full -> partial edit -> VRAM CopyRect scroll ->
+    //    `readback_shadow_for_test` returns exact post-scroll pixels.
+    let sid_argb = WlSurfaceId(951);
+    let mut doc1 = render_document_view(w, h, 0, 0);
+    set_pixel(&mut doc1, w, 12, 14, [0x22, 0x33, 0x44, 0x7F]);
+    let VulkanFrameOutcome::Dirty(_) = engine
+        .process_cpu_pixels_for_test(
+            sid_argb,
+            1,
+            w,
+            h,
+            &doc1,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("argb frame1 must be Dirty");
+    };
+
+    let doc2 = render_document_view(w, h, 0, 64);
+    let VulkanFrameOutcome::Dirty(d2) = engine
+        .process_cpu_pixels_for_test(
+            sid_argb,
+            1,
+            w,
+            h,
+            &doc2,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("argb scroll frame2 must be Dirty");
+    };
+    assert!(d2.copy_rect.is_some(), "expected VRAM CopyRect on scroll");
+
+    let (meta_argb, readback) = engine.readback_shadow_for_test(sid_argb).unwrap();
+    assert_eq!(meta_argb, make_metadata(w, h, BufferFormat::Argb8888));
+    assert_eq!(readback, doc2);
+
+    // 2. Xrgb8888 surface: garbage alpha bytes in source must normalize to 0xFF
+    //    in `readback_shadow_for_test`.
+    let sid_xrgb = WlSurfaceId(952);
+    let xrgb_src = make_gradient_bgra(256, 128, 91, 0x13);
+    let VulkanFrameOutcome::Dirty(_) = engine
+        .process_cpu_pixels_for_test(
+            sid_xrgb,
+            1,
+            256,
+            128,
+            &xrgb_src,
+            false,
+            BufferFormat::Xrgb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("xrgb frame1 must be Dirty");
+    };
+    let (meta_xrgb, readback_xrgb) = engine.readback_shadow_for_test(sid_xrgb).unwrap();
+    assert_eq!(meta_xrgb, make_metadata(256, 128, BufferFormat::Xrgb8888));
+    let mut expected_xrgb = xrgb_src;
+    for px in expected_xrgb.as_chunks_mut::<4>().0 {
+        px[3] = 0xFF;
+    }
+    assert_eq!(readback_xrgb, expected_xrgb);
+
+    // Unknown surface fails loudly.
+    assert!(
+        engine
+            .readback_shadow_for_test(WlSurfaceId(999_999))
+            .is_err()
+    );
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_recycled_packed_buffer_reuse_no_realloc() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+    let sid = WlSurfaceId(953);
+    let (w, h) = (256u32, 256u32);
+    let mut frame = make_gradient_bgra(w, h, 5, 0xFF);
+    let mut recycled = Vec::with_capacity(512 * 1024);
+    let initial_ptr = recycled.as_ptr();
+    let initial_cap = recycled.capacity();
+
+    let VulkanFrameOutcome::Dirty(d1) = engine
+        .process_cpu_pixels_into_buf_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            true,
+            None,
+            None,
+            &mut recycled,
+        )
+        .unwrap()
+    else {
+        panic!("frame1 must be Dirty");
+    };
+    assert_eq!(
+        d1.packed_pixels.as_ptr(),
+        initial_ptr,
+        "recycled Vec<u8> backing allocation must be reused without reallocating"
+    );
+    assert_eq!(d1.packed_pixels.capacity(), initial_cap);
+    assert_eq!(recycled.capacity(), 0);
+
+    // Recycle back to the worker slot and run frame 2.
+    recycled = d1.packed_pixels;
+    set_pixel(&mut frame, w, 10, 10, [0xAA, 0xBB, 0xCC, 0xFF]);
+    let VulkanFrameOutcome::Dirty(d2) = engine
+        .process_cpu_pixels_into_buf_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            false,
+            None,
+            None,
+            &mut recycled,
+        )
+        .unwrap()
+    else {
+        panic!("frame2 must be Dirty");
+    };
+    assert_eq!(d2.packed_pixels.as_ptr(), initial_ptr);
+    assert_eq!(d2.packed_pixels.capacity(), initial_cap);
     engine.context().assert_no_validation_errors();
 }

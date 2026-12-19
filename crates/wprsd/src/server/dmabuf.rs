@@ -246,9 +246,11 @@ use crate::server::vulkan::VulkanComputeEngine;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::VulkanDirtyFrame;
 #[cfg(feature = "vulkan")]
-use crate::server::vulkan::VulkanDirtyPatch;
-#[cfg(feature = "vulkan")]
 use crate::server::vulkan::VulkanFrameOutcome;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::abi::apply_vulkan_frame_in_place;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::abi::build_pixels_from_vulkan_patches;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::pipeline::VulkanProcessError;
 
@@ -1056,91 +1058,6 @@ impl DmabufCpuBacking {
         Ok(())
     }
 
-    #[cfg(feature = "vulkan")]
-    fn splice_vulkan_patch(
-        dst_pixels: &mut [u8],
-        metadata: BufferMetadata,
-        patch: &VulkanDirtyPatch,
-        packed_pixels: &[u8],
-    ) -> Result<usize> {
-        let rect = patch.rect;
-        let end_x = rect
-            .x
-            .checked_add(rect.w)
-            .context(loc!(), "Vulkan dirty patch x + w overflow.")?;
-        let end_y = rect
-            .y
-            .checked_add(rect.h)
-            .context(loc!(), "Vulkan dirty patch y + h overflow.")?;
-        if rect.x < 0
-            || rect.y < 0
-            || rect.w <= 0
-            || rect.h <= 0
-            || end_x > metadata.width
-            || end_y > metadata.height
-        {
-            bail!(
-                "Vulkan dirty patch rect {rect:?} exceeds buffer bounds {}x{}.",
-                metadata.width,
-                metadata.height
-            );
-        }
-
-        let dst_stride = metadata.stride as usize;
-        let row_bytes = (rect.w as usize) * 4;
-        let x_byte_offset = (rect.x as usize) * 4;
-
-        if let Some(mut solid_px) = patch.solid_px {
-            if patch.staging_len != 0 {
-                bail!(
-                    "Solid Vulkan dirty patch must have staging_len 0 (got {}).",
-                    patch.staging_len
-                );
-            }
-            if !metadata.format.has_alpha() {
-                solid_px[3] = 0xFF;
-            }
-            for row in 0..(rect.h as usize) {
-                let dst_start = ((rect.y as usize) + row) * dst_stride + x_byte_offset;
-                let dst_row = &mut dst_pixels[dst_start..dst_start + row_bytes];
-                for px in dst_row.as_chunks_mut::<4>().0 {
-                    *px = solid_px;
-                }
-            }
-            return Ok((rect.w as usize) * (rect.h as usize));
-        }
-
-        let expected_len = rect
-            .byte_len()
-            .context(loc!(), "Vulkan dirty patch byte length overflow.")?;
-        if patch.staging_len != expected_len {
-            bail!(
-                "Vulkan dirty patch staging_len {} != expected {expected_len}.",
-                patch.staging_len
-            );
-        }
-        let staging_end = patch
-            .staging_offset
-            .checked_add(patch.staging_len)
-            .context(loc!(), "Vulkan dirty patch staging range overflow.")?;
-        if staging_end > packed_pixels.len() {
-            bail!(
-                "Vulkan dirty patch range {}..{staging_end} exceeds packed staging len {}.",
-                patch.staging_offset,
-                packed_pixels.len()
-            );
-        }
-
-        let patch_bytes = &packed_pixels[patch.staging_offset..staging_end];
-        for row in 0..(rect.h as usize) {
-            let src_start = row * row_bytes;
-            let dst_start = ((rect.y as usize) + row) * dst_stride + x_byte_offset;
-            dst_pixels[dst_start..dst_start + row_bytes]
-                .copy_from_slice(&patch_bytes[src_start..src_start + row_bytes]);
-        }
-        Ok((rect.w as usize) * (rect.h as usize))
-    }
-
     /// Creates a fresh full-frame CPU backing by splicing all patches from a
     /// full-frame [`VulkanDirtyFrame`], verifying complete pixel coverage.
     #[cfg(feature = "vulkan")]
@@ -1148,35 +1065,7 @@ impl DmabufCpuBacking {
         metadata: BufferMetadata,
         frame: &VulkanDirtyFrame,
     ) -> Result<Self> {
-        let total_pixels = metadata.validate().location(loc!())?;
-        let expected_stride = metadata
-            .width
-            .checked_mul(4)
-            .context(loc!(), "CPU backing stride overflow.")?;
-        if metadata.stride != expected_stride {
-            bail!(
-                "DmabufCpuBacking requires tightly packed stride {} (got {}).",
-                expected_stride,
-                metadata.stride
-            );
-        }
-        let expected_len = total_pixels
-            .checked_mul(4)
-            .context(loc!(), "CPU backing byte length overflow.")?;
-        let mut pixels = vec![0u8; expected_len];
-        let mut covered_pixels = 0usize;
-        for patch in &frame.patches {
-            let written =
-                Self::splice_vulkan_patch(&mut pixels, metadata, patch, &frame.packed_pixels)?;
-            covered_pixels = covered_pixels
-                .checked_add(written)
-                .context(loc!(), "Vulkan full-frame pixel coverage overflow.")?;
-        }
-        if covered_pixels != total_pixels {
-            bail!(
-                "Full-frame Vulkan readback covered {covered_pixels} pixels (expected {total_pixels})."
-            );
-        }
+        let pixels = build_pixels_from_vulkan_patches(metadata, frame)?;
         Ok(Self {
             metadata,
             pixels: filtering::ShadowBuffer::from_pixels(pixels),
@@ -1198,20 +1087,15 @@ impl DmabufCpuBacking {
         compressor: Option<&mut ShardingCompressor>,
     ) -> Result<Option<Vec<Rectangle<i32>>>> {
         if !self.matches(metadata) {
-            if frame.copy_rect.is_some() {
-                bail!("Full-frame Vulkan replacement cannot carry an incremental CopyRect.");
-            }
             *self = Self::new_from_vulkan_patches(metadata, frame)?;
             return Ok(None);
         }
         let full_len = (metadata.height as usize) * (metadata.stride as usize);
         let dst = self.ensure_raw_mut_with_opt(compressor, full_len);
+        apply_vulkan_frame_in_place(dst, metadata, frame)?;
         let mut rects =
             Vec::with_capacity(frame.patches.len() + usize::from(frame.copy_rect.is_some()));
         if let Some(cr) = frame.copy_rect {
-            cr.validate_in_bounds(metadata.width as u32, metadata.height as u32)
-                .location(loc!())?;
-            filtering::apply_copy_rects_in_place(dst, metadata.stride as usize, &[cr]);
             rects.push(Rectangle::new(
                 cr.dst_x as i32,
                 cr.dst_y as i32,
@@ -1220,7 +1104,6 @@ impl DmabufCpuBacking {
             ));
         }
         for patch in &frame.patches {
-            Self::splice_vulkan_patch(dst, metadata, patch, &frame.packed_pixels)?;
             rects.push(Rectangle::new(
                 patch.rect.x,
                 patch.rect.y,
@@ -2161,8 +2044,19 @@ pub(crate) struct SurfaceDmabufState {
     /// buffer (`wl_shm` / `SinglePixelBuffer`), or is destroyed so any older
     /// in-flight GLES/Vulkan readback discards its stale pixels on return.
     pub(crate) generation: u64,
-    /// Tightly packed CPU pixel mirror of the last completed readback.
+    /// Tightly packed CPU pixel mirror of the last completed GLES readback
+    /// (`None` on Vulkan-active surfaces, where VRAM `shadow_img` is
+    /// authoritative and dirty patches splice directly into `SyncedSurfaceBuffer`).
     pub(crate) cpu_backing: Option<DmabufCpuBacking>,
+    /// Metadata of the surface's authoritative VRAM shadow image when driven by
+    /// the Vulkan compute path (`cpu_backing == None`, `68.2.A` Stage B).
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan_shadow_meta: Option<BufferMetadata>,
+    /// Set when a Vulkan frame completed while `SyncedSurfaceBuffer` was
+    /// unavailable (e.g. disconnected or owned by an in-flight encode worker),
+    /// requiring a full VRAM `ReadbackShadow` before resuming incremental diffs.
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan_shadow_desynced: bool,
     /// Active `"wprsd-gl-readback"` job ID for this surface, if any.
     pub(crate) readback_in_flight: Option<u64>,
     /// Whether this surface has ever dispatched a hardware readback since the
@@ -2192,6 +2086,11 @@ impl SurfaceDmabufState {
         let had_gpu = std::mem::replace(&mut self.had_gpu_readback, false);
         self.generation = self.generation.wrapping_add(1);
         self.cpu_backing = None;
+        #[cfg(feature = "vulkan")]
+        {
+            self.vulkan_shadow_meta = None;
+            self.vulkan_shadow_desynced = false;
+        }
         self.readback_in_flight = None;
         self.pending_dmabuf = None;
         self.last_local_dmabuf = None;
@@ -2211,6 +2110,11 @@ impl SurfaceDmabufState {
         let had_gpu = std::mem::replace(&mut self.had_gpu_readback, false);
         self.generation = self.generation.wrapping_add(1);
         self.cpu_backing = None;
+        #[cfg(feature = "vulkan")]
+        {
+            self.vulkan_shadow_meta = None;
+            self.vulkan_shadow_desynced = false;
+        }
         self.readback_in_flight = None;
         self.pending_dmabuf = None;
         self.readback_damage = PendingDamage::None;
@@ -2218,13 +2122,35 @@ impl SurfaceDmabufState {
         had_gpu
     }
 
-    /// Returns whether `cpu_backing` exists and matches `metadata`.
+    /// Returns whether a GLES `cpu_backing` exists and matches `metadata`.
+    ///
+    /// Used to plan GLES `read_rect` crops so a Vulkan -> GLES fallback on a
+    /// surface with `cpu_backing == None` always performs a full GLES readback.
     #[cfg(any(feature = "dmabuf", test))]
     #[inline]
-    pub(crate) fn has_matching_backing(&self, metadata: BufferMetadata) -> bool {
+    pub(crate) fn has_matching_cpu_backing(&self, metadata: BufferMetadata) -> bool {
         self.cpu_backing
             .as_ref()
             .is_some_and(|backing| backing.matches(metadata))
+    }
+
+    /// Returns whether a matching backing exists (`vulkan_shadow_meta` on
+    /// Vulkan surfaces or `cpu_backing` on GLES surfaces).
+    #[cfg(any(feature = "dmabuf", test))]
+    #[inline]
+    pub(crate) fn has_matching_backing(&self, metadata: BufferMetadata) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Some(vk_meta) = self.vulkan_shadow_meta {
+            return vk_meta.width == metadata.width
+                && vk_meta.height == metadata.height
+                && vk_meta.stride == metadata.stride
+                && matches!(
+                    (vk_meta.format, metadata.format),
+                    (BufferFormat::Argb8888, BufferFormat::Argb8888)
+                        | (BufferFormat::Xrgb8888, BufferFormat::Xrgb8888)
+                );
+        }
+        self.has_matching_cpu_backing(metadata)
     }
 
     /// Applies completed GLES readback pixels into `cpu_backing` when
@@ -2246,6 +2172,11 @@ impl SurfaceDmabufState {
         if generation != self.generation {
             return Ok(false);
         }
+        #[cfg(feature = "vulkan")]
+        {
+            self.vulkan_shadow_meta = None;
+            self.vulkan_shadow_desynced = false;
+        }
         match self.cpu_backing.as_mut() {
             Some(backing) => backing.apply_readback(metadata, rect, pixels, compressor)?,
             None => {
@@ -2260,44 +2191,31 @@ impl SurfaceDmabufState {
         Ok(true)
     }
 
-    /// Applies a completed Vulkan compute diff/pack outcome into `cpu_backing`
-    /// when `generation` still matches.
+    /// Marks a Vulkan compute readback or VRAM shadow readback complete when
+    /// `generation` still matches, dropping any stale GLES `cpu_backing` and
+    /// updating `vulkan_shadow_meta` (`68.2.A` Stage B).
     #[cfg(feature = "vulkan")]
-    pub(crate) fn apply_completed_vulkan_readback(
+    pub(crate) fn complete_vulkan_readback(
         &mut self,
         job_id: u64,
         generation: u64,
         metadata: BufferMetadata,
-        outcome: VulkanFrameOutcome,
-        compressor: Option<&mut ShardingCompressor>,
-    ) -> Result<AppliedReadback> {
+    ) -> bool {
         if self.readback_in_flight == Some(job_id) {
             self.readback_in_flight = None;
         }
         if generation != self.generation {
-            return Ok(AppliedReadback::Stale);
+            return false;
         }
-        match outcome {
-            VulkanFrameOutcome::Unchanged => Ok(AppliedReadback::Unchanged),
-            VulkanFrameOutcome::Dirty(frame) => match self.cpu_backing.as_mut() {
-                Some(backing) => {
-                    match backing.apply_vulkan_patches(metadata, &frame, compressor)? {
-                        Some(rects) => Ok(AppliedReadback::Rects(rects)),
-                        None => Ok(AppliedReadback::Full),
-                    }
-                },
-                None => {
-                    self.cpu_backing =
-                        Some(DmabufCpuBacking::new_from_vulkan_patches(metadata, &frame)?);
-                    Ok(AppliedReadback::Full)
-                },
-            },
-        }
+        self.cpu_backing = None;
+        self.vulkan_shadow_meta = Some(metadata);
+        true
     }
 
-    /// Handles a failed GLES readback job: clears `readback_in_flight` and
-    /// drops `cpu_backing` if `generation` is still current so the next commit
-    /// performs a full readback instead of splicing onto stale pixels.
+    /// Handles a failed GLES/Vulkan readback job: clears `readback_in_flight`
+    /// and drops `cpu_backing` / `vulkan_shadow_meta` if `generation` is still
+    /// current so the next commit performs a full readback instead of splicing
+    /// onto stale pixels.
     #[cfg(any(feature = "dmabuf", test))]
     pub(crate) fn on_readback_failed(&mut self, job_id: u64, generation: u64) -> bool {
         if self.readback_in_flight == Some(job_id) {
@@ -2307,6 +2225,11 @@ impl SurfaceDmabufState {
             return false;
         }
         self.cpu_backing = None;
+        #[cfg(feature = "vulkan")]
+        {
+            self.vulkan_shadow_meta = None;
+            self.vulkan_shadow_desynced = false;
+        }
         self.readback_damage.mark_full();
         true
     }
@@ -3851,6 +3774,11 @@ pub(crate) enum DmabufReadbackPayload {
     /// Headless Vulkan compute VRAM diff/scan/pack outcome.
     #[cfg(feature = "vulkan")]
     Vulkan(VulkanFrameOutcome),
+    /// Full-frame pixel readback directly from a surface's authoritative VRAM
+    /// shadow image (used on reconnect, deferred-encode resync, or video-mode
+    /// fallback after dropping Vulkan `DmabufCpuBacking`).
+    #[cfg(feature = "vulkan")]
+    VulkanShadowFull { pixels: Vec<u8> },
 }
 
 #[cfg(feature = "vulkan")]
@@ -3914,6 +3842,13 @@ pub(crate) struct InFlightDmabufReadback {
 #[cfg(feature = "dmabuf")]
 enum DmabufWorkerCommand {
     Readback(DmabufReadbackJob),
+    #[cfg(feature = "vulkan")]
+    ReadbackShadow {
+        job_id: u64,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        metadata: BufferMetadata,
+    },
     #[cfg(feature = "vulkan")]
     DestroySurface(WlSurfaceId),
     #[cfg(feature = "vulkan")]
@@ -4097,6 +4032,7 @@ impl DmabufReadbackWorker {
                                 } else {
                                     acquire_point = None;
                                 }
+                                let mut vk_buf = recycler.take();
                                 let res = vk.process_dmabuf(
                                     job.surface_id,
                                     job.generation,
@@ -4106,9 +4042,13 @@ impl DmabufReadbackWorker {
                                     job.damage_rects.as_deref(),
                                     &mut acquire_sync_fd,
                                     &mut release_guard.0,
+                                    &mut vk_buf,
                                 );
                                 match res {
                                     Ok(outcome) => {
+                                        if matches!(outcome, VulkanFrameOutcome::Unchanged) {
+                                            recycler.put(vk_buf, Instant::now());
+                                        }
                                         acquire_point = None;
                                         Some(Ok(DmabufReadbackPayload::Vulkan(outcome)))
                                     },
@@ -4116,6 +4056,7 @@ impl DmabufReadbackWorker {
                                         fallback_allowed,
                                         error,
                                     }) => {
+                                        recycler.put(vk_buf, Instant::now());
                                         if vk.is_poisoned() {
                                             warn!(
                                                 ?error,
@@ -4201,6 +4142,45 @@ impl DmabufReadbackWorker {
                                 surface_id: job.surface_id,
                                 generation: job.generation,
                                 metadata: job.metadata,
+                                payload,
+                            };
+                            if done_tx.send(done).is_err() {
+                                break;
+                            }
+                        },
+                        #[cfg(feature = "vulkan")]
+                        DmabufWorkerCommand::ReadbackShadow {
+                            job_id,
+                            surface_id,
+                            generation,
+                            metadata,
+                        } => {
+                            let mut buf = recycler.take();
+                            let (done_meta, payload) = if let Some(vk) = vulkan_engine.as_mut() {
+                                match vk.readback_shadow(surface_id, &mut buf) {
+                                    Ok(actual_meta) => (
+                                        actual_meta,
+                                        Ok(DmabufReadbackPayload::VulkanShadowFull { pixels: buf }),
+                                    ),
+                                    Err(err) => {
+                                        recycler.put(buf, Instant::now());
+                                        (metadata, Err(err))
+                                    },
+                                }
+                            } else {
+                                recycler.put(buf, Instant::now());
+                                (
+                                    metadata,
+                                    Err(anyhow!(
+                                        "Vulkan compute engine unavailable for VRAM shadow readback."
+                                    )),
+                                )
+                            };
+                            let done = DmabufReadbackDone {
+                                job_id,
+                                surface_id,
+                                generation,
+                                metadata: done_meta,
                                 payload,
                             };
                             if done_tx.send(done).is_err() {
@@ -4858,6 +4838,30 @@ impl DmabufBackend {
 
     pub(crate) fn enqueue(&self, job: DmabufReadbackJob) -> Result<()> {
         self.worker.enqueue(job)
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enqueue_vulkan_shadow_readback(
+        &self,
+        job_id: u64,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        metadata: BufferMetadata,
+    ) -> Result<()> {
+        if !self.vulkan_active {
+            bail!("Vulkan compute backend is not active for VRAM shadow readback.");
+        }
+        self.worker
+            .cmd_tx
+            .as_ref()
+            .context(loc!(), "wprsd-gl-readback channel is closed.")?
+            .send(DmabufWorkerCommand::ReadbackShadow {
+                job_id,
+                surface_id,
+                generation,
+                metadata,
+            })
+            .map_err(|_| anyhow!("wprsd-gl-readback worker thread stopped unexpectedly."))
     }
 }
 
