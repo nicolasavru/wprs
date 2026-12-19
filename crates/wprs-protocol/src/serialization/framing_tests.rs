@@ -741,3 +741,145 @@ fn test_peek_object_payload_len_uncompressed_zstd_and_errors() {
     big_comp.extend_from_slice(&((MAX_OBJECT_COMPRESSED_BYTES + 1) as u32).to_be_bytes());
     assert!(peek_object_payload_len(&big_comp).is_err());
 }
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` dereferences
+// `RelPtr` outside `&self`'s Stacked Borrows tag; run under Tree Borrows via
+// `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_archived_request_transport_lane_matches_request_lane() {
+    use crate::serialization::ArchivedRequest;
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+    use crate::serialization::archived_request_transport_lane;
+    use crate::serialization::serialize_object_into;
+    use crate::serialization::wayland;
+    use crate::serialization::xdg_shell;
+    use crate::transport::TransportLane;
+
+    let samples: Vec<Request> = vec![
+        Request::HeartbeatAck {
+            seq: 1,
+            uplink_congested: false,
+        },
+        Request::CursorImage(wayland::CursorImage {
+            serial: Some(2),
+            seq: 1,
+            status: wayland::CursorImageStatus::Hidden,
+        }),
+        Request::CursorImage(wayland::CursorImage {
+            serial: Some(3),
+            seq: 2,
+            status: wayland::CursorImageStatus::Named(wayland::CursorShape::Pointer),
+        }),
+        Request::Toplevel(xdg_shell::ToplevelRequest {
+            surface: wayland::ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2),
+            },
+            payload: xdg_shell::ToplevelRequestPayload::Move(xdg_shell::Move { serial: 7 }),
+        }),
+        Request::TextInput(wayland::TextInputRequest::Deactivate {
+            id: wayland::TextInputId(1),
+        }),
+        Request::InitialSyncComplete,
+        Request::ServerInfo {
+            request_id: 9,
+            payload_json: "{}".to_string(),
+        },
+        Request::Selection(wayland::SelectionMessage::Offer {
+            kind: wayland::SelectionKind::Clipboard,
+            selection_id: wayland::SelectionId(1),
+            serial: None,
+            mime_types: vec!["text/plain".to_string()],
+        }),
+        Request::Selection(wayland::SelectionMessage::Data {
+            transfer_id: wayland::TransferId(2),
+            chunk: wayland::DataToTransfer {
+                data: vec![0x42; 16],
+                eof: true,
+            },
+        }),
+        Request::LoopbackData {
+            conn_id: 4,
+            data: vec![0x55; 64],
+        },
+        Request::LoopbackClose {
+            conn_id: 4,
+            write_eof: true,
+        },
+    ];
+
+    for req in &samples {
+        let bytes = serialize_object_into(req, AlignedVec::new()).unwrap();
+        let archived = rkyv::access::<ArchivedRequest, rancor::Error>(&bytes).unwrap();
+        assert_eq!(
+            archived_request_transport_lane(archived),
+            req.transport_lane(),
+            "lane mismatch for {req:?}"
+        );
+    }
+    assert_eq!(samples[0].transport_lane(), TransportLane::Interactive);
+    assert_eq!(samples[5].transport_lane(), TransportLane::Primary);
+    assert_eq!(samples[8].transport_lane(), TransportLane::Bulk);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_peek_request_transport_lane_uncompressed_and_zstd() {
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+    use crate::serialization::peek_request_transport_lane;
+    use crate::serialization::serialize_object_into;
+    use crate::transport::TransportLane;
+
+    let mut comp = ObjectCompressor::new(1).unwrap();
+    let mut decomp = ObjectDecompressor::new().unwrap();
+
+    // Small uncompressed Interactive request.
+    let interactive = Request::HeartbeatAck {
+        seq: 42,
+        uplink_congested: false,
+    };
+    let raw_bytes = serialize_object_into(&interactive, AlignedVec::new()).unwrap();
+    let mut wire = Vec::new();
+    comp.write_framed(&raw_bytes, &mut wire).unwrap();
+    assert_eq!(wire[4], u8::from(CompressionTag::Uncompressed));
+    assert_eq!(
+        peek_request_transport_lane(&mut decomp, &wire).unwrap(),
+        TransportLane::Interactive
+    );
+
+    // Large zstd-compressed Bulk request (> MAX_RAW_OBJECT_BYTES).
+    let bulk = Request::LoopbackData {
+        conn_id: 7,
+        data: vec![0xAB; 8192],
+    };
+    let bulk_bytes = serialize_object_into(&bulk, AlignedVec::new()).unwrap();
+    wire.clear();
+    comp.write_framed(&bulk_bytes, &mut wire).unwrap();
+    assert_eq!(wire[4], u8::from(CompressionTag::Zstd));
+    assert_eq!(
+        peek_request_transport_lane(&mut decomp, &wire).unwrap(),
+        bulk.transport_lane()
+    );
+    assert_eq!(bulk.transport_lane(), TransportLane::Bulk);
+
+    // Large zstd-compressed Primary request.
+    let primary = Request::ServerInfo {
+        request_id: 99,
+        payload_json: "x".repeat(8192),
+    };
+    let primary_bytes = serialize_object_into(&primary, AlignedVec::new()).unwrap();
+    wire.clear();
+    comp.write_framed(&primary_bytes, &mut wire).unwrap();
+    assert_eq!(wire[4], u8::from(CompressionTag::Zstd));
+    assert_eq!(
+        peek_request_transport_lane(&mut decomp, &wire).unwrap(),
+        TransportLane::Primary
+    );
+
+    // Trailing bytes must fail loudly.
+    wire.push(0);
+    assert!(peek_request_transport_lane(&mut decomp, &wire).is_err());
+}

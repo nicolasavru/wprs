@@ -97,6 +97,7 @@ use crate::session_control::LaunchError;
 use crate::session_control::SessionController;
 use crate::static_assets::StaticBundle;
 use crate::static_assets::apply_security_headers;
+use crate::webtransport::WtEndpointInfo;
 use crate::ws_bridge::MAX_WS_AUDIO_PAYLOAD_BYTES;
 use crate::ws_bridge::MAX_WS_PAYLOAD_BYTES;
 use crate::ws_bridge::WsBridgeOptions;
@@ -172,7 +173,7 @@ impl ConnectionAdmission {
     }
 }
 
-struct ConnSlotGuard {
+pub(crate) struct ConnSlotGuard {
     _permit: OwnedSemaphorePermit,
     peer_ip: IpAddr,
     per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -203,6 +204,7 @@ pub struct ProxyState {
     pub trust_proxy: bool,
     pub coop_coep: bool,
     pub allowed_hosts: AllowedHosts,
+    pub wt_endpoint_info: Option<Arc<WtEndpointInfo>>,
     admission: ConnectionAdmission,
     tls_handshake_timeout: Duration,
     start_time: BootTime,
@@ -232,6 +234,7 @@ impl ProxyState {
             trust_proxy,
             coop_coep,
             allowed_hosts: AllowedHosts::loopback_default(),
+            wt_endpoint_info: None,
             admission: ConnectionAdmission::new(
                 DEFAULT_MAX_CONCURRENT_CONNECTIONS,
                 DEFAULT_MAX_CONNS_PER_IP,
@@ -257,6 +260,17 @@ impl ProxyState {
     pub fn with_tls_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.tls_handshake_timeout = timeout;
         self
+    }
+
+    /// Attaches live WebTransport endpoint metadata (`wtPort` and optional
+    /// self-signed `wtCertHash`) advertised on `GET /api/session`.
+    pub fn with_webtransport(mut self, info: Arc<WtEndpointInfo>) -> Self {
+        self.wt_endpoint_info = Some(info);
+        self
+    }
+
+    pub(crate) fn try_acquire_connection(&self, peer_ip: IpAddr) -> Option<ConnSlotGuard> {
+        self.admission.try_acquire(peer_ip)
     }
 
     pub(crate) fn now_ms(&self) -> u64 {
@@ -763,10 +777,14 @@ pub async fn handle_http_request(
             if state.authenticated_user(req.headers()).is_none() {
                 error_response(StatusCode::UNAUTHORIZED, "Authentication required.")
             } else {
-                let status = state
+                let mut status = state
                     .session_control
                     .session_status(state.audiofwd_socket.is_some())
                     .await;
+                if let Some(wt) = &state.wt_endpoint_info {
+                    status.wt_port = Some(wt.port());
+                    status.wt_cert_hash = wt.cert_hash();
+                }
                 json_response(StatusCode::OK, &status)
             }
         },

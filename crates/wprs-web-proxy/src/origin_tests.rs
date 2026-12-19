@@ -236,3 +236,136 @@ fn allowed_hosts_blocks_dns_rebinding_and_accepts_allowlisted_names() {
     assert_eq!(normalize_allowed_host("bad/path"), None);
     assert_eq!(normalize_allowed_host("::1").as_deref(), Some("[::1]"));
 }
+
+#[test]
+fn wt_origin_validation_enforces_host_scheme_and_port_policy() {
+    let mut allowed = AllowedHosts::loopback_default();
+    allowed.extend(["workstation.example"]);
+
+    // Same authority host + port over HTTPS passes.
+    assert_eq!(
+        validate_wt_authority_and_origin(
+            "localhost:4443",
+            Some("https://localhost:4443"),
+            &allowed,
+            Some(8080),
+            true,
+            false,
+        ),
+        Ok(())
+    );
+
+    // Cross-port HTTPS page -> HTTPS WebTransport on same host passes.
+    assert_eq!(
+        validate_wt_authority_and_origin(
+            "workstation.example:4443",
+            Some("https://workstation.example:8443"),
+            &allowed,
+            Some(8443),
+            true,
+            false,
+        ),
+        Ok(())
+    );
+
+    // Loopback HTTP dev page -> HTTPS WebTransport passes only when HTTP TLS is off.
+    assert_eq!(
+        validate_wt_authority_and_origin(
+            "localhost:4443",
+            Some("http://localhost:8080"),
+            &allowed,
+            Some(8080),
+            false,
+            false,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_wt_authority_and_origin(
+            "localhost:4443",
+            Some("http://localhost:8080"),
+            &allowed,
+            Some(8080),
+            true,
+            false,
+        ),
+        Err(OriginError::OriginMismatch)
+    );
+
+    // Non-loopback HTTP origin is always rejected even if HTTP TLS is off.
+    assert_eq!(
+        validate_wt_authority_and_origin(
+            "workstation.example:4443",
+            Some("http://workstation.example:8080"),
+            &allowed,
+            Some(8080),
+            false,
+            false,
+        ),
+        Err(OriginError::OriginMismatch)
+    );
+
+    // Trusted reverse proxy allows https://host (port 443) -> host:4443.
+    assert_eq!(
+        validate_wt_authority_and_origin(
+            "workstation.example:4443",
+            Some("https://workstation.example"),
+            &allowed,
+            Some(8080),
+            false,
+            true,
+        ),
+        Ok(())
+    );
+
+    // Rogue local port, cross-host origin, missing origin, null origin, and
+    // unallowlisted host are all rejected.
+    assert_eq!(
+        validate_wt_authority_and_origin(
+            "localhost:4443",
+            Some("https://localhost:9999"),
+            &allowed,
+            Some(8080),
+            true,
+            false,
+        ),
+        Err(OriginError::OriginMismatch)
+    );
+    assert_eq!(
+        validate_wt_authority_and_origin(
+            "localhost:4443",
+            Some("https://evil.example:4443"),
+            &allowed,
+            Some(8080),
+            true,
+            false,
+        ),
+        Err(OriginError::OriginMismatch)
+    );
+    assert_eq!(
+        validate_wt_authority_and_origin("localhost:4443", None, &allowed, Some(8080), true, false),
+        Err(OriginError::MissingOrigin)
+    );
+    assert_eq!(
+        validate_wt_authority_and_origin(
+            "localhost:4443",
+            Some("null"),
+            &allowed,
+            Some(8080),
+            true,
+            false,
+        ),
+        Err(OriginError::InvalidOrigin)
+    );
+    assert_eq!(
+        validate_wt_authority_and_origin(
+            "evil.example:4443",
+            Some("https://evil.example:4443"),
+            &allowed,
+            Some(8080),
+            true,
+            false,
+        ),
+        Err(OriginError::HostNotAllowed)
+    );
+}

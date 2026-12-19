@@ -96,7 +96,7 @@ use rkyv::option::ArchivedOption;
 use rkyv::rancor::Error as RancorError;
 use rkyv::ser::allocator::ArenaHandle;
 use rkyv::string::ArchivedString;
-use rkyv::util::AlignedVec;
+pub use rkyv::util::AlignedVec;
 #[cfg(not(target_arch = "wasm32"))]
 use rkyv::util::clear_arena;
 use rkyv::vec::ArchivedVec;
@@ -166,7 +166,6 @@ use framing::MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER;
 use framing::MAX_RETAINED_OBJECT_BUF_BYTES;
 #[cfg(not(target_arch = "wasm32"))]
 use framing::ObjectCompressor;
-#[cfg(not(target_arch = "wasm32"))]
 use framing::ObjectDecompressor;
 pub use framing::PendingVideoFrame;
 use framing::StreamingCompressedTiles;
@@ -1873,6 +1872,89 @@ where
     let archived = rkyv::access::<RT::Archived, RancorError>(buf).location(loc!())?;
     RT::validate_archived(archived).location(loc!())?;
     rkyv::deserialize::<RT, RancorError>(archived).location(loc!())
+}
+
+/// Classifies an archived `wprsd -> client` [`Request`] into its multi-stream
+/// [`TransportLane`] without allocating or deserializing owned payloads.
+///
+/// Matches [`Request::priority`] and [`Request::transport_lane`] 1-to-1 so a
+/// multi-stream proxy (such as WebTransport) routes framed `MessageType::Object`
+/// payloads onto the exact same lane `wprsd` selects natively over QUIC.
+pub fn archived_request_transport_lane(archived: &ArchivedRequest) -> TransportLane {
+    match archived {
+        ArchivedRequest::HeartbeatAck { .. }
+        | ArchivedRequest::CursorImage(wayland::ArchivedCursorImage {
+            status:
+                wayland::ArchivedCursorImageStatus::Hidden
+                | wayland::ArchivedCursorImageStatus::Named(_),
+            ..
+        })
+        | ArchivedRequest::Toplevel(xdg_shell::ArchivedToplevelRequest {
+            payload:
+                xdg_shell::ArchivedToplevelRequestPayload::Move(_)
+                | xdg_shell::ArchivedToplevelRequestPayload::Resize(_)
+                | xdg_shell::ArchivedToplevelRequestPayload::ShowWindowMenu { .. },
+            ..
+        })
+        | ArchivedRequest::TextInput(
+            wayland::ArchivedTextInputRequest::Commit { .. }
+            | wayland::ArchivedTextInputRequest::Deactivate { .. },
+        ) => TransportLane::Interactive,
+        ArchivedRequest::Selection(wayland::ArchivedSelectionMessage::Data { .. })
+        | ArchivedRequest::Data(
+            wayland::ArchivedDataRequest::TransferData(..)
+            | wayland::ArchivedDataRequest::FileDrop(_),
+        )
+        | ArchivedRequest::LoopbackData { .. }
+        | ArchivedRequest::LoopbackClose { .. } => TransportLane::Bulk,
+        ArchivedRequest::Surface(_)
+        | ArchivedRequest::CursorImage(wayland::ArchivedCursorImage {
+            status: wayland::ArchivedCursorImageStatus::Surface { .. },
+            ..
+        })
+        | ArchivedRequest::Toplevel(_)
+        | ArchivedRequest::Popup(_)
+        | ArchivedRequest::Selection(
+            wayland::ArchivedSelectionMessage::Offer { .. }
+            | wayland::ArchivedSelectionMessage::Read { .. },
+        )
+        | ArchivedRequest::Data(
+            wayland::ArchivedDataRequest::SourceRequest(_)
+            | wayland::ArchivedDataRequest::DestinationRequest(_),
+        )
+        | ArchivedRequest::Activation(_)
+        | ArchivedRequest::PointerConstraint(_)
+        | ArchivedRequest::PointerWarp(_)
+        | ArchivedRequest::IdleInhibit(_)
+        | ArchivedRequest::IdleNotify(_)
+        | ArchivedRequest::KeyboardShortcutsInhibit(_)
+        | ArchivedRequest::SystemBell(_)
+        | ArchivedRequest::Tablet(_)
+        | ArchivedRequest::ClientDisconnected(_)
+        | ArchivedRequest::Capabilities(_)
+        | ArchivedRequest::RemoveAppSessionKeys(_)
+        | ArchivedRequest::ActiveAppSessionKeys(_)
+        | ArchivedRequest::InitialSyncComplete
+        | ArchivedRequest::LocalShmPoolResize { .. }
+        | ArchivedRequest::LocalDmabufDestroyBuffer { .. }
+        | ArchivedRequest::LocalDmabufDestroyTimeline { .. }
+        | ArchivedRequest::OpenUrl(_)
+        | ArchivedRequest::ServerInfo { .. }
+        | ArchivedRequest::SetLogLevelResult { .. } => TransportLane::Primary,
+    }
+}
+
+/// Peeks the [`TransportLane`] of a framed `MessageType::Object` [`Request`]
+/// wire body (`wire_body` starts immediately after the `MessageType::Object`
+/// tag byte) without deserializing owned collections.
+pub fn peek_request_transport_lane(
+    decompressor: &mut ObjectDecompressor,
+    wire_body: &[u8],
+) -> Result<TransportLane> {
+    decompressor.read_framed_slice_with(wire_body, |bytes| {
+        let archived = rkyv::access::<ArchivedRequest, RancorError>(bytes).location(loc!())?;
+        Ok(archived_request_transport_lane(archived))
+    })
 }
 
 impl Serializable for Request {

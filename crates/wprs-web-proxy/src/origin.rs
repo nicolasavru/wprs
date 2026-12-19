@@ -183,6 +183,12 @@ impl AllowedHosts {
         }
         self.hosts.contains(host)
     }
+
+    /// Returns the explicit normalized hostnames/IPs configured in this
+    /// allowlist (empty when [`Self::any`] is used).
+    pub fn explicit_hosts(&self) -> impl Iterator<Item = &str> {
+        self.hosts.iter().map(String::as_str)
+    }
 }
 
 fn parse_forwarded_proto(value: &str) -> Option<Scheme> {
@@ -380,6 +386,74 @@ pub fn validate_host_and_origin(
     if origin_scheme != expected_scheme || origin_authority != host {
         return Err(OriginError::OriginMismatch);
     }
+    Ok(())
+}
+
+fn is_loopback_canonical_host(host: &str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+}
+
+/// Validates a WebTransport `CONNECT` request's `:authority` and `Origin`
+/// headers before accepting the session.
+///
+/// Enforces:
+/// - `:authority` is syntactically valid and its host is permitted by
+///   `allowed_hosts` (defends against DNS rebinding).
+/// - `Origin` is present, non-`"null"`, syntactically valid, and shares the
+///   exact canonical host as `:authority`.
+/// - `Origin` uses `https://` (or `http://` strictly on loopback when the
+///   companion HTTP listener runs without native TLS, matching the browser
+///   Secure Context rule for `localhost`).
+/// - `Origin` port matches `:authority`'s port, the proxy's companion HTTP
+///   listener port `http_origin_port`, or `443` when `trust_proxy` is enabled
+///   and `Origin` is `https://`.
+pub fn validate_wt_authority_and_origin(
+    authority_raw: &str,
+    origin_raw: Option<&str>,
+    allowed_hosts: &AllowedHosts,
+    http_origin_port: Option<u16>,
+    http_tls_active: bool,
+    trust_proxy: bool,
+) -> Result<(), OriginError> {
+    let authority = parse_authority(authority_raw, Scheme::Https.default_port())
+        .ok_or(OriginError::InvalidHost)?;
+    if !allowed_hosts.is_allowed(&authority.host) {
+        return Err(OriginError::HostNotAllowed);
+    }
+
+    let origin_raw = origin_raw.ok_or(OriginError::MissingOrigin)?;
+    if origin_raw.eq_ignore_ascii_case("null") {
+        return Err(OriginError::InvalidOrigin);
+    }
+    let (origin_scheme_raw, origin_authority_raw) = origin_raw
+        .split_once("://")
+        .ok_or(OriginError::InvalidOrigin)?;
+    let origin_scheme = if origin_scheme_raw.eq_ignore_ascii_case("https") {
+        Scheme::Https
+    } else if origin_scheme_raw.eq_ignore_ascii_case("http") {
+        Scheme::Http
+    } else {
+        return Err(OriginError::InvalidOrigin);
+    };
+    let origin_authority = parse_authority(origin_authority_raw, origin_scheme.default_port())
+        .ok_or(OriginError::InvalidOrigin)?;
+
+    if origin_authority.host != authority.host {
+        return Err(OriginError::OriginMismatch);
+    }
+    if origin_scheme == Scheme::Http
+        && (http_tls_active || !is_loopback_canonical_host(&authority.host))
+    {
+        return Err(OriginError::OriginMismatch);
+    }
+
+    let port_allowed = origin_authority.port == authority.port
+        || http_origin_port.is_some_and(|p| origin_authority.port == p)
+        || (trust_proxy && origin_scheme == Scheme::Https && origin_authority.port == 443);
+    if !port_allowed {
+        return Err(OriginError::OriginMismatch);
+    }
+
     Ok(())
 }
 

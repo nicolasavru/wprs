@@ -714,6 +714,88 @@ impl ObjectDecompressor {
         trim_aligned_output(&mut self.output_buf);
         res
     }
+
+    /// Decodes a single framed object from an exact in-memory slice `wire_body`
+    /// without an extra compressed-buffer copy and invokes `f` on the aligned
+    /// uncompressed payload bytes.
+    pub fn read_framed_slice_with<T>(
+        &mut self,
+        wire_body: &[u8],
+        f: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let Some(prefix) = wire_body.first_chunk::<5>() else {
+            bail!(
+                "Truncated framed object header: expected >= 5 bytes, got {}.",
+                wire_body.len()
+            );
+        };
+        let uncompressed_size =
+            u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+        let tag: CompressionTag = decode_tag(prefix[4], "object compression")?;
+
+        let res = (|| -> Result<T> {
+            let output_slice: &[u8] = match tag {
+                CompressionTag::Zstd => {
+                    if uncompressed_size > MAX_OBJECT_UNCOMPRESSED_BYTES {
+                        bail!(
+                            "Compressed object uncompressed length {uncompressed_size} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES})."
+                        );
+                    }
+                    let Some(len_bytes) = wire_body.get(5..).and_then(|s| s.first_chunk::<4>())
+                    else {
+                        bail!("Truncated compressed object length header.");
+                    };
+                    let compressed_len = u32::from_be_bytes(*len_bytes) as usize;
+                    if compressed_len > MAX_OBJECT_COMPRESSED_BYTES {
+                        bail!(
+                            "Compressed object length {compressed_len} exceeds MAX_OBJECT_COMPRESSED_BYTES ({MAX_OBJECT_COMPRESSED_BYTES})."
+                        );
+                    }
+                    let expected_total = 9 + compressed_len;
+                    if wire_body.len() != expected_total {
+                        bail!(
+                            "Compressed object slice length {} does not match framed length {expected_total}.",
+                            wire_body.len()
+                        );
+                    }
+                    let compressed = &wire_body[9..];
+                    let frame_size = self.decompressor.frame_content_size(compressed);
+                    if frame_size != Some(uncompressed_size as u64) {
+                        bail!(
+                            "zstd frame content size {frame_size:?} does not match header uncompressed_size {uncompressed_size}"
+                        );
+                    }
+                    let out = grow_output(&mut self.output_buf, uncompressed_size);
+                    self.decompressor
+                        .decompress_exact(compressed, out)
+                        .location(loc!())?;
+                    out
+                },
+                CompressionTag::Uncompressed => {
+                    if uncompressed_size > MAX_RAW_OBJECT_BYTES {
+                        bail!(
+                            "uncompressed object length {uncompressed_size} exceeds MAX_RAW_OBJECT_BYTES ({MAX_RAW_OBJECT_BYTES})"
+                        );
+                    }
+                    let expected_total = 5 + uncompressed_size;
+                    if wire_body.len() != expected_total {
+                        bail!(
+                            "Uncompressed object slice length {} does not match framed length {expected_total}.",
+                            wire_body.len()
+                        );
+                    }
+                    let out = grow_output(&mut self.output_buf, uncompressed_size);
+                    out.copy_from_slice(&wire_body[5..]);
+                    out
+                },
+            };
+
+            f(output_slice)
+        })();
+
+        trim_aligned_output(&mut self.output_buf);
+        res
+    }
 }
 
 /// Fixed big-endian byte length of a [`VideoFrame`] wire header.

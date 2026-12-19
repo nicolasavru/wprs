@@ -59,6 +59,14 @@ pub struct SessionStatusResponse {
     pub desktop_active: bool,
     pub auto_start_desktop: bool,
     pub audio_available: bool,
+    #[serde(rename = "wtPort", default, skip_serializing_if = "Option::is_none")]
+    pub wt_port: Option<u16>,
+    #[serde(
+        rename = "wtCertHash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub wt_cert_hash: Option<String>,
 }
 
 /// Response body returned by `POST /api/launch`.
@@ -372,6 +380,8 @@ impl SessionController {
                 desktop_active,
                 auto_start_desktop: self.auto_start_desktop,
                 audio_available,
+                wt_port: None,
+                wt_cert_hash: None,
             },
             Err(err) => {
                 debug!(error = %err, "wprsd control socket is unavailable.");
@@ -384,6 +394,8 @@ impl SessionController {
                     desktop_active,
                     auto_start_desktop: self.auto_start_desktop,
                     audio_available,
+                    wt_port: None,
+                    wt_cert_hash: None,
                 }
             },
         }

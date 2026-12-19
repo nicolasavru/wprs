@@ -140,6 +140,7 @@ wayland-protocols-wlr = { version = "0.3.12", default-features = false }
 # `xdg::session_management::v1` (the XML ships in 0.32.13).
 wayland-scanner = "0.31.11"
 wayland-server = { version = "0.31.14", default-features = false, features = ["libwayland_1_23"] }
+wtransport = { version = "0.7.2", default-features = false, features = ["aws-lc-rs", "self-signed", "quinn"] }
 x11rb = { version = "0.14.0", features = ["shape"] }
 xkbcommon = "0.8.0"
 yuv = "0.8.21"

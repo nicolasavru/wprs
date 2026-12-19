@@ -24,4 +24,5 @@ pub mod session;
 pub mod session_control;
 pub mod static_assets;
 pub mod tls;
+pub mod webtransport;
 pub mod ws_bridge;
