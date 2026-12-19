@@ -469,6 +469,21 @@ fn assert_no_legacy_movntdq(func: &FunctionAsm) {
     );
 }
 
+fn assert_no_vzeroupper_in_inner_loops(func: &FunctionAsm) {
+    let bad: Vec<&str> = func
+        .true_innermost_call_free_loop_insns()
+        .into_iter()
+        .filter(|insn| insn.mnemonic == "vzeroupper")
+        .map(|insn| insn.line.as_str())
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "Unexpected `vzeroupper` inside hot inner loop of `{}`:\n  {}",
+        func.name,
+        bad.join("\n  "),
+    );
+}
+
 fn assert_no_masked_vmovdqu8_in_inner_loops(func: &FunctionAsm) {
     let bad: Vec<&str> = func
         .true_innermost_call_free_loop_insns()
@@ -494,6 +509,7 @@ mod tests {
     use super::assert_no_legacy_movntdq;
     use super::assert_no_masked_vmovdqu8_in_inner_loops;
     use super::assert_no_stack_probes;
+    use super::assert_no_vzeroupper_in_inner_loops;
     use super::is_two_bool_second_true;
     use super::wprsd_asm;
 
@@ -538,6 +554,7 @@ mod tests {
                 assert_no_stack_probes(func);
                 assert_no_forbidden_calls(func, &forbidden_leaf_calls);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     func.has_register("%ymm"),
                     "Expected `%ymm` SIMD instructions in `{}`.",
@@ -737,6 +754,7 @@ mod tests {
             assert_no_stack_probes(func);
             assert_no_forbidden_calls(func, &forbidden_leaf_calls);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert_no_masked_vmovdqu8_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm"),
@@ -845,6 +863,38 @@ mod tests {
                 &[
                     "diff_and_update_row_impl",
                     "simd_bytes::diff_and_update_row",
+                ],
+            );
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%zmm"),
+                "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+
+        // Guard fused diagonal CopyRect + Phase-A worker against outlined
+        // closures losing `#[target_feature]` (which would demote
+        // `diff_and_update_row` to out-of-line scalar calls).
+        bin.assert_no_defined_filtering_symbols(&["diff_and_update_diag_band_with"]);
+        let avx512_diag_workers = bin.require_matching(
+            "dispatch_unsafe_avx512::<DiffAndUpdateDiagScrollWorker>",
+            2,
+            |f| {
+                f.name.contains("arch::dispatch_unsafe_avx512::<")
+                    && f.name.contains("DiffAndUpdateDiagScrollWorker<")
+            },
+        );
+        for func in avx512_diag_workers {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(
+                func,
+                &[
+                    "diff_and_update_row_impl",
+                    "diff_and_update_copied_row_impl",
+                    "simd_bytes::diff_and_update_row",
+                    "simd_bytes::diff_and_update_copied_row",
+                    "diff_and_update_diag_row_with",
                 ],
             );
             assert_no_legacy_movntdq(func);
@@ -1156,6 +1206,7 @@ mod tests {
             ) {
                 assert_no_stack_probes(func);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     func.has_register("%ymm"),
                     "Expected `%ymm` SIMD instructions in `{}`.",
@@ -1173,6 +1224,7 @@ mod tests {
             ) {
                 assert_no_stack_probes(func);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     func.has_register("%ymm"),
                     "Expected `%ymm` SIMD instructions in `{}`.",
@@ -1185,6 +1237,7 @@ mod tests {
             {
                 assert_no_stack_probes(func);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 // Guard against loop-idiom `memset`/`memcpy` + `vzeroupper`
                 // regressions on active-column padding and output copies.
                 assert_no_forbidden_calls(func, &["memset", "memcpy"]);
@@ -1202,6 +1255,7 @@ mod tests {
         }) {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm"),
                 "Expected `%zmm` SIMD instructions in `{}`.",
@@ -1219,6 +1273,7 @@ mod tests {
         ) {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm"),
                 "Expected `%zmm` SIMD instructions in `{}`.",
@@ -1236,6 +1291,7 @@ mod tests {
         ) {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm"),
                 "Expected `%zmm` SIMD instructions in `{}`.",
@@ -1248,6 +1304,7 @@ mod tests {
         {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert_no_forbidden_calls(func, &["memset", "memcpy"]);
             assert!(
                 func.has_register("%ymm"),
@@ -1282,6 +1339,7 @@ mod tests {
                     &["::row_", "bgra_to_subgreen", "select_and_filter_row"],
                 );
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     func.has_register("%ymm"),
                     "Expected `%ymm` SIMD instructions in `{}`.",
@@ -1297,6 +1355,7 @@ mod tests {
             {
                 assert_no_stack_probes(func);
                 assert_no_legacy_movntdq(func);
+                assert_no_vzeroupper_in_inner_loops(func);
                 assert!(
                     !func.has_mnemonic("vpgatherdd"),
                     "Unexpected `vpgatherdd` in `{}`.",
@@ -1324,6 +1383,7 @@ mod tests {
                 &["::row_", "bgra_to_subgreen", "select_and_filter_row"],
             );
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert_no_masked_vmovdqu8_in_inner_loops(func);
             assert!(
                 func.has_register("%zmm"),
@@ -1342,6 +1402,7 @@ mod tests {
         ) {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
+            assert_no_vzeroupper_in_inner_loops(func);
             assert!(
                 !func.has_mnemonic("vpgatherdd"),
                 "Unexpected `vpgatherdd` in `{}`.",

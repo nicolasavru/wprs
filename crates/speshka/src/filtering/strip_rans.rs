@@ -1213,16 +1213,16 @@ pub(crate) fn encode_strip_rans_data_with<K: StripRansKernel>(
 
 /// Parsed and structurally validated `StripRans-Esc32` wire payload ready for
 /// channel decoding.
-struct ParsedStripRans<'a> {
-    active_masks: [u8; 3],
-    init_states: [u32; N_LANES],
-    group_streams: [&'a [u8]; N_GROUPS],
-    esc_stream: &'a [u8],
+pub(in crate::filtering) struct ParsedStripRans<'a> {
+    pub(in crate::filtering) active_masks: [u8; 3],
+    pub(in crate::filtering) init_states: [u32; N_LANES],
+    pub(in crate::filtering) group_streams: [&'a [u8]; N_GROUPS],
+    pub(in crate::filtering) esc_stream: &'a [u8],
 }
 
 /// Parses and validates the `StripRans-Esc32` header, frequency tables,
 /// initial rANS states, and sub-stream slices while populating `sc.dec_lut`.
-fn parse_strip_rans_wire<'a>(
+pub(in crate::filtering) fn parse_strip_rans_wire<'a>(
     data: &'a [u8],
     bh: usize,
     pw: usize,

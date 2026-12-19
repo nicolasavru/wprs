@@ -489,12 +489,33 @@ pub(crate) fn finalize_strip_hash(x0: u64, x1: u64) -> u64 {
 /// Applies a validated [`CopyRect`] in place on a pixel buffer of `stride`
 /// bytes per row.
 pub fn apply_copy_rect_in_place(buf: &mut [u8], stride: usize, cr: CopyRect) {
-    let (src_x, dst_x, row_bytes) = (
-        cr.src_x as usize * 4,
-        cr.dst_x as usize * 4,
-        cr.w as usize * 4,
-    );
+    let src_x = (cr.src_x as usize)
+        .checked_mul(4)
+        .expect("apply_copy_rect_in_place src_x overflow");
+    let dst_x = (cr.dst_x as usize)
+        .checked_mul(4)
+        .expect("apply_copy_rect_in_place dst_x overflow");
+    let row_bytes = (cr.w as usize)
+        .checked_mul(4)
+        .expect("apply_copy_rect_in_place row_bytes overflow");
     let (src_y0, dst_y0, copy_h) = (cr.src_y as usize, cr.dst_y as usize, cr.h as usize);
+    assert!(
+        src_x
+            .checked_add(row_bytes)
+            .is_some_and(|end| end <= stride)
+            && dst_x
+                .checked_add(row_bytes)
+                .is_some_and(|end| end <= stride),
+        "apply_copy_rect_in_place horizontal bounds exceed stride"
+    );
+    assert!(
+        src_y0
+            .max(dst_y0)
+            .checked_add(copy_h)
+            .and_then(|rows| rows.checked_mul(stride))
+            .is_some_and(|end| end <= buf.len()),
+        "apply_copy_rect_in_place vertical bounds exceed buffer"
+    );
     if copy_h == 0 || row_bytes == 0 || (cr.src_x == cr.dst_x && cr.src_y == cr.dst_y) {
         return;
     }
