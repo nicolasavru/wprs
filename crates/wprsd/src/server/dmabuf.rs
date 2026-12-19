@@ -1198,12 +1198,27 @@ impl DmabufCpuBacking {
         compressor: Option<&mut ShardingCompressor>,
     ) -> Result<Option<Vec<Rectangle<i32>>>> {
         if !self.matches(metadata) {
+            if frame.copy_rect.is_some() {
+                bail!("Full-frame Vulkan replacement cannot carry an incremental CopyRect.");
+            }
             *self = Self::new_from_vulkan_patches(metadata, frame)?;
             return Ok(None);
         }
         let full_len = (metadata.height as usize) * (metadata.stride as usize);
         let dst = self.ensure_raw_mut_with_opt(compressor, full_len);
-        let mut rects = Vec::with_capacity(frame.patches.len());
+        let mut rects =
+            Vec::with_capacity(frame.patches.len() + usize::from(frame.copy_rect.is_some()));
+        if let Some(cr) = frame.copy_rect {
+            cr.validate_in_bounds(metadata.width as u32, metadata.height as u32)
+                .location(loc!())?;
+            filtering::apply_copy_rects_in_place(dst, metadata.stride as usize, &[cr]);
+            rects.push(Rectangle::new(
+                cr.dst_x as i32,
+                cr.dst_y as i32,
+                cr.w as i32,
+                cr.h as i32,
+            ));
+        }
         for patch in &frame.patches {
             Self::splice_vulkan_patch(dst, metadata, patch, &frame.packed_pixels)?;
             rects.push(Rectangle::new(

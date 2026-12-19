@@ -22,6 +22,7 @@ use std::mem;
 
 use bytemuck::Pod;
 use bytemuck::Zeroable;
+use speshka::format::CopyRect;
 use static_assertions::const_assert_eq;
 use wprs_protocol::prelude::*;
 use wprs_protocol::serialization::geometry::Rectangle;
@@ -46,6 +47,14 @@ pub const MAX_DAMAGE_RECTS: usize = 64;
 
 /// Maximum number of cached DMA-BUF `VkImage` imports retained concurrently.
 pub const MAX_IMPORT_CACHE_ENTRIES: usize = 128;
+
+/// Minimum surface width and height (in pixels) required to enable Vulkan
+/// compute coarse motion estimation (`1/8`-scale luma pyramid `>= 32x32`).
+pub const ME_MIN_DIM: u32 = 256;
+
+/// Maximum number of interior 2D block-matching probes dispatched by
+/// `coarse_me_vote.comp` and read by `me_refine_and_plan.comp`.
+pub const MAX_ME_PROBES: u32 = 32;
 
 /// Push-constant flag: byte 3 is a meaningful alpha channel (`Argb8888`).
 pub const DIFF_FLAG_HAS_ALPHA: u32 = 1 << 0;
@@ -114,6 +123,195 @@ const_assert_eq!(mem::offset_of!(PackPushConstants, flags), 0);
 const_assert_eq!(mem::offset_of!(PackPushConstants, max_dirty_quads), 4);
 const_assert_eq!(mem::offset_of!(PackPushConstants, staging_word_cap), 8);
 const_assert_eq!(mem::offset_of!(PackPushConstants, reserved), 12);
+
+/// Push constants for `downsample_luma8.comp`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
+pub struct DownsampleLumaPushConstants {
+    pub width: u32,
+    pub height: u32,
+    pub luma_w: u32,
+    pub luma_h: u32,
+    pub luma_stride_words: u32,
+    pub flags: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+}
+
+const_assert_eq!(mem::size_of::<DownsampleLumaPushConstants>(), 32);
+const_assert_eq!(mem::align_of::<DownsampleLumaPushConstants>(), 4);
+const_assert_eq!(mem::offset_of!(DownsampleLumaPushConstants, width), 0);
+const_assert_eq!(mem::offset_of!(DownsampleLumaPushConstants, height), 4);
+const_assert_eq!(mem::offset_of!(DownsampleLumaPushConstants, luma_w), 8);
+const_assert_eq!(mem::offset_of!(DownsampleLumaPushConstants, luma_h), 12);
+const_assert_eq!(
+    mem::offset_of!(DownsampleLumaPushConstants, luma_stride_words),
+    16
+);
+const_assert_eq!(mem::offset_of!(DownsampleLumaPushConstants, flags), 20);
+
+/// Push constants for `coarse_me_vote.comp`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
+pub struct CoarseMePushConstants {
+    pub luma_w: u32,
+    pub luma_h: u32,
+    pub luma_stride_words: u32,
+    pub probe_w: u32,
+    pub probe_h: u32,
+    pub search_r: u32,
+    pub probe_cols: u32,
+    pub probe_rows: u32,
+    pub min_changed_blocks: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+    pub reserved2: u32,
+}
+
+const_assert_eq!(mem::size_of::<CoarseMePushConstants>(), 48);
+const_assert_eq!(mem::align_of::<CoarseMePushConstants>(), 4);
+const_assert_eq!(mem::offset_of!(CoarseMePushConstants, luma_w), 0);
+const_assert_eq!(mem::offset_of!(CoarseMePushConstants, probe_w), 12);
+const_assert_eq!(mem::offset_of!(CoarseMePushConstants, search_r), 20);
+const_assert_eq!(
+    mem::offset_of!(CoarseMePushConstants, min_changed_blocks),
+    32
+);
+
+/// Push constants for `me_refine_and_plan.comp`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
+pub struct MeRefinePushConstants {
+    pub width: u32,
+    pub height: u32,
+    pub flags: u32,
+    pub probe_count: u32,
+    pub min_changed_blocks: u32,
+    pub has_hint: u32,
+    pub hint_dx: i32,
+    pub hint_dy: i32,
+}
+
+const_assert_eq!(mem::size_of::<MeRefinePushConstants>(), 32);
+const_assert_eq!(mem::align_of::<MeRefinePushConstants>(), 4);
+const_assert_eq!(mem::offset_of!(MeRefinePushConstants, width), 0);
+const_assert_eq!(mem::offset_of!(MeRefinePushConstants, probe_count), 12);
+const_assert_eq!(mem::offset_of!(MeRefinePushConstants, has_hint), 20);
+const_assert_eq!(mem::offset_of!(MeRefinePushConstants, hint_dx), 24);
+const_assert_eq!(mem::offset_of!(MeRefinePushConstants, hint_dy), 28);
+
+/// Push constants for `copy_rect_shift.comp` (`pass = 0` shadow -> scratch,
+/// `pass = 1` scratch -> shadow).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
+pub struct CopyRectShiftPushConstants {
+    pub pass: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+    pub reserved2: u32,
+}
+
+const_assert_eq!(mem::size_of::<CopyRectShiftPushConstants>(), 16);
+const_assert_eq!(mem::align_of::<CopyRectShiftPushConstants>(), 4);
+const_assert_eq!(mem::offset_of!(CopyRectShiftPushConstants, pass), 0);
+
+/// Per-probe coarse block-matching vote emitted by `coarse_me_vote.comp`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
+pub struct ProbeVoteGpu {
+    pub cdx: i32,
+    pub cdy: i32,
+    pub sad: u32,
+    pub flags: u32,
+}
+
+const_assert_eq!(mem::size_of::<ProbeVoteGpu>(), 16);
+const_assert_eq!(mem::align_of::<ProbeVoteGpu>(), 4);
+const_assert_eq!(mem::offset_of!(ProbeVoteGpu, cdx), 0);
+const_assert_eq!(mem::offset_of!(ProbeVoteGpu, cdy), 4);
+const_assert_eq!(mem::offset_of!(ProbeVoteGpu, sad), 8);
+const_assert_eq!(mem::offset_of!(ProbeVoteGpu, flags), 12);
+
+/// Motion estimation result emitted by `me_refine_and_plan.comp` and consumed
+/// by `copy_rect_shift.comp`, `diff_and_scan.comp`, and the host.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
+pub struct MotionResultGpu {
+    pub valid: u32,
+    pub dx: i32,
+    pub dy: i32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub match_ratio_x1000: u32,
+    pub near_match_x1000: u32,
+    pub coherent_motion: u32,
+}
+
+const_assert_eq!(mem::size_of::<MotionResultGpu>(), 48);
+const_assert_eq!(mem::align_of::<MotionResultGpu>(), 4);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, valid), 0);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, dx), 4);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, dy), 8);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, src_x), 12);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, src_y), 16);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, dst_x), 20);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, dst_y), 24);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, w), 28);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, h), 32);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, match_ratio_x1000), 36);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, near_match_x1000), 40);
+const_assert_eq!(mem::offset_of!(MotionResultGpu, coherent_motion), 44);
+
+/// Shared GPU motion-estimation control block (`64` bytes): starts with a
+/// `VkDispatchIndirectCommand` for `copy_rect_shift.comp`, followed by the
+/// atomic changed-block counter and [`MotionResultGpu`].
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
+pub struct MeControlBuffer {
+    pub copy_dispatch_x: u32,
+    pub copy_dispatch_y: u32,
+    pub copy_dispatch_z: u32,
+    pub changed_blocks: u32,
+    pub motion: MotionResultGpu,
+}
+
+const_assert_eq!(mem::size_of::<MeControlBuffer>(), 64);
+const_assert_eq!(mem::align_of::<MeControlBuffer>(), 4);
+const_assert_eq!(mem::offset_of!(MeControlBuffer, copy_dispatch_x), 0);
+const_assert_eq!(mem::offset_of!(MeControlBuffer, copy_dispatch_y), 4);
+const_assert_eq!(mem::offset_of!(MeControlBuffer, copy_dispatch_z), 8);
+const_assert_eq!(mem::offset_of!(MeControlBuffer, changed_blocks), 12);
+const_assert_eq!(mem::offset_of!(MeControlBuffer, motion), 16);
+
+impl MeControlBuffer {
+    /// Initial state written via `vkCmdUpdateBuffer` before Pass 0a: 0
+    /// indirect workgroups for `copy_rect_shift.comp`, 0 changed blocks, and
+    /// invalid motion result.
+    pub const INITIAL: Self = Self {
+        copy_dispatch_x: 0,
+        copy_dispatch_y: 1,
+        copy_dispatch_z: 1,
+        changed_blocks: 0,
+        motion: MotionResultGpu {
+            valid: 0,
+            dx: 0,
+            dy: 0,
+            src_x: 0,
+            src_y: 0,
+            dst_x: 0,
+            dst_y: 0,
+            w: 0,
+            h: 0,
+            match_ratio_x1000: 0,
+            near_match_x1000: 0,
+            coherent_motion: 0,
+        },
+    };
+}
 
 /// GPU indirect dispatch header matching `VkDispatchIndirectCommand` in its
 /// first 12 bytes followed by the atomically allocated staging byte count.
@@ -234,12 +432,133 @@ pub struct VulkanDirtyPatch {
     pub all_opaque: bool,
 }
 
+/// Host-side summary of GPU coarse motion estimation telemetry.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct VulkanMotionSummary {
+    pub coherent_motion: bool,
+    pub dx: i32,
+    pub dy: i32,
+    pub match_ratio_x1000: u32,
+    pub near_match_x1000: u32,
+}
+
 /// Compacted dirty-frame payload transferred from the Vulkan readback worker to
 /// the compositor thread.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct VulkanDirtyFrame {
+    pub copy_rect: Option<CopyRect>,
+    pub motion: VulkanMotionSummary,
     pub patches: Vec<VulkanDirtyPatch>,
     pub packed_pixels: Vec<u8>,
+}
+
+/// Computed `1/8`-scale luma pyramid and coarse block-matcher geometry for a
+/// surface of size `width x height` (`>= 256x256`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct CoarseMeGridPlan {
+    pub luma_w: u32,
+    pub luma_h: u32,
+    pub luma_stride_words: u32,
+    pub luma_bytes: usize,
+    pub probe_w: u32,
+    pub probe_h: u32,
+    pub search_r: u32,
+    pub probe_cols: u32,
+    pub probe_rows: u32,
+    pub probe_count: u32,
+    pub min_changed_blocks: u32,
+}
+
+/// Computes `1/8`-scale packed luma grid dimensions `(luma_w, luma_h,
+/// luma_stride_words, luma_bytes)` for surfaces `>= 256x256`.
+pub fn luma_grid_dims(width: u32, height: u32) -> Option<(u32, u32, u32, usize)> {
+    if width < ME_MIN_DIM || height < ME_MIN_DIM {
+        return None;
+    }
+    let luma_w = width / 8;
+    let luma_h = height / 8;
+    let luma_stride_words = luma_w.div_ceil(4);
+    let luma_bytes = (luma_stride_words as usize)
+        .checked_mul(luma_h as usize)?
+        .checked_mul(4)?;
+    Some((luma_w, luma_h, luma_stride_words, luma_bytes))
+}
+
+/// Plans the adaptive probe block size (`8x8` or `16x16` luma cells), 2D search
+/// radius (up to `±16` cells = `±128 px`), and interior probe grid (`16` or
+/// `32` probes) for `coarse_me_vote.comp`.
+pub fn plan_coarse_me_grid(width: u32, height: u32) -> Option<CoarseMeGridPlan> {
+    let (luma_w, luma_h, luma_stride_words, luma_bytes) = luma_grid_dims(width, height)?;
+    let (probe_w, probe_h) = if luma_w >= 64 && luma_h >= 64 {
+        (16u32, 16u32)
+    } else {
+        (8u32, 8u32)
+    };
+    let min_avail = (luma_w - probe_w).min(luma_h - probe_h);
+    // Keep `search_r <= 16` (`halo <= 48x48`) while reserving interior margin so
+    // probes spread cleanly across the frame even on 256x256 surfaces.
+    let search_r = ((min_avail * 3) / 8).clamp(1, 16).min(min_avail / 2);
+    let (probe_cols, probe_rows) = if width >= 1024 {
+        (8u32, 4u32)
+    } else {
+        (4u32, 4u32)
+    };
+    let probe_count = probe_cols * probe_rows;
+    assert!(probe_count <= MAX_ME_PROBES);
+    let total_blocks = luma_w.saturating_mul(luma_h);
+    let min_changed_blocks = (total_blocks / 32).max(32);
+
+    Some(CoarseMeGridPlan {
+        luma_w,
+        luma_h,
+        luma_stride_words,
+        luma_bytes,
+        probe_w,
+        probe_h,
+        search_r,
+        probe_cols,
+        probe_rows,
+        probe_count,
+        min_changed_blocks,
+    })
+}
+
+/// Validates GPU-emitted [`MeControlBuffer`] motion output against `(width,
+/// height)`, returning the verified [`CopyRect`] (when VRAM shadow shift ran)
+/// and host-side [`VulkanMotionSummary`].
+pub fn validate_motion_result(
+    ctrl: &MeControlBuffer,
+    width: u32,
+    height: u32,
+) -> Result<(Option<CopyRect>, VulkanMotionSummary)> {
+    let m = ctrl.motion;
+    let summary = VulkanMotionSummary {
+        coherent_motion: m.coherent_motion != 0,
+        dx: m.dx,
+        dy: m.dy,
+        match_ratio_x1000: m.match_ratio_x1000.min(1000),
+        near_match_x1000: m.near_match_x1000.min(1000),
+    };
+    if m.valid == 0 {
+        return Ok((None, summary));
+    }
+    let cr = CopyRect {
+        src_x: m.src_x,
+        src_y: m.src_y,
+        dst_x: m.dst_x,
+        dst_y: m.dst_y,
+        w: m.w,
+        h: m.h,
+    };
+    cr.validate_in_bounds(width, height).location(loc!())?;
+    if cr.dx() != i64::from(m.dx) || cr.dy() != i64::from(m.dy) {
+        bail!(
+            "GPU MotionResultGpu displacement ({}, {}) disagrees with CopyRect {cr:?}.",
+            m.dx,
+            m.dy
+        );
+    }
+    Ok((Some(cr), summary))
 }
 
 /// Returns the `(quad_cols, quad_rows)` dispatch grid for a `width x height`

@@ -1,0 +1,142 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Compile with:
+//   glslangValidator --target-env vulkan1.2 -V -o downsample_luma8.spv downsample_luma8.comp
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint FLAG_FORCE_FULL = 1u << 1u;
+const uint FLAG_Y_INVERT = 1u << 2u;
+const uint FLAG_DITHER_10BIT = 1u << 3u;
+
+struct MotionResultGpu {
+    uint valid;
+    int dx;
+    int dy;
+    uint src_x;
+    uint src_y;
+    uint dst_x;
+    uint dst_y;
+    uint w;
+    uint h;
+    uint match_ratio_x1000;
+    uint near_match_x1000;
+    uint coherent_motion;
+};
+
+layout(push_constant) uniform DownsampleLumaPushConstants {
+    uint width;
+    uint height;
+    uint luma_w;
+    uint luma_h;
+    uint luma_stride_words;
+    uint flags;
+    uint reserved0;
+    uint reserved1;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D src_tex;
+
+layout(set = 0, binding = 1, std430) readonly buffer PrevLumaBuffer {
+    uint prev_luma[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer CurrLumaBuffer {
+    uint curr_luma[];
+};
+
+layout(set = 0, binding = 3, std430) buffer MeControlBuffer {
+    uint copy_dispatch_x;
+    uint copy_dispatch_y;
+    uint copy_dispatch_z;
+    uint changed_blocks;
+    MotionResultGpu motion;
+} me_ctrl;
+
+shared uint s_luma[8][8];
+shared uint s_changed;
+
+uint sample_luma8(uint gx, uint gy, bool y_invert, bool dither_10bit) {
+    uint src_y = y_invert ? (pc.height - 1u - gy) : gy;
+    vec4 c = texelFetch(src_tex, ivec2(int(gx), int(src_y)), 0);
+    float bias = 0.5;
+    if (dither_10bit) {
+        bias = fract(52.9829189 * fract(0.06711056 * float(gx) + 0.00583715 * float(gy)));
+    }
+    uint b = uint(clamp(clamp(c.b, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    uint g = uint(clamp(clamp(c.g, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    uint r = uint(clamp(clamp(c.r, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    return (77u * r + 150u * g + 29u * b) >> 8u;
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    if (lx == 0u && ly == 0u) {
+        s_changed = 0u;
+    }
+    barrier();
+
+    uint bx = gl_WorkGroupID.x * 8u + lx;
+    uint by = gl_WorkGroupID.y * 8u + ly;
+    bool in_bounds = (bx < pc.luma_w && by < pc.luma_h);
+    bool force_full = (pc.flags & FLAG_FORCE_FULL) != 0u;
+    bool y_invert = (pc.flags & FLAG_Y_INVERT) != 0u;
+    bool dither_10bit = (pc.flags & FLAG_DITHER_10BIT) != 0u;
+
+    uint luma = 0u;
+    if (in_bounds) {
+        uint x0 = bx * 8u;
+        uint y0 = by * 8u;
+        uint sum = 0u;
+        // 16 staggered taps per 8x8 block covering all (x%2, y%2) parities so
+        // 1-px horizontal or vertical lines are not aliased out.
+        for (uint oy = 0u; oy < 4u; oy++) {
+            for (uint ox = 0u; ox < 4u; ox++) {
+                uint gx = x0 + ox * 2u + (oy & 1u);
+                uint gy = y0 + oy * 2u + (ox & 1u);
+                sum += sample_luma8(gx, gy, y_invert, dither_10bit);
+            }
+        }
+        luma = (sum + 8u) >> 4u;
+
+        if (!force_full) {
+            uint prev_word = prev_luma[by * pc.luma_stride_words + (bx >> 2u)];
+            uint prev_val = (prev_word >> ((bx & 3u) * 8u)) & 0xFFu;
+            int diff = int(luma) - int(prev_val);
+            if (diff < -2 || diff > 2) {
+                atomicAdd(s_changed, 1u);
+            }
+        }
+    }
+
+    s_luma[ly][lx] = luma;
+    barrier();
+
+    if ((lx & 3u) == 0u && bx < pc.luma_w && by < pc.luma_h) {
+        uint w0 = s_luma[ly][lx];
+        uint w1 = (bx + 1u < pc.luma_w) ? s_luma[ly][lx + 1u] : 0u;
+        uint w2 = (bx + 2u < pc.luma_w) ? s_luma[ly][lx + 2u] : 0u;
+        uint w3 = (bx + 3u < pc.luma_w) ? s_luma[ly][lx + 3u] : 0u;
+        curr_luma[by * pc.luma_stride_words + (bx >> 2u)] =
+            w0 | (w1 << 8u) | (w2 << 16u) | (w3 << 24u);
+    }
+
+    if (lx == 0u && ly == 0u && !force_full && s_changed > 0u) {
+        atomicAdd(me_ctrl.changed_blocks, s_changed);
+    }
+}
