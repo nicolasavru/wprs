@@ -29,6 +29,8 @@ use std::time::Instant;
 use nix::libc;
 use nix::sys::stat;
 use nix::sys::uio;
+use nix::time::ClockId;
+use nix::time::clock_gettime;
 use smithay::backend::allocator::Buffer;
 use smithay::backend::allocator::Format;
 use smithay::backend::allocator::Fourcc;
@@ -78,6 +80,14 @@ use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idl
 use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notification_v1::ExtIdleNotificationV1;
 use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notifier_v1;
 use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notifier_v1::ExtIdleNotifierV1;
+use smithay::reexports::wayland_protocols::wp::commit_timing::v1::server::wp_commit_timer_v1;
+use smithay::reexports::wayland_protocols::wp::commit_timing::v1::server::wp_commit_timer_v1::WpCommitTimerV1;
+use smithay::reexports::wayland_protocols::wp::commit_timing::v1::server::wp_commit_timing_manager_v1;
+use smithay::reexports::wayland_protocols::wp::commit_timing::v1::server::wp_commit_timing_manager_v1::WpCommitTimingManagerV1;
+use smithay::reexports::wayland_protocols::wp::fifo::v1::server::wp_fifo_manager_v1;
+use smithay::reexports::wayland_protocols::wp::fifo::v1::server::wp_fifo_manager_v1::WpFifoManagerV1;
+use smithay::reexports::wayland_protocols::wp::fifo::v1::server::wp_fifo_v1;
+use smithay::reexports::wayland_protocols::wp::fifo::v1::server::wp_fifo_v1::WpFifoV1;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1;
@@ -109,6 +119,10 @@ use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay::reexports::wayland_protocols::wp::pointer_warp::v1::server::wp_pointer_warp_v1;
 use smithay::reexports::wayland_protocols::wp::pointer_warp::v1::server::wp_pointer_warp_v1::WpPointerWarpV1;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation::WpPresentation;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::WpPresentationFeedback;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1;
@@ -877,6 +891,16 @@ pub struct MockHostState {
     tablet_manager_global: Option<GlobalId>,
     keyboard_shortcuts_inhibit_global: Option<GlobalId>,
     system_bell_global: Option<GlobalId>,
+    _presentation_global: Option<GlobalId>,
+    _fifo_manager_global: Option<GlobalId>,
+    _commit_timing_manager_global: Option<GlobalId>,
+    pending_presentation_feedbacks: HashMap<ObjectId, Vec<WpPresentationFeedback>>,
+    host_presentation_refresh_override: Option<u32>,
+    host_presentation_seq: u64,
+    pub host_presentation_feedback_count: usize,
+    pub host_fifo_set_barrier_count: usize,
+    pub host_fifo_wait_barrier_count: usize,
+    pub host_commit_timing_timestamps: Vec<(u64, u32)>,
     initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
@@ -1524,6 +1548,43 @@ impl CompositorHandler for MockHostState {
         }
         self.snapshot_committed_tree(surface);
         self.send_initial_configure_if_needed(surface);
+        if let Some(feedbacks) = self.pending_presentation_feedbacks.remove(&surface.id()) {
+            let ts = clock_gettime(ClockId::CLOCK_MONOTONIC)
+                .expect("CLOCK_MONOTONIC clock_gettime must succeed");
+            let tv_sec = u64::try_from(ts.tv_sec()).unwrap_or(0);
+            let tv_nsec = u32::try_from(ts.tv_nsec()).unwrap_or(0);
+            let mode_refresh_ns = self
+                .default_output
+                .0
+                .current_mode()
+                .and_then(|m| u32::try_from(m.refresh).ok())
+                .filter(|&mhz| mhz > 0)
+                .map_or(16_666_667, |mhz| {
+                    ((1_000_000_000_000u64 + u64::from(mhz) / 2) / u64::from(mhz)) as u32
+                });
+            let refresh_ns = self
+                .host_presentation_refresh_override
+                .unwrap_or(mode_refresh_ns);
+            self.host_presentation_seq = self.host_presentation_seq.saturating_add(1);
+            let seq = self.host_presentation_seq;
+            for fb in feedbacks {
+                if let Some(client) = fb.client() {
+                    for wl_out in self.default_output.0.client_outputs(&client) {
+                        fb.sync_output(&wl_out);
+                    }
+                }
+                fb.presented(
+                    (tv_sec >> 32) as u32,
+                    tv_sec as u32,
+                    tv_nsec,
+                    refresh_ns,
+                    (seq >> 32) as u32,
+                    seq as u32,
+                    wp_presentation_feedback::Kind::Vsync,
+                );
+                self.host_presentation_feedback_count += 1;
+            }
+        }
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -5270,6 +5331,20 @@ impl MockHost {
             ),
             system_bell_global: advertise_system_bell
                 .then(|| dh.create_global::<MockHostState, XdgSystemBellV1, _>(1, ())),
+            _presentation_global: Some(dh.create_global::<MockHostState, WpPresentation, _>(2, ())),
+            _fifo_manager_global: Some(
+                dh.create_global::<MockHostState, WpFifoManagerV1, _>(1, ()),
+            ),
+            _commit_timing_manager_global: Some(
+                dh.create_global::<MockHostState, WpCommitTimingManagerV1, _>(1, ()),
+            ),
+            pending_presentation_feedbacks: HashMap::new(),
+            host_presentation_refresh_override: None,
+            host_presentation_seq: 0,
+            host_presentation_feedback_count: 0,
+            host_fifo_set_barrier_count: 0,
+            host_fifo_wait_barrier_count: 0,
+            host_commit_timing_timestamps: Vec::new(),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
@@ -6993,6 +7068,44 @@ impl MockHost {
             .expect("Mock host flush_clients failed.");
     }
 
+    pub fn set_default_output_refresh(&mut self, refresh_mhz: i32) {
+        let output = &self.state.default_output.0;
+        let old_mode = output
+            .current_mode()
+            .expect("MockHost default output must have a current mode.");
+        let new_mode = OutputMode {
+            size: old_mode.size,
+            refresh: refresh_mhz,
+        };
+        if old_mode != new_mode {
+            output.delete_mode(old_mode);
+        }
+        output.set_preferred(new_mode);
+        output.change_current_state(Some(new_mode), None, None, None);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn set_host_presentation_refresh_override(&mut self, refresh_ns: Option<u32>) {
+        self.state.host_presentation_refresh_override = refresh_ns;
+    }
+
+    pub fn host_presentation_feedback_count(&self) -> usize {
+        self.state.host_presentation_feedback_count
+    }
+
+    pub fn host_fifo_counts(&self) -> (usize, usize) {
+        (
+            self.state.host_fifo_set_barrier_count,
+            self.state.host_fifo_wait_barrier_count,
+        )
+    }
+
+    pub fn host_commit_timing_timestamps(&self) -> &[(u64, u32)] {
+        &self.state.host_commit_timing_timestamps
+    }
+
     pub fn toplevel_z_order(&self, idx: usize) -> &[ObjectId] {
         let id = self.state.toplevels[idx].wl_surface().id();
         self.state
@@ -7618,5 +7731,156 @@ impl MockHost {
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
+    }
+}
+
+impl GlobalDispatch<WpPresentation, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<WpPresentation>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let pres = data_init.init(resource, ());
+        pres.clock_id(libc::CLOCK_MONOTONIC as u32);
+    }
+}
+
+impl Dispatch<WpPresentation, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &WpPresentation,
+        request: wp_presentation::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wp_presentation::Request::Feedback { surface, callback } = request {
+            let fb = data_init.init(callback, ());
+            state
+                .pending_presentation_feedbacks
+                .entry(surface.id())
+                .or_default()
+                .push(fb);
+        }
+    }
+}
+
+impl Dispatch<WpPresentationFeedback, ()> for MockHostState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &WpPresentationFeedback,
+        _request: wp_presentation_feedback::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
+
+impl GlobalDispatch<WpFifoManagerV1, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<WpFifoManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<WpFifoManagerV1, ()> for MockHostState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &WpFifoManagerV1,
+        request: wp_fifo_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wp_fifo_manager_v1::Request::GetFifo { id, .. } = request {
+            data_init.init(id, ());
+        }
+    }
+}
+
+impl Dispatch<WpFifoV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &WpFifoV1,
+        request: wp_fifo_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_fifo_v1::Request::SetBarrier => {
+                state.host_fifo_set_barrier_count += 1;
+            },
+            wp_fifo_v1::Request::WaitBarrier => {
+                state.host_fifo_wait_barrier_count += 1;
+            },
+            wp_fifo_v1::Request::Destroy => {},
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<WpCommitTimingManagerV1, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<WpCommitTimingManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<WpCommitTimingManagerV1, ()> for MockHostState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &WpCommitTimingManagerV1,
+        request: wp_commit_timing_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wp_commit_timing_manager_v1::Request::GetTimer { id, .. } = request {
+            data_init.init(id, ());
+        }
+    }
+}
+
+impl Dispatch<WpCommitTimerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &WpCommitTimerV1,
+        request: wp_commit_timer_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wp_commit_timer_v1::Request::SetTimestamp {
+            tv_sec_hi,
+            tv_sec_lo,
+            tv_nsec,
+        } = request
+        {
+            let tv_sec = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+            state.host_commit_timing_timestamps.push((tv_sec, tv_nsec));
+        }
     }
 }

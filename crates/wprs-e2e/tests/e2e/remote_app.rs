@@ -82,6 +82,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataS
 use smithay_client_toolkit::reexports::client::protocol::wl_fixes::WlFixes;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard;
+use smithay_client_toolkit::reexports::client::protocol::wl_output;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
@@ -94,6 +95,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm::WlShm;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
+use smithay_client_toolkit::reexports::client::protocol::wl_surface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
@@ -105,8 +107,12 @@ use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::
 use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
+use smithay_client_toolkit::reexports::protocols::wp::commit_timing::v1::client::wp_commit_timer_v1::WpCommitTimerV1;
+use smithay_client_toolkit::reexports::protocols::wp::commit_timing::v1::client::wp_commit_timing_manager_v1::WpCommitTimingManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
+use smithay_client_toolkit::reexports::protocols::wp::fifo::v1::client::wp_fifo_manager_v1::WpFifoManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::fifo::v1::client::wp_fifo_v1::WpFifoV1;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
@@ -143,6 +149,10 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::cli
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
+use smithay_client_toolkit::reexports::protocols::wp::presentation_time::client::wp_presentation;
+use smithay_client_toolkit::reexports::protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
+use smithay_client_toolkit::reexports::protocols::wp::presentation_time::client::wp_presentation_feedback;
+use smithay_client_toolkit::reexports::protocols::wp::presentation_time::client::wp_presentation_feedback::WpPresentationFeedback;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
@@ -217,6 +227,39 @@ use wprsc::xdg_session_protocol::client::xdg_toplevel_session_v1::XdgToplevelSes
 
 use crate::pipe_io::AsyncPipeReader;
 use crate::pipe_io::AsyncPipeWriter;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppPresentationOutcome {
+    Presented {
+        tv_sec: u64,
+        tv_nsec: u32,
+        refresh: u32,
+        seq: u64,
+        flags: u32,
+    },
+    Discarded,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AppPresentationFeedback {
+    pub sync_outputs: Vec<ObjectId>,
+    pub outcome: Option<AppPresentationOutcome>,
+}
+
+impl AppPresentationFeedback {
+    pub fn timestamp_ns(&self) -> Option<u64> {
+        match self.outcome {
+            Some(AppPresentationOutcome::Presented {
+                tv_sec, tv_nsec, ..
+            }) => Some(
+                tv_sec
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(u64::from(tv_nsec)),
+            ),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AppRegistryEvent {
@@ -766,6 +809,11 @@ pub struct AppClientState {
     xwayland_keyboard_grab_manager: Option<ZwpXwaylandKeyboardGrabManagerV1>,
     system_bell: Option<XdgSystemBellV1>,
     pointer_warp: Option<WpPointerWarpV1>,
+    presentation_global: Option<(u32, u32)>,
+    presentation: Option<WpPresentation>,
+    pub presentation_clock_id: Option<u32>,
+    fifo_manager: Option<WpFifoManagerV1>,
+    commit_timing_manager: Option<WpCommitTimingManagerV1>,
     fixes_global: Option<(u32, u32)>,
     fixes: Option<WlFixes>,
     pub registry_events: Vec<AppRegistryEvent>,
@@ -779,6 +827,8 @@ pub struct AppClientState {
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
+    pub output_refresh_mhz: HashMap<ObjectId, i32>,
+    pub surface_outputs: HashMap<ObjectId, Vec<ObjectId>>,
 
     pending_toplevel_configures: HashMap<ObjectId, PendingToplevelConfigure>,
     pending_popup_configures: HashMap<ObjectId, PendingPopupConfigure>,
@@ -907,6 +957,10 @@ impl AppClientState {
             && self.relative_pointer_manager.is_some()
             && self.relative_pointer.is_some()
             && self.pointer_constraints.is_some()
+            && self.presentation.is_some()
+            && self.presentation_clock_id.is_some()
+            && self.fifo_manager.is_some()
+            && self.commit_timing_manager.is_some()
             && self.fixes.is_some()
             && self.idle_inhibit_manager.is_some()
             && self.idle_notifier.is_some()
@@ -1035,6 +1089,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "wp_pointer_warp_v1" => {
                     state.pointer_warp = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wp_presentation" => {
+                    state.presentation_global = Some((name, version));
+                    state.presentation = Some(registry.bind(name, version.min(2), qh, ()));
+                },
+                "wp_fifo_manager_v1" => {
+                    state.fifo_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wp_commit_timing_manager_v1" => {
+                    state.commit_timing_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wl_fixes" => {
                     state.fixes_global = Some((name, version));
@@ -1166,6 +1230,129 @@ impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for AppClientState {
         if matches!(event, wl_callback::Event::Done { .. }) {
             done.store(true, Ordering::Release);
         }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, Arc<Mutex<Option<u32>>>> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        timestamp_ms: &Arc<Mutex<Option<u32>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { callback_data } = event {
+            *timestamp_ms.lock().unwrap() = Some(callback_data);
+        }
+    }
+}
+
+impl Dispatch<WpPresentation, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpPresentation,
+        event: wp_presentation::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.presentation_clock_id = Some(clk_id);
+        }
+    }
+}
+
+impl Dispatch<WpPresentationFeedback, Arc<Mutex<AppPresentationFeedback>>> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        record: &Arc<Mutex<AppPresentationFeedback>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let mut guard = record.lock().unwrap();
+        match event {
+            wp_presentation_feedback::Event::SyncOutput { output } => {
+                guard.sync_outputs.push(output.id());
+            },
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
+            } => {
+                let tv_sec = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                let seq = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
+                let flags_raw = match flags {
+                    WEnum::Value(kind) => kind.bits(),
+                    WEnum::Unknown(raw) => raw,
+                };
+                guard.outcome = Some(AppPresentationOutcome::Presented {
+                    tv_sec,
+                    tv_nsec,
+                    refresh,
+                    seq,
+                    flags: flags_raw,
+                });
+            },
+            wp_presentation_feedback::Event::Discarded => {
+                guard.outcome = Some(AppPresentationOutcome::Discarded);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WpFifoManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpFifoManagerV1,
+        _event: <WpFifoManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFifoV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpFifoV1,
+        _event: <WpFifoV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpCommitTimingManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpCommitTimingManagerV1,
+        _event: <WpCommitTimingManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpCommitTimerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpCommitTimerV1,
+        _event: <WpCommitTimerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -1832,13 +2019,29 @@ impl Dispatch<WpViewport, ()> for AppClientState {
 
 impl Dispatch<WlSurface, ()> for AppClientState {
     fn event(
-        _state: &mut Self,
-        _proxy: &WlSurface,
-        _event: <WlSurface as Proxy>::Event,
+        state: &mut Self,
+        proxy: &WlSurface,
+        event: wl_surface::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_surface::Event::Enter { output } => {
+                let entry = state.surface_outputs.entry(proxy.id()).or_default();
+                let out_id = output.id();
+                if !entry.contains(&out_id) {
+                    entry.push(out_id);
+                }
+            },
+            wl_surface::Event::Leave { output } => {
+                if let Some(entry) = state.surface_outputs.get_mut(&proxy.id()) {
+                    let out_id = output.id();
+                    entry.retain(|id| id != &out_id);
+                }
+            },
+            _ => {},
+        }
     }
 }
 
@@ -1895,13 +2098,18 @@ impl Dispatch<WlBuffer, Arc<AtomicBool>> for AppClientState {
 
 impl Dispatch<WlOutput, ()> for AppClientState {
     fn event(
-        _state: &mut Self,
-        _proxy: &WlOutput,
-        _event: <WlOutput as Proxy>::Event,
+        state: &mut Self,
+        proxy: &WlOutput,
+        event: wl_output::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if let wl_output::Event::Mode { flags, refresh, .. } = event
+            && matches!(flags, WEnum::Value(mode) if mode.contains(wl_output::Mode::Current))
+        {
+            state.output_refresh_mhz.insert(proxy.id(), refresh);
+        }
     }
 }
 
@@ -4597,6 +4805,67 @@ impl RemoteApp {
         let done = Arc::new(AtomicBool::new(false));
         let _cb = surface.frame(&self.qh, Arc::clone(&done));
         done
+    }
+
+    pub fn request_frame_with_time(&self, surface: &WlSurface) -> Arc<Mutex<Option<u32>>> {
+        let timestamp_ms = Arc::new(Mutex::new(None));
+        let _cb = surface.frame(&self.qh, Arc::clone(&timestamp_ms));
+        timestamp_ms
+    }
+
+    pub fn presentation_global_version(&self) -> Option<u32> {
+        self.state.presentation_global.map(|(_, version)| version)
+    }
+
+    pub fn presentation_clock_id(&self) -> Option<u32> {
+        self.state.presentation_clock_id
+    }
+
+    pub fn output_ids(&self) -> Vec<ObjectId> {
+        self.state.outputs.iter().map(Proxy::id).collect()
+    }
+
+    pub fn output_refresh_mhz(&self, id: &ObjectId) -> Option<i32> {
+        self.state.output_refresh_mhz.get(id).copied()
+    }
+
+    pub fn surface_outputs(&self, surface: &WlSurface) -> &[ObjectId] {
+        self.state
+            .surface_outputs
+            .get(&surface.id())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn request_presentation_feedback(
+        &self,
+        surface: &WlSurface,
+    ) -> (WpPresentationFeedback, Arc<Mutex<AppPresentationFeedback>>) {
+        let presentation = self
+            .state
+            .presentation
+            .as_ref()
+            .expect("Remote app has not bound wp_presentation.");
+        let record = Arc::new(Mutex::new(AppPresentationFeedback::default()));
+        let fb = presentation.feedback(surface, &self.qh, Arc::clone(&record));
+        (fb, record)
+    }
+
+    pub fn get_fifo(&self, surface: &WlSurface) -> WpFifoV1 {
+        let mgr = self
+            .state
+            .fifo_manager
+            .as_ref()
+            .expect("Remote app has not bound wp_fifo_manager_v1.");
+        mgr.get_fifo(surface, &self.qh, ())
+    }
+
+    pub fn get_commit_timer(&self, surface: &WlSurface) -> WpCommitTimerV1 {
+        let mgr = self
+            .state
+            .commit_timing_manager
+            .as_ref()
+            .expect("Remote app has not bound wp_commit_timing_manager_v1.");
+        mgr.get_timer(surface, &self.qh, ())
     }
 
     pub fn create_shm_buffer(

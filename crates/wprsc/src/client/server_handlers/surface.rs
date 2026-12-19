@@ -586,6 +586,8 @@ impl WprsClientState {
                 blur_region: Some(surface_state.blur_region.take()),
                 input_region: Some(surface_state.input_region.take()),
                 opaque_region: Some(surface_state.opaque_region.take()),
+                fifo: surface_state.fifo,
+                commit_timing_delay_ns: surface_state.commit_timing_delay_ns,
             });
 
             let app_damage = surface_state.damage.take();

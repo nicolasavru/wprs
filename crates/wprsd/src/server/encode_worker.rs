@@ -26,7 +26,6 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::thread;
-#[cfg(feature = "av1")]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -218,7 +217,9 @@ pub(crate) struct EncodeJobDone {
     pub(crate) frame_seq: u64,
     pub(crate) wire_bytes: u64,
     pub(crate) dirty_pixels: u64,
+    pub(crate) encode_duration: Duration,
     pub(crate) encode_done_at: Instant,
+    pub(crate) disconnected: bool,
     pub(crate) compressor: ShardingCompressor,
     pub(crate) tile_cache: ServerTileCache,
     pub(crate) synced: SyncedSurfaceBuffer,
@@ -283,6 +284,7 @@ fn run_encode_job(
             } else {
                 Vec::new()
             };
+            let encode_started_at = Instant::now();
             let stats = filtering::encode_prepared_frame_with_stats(
                 prepared,
                 &mut job.synced.shadow,
@@ -293,6 +295,7 @@ fn run_encode_job(
                 track_lossy,
             );
             let encode_done_at = Instant::now();
+            let encode_duration = encode_done_at.saturating_duration_since(encode_started_at);
             #[cfg(feature = "av1")]
             let dirty_photo_tiles = if !is_hybrid_frame || stats.disconnected {
                 Vec::new()
@@ -379,7 +382,9 @@ fn run_encode_job(
                 frame_seq: job.frame_seq,
                 wire_bytes,
                 dirty_pixels: stats.dirty_pixels,
+                encode_duration,
                 encode_done_at,
+                disconnected: stats.disconnected,
                 compressor: job.compressor,
                 tile_cache: job.tile_cache,
                 synced: job.synced,
@@ -602,7 +607,9 @@ fn run_encode_job(
                 frame_seq: job.frame_seq,
                 wire_bytes,
                 dirty_pixels: if failed { 0 } else { dst_rect.area_px() },
+                encode_duration,
                 encode_done_at,
+                disconnected: false,
                 compressor: job.compressor,
                 tile_cache: job.tile_cache,
                 synced: job.synced,

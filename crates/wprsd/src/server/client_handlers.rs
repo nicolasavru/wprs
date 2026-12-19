@@ -77,20 +77,68 @@ use smithay::wayland::shell::xdg::ToplevelStateSet;
 use smithay::wayland::shell::xdg::ToplevelSurface;
 use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
 
-use wprs_protocol::args;
-use wprs_protocol::args::DmabufMode;
 use crate::compositor_utils;
-use wprs_protocol::constants;
-use wprs_protocol::file_dnd;
-use speshka::filtering;
+use crate::proto_conv::ClientIdExt;
+use crate::proto_conv::ClientSurfaceExt;
+use crate::proto_conv::FromSmithay;
+use crate::proto_conv::IntoSmithay;
+use crate::proto_conv::TryFromSmithay;
+use crate::proto_conv::WlSurfaceIdExt;
+use crate::serial_map::SerialKind;
+use crate::server::AckOutcome;
+use crate::server::ActivePointerGesture;
+use crate::server::ClientSession;
+use crate::server::DeferredPriority;
+use crate::server::DrainedDirtySync;
+use crate::server::FrameAckTelemetry;
+use crate::server::LockedSurfaceState;
+use crate::server::PendingDamage;
+use crate::server::SessionSurfaceState;
+use crate::server::SurfacePriorityClass;
+use crate::server::TrackedSurfaceState;
+use crate::server::WprsServerState;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::DmabufBackend;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::DmabufReadRect;
+use crate::server::dmabuf::LocalDmabufServerState;
+use crate::server::dmabuf::LocalPassthroughDmabufGlobal;
+use crate::server::dmabuf::PlannedDmabufFeedbackTranche;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::WprsSyncobjState;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::open_drm_render_node_for_syncobj;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::plan_dmabuf_read_rect;
 use crate::server::dmabuf::plan_local_dmabuf_feedback_tranches;
 use crate::server::dmabuf::sanitize_local_dmabuf_host_caps;
+use crate::server::dmabuf::sanitize_local_dmabuf_tranches;
+use crate::server::fallback_fractional_scale;
+use crate::server::link_estimator::degraded_epoch_tick;
+use crate::server::presentation;
+#[cfg(feature = "dmabuf")]
+use crate::server::release_freed_heap_memory;
+use crate::server::smithay_handlers::EncodeBufferOutcome;
+use crate::server::smithay_handlers::ScanDamage;
+use crate::server::smithay_handlers::committed_subsurface_location;
+use crate::server::smithay_handlers::get_surface_z_order;
+use crate::server::smithay_handlers::sync_subsurface_role;
+use crate::server::touch::ServerTouchState;
+#[cfg(feature = "av1")]
+use crate::video::tracker::PendingVideoRefresh;
+use speshka::filtering;
+use wprs_protocol::args;
+use wprs_protocol::args::DmabufMode;
+use wprs_protocol::constants;
+use wprs_protocol::file_dnd;
 use wprs_protocol::pipe_pump;
 use wprs_protocol::prelude::*;
 use wprs_protocol::serialization::Capabilities;
 use wprs_protocol::serialization::ClientAttachInfo;
+use wprs_protocol::serialization::ClientId;
 use wprs_protocol::serialization::CompressionMode;
 use wprs_protocol::serialization::Event;
+use wprs_protocol::serialization::HostProtocolCaps;
 use wprs_protocol::serialization::LogTarget;
 use wprs_protocol::serialization::OpenUrlResult;
 use wprs_protocol::serialization::RecvType;
@@ -102,6 +150,7 @@ use wprs_protocol::serialization::decide_tile_cache_resume;
 use wprs_protocol::serialization::geometry::Point;
 use wprs_protocol::serialization::geometry::Rectangle as WprsRectangle;
 use wprs_protocol::serialization::wayland::BufferAssignment;
+use wprs_protocol::serialization::wayland::BufferMetadata;
 use wprs_protocol::serialization::wayland::ClientSurface;
 use wprs_protocol::serialization::wayland::CursorImage;
 use wprs_protocol::serialization::wayland::CursorImageStatus;
@@ -117,7 +166,9 @@ use wprs_protocol::serialization::wayland::KeyInner;
 use wprs_protocol::serialization::wayland::KeyState;
 use wprs_protocol::serialization::wayland::KeyboardEvent;
 use wprs_protocol::serialization::wayland::LocalDmabufHostCaps;
+use wprs_protocol::serialization::wayland::LocalDmabufSurfaceFeedback;
 use wprs_protocol::serialization::wayland::OutputEvent;
+use wprs_protocol::serialization::wayland::OutputPresentationFeedback;
 use wprs_protocol::serialization::wayland::PointerConstraintEvent;
 use wprs_protocol::serialization::wayland::PointerEvent;
 use wprs_protocol::serialization::wayland::PointerEventKind;
@@ -137,6 +188,7 @@ use wprs_protocol::serialization::wayland::SurfaceRequest;
 use wprs_protocol::serialization::wayland::SurfaceRequestPayload;
 use wprs_protocol::serialization::wayland::SurfaceState;
 use wprs_protocol::serialization::wayland::TextInputEvent;
+use wprs_protocol::serialization::wayland::Transform;
 use wprs_protocol::serialization::wayland::WlSurfaceId;
 use wprs_protocol::serialization::wayland::fractional_scale_to_f64;
 use wprs_protocol::serialization::xdg_shell::FullscreenState;
@@ -145,59 +197,9 @@ use wprs_protocol::serialization::xdg_shell::PopupConfigureKind;
 use wprs_protocol::serialization::xdg_shell::PopupEvent;
 use wprs_protocol::serialization::xdg_shell::ToplevelConfigure;
 use wprs_protocol::serialization::xdg_shell::ToplevelEvent;
-use crate::server::dmabuf::PlannedDmabufFeedbackTranche;
-use crate::server::dmabuf::sanitize_local_dmabuf_tranches;
-use wprs_protocol::serialization::ClientId;
-use wprs_protocol::serialization::HostProtocolCaps;
-use wprs_protocol::serialization::wayland::BufferMetadata;
-use wprs_protocol::serialization::wayland::LocalDmabufSurfaceFeedback;
-use wprs_protocol::serialization::wayland::Transform;
-use crate::server::AckOutcome;
-use crate::server::ActivePointerGesture;
-use crate::server::ClientSession;
-use crate::server::DeferredPriority;
-use crate::server::DrainedDirtySync;
-use crate::server::FrameAckTelemetry;
-use crate::server::LockedSurfaceState;
-use crate::server::PendingDamage;
-use crate::server::SessionSurfaceState;
-use crate::server::SurfacePriorityClass;
-use crate::server::TrackedSurfaceState;
-use crate::server::WprsServerState;
-#[cfg(feature = "dmabuf")]
-use crate::server::dmabuf::DmabufBackend;
-#[cfg(feature = "dmabuf")]
-use crate::server::dmabuf::DmabufReadRect;
-use crate::server::dmabuf::LocalDmabufServerState;
-use crate::server::dmabuf::LocalPassthroughDmabufGlobal;
-#[cfg(feature = "dmabuf")]
-use crate::server::dmabuf::WprsSyncobjState;
-#[cfg(feature = "dmabuf")]
-use crate::server::dmabuf::open_drm_render_node_for_syncobj;
-#[cfg(feature = "dmabuf")]
-use crate::server::dmabuf::plan_dmabuf_read_rect;
-use crate::server::fallback_fractional_scale;
-use crate::proto_conv::ClientSurfaceExt;
-use crate::proto_conv::FromSmithay;
-use crate::proto_conv::IntoSmithay;
-use crate::proto_conv::WlSurfaceIdExt;
-use crate::server::link_estimator::degraded_epoch_tick;
-use crate::proto_conv::ClientIdExt;
-use crate::proto_conv::TryFromSmithay;
-#[cfg(feature = "dmabuf")]
-use crate::server::release_freed_heap_memory;
-use crate::server::smithay_handlers::EncodeBufferOutcome;
-use crate::server::smithay_handlers::ScanDamage;
-use crate::server::smithay_handlers::committed_subsurface_location;
-use crate::server::smithay_handlers::get_surface_z_order;
-use crate::server::smithay_handlers::sync_subsurface_role;
-use crate::serial_map::SerialKind;
-use crate::server::touch::ServerTouchState;
 use wprs_protocol::systemd;
 use wprs_protocol::time::BootTime;
 use wprs_protocol::url_open;
-#[cfg(feature = "av1")]
-use crate::video::tracker::PendingVideoRefresh;
 
 /// Returns whether `keyboard`'s currently focused client holds at least one
 /// `wl_keyboard` object and every one of them is bound at version 10 or newer.
@@ -1914,6 +1916,7 @@ impl WprsServerState {
             },
             OutputEvent::Destroy(output) => {
                 let removed = self.outputs.remove(&output.id);
+                self.presentation_pacer.on_output_removed(output.id);
                 // Always prune `output.id` even if `Destroy` arrives before
                 // `zxdg_output_v1.done` unblocked `OutputEvent::New`.
                 self.remove_output_from_surfaces(
@@ -1932,6 +1935,42 @@ impl WprsServerState {
         };
 
         self.refresh_target_framerate();
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn handle_output_presentation_feedback(
+        &mut self,
+        feedback: OutputPresentationFeedback,
+    ) -> Result<()> {
+        if !feedback.has_valid_timestamp() {
+            warn!(
+                output_id = feedback.output_id,
+                tv_nsec = feedback.tv_nsec,
+                "Ignoring OutputPresentationFeedback with invalid tv_nsec."
+            );
+            return Ok(());
+        }
+        let now_ns = presentation::monotonic_now_ns();
+        let half_rtt_ns = self
+            .active_session()
+            .and_then(|s| s.link_estimator.min_rtt())
+            .map_or(0, |rtt| {
+                u64::try_from(rtt.as_nanos() / 2).unwrap_or(u64::MAX)
+            });
+        let estimated_host_vblank_ns = now_ns
+            .saturating_sub(u64::from(feedback.age_ns))
+            .saturating_sub(half_rtt_ns);
+        let fallback_refresh_mhz = self
+            .outputs
+            .get(&feedback.output_id)
+            .and_then(|(output, _)| output.current_mode())
+            .map(|mode| mode.refresh);
+        self.presentation_pacer.observe_host_presentation(
+            feedback,
+            estimated_host_vblank_ns,
+            fallback_refresh_mhz,
+        );
         Ok(())
     }
 
@@ -2349,8 +2388,13 @@ impl WprsServerState {
         self.clear_host_selections();
         self.data_device_state.selection.reset_peer_generations();
         self.reset_dnd_state();
+        self.release_all_pending_barriers();
+        let mut discarded_presentation = false;
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.discard_shadow = true;
+            if in_flight.presentation_feedback.take().is_some() {
+                discarded_presentation = true;
+            }
         }
         let Some(mut session) = self.session.take() else {
             self.teardown_local_dmabuf_session_globals();
@@ -2439,6 +2483,9 @@ impl WprsServerState {
         });
         self.compressor = compressor_ref;
         for (surface_id, surface_state) in session.surfaces.drain() {
+            if !surface_state.presentation.is_empty() {
+                discarded_presentation = true;
+            }
             if let Some(held) = surface_state.held_frame_callbacks {
                 self.schedule_or_fire_frame_callbacks(
                     held.surface,
@@ -2447,6 +2494,9 @@ impl WprsServerState {
                     held.ready_at,
                 );
             }
+        }
+        if discarded_presentation {
+            let _ = self.dh.flush_clients();
         }
         for (output, _) in self.outputs.values() {
             output.cleanup();
@@ -2561,6 +2611,7 @@ impl WprsServerState {
             if let Some(session) = self.session.as_mut() {
                 session.complete_initial_sync_surface(surface_id);
                 let _ = session.take_held_frame_callbacks(surface_id);
+                let _ = session.take_deferred_presentation_feedback(surface_id);
             }
             return;
         };
@@ -2568,6 +2619,7 @@ impl WprsServerState {
             if let Some(session) = self.session.as_mut() {
                 session.complete_initial_sync_surface(surface_id);
                 let _ = session.take_held_frame_callbacks(surface_id);
+                let _ = session.take_deferred_presentation_feedback(surface_id);
             }
             return;
         }
@@ -2587,7 +2639,9 @@ impl WprsServerState {
 
         enum DeferredFlushOutcome {
             Sent,
-            Skipped,
+            Skipped {
+                mapped: bool,
+            },
             #[cfg(feature = "dmabuf")]
             ReadbackInFlight,
         }
@@ -2596,12 +2650,12 @@ impl WprsServerState {
             &surface,
             |surface_data| -> Result<DeferredFlushOutcome> {
                 let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
-                    return Ok(DeferredFlushOutcome::Skipped);
+                    return Ok(DeferredFlushOutcome::Skipped { mapped: false });
                 };
                 let mut tracked_guard = locked_state.0.lock().unwrap();
                 let tracked = &mut *tracked_guard;
                 if !tracked.has_committed {
-                    return Ok(DeferredFlushOutcome::Skipped);
+                    return Ok(DeferredFlushOutcome::Skipped { mapped: false });
                 }
 
                 sync_subsurface_role(
@@ -2823,7 +2877,7 @@ impl WprsServerState {
                                 );
                                 tracked.state.buffer = None;
                                 self.invalidate_surface_shadow(surface_id);
-                                return Ok(DeferredFlushOutcome::Skipped);
+                                return Ok(DeferredFlushOutcome::Skipped { mapped: false });
                             }
                         },
                         Some(BufferAssignment::LocalShm(_)) => {
@@ -2849,7 +2903,9 @@ impl WprsServerState {
                     && pending_buffer_delta.is_none()
                     && !children_dirty
                 {
-                    return Ok(DeferredFlushOutcome::Skipped);
+                    return Ok(DeferredFlushOutcome::Skipped {
+                        mapped: tracked.state.buffer.is_some(),
+                    });
                 }
 
                 let client_surface = surface_state_to_send.client_surface();
@@ -2885,9 +2941,18 @@ impl WprsServerState {
                         &session.frame_backpressure,
                     );
                 }
-                self.release_held_frame_callbacks(surface_id);
+                let has_async_encode = self
+                    .encode_in_flight
+                    .as_ref()
+                    .is_some_and(|e| e.surface_id == surface_id);
+                self.complete_deferred_callbacks_and_presentation(
+                    &surface,
+                    surface_id,
+                    has_async_encode,
+                    true,
+                );
             },
-            Ok(DeferredFlushOutcome::Skipped) => {
+            Ok(DeferredFlushOutcome::Skipped { mapped }) => {
                 if let Some(session) = self.session.as_mut() {
                     session.complete_initial_sync_surface(surface_id);
                     session.sync_tree.record_commit(
@@ -2899,7 +2964,9 @@ impl WprsServerState {
                         &session.frame_backpressure,
                     );
                 }
-                self.release_held_frame_callbacks(surface_id);
+                self.complete_deferred_callbacks_and_presentation(
+                    &surface, surface_id, false, mapped,
+                );
             },
             #[cfg(feature = "dmabuf")]
             Ok(DeferredFlushOutcome::ReadbackInFlight) => {
@@ -2913,7 +2980,9 @@ impl WprsServerState {
                     session.sync_tree.restore_dirty(drained_dirty);
                 }
                 Err::<(), _>(err).log_and_ignore(loc!());
-                self.release_held_frame_callbacks(surface_id);
+                self.complete_deferred_callbacks_and_presentation(
+                    &surface, surface_id, false, false,
+                );
             },
         }
     }
@@ -4346,7 +4415,8 @@ impl WprsServerState {
                 popup_state.grab_serial = None;
             }
         });
-        for (_, (output, global_id)) in old_outputs {
+        for (output_id, (output, global_id)) in old_outputs {
+            self.presentation_pacer.on_output_removed(output_id);
             output.cleanup();
             self.retire_output_global(output, global_id);
         }
@@ -4992,6 +5062,9 @@ impl WprsServerState {
             self.session_mut().frame_backpressure.defer(surface_id);
             true
         } else {
+            if let Some(session) = self.session.as_mut() {
+                drop(session.take_deferred_presentation_feedback(surface_id));
+            }
             self.session_mut().complete_initial_sync_surface(surface_id);
             self.release_held_frame_callbacks(surface_id);
             self.maybe_emit_initial_sync_complete();
@@ -5123,6 +5196,7 @@ impl WprsServerState {
                 let was_paused = self.session_mut().set_surface_paused(surface_id, paused);
                 let subtree_ids = self.collect_surface_subtree_ids(surface_id);
                 if paused {
+                    let mut discarded_presentation = false;
                     for id in subtree_ids {
                         self.session_mut().drop_surface_video_encoder(id);
                         if let Some(in_flight) = &mut self.encode_in_flight
@@ -5130,6 +5204,13 @@ impl WprsServerState {
                         {
                             in_flight.mark_discard_video_encoder();
                         }
+                        if self.discard_surface_presentation_feedbacks(id) {
+                            discarded_presentation = true;
+                        }
+                        self.release_pending_barriers_for_surface(id);
+                    }
+                    if discarded_presentation {
+                        let _ = self.dh.flush_clients();
                     }
                     self.flush_paused_initial_sync_surfaces();
                 } else if was_paused {
@@ -5506,6 +5587,9 @@ impl WprsServerState {
                 Ok(())
             },
             RecvType::Object(Event::Output(output_event)) => self.handle_output(*output_event),
+            RecvType::Object(Event::OutputPresentationFeedback(feedback)) => {
+                self.handle_output_presentation_feedback(feedback)
+            },
             RecvType::Object(Event::Selection(selection_event)) => {
                 self.handle_selection_event(selection_event)
             },

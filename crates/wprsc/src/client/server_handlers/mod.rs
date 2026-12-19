@@ -204,6 +204,8 @@ impl WprsClientState {
                 if let Some(surface) = remote_client.surfaces.get_mut(&surface_id) {
                     surface.clear_host_alpha_modifier();
                     surface.clear_host_tearing_control();
+                    surface.clear_host_fifo();
+                    surface.clear_host_commit_timer();
                     surface.clear_staged_playout();
                     surface.clear_host_background_effect();
                     surface.clear_host_syncobj_surface();

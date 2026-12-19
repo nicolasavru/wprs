@@ -409,6 +409,10 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub enum Event {
     Output(Box<wayland::OutputEvent>),
+    /// Host `wp_presentation_feedback.presented` scanout phase and VRR/refresh
+    /// sample forwarded by `wprsc` so `wprsd` can phase-lock its virtual vblank
+    /// grid (`±0.25 ms/frame` PLL slew) and propagate VRR (`refresh_ns == 0`).
+    OutputPresentationFeedback(wayland::OutputPresentationFeedback),
     PointerFrame(Vec<wayland::PointerEvent>),
     PointerRelativeMotion(wayland::PointerRelativeMotionEvent),
     PointerGesture(wayland::PointerGestureEvent),
@@ -934,6 +938,15 @@ fn validate_archived_surface_state(state: &wayland::ArchivedSurfaceState) -> Res
     if let Some(vp) = state.viewport_state.as_ref() {
         validate_archived_viewport(vp)?;
     }
+    if let Some(delay_ns) = state.commit_timing_delay_ns.as_ref()
+        && delay_ns.to_native() > wayland::MAX_COMMIT_TIMING_DELAY_NS
+    {
+        bail!(
+            "Wire SurfaceState.commit_timing_delay_ns {} exceeds MAX_COMMIT_TIMING_DELAY_NS ({}).",
+            delay_ns.to_native(),
+            wayland::MAX_COMMIT_TIMING_DELAY_NS
+        );
+    }
     if let Some(wayland::ArchivedRole::XdgToplevel(tl)) = state.role.as_ref() {
         validate_opt_wire_str(
             "XdgToplevelState.title",
@@ -1432,6 +1445,15 @@ fn validate_archived_event(archived: &ArchivedEvent) -> Result<()> {
             | wayland::ArchivedOutputEvent::Destroy(info) => validate_archived_output_info(info)?,
             wayland::ArchivedOutputEvent::SyncComplete => {},
         },
+        ArchivedEvent::OutputPresentationFeedback(fb) => {
+            if fb.tv_nsec.to_native() > wayland::MAX_VALID_TV_NSEC {
+                bail!(
+                    "Wire OutputPresentationFeedback.tv_nsec {} exceeds MAX_VALID_TV_NSEC ({}).",
+                    fb.tv_nsec.to_native(),
+                    wayland::MAX_VALID_TV_NSEC
+                );
+            }
+        },
         ArchivedEvent::PointerFrame(events) => {
             if events.len() > MAX_WIRE_POINTER_FRAME_EVENTS {
                 bail!(
@@ -1854,6 +1876,7 @@ impl Serializable for Event {
             // atomic/notify path (`High` stays strictly reserved for messages
             // eligible to preempt mid-`RawBuffer` at tile boundaries).
             Self::Output(_)
+            | Self::OutputPresentationFeedback(_)
             | Self::PointerFrame(_)
             | Self::PointerRelativeMotion(_)
             | Self::PointerGesture(_)
@@ -1902,6 +1925,7 @@ impl Serializable for Event {
             // `commit_string` behind a following keystroke.
             Self::Heartbeat { .. }
             | Self::FrameAck { .. }
+            | Self::OutputPresentationFeedback(_)
             | Self::PointerFrame(_)
             | Self::PointerRelativeMotion(_)
             | Self::PointerGesture(_)
@@ -1972,6 +1996,12 @@ impl Serializable for Event {
 
     fn try_coalesce(&mut self, newer: Self) -> std::result::Result<(), Self> {
         match (self, newer) {
+            (Self::OutputPresentationFeedback(older), Self::OutputPresentationFeedback(newer))
+                if older.output_id == newer.output_id =>
+            {
+                *older = newer;
+                Ok(())
+            },
             (Self::PointerFrame(older_evs), Self::PointerFrame(newer_evs)) => {
                 if let (Some(older_sid), Some(newer_sid)) = (
                     single_surface_motion_only(older_evs),
