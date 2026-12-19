@@ -235,6 +235,7 @@ pub enum CompressionModeRemote {
         #[rkyv(with = JpegSubsampRemote)]
         subsamp: JpegSubsamp,
     },
+    Video,
 }
 
 impl From<CompressionModeRemote> for CompressionMode {
@@ -243,6 +244,7 @@ impl From<CompressionModeRemote> for CompressionMode {
         match remote {
             CompressionModeRemote::Lossless => Self::Lossless,
             CompressionModeRemote::Hybrid { quality, subsamp } => Self::Hybrid { quality, subsamp },
+            CompressionModeRemote::Video => Self::Video,
         }
     }
 }
@@ -465,6 +467,7 @@ pub mod serde_compression_mode {
             #[serde(with = "super::serde_jpeg_subsamp")]
             subsamp: JpegSubsamp,
         },
+        Video,
     }
 
     pub fn serialize<S: Serializer>(

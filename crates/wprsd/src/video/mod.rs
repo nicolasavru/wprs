@@ -17,6 +17,7 @@
 //! classification / ABR control.
 
 pub mod motion;
+pub mod pool;
 #[cfg(feature = "av1")]
 pub mod svt_av1;
 pub mod tracker;

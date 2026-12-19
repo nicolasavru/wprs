@@ -183,6 +183,8 @@ pub struct WebClientConfig {
     pub refresh_rate_mhz: i32,
     #[serde(default)]
     pub av1_supported: bool,
+    #[serde(default)]
+    pub video_only: bool,
     #[serde(default = "default_l2_mib")]
     pub tile_cache_l2_mib: u32,
     #[serde(default = "default_l1_mib")]
@@ -231,6 +233,7 @@ impl Default for WebClientConfig {
             scale_factor: default_scale_factor(),
             refresh_rate_mhz: default_refresh_rate_mhz(),
             av1_supported: false,
+            video_only: false,
             tile_cache_l2_mib: default_l2_mib(),
             tile_cache_l1_mib: default_l1_mib(),
             parallel_workers: false,
@@ -684,6 +687,9 @@ pub struct WebClient {
 
 impl WebClient {
     pub fn new(mut config: WebClientConfig) -> Result<Self> {
+        if config.video_only && !config.av1_supported {
+            bail!("Invalid WebClientConfig: video_only requires av1_supported to be true.");
+        }
         config.viewport_width = config.viewport_width.max(320);
         config.viewport_height = config.viewport_height.max(240);
         config.scale_factor = sanitize_scale_factor(config.scale_factor);
@@ -751,6 +757,9 @@ impl WebClient {
     /// [`Self::start_handshake`] can advertise a valid
     /// [`TileCacheResumeToken`] (`9d` / `R7`).
     pub fn reset_for_reconnect(&mut self, mut config: WebClientConfig) -> Result<()> {
+        if config.video_only && !config.av1_supported {
+            bail!("Invalid WebClientConfig: video_only requires av1_supported to be true.");
+        }
         config.viewport_width = config.viewport_width.max(320);
         config.viewport_height = config.viewport_height.max(240);
         config.scale_factor = sanitize_scale_factor(config.scale_factor);
@@ -854,7 +863,8 @@ impl WebClient {
             resume_token,
             l2_cfg,
             video_codecs,
-        );
+        )
+        .with_video_only(self.config.video_only);
         self.wire_writer.write_client_handshake(&hs)
     }
 

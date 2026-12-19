@@ -605,6 +605,11 @@ fn test_compression_mode_rkyv_bytecheck_and_serde() {
     let decoded: Event = rkyv::from_bytes::<_, rancor::Error>(&bytes).unwrap();
     assert_eq!(decoded, event);
 
+    let video_event = Event::SetCompressionMode(CompressionMode::Video);
+    let video_bytes = rkyv::to_bytes::<rancor::Error>(&video_event).unwrap();
+    let decoded_video: Event = rkyv::from_bytes::<_, rancor::Error>(&video_bytes).unwrap();
+    assert_eq!(decoded_video, video_event);
+
     let q_idx = bytes
         .iter()
         .position(|&b| b == sentinel_q)
@@ -666,6 +671,16 @@ fn test_compression_mode_rkyv_bytecheck_and_serde() {
     assert_eq!(omitted.opt_quality, None);
     assert_eq!(omitted.opt_subsamp, None);
     assert_eq!(omitted.mode, CompressionMode::Lossless);
+
+    let video_ron: SerdeProbe = ron_opts
+        .from_str("(quality: 90, subsamp: Sub444, mode: Video)")
+        .unwrap();
+    assert_eq!(video_ron.mode, CompressionMode::Video);
+    let video_json = serde_json::to_string(&video_ron).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SerdeProbe>(&video_json).unwrap(),
+        video_ron
+    );
 }
 
 #[test]

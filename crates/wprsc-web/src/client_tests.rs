@@ -2101,3 +2101,52 @@ fn vram_l1_wgsl_matches_cpu_client_digest_on_real_speshka_stream() {
         "expected CMD_COPY_FROM_L1 on tab-switch back to frame_a, got {ops3:?}"
     );
 }
+
+#[test]
+fn video_only_config_handshake_and_validation() {
+    // Reject `video_only: true` when `av1_supported: false`.
+    assert!(
+        WebClient::new(WebClientConfig {
+            av1_supported: false,
+            video_only: true,
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // Default `video_only` is `false` even when `av1_supported: true`.
+    let mut default_av1 = WebClient::new(WebClientConfig {
+        av1_supported: true,
+        ..Default::default()
+    })
+    .unwrap();
+    default_av1.start_handshake().unwrap();
+    let default_wire = default_av1.take_outbound();
+    let default_hs = ClientHandshake::read_from(&mut default_wire.as_slice()).unwrap();
+    assert_eq!(default_hs.supported_video_codecs, vec![VideoCodec::Av1]);
+    assert!(!default_hs.video_only);
+
+    // Reject invalid `video_only: true` on `reset_for_reconnect` too.
+    assert!(
+        default_av1
+            .reset_for_reconnect(WebClientConfig {
+                av1_supported: false,
+                video_only: true,
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    // Explicit `video_only: true` with `av1_supported: true` sets the handshake flag.
+    let mut video_only_client = WebClient::new(WebClientConfig {
+        av1_supported: true,
+        video_only: true,
+        ..Default::default()
+    })
+    .unwrap();
+    video_only_client.start_handshake().unwrap();
+    let vo_wire = video_only_client.take_outbound();
+    let vo_hs = ClientHandshake::read_from(&mut vo_wire.as_slice()).unwrap();
+    assert_eq!(vo_hs.supported_video_codecs, vec![VideoCodec::Av1]);
+    assert!(vo_hs.video_only);
+}

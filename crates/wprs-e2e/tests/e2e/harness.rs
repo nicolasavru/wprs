@@ -727,6 +727,7 @@ impl WprscNode {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn connect_endpoint_with_options(
         endpoint: &TransportEndpoint,
         allow_insecure_tcp: bool,
@@ -734,6 +735,7 @@ impl WprscNode {
         options: ClientOptions,
         supported_video_codecs: Vec<VideoCodec>,
         allow_local_shm: bool,
+        video_only: bool,
     ) -> (Self, Client) {
         let connect_options = ClientConnectOptions {
             force: true,
@@ -741,6 +743,7 @@ impl WprscNode {
             cache_resume: TileCacheResumeToken::NONE,
             supported_video_codecs,
             allow_local_shm,
+            video_only,
         };
         Self::try_connect_endpoint_with_tcp_policy(
             endpoint,
@@ -766,6 +769,7 @@ impl WprscNode {
             options,
             video::supported_video_codecs(),
             allow_local_shm,
+            false,
         )
     }
 
@@ -784,6 +788,7 @@ impl WprscNode {
         options: ClientOptions,
         supported_video_codecs: Vec<VideoCodec>,
         allow_local_shm: bool,
+        video_only: bool,
     ) -> (Self, Client) {
         let endpoint = TransportEndpoint::Unix(socket_path.to_path_buf());
         Self::connect_endpoint_with_options(
@@ -793,6 +798,7 @@ impl WprscNode {
             options,
             supported_video_codecs,
             allow_local_shm,
+            video_only,
         )
     }
     /// Starts `wprsc`'s control socket listener wired to this node's
@@ -953,6 +959,7 @@ impl Drop for WanThrottleProxy {
 pub struct E2eConfig {
     pub supported_video_codecs: Vec<VideoCodec>,
     pub allow_local_shm: bool,
+    pub video_only: bool,
     pub dmabuf_config: DmabufConfig,
 }
 
@@ -961,6 +968,7 @@ impl Default for E2eConfig {
         Self {
             supported_video_codecs: video::supported_video_codecs(),
             allow_local_shm: false,
+            video_only: false,
             dmabuf_config: DmabufConfig::off(),
         }
     }
@@ -1131,6 +1139,7 @@ impl E2eHarness {
         use_wan_proxy: bool,
         allow_local_shm: bool,
         use_raw_byte_proxy: bool,
+        video_only: bool,
         dmabuf_config: DmabufConfig,
     ) -> Self {
         let temp_dir = TempSocketDir::new(tag);
@@ -1170,6 +1179,7 @@ impl E2eHarness {
             options,
             supported_video_codecs,
             allow_local_shm,
+            video_only,
         );
 
         let mut harness = Self {
@@ -1212,6 +1222,7 @@ impl E2eHarness {
             false,
             config.allow_local_shm,
             false,
+            config.video_only,
             config.dmabuf_config,
         )
     }
@@ -1246,6 +1257,7 @@ impl E2eHarness {
             false,
             config.allow_local_shm,
             true,
+            config.video_only,
             config.dmabuf_config,
         )
     }
@@ -1259,6 +1271,7 @@ impl E2eHarness {
             host,
             true,
             video::supported_video_codecs(),
+            false,
             false,
             false,
             false,
@@ -1283,6 +1296,7 @@ impl E2eHarness {
             false,
             false,
             false,
+            false,
             DmabufConfig::off(),
         )
     }
@@ -1296,6 +1310,7 @@ impl E2eHarness {
             host,
             false,
             video::supported_video_codecs(),
+            false,
             false,
             false,
             false,
@@ -1313,6 +1328,7 @@ impl E2eHarness {
             true,
             video::supported_video_codecs(),
             true,
+            false,
             false,
             false,
             DmabufConfig::off(),
@@ -1339,6 +1355,7 @@ impl E2eHarness {
             MockHost::new(),
             true,
             video::supported_video_codecs(),
+            false,
             false,
             false,
             false,
@@ -1402,6 +1419,7 @@ impl E2eHarness {
             None,
             config.allow_local_shm,
             config.supported_video_codecs,
+            config.video_only,
             config.dmabuf_config,
         )
     }
@@ -1423,6 +1441,7 @@ impl E2eHarness {
             server_state_dir,
             false,
             video::supported_video_codecs(),
+            false,
             DmabufConfig::off(),
         )
     }
@@ -1448,6 +1467,7 @@ impl E2eHarness {
             None,
             config.allow_local_shm,
             config.supported_video_codecs,
+            config.video_only,
             config.dmabuf_config,
         )
     }
@@ -1512,6 +1532,7 @@ impl E2eHarness {
                 cache_resume: TileCacheResumeToken::NONE,
                 allow_local_shm: config.allow_local_shm,
                 supported_video_codecs: config.supported_video_codecs,
+                video_only: config.video_only,
             },
             auto_reconnect,
         )
@@ -1556,6 +1577,7 @@ impl E2eHarness {
         server_state_dir: Option<PathBuf>,
         allow_local_shm: bool,
         supported_video_codecs: Vec<VideoCodec>,
+        video_only: bool,
         dmabuf_config: DmabufConfig,
     ) -> Self {
         let temp_dir = TempSocketDir::new(tag);
@@ -1571,6 +1593,7 @@ impl E2eHarness {
             server_state_dir,
             allow_local_shm,
             supported_video_codecs,
+            video_only,
             dmabuf_config,
         )
     }
@@ -1587,6 +1610,7 @@ impl E2eHarness {
         server_state_dir: Option<PathBuf>,
         allow_local_shm: bool,
         supported_video_codecs: Vec<VideoCodec>,
+        video_only: bool,
         dmabuf_config: DmabufConfig,
     ) -> Self {
         let temp_dir = TempSocketDir::new(tag);
@@ -1601,6 +1625,7 @@ impl E2eHarness {
             server_state_dir,
             allow_local_shm,
             supported_video_codecs,
+            video_only,
             dmabuf_config,
         )
     }
@@ -1617,6 +1642,7 @@ impl E2eHarness {
         server_state_dir: Option<PathBuf>,
         allow_local_shm: bool,
         supported_video_codecs: Vec<VideoCodec>,
+        video_only: bool,
         dmabuf_config: DmabufConfig,
     ) -> Self {
         let expected_mode = options.compression_mode;
@@ -1651,6 +1677,7 @@ impl E2eHarness {
                 cache_resume: TileCacheResumeToken::NONE,
                 supported_video_codecs,
                 allow_local_shm,
+                video_only,
             },
             auto_reconnect,
             standby_on_displace: false,
@@ -1707,6 +1734,7 @@ impl E2eHarness {
                 cache_resume: TileCacheResumeToken::NONE,
                 allow_local_shm: false,
                 supported_video_codecs: video::supported_video_codecs(),
+                video_only: false,
             },
             auto_reconnect: true,
             standby_on_displace: true,
@@ -1888,6 +1916,7 @@ impl E2eHarness {
                 cache_resume: TileCacheResumeToken::NONE,
                 allow_local_shm: true,
                 supported_video_codecs: video::supported_video_codecs(),
+                video_only: false,
             },
             false,
         )

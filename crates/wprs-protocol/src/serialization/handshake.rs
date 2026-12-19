@@ -47,7 +47,9 @@ pub const HANDSHAKE_MAGIC: [u8; 4] = *b"WPRS";
 pub const HANDSHAKE_PROTOCOL_VERSION: u8 = 2;
 pub const HANDSHAKE_FLAG_FORCE: u8 = 0x01;
 pub const HANDSHAKE_FLAG_LOCAL_SHM: u8 = 0x02;
-pub const HANDSHAKE_FLAGS_VALID: u8 = HANDSHAKE_FLAG_FORCE | HANDSHAKE_FLAG_LOCAL_SHM;
+pub const HANDSHAKE_FLAG_VIDEO_ONLY: u8 = 0x04;
+pub const HANDSHAKE_FLAGS_VALID: u8 =
+    HANDSHAKE_FLAG_FORCE | HANDSHAKE_FLAG_LOCAL_SHM | HANDSHAKE_FLAG_VIDEO_ONLY;
 pub const HANDSHAKE_SERVER_FLAG_LOCAL_SHM_PROBE: u8 = 0x01;
 pub const HANDSHAKE_SERVER_FLAGS_VALID: u8 = HANDSHAKE_SERVER_FLAG_LOCAL_SHM_PROBE;
 const HANDSHAKE_HEADER_LEN: usize = 8;
@@ -262,6 +264,9 @@ pub struct ClientAttachInfo {
     /// `true` when the peer connected over `AF_VSOCK` (used to enable
     /// `LinkEstimator::set_force_fast_link` immediately without warmup).
     pub is_vsock: bool,
+    /// Whether the connected client requested video-only behavior (suppressing
+    /// idle lossless `speshka` refreshes on video-encoded surfaces).
+    pub video_only: bool,
 }
 
 impl Default for ClientAttachInfo {
@@ -273,6 +278,7 @@ impl Default for ClientAttachInfo {
             #[cfg(not(target_arch = "wasm32"))]
             local_fd_channel: None,
             is_vsock: false,
+            video_only: false,
         }
     }
 }
@@ -295,6 +301,10 @@ pub struct ClientConnectOptions {
     /// Whether to request same-kernel `SCM_RIGHTS` `wl_shm` passthrough during
     /// handshake (default: `true` on Linux, `false` elsewhere).
     pub allow_local_shm: bool,
+    /// Whether to advertise the `video_only` capability during handshake so
+    /// `wprsd` skips idle lossless `speshka` refreshes on video-encoded
+    /// surfaces (requires at least one entry in `supported_video_codecs`).
+    pub video_only: bool,
 }
 
 impl Default for ClientConnectOptions {
@@ -305,6 +315,7 @@ impl Default for ClientConnectOptions {
             cache_resume: TileCacheResumeToken::NONE,
             supported_video_codecs: Vec::new(),
             allow_local_shm: cfg!(target_os = "linux"),
+            video_only: false,
         }
     }
 }
@@ -390,6 +401,7 @@ pub enum HandshakeStatus {
 pub struct ClientHandshake {
     pub force: bool,
     pub local_shm: bool,
+    pub video_only: bool,
     pub version: String,
     pub cache_resume: TileCacheResumeToken,
     pub tile_cache_l2: TileCacheConfig,
@@ -496,6 +508,7 @@ impl ClientHandshake {
         Self {
             force,
             local_shm,
+            video_only: false,
             version: version.into(),
             cache_resume,
             tile_cache_l2,
@@ -503,15 +516,29 @@ impl ClientHandshake {
         }
     }
 
+    #[inline]
+    pub const fn with_video_only(mut self, video_only: bool) -> Self {
+        self.video_only = video_only;
+        self
+    }
+
     pub fn write_to<W: Write>(&self, stream: &mut W) -> Result<()> {
         self.tile_cache_l2.validate().location(loc!())?;
         validate_handshake_video_codecs(&self.supported_video_codecs).location(loc!())?;
+        if self.video_only && self.supported_video_codecs.is_empty() {
+            bail!(
+                "Invalid client handshake: video_only requires at least one supported video codec."
+            );
+        }
         let mut flags = 0u8;
         if self.force {
             flags |= HANDSHAKE_FLAG_FORCE;
         }
         if self.local_shm {
             flags |= HANDSHAKE_FLAG_LOCAL_SHM;
+        }
+        if self.video_only {
+            flags |= HANDSHAKE_FLAG_VIDEO_ONLY;
         }
         let trailer_len = CLIENT_HANDSHAKE_FIXED_TRAILER_LEN + self.supported_video_codecs.len();
         let mut trailer = [0u8; MAX_CLIENT_HANDSHAKE_TRAILER_LEN];
@@ -567,9 +594,16 @@ impl ClientHandshake {
             }
             supported_video_codecs.push(codec);
         }
+        let video_only = (flags & HANDSHAKE_FLAG_VIDEO_ONLY) != 0;
+        if video_only && supported_video_codecs.is_empty() {
+            bail!(
+                "Invalid client handshake: video_only requires at least one supported video codec."
+            );
+        }
         Ok(Self {
             force: (flags & HANDSHAKE_FLAG_FORCE) != 0,
             local_shm: (flags & HANDSHAKE_FLAG_LOCAL_SHM) != 0,
+            video_only,
             version,
             cache_resume,
             tile_cache_l2,
