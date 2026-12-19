@@ -25,12 +25,21 @@ use anyhow::bail;
 use audiofwd::client::ClientConfig;
 use audiofwd::client::PulseCliMicInputFactory;
 use audiofwd::client::run_client;
+#[cfg(feature = "quic")]
+use audiofwd::client::run_client_with_connector;
 use audiofwd::codec::ChannelLayout;
 use audiofwd::codec::MAX_PLC_FRAMES;
 use audiofwd::codec::OpusAudioDecoder;
 use audiofwd::jitter::DEFAULT_MAX_JITTER_FRAMES;
 use audiofwd::jitter::DEFAULT_MIN_JITTER_FRAMES;
 use audiofwd::jitter::JitterConfig;
+use audiofwd::pipewire::AudioBackend;
+use audiofwd::pipewire::AudioPlaybackSink;
+use audiofwd::pipewire::PipeWireMicInputFactory;
+use audiofwd::pipewire::PipeWirePlayback;
+use audiofwd::pipewire::ResolvedBackend;
+use audiofwd::pipewire::SelectedMicInputFactory;
+use audiofwd::pipewire::resolve_backend;
 use audiofwd::protocol::DEFAULT_MIC_BITRATE_KBPS;
 use audiofwd::protocol::FRAME_DURATION_MS;
 use audiofwd::protocol::FrameDuration;
@@ -39,6 +48,12 @@ use audiofwd::protocol::MIN_BITRATE_KBPS;
 use audiofwd::protocol::is_valid_bitrate_kbps;
 use audiofwd::pulse::PulseCliPlayback;
 use audiofwd::pulse::validate_pulse_device;
+#[cfg(feature = "quic")]
+use audiofwd::quic::QuicAudioClientBridge;
+#[cfg(feature = "quic")]
+use audiofwd::quic::format_endpoint_id;
+#[cfg(feature = "quic")]
+use audiofwd::quic::parse_quic_connect_target;
 use audiofwd::systemd::default_socket_path;
 use clap::ArgAction;
 use clap::Parser;
@@ -46,6 +61,8 @@ use nix::sys::signal::SigSet;
 use nix::sys::signal::Signal;
 use nix::sys::signalfd::SfdFlags;
 use nix::sys::signalfd::SignalFd;
+#[cfg(feature = "quic")]
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(test)]
@@ -103,7 +120,7 @@ fn build_jitter_config(
 #[command(
     name = "audiofwd",
     version,
-    about = "Play Opus audio forwarded from a remote audiofwdd Unix socket"
+    about = "Play Opus audio forwarded from a remote audiofwdd Unix socket or QUIC endpoint"
 )]
 struct Args {
     /// Unix socket path connected (locally or via SSH `-L`) to `audiofwdd`
@@ -111,7 +128,12 @@ struct Args {
     #[arg(short, long, env = "AUDIOFWD_SOCKET")]
     socket: Option<PathBuf>,
 
-    /// Optional local PulseAudio/PipeWire playback sink name passed to `pacat`.
+    /// Audio playback/capture backend (`auto`, `pipewire`, or `pulse`; default
+    /// `auto` prefers in-process PipeWire and falls back to PulseAudio CLI).
+    #[arg(long, value_enum, default_value_t = AudioBackend::Auto, env = "AUDIOFWD_BACKEND")]
+    backend: AudioBackend,
+
+    /// Optional local PulseAudio/PipeWire playback sink name.
     #[arg(long)]
     device: Option<String>,
 
@@ -167,8 +189,8 @@ struct Args {
     )]
     mic: bool,
 
-    /// Optional local PulseAudio/PipeWire capture source name passed to `parec`
-    /// when `--mic` is enabled (defaults to system default source).
+    /// Optional local PulseAudio/PipeWire capture source name when `--mic` is
+    /// enabled (defaults to system default source).
     #[arg(long)]
     mic_device: Option<String>,
 
@@ -190,6 +212,18 @@ struct Args {
         action = ArgAction::Set,
     )]
     mic_dtx: bool,
+
+    /// Connect directly to a remote `audiofwdd` over mutually authenticated
+    /// `iroh` QUIC (`<ENDPOINT_ID>@<HOST:PORT>`, `wprs/audio/1`).
+    #[cfg(feature = "quic")]
+    #[arg(long, conflicts_with = "socket", env = "AUDIOFWD_QUIC_CONNECT")]
+    quic_connect: Option<String>,
+
+    /// Path to persistent `0o600` Ed25519 QUIC client private key
+    /// (defaults to `$XDG_STATE_HOME/audiofwd/quic-client.key`).
+    #[cfg(feature = "quic")]
+    #[arg(long, env = "AUDIOFWD_QUIC_KEY")]
+    quic_key: Option<PathBuf>,
 
     /// Log level filter (error, warn, info, debug, trace).
     #[arg(long, default_value = "info")]
@@ -214,17 +248,47 @@ fn setup_shutdown_signalfd() -> Result<SignalFd> {
         .context("Failed to create signalfd for SIGINT/SIGTERM.")
 }
 
+fn build_playback_sink(
+    resolved: ResolvedBackend,
+    device: Option<String>,
+) -> Result<AudioPlaybackSink> {
+    match resolved {
+        ResolvedBackend::PipeWire => Ok(AudioPlaybackSink::PipeWire(PipeWirePlayback::try_new(
+            device,
+            ChannelLayout::Stereo,
+        )?)),
+        ResolvedBackend::Pulse => Ok(AudioPlaybackSink::Pulse(PulseCliPlayback::try_new(
+            device,
+            ChannelLayout::Stereo,
+        )?)),
+    }
+}
+
+fn build_mic_input_factory(
+    resolved: ResolvedBackend,
+    mic_device: Option<String>,
+) -> Result<SelectedMicInputFactory> {
+    match resolved {
+        ResolvedBackend::PipeWire => Ok(SelectedMicInputFactory::PipeWire(
+            PipeWireMicInputFactory::try_new(mic_device)?,
+        )),
+        ResolvedBackend::Pulse => Ok(SelectedMicInputFactory::Pulse(
+            PulseCliMicInputFactory::try_new(mic_device)?,
+        )),
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     init_logging(&args.log_level);
 
     let frame_duration = args.frame_ms.unwrap_or(FrameDuration::Ms20);
     let jitter = build_jitter_config(args.min_jitter_ms, args.max_jitter_ms, frame_duration)?;
-    let socket_path = args.socket.unwrap_or_else(default_socket_path);
-    let playback = PulseCliPlayback::try_new(args.device, ChannelLayout::Stereo)?;
+    let resolved_backend = resolve_backend(args.backend)?;
+    let playback = build_playback_sink(resolved_backend, args.device)?;
     let decoder = OpusAudioDecoder::try_new(ChannelLayout::Stereo)?;
     let mic_factory = if args.mic {
-        Some(PulseCliMicInputFactory::try_new(args.mic_device)?)
+        Some(build_mic_input_factory(resolved_backend, args.mic_device)?)
     } else {
         if let Some(dev) = &args.mic_device {
             validate_pulse_device(dev)?;
@@ -247,6 +311,27 @@ fn main() -> Result<()> {
         ..ClientConfig::default()
     };
 
+    #[cfg(feature = "quic")]
+    if let Some(raw_target) = args.quic_connect {
+        let target = parse_quic_connect_target(&raw_target)?;
+        let bridge = QuicAudioClientBridge::load(args.quic_key.as_deref(), target.clone())?;
+        info!(
+            endpoint_id = %format_endpoint_id(bridge.endpoint_id()),
+            target = %target,
+            "Connecting to audiofwdd over QUIC (wprs/audio/1).",
+        );
+        return run_client_with_connector(
+            &target.to_string(),
+            || bridge.connect(),
+            config,
+            decoder,
+            playback,
+            mic_factory.as_ref(),
+            signal_fd.as_fd(),
+        );
+    }
+
+    let socket_path = args.socket.unwrap_or_else(default_socket_path);
     run_client(
         &socket_path,
         config,

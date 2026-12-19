@@ -103,4 +103,40 @@ fn cli_args_parse_defaults_and_overrides() {
     assert!(Args::try_parse_from(["audiofwd", "--bitrate-kbps", "10"]).is_err());
     assert!(Args::try_parse_from(["audiofwd", "--mic-bitrate-kbps", "8"]).is_err());
     assert!(Args::try_parse_from(["audiofwd", "--frame-ms", "15"]).is_err());
+
+    assert_eq!(defaults.backend, AudioBackend::Auto);
+    let pw = Args::try_parse_from(["audiofwd", "--backend", "pipewire"]).unwrap();
+    assert_eq!(pw.backend, AudioBackend::PipeWire);
+    let pulse = Args::try_parse_from(["audiofwd", "--backend", "pulse"]).unwrap();
+    assert_eq!(pulse.backend, AudioBackend::Pulse);
+    assert!(Args::try_parse_from(["audiofwd", "--backend", "alsa"]).is_err());
+
+    #[cfg(feature = "quic")]
+    {
+        assert_eq!(defaults.quic_connect, None);
+        assert_eq!(defaults.quic_key, None);
+        let dummy_id = "00".repeat(32);
+        let target = format!("{dummy_id}@127.0.0.1:4433");
+        let quic_args = Args::try_parse_from([
+            "audiofwd",
+            "--quic-connect",
+            &target,
+            "--quic-key",
+            "/tmp/client.key",
+        ])
+        .unwrap();
+        assert_eq!(quic_args.quic_connect.as_deref(), Some(target.as_str()));
+        assert_eq!(quic_args.quic_key, Some(PathBuf::from("/tmp/client.key")));
+        // --quic-connect and --socket conflict cleanly.
+        assert!(
+            Args::try_parse_from([
+                "audiofwd",
+                "--socket",
+                "/tmp/audio.sock",
+                "--quic-connect",
+                &target,
+            ])
+            .is_err()
+        );
+    }
 }
