@@ -1,0 +1,265 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Compile with:
+//   glslangValidator --target-env vulkan1.2 -V -o coarse_me_vote.spv coarse_me_vote.comp
+
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+const uint PROBE_FLAG_ACTIVE = 1u << 0u;
+const uint PROBE_FLAG_VALID = 1u << 1u;
+
+struct MotionResultGpu {
+    uint valid;
+    int dx;
+    int dy;
+    uint src_x;
+    uint src_y;
+    uint dst_x;
+    uint dst_y;
+    uint w;
+    uint h;
+    uint match_ratio_x1000;
+    uint near_match_x1000;
+    uint coherent_motion;
+};
+
+struct ProbeVoteGpu {
+    int cdx;
+    int cdy;
+    uint sad;
+    uint flags;
+};
+
+layout(push_constant) uniform CoarseMePushConstants {
+    uint luma_w;
+    uint luma_h;
+    uint luma_stride_words;
+    uint probe_w;
+    uint probe_h;
+    uint search_r;
+    uint probe_cols;
+    uint probe_rows;
+    uint min_changed_blocks;
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer PrevLumaBuffer {
+    uint prev_luma[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer CurrLumaBuffer {
+    uint curr_luma[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer MeControlBuffer {
+    uint copy_dispatch_x;
+    uint copy_dispatch_y;
+    uint copy_dispatch_z;
+    uint changed_blocks;
+    MotionResultGpu motion;
+} me_ctrl;
+
+layout(set = 0, binding = 3, std430) writeonly buffer ProbeVotesBuffer {
+    ProbeVoteGpu probe_votes[];
+};
+
+// Max halo = (16 + 2*16)^2 = 48 * 48 = 2304 uints (9216 B); total shared
+// memory = 14336 B (< 16384 B Vulkan 1.2 mandatory minimum).
+shared uint s_prev[2304];
+shared uint s_curr[256];
+shared uint s_red_a[256];
+shared uint s_red_b[256];
+shared int s_red_dx[256];
+shared int s_red_dy[256];
+shared uint s_zero_sad;
+shared uint s_probe_skip;
+
+uint load_prev(uint x, uint y) {
+    uint word = prev_luma[y * pc.luma_stride_words + (x >> 2u)];
+    return (word >> ((x & 3u) * 8u)) & 0xFFu;
+}
+
+uint load_curr(uint x, uint y) {
+    uint word = curr_luma[y * pc.luma_stride_words + (x >> 2u)];
+    return (word >> ((x & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint probe_idx = gl_WorkGroupID.x;
+    uint probe_count = pc.probe_cols * pc.probe_rows;
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    if (probe_idx >= probe_count) {
+        return;
+    }
+
+    if (me_ctrl.changed_blocks < pc.min_changed_blocks) {
+        if (tid == 0u) {
+            probe_votes[probe_idx] = ProbeVoteGpu(0, 0, 0xFFFFFFFFu, 0u);
+        }
+        return;
+    }
+
+    uint col = probe_idx % pc.probe_cols;
+    uint row = probe_idx / pc.probe_cols;
+    uint min_x0 = pc.search_r;
+    uint max_x0 = pc.luma_w - pc.probe_w - pc.search_r;
+    uint min_y0 = pc.search_r;
+    uint max_y0 = pc.luma_h - pc.probe_h - pc.search_r;
+
+    uint px0 = (pc.probe_cols > 1u)
+        ? (min_x0 + ((max_x0 - min_x0) * col) / (pc.probe_cols - 1u))
+        : ((min_x0 + max_x0) >> 1u);
+    uint py0 = (pc.probe_rows > 1u)
+        ? (min_y0 + ((max_y0 - min_y0) * row) / (pc.probe_rows - 1u))
+        : ((min_y0 + max_y0) >> 1u);
+
+    uint pw = pc.probe_w;
+    uint ph = pc.probe_h;
+    uint probe_area = pw * ph;
+    uint halo_w = pw + 2u * pc.search_r;
+    uint halo_h = ph + 2u * pc.search_r;
+    uint halo_area = halo_w * halo_h;
+
+    for (uint i = tid; i < probe_area; i += 256u) {
+        uint x = i % pw;
+        uint y = i / pw;
+        s_curr[i] = load_curr(px0 + x, py0 + y);
+    }
+    uint halo_x0 = px0 - pc.search_r;
+    uint halo_y0 = py0 - pc.search_r;
+    for (uint i = tid; i < halo_area; i += 256u) {
+        uint hx = i % halo_w;
+        uint hy = i / halo_w;
+        s_prev[i] = load_prev(halo_x0 + hx, halo_y0 + hy);
+    }
+    barrier();
+
+    // Compute probe dynamic range (reject flat solid blocks) and static SAD
+    // at (0, 0) (reject probes sitting on static HUD/header/sidebar regions).
+    uint local_min = 255u;
+    uint local_max = 0u;
+    uint local_zero_sad = 0u;
+    for (uint i = tid; i < probe_area; i += 256u) {
+        uint x = i % pw;
+        uint y = i / pw;
+        uint cval = s_curr[i];
+        uint pval = s_prev[(pc.search_r + y) * halo_w + (pc.search_r + x)];
+        local_min = min(local_min, cval);
+        local_max = max(local_max, cval);
+        local_zero_sad += uint(abs(int(cval) - int(pval)));
+    }
+    s_red_a[tid] = local_min;
+    s_red_b[tid] = local_max;
+    s_red_dx[tid] = int(local_zero_sad);
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            uint other = tid + stride;
+            s_red_a[tid] = min(s_red_a[tid], s_red_a[other]);
+            s_red_b[tid] = max(s_red_b[tid], s_red_b[other]);
+            s_red_dx[tid] += s_red_dx[other];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint c_min = s_red_a[0];
+        uint c_max = s_red_b[0];
+        uint zero_sad = uint(s_red_dx[0]);
+        s_zero_sad = zero_sad;
+        if (c_max - c_min < 8u || zero_sad < probe_area * 2u) {
+            s_probe_skip = 1u;
+            probe_votes[probe_idx] = ProbeVoteGpu(0, 0, zero_sad, 0u);
+        } else {
+            s_probe_skip = 0u;
+        }
+    }
+    // Synchronize before reusing `s_red_*` below and ensure uniform control flow
+    // across all 256 invocations before the early return.
+    barrier();
+    if (s_probe_skip != 0u) {
+        return;
+    }
+    uint zero_sad = s_zero_sad;
+
+    // Exhaustive 2D block matching over [-search_r, +search_r]^2 in LDS
+    // (eliminates periodic text line-spacing local minima).
+    uint diam = 2u * pc.search_r + 1u;
+    uint num_cands = diam * diam;
+    uint best_sad = 0xFFFFFFFFu;
+    uint best_dist = 0xFFFFFFFFu;
+    int best_cdx = 0;
+    int best_cdy = 0;
+
+    for (uint ci = tid; ci < num_cands; ci += 256u) {
+        int cdx = int(ci % diam) - int(pc.search_r);
+        int cdy = int(ci / diam) - int(pc.search_r);
+        if (cdx == 0 && cdy == 0) {
+            continue;
+        }
+        uint off_x = uint(int(pc.search_r) - cdx);
+        uint off_y = uint(int(pc.search_r) - cdy);
+        uint sad = 0u;
+        for (uint y = 0u; y < ph; y++) {
+            uint curr_row = y * pw;
+            uint prev_row = (off_y + y) * halo_w + off_x;
+            for (uint x = 0u; x < pw; x++) {
+                sad += uint(abs(int(s_curr[curr_row + x]) - int(s_prev[prev_row + x])));
+            }
+        }
+        uint dist = uint(abs(cdx) + abs(cdy));
+        if (sad < best_sad || (sad == best_sad && dist < best_dist)) {
+            best_sad = sad;
+            best_dist = dist;
+            best_cdx = cdx;
+            best_cdy = cdy;
+        }
+    }
+
+    s_red_a[tid] = best_sad;
+    s_red_b[tid] = best_dist;
+    s_red_dx[tid] = best_cdx;
+    s_red_dy[tid] = best_cdy;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            uint other = tid + stride;
+            uint o_sad = s_red_a[other];
+            uint o_dist = s_red_b[other];
+            if (o_sad < s_red_a[tid] || (o_sad == s_red_a[tid] && o_dist < s_red_b[tid])) {
+                s_red_a[tid] = o_sad;
+                s_red_b[tid] = o_dist;
+                s_red_dx[tid] = s_red_dx[other];
+                s_red_dy[tid] = s_red_dy[other];
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint win_sad = s_red_a[0];
+        uint flags = PROBE_FLAG_ACTIVE;
+        if (win_sad * 4u < zero_sad * 3u && win_sad <= probe_area * 24u) {
+            flags |= PROBE_FLAG_VALID;
+        }
+        probe_votes[probe_idx] = ProbeVoteGpu(s_red_dx[0], s_red_dy[0], win_sad, flags);
+    }
+}
