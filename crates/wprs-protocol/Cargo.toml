@@ -1,0 +1,69 @@
+[package]
+name = "wprs-protocol"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+quic = ["dep:iroh", "dep:iroh-mdns-address-lookup", "dep:rustls", "dep:tokio"]
+tracy = ["dep:tracy-client", "dep:tracing-tracy"]
+tracy-allocator = ["tracy"]
+test-support = []
+wayland-client = ["dep:wayland-client"]
+
+[dependencies]
+anyhow.workspace = true
+bpaf.workspace = true
+bytes.workspace = true
+calloop.workspace = true
+crossbeam-channel.workspace = true
+enum-as-inner.workspace = true
+home.workspace = true
+iroh = { workspace = true, optional = true }
+iroh-mdns-address-lookup = { workspace = true, optional = true }
+libc.workspace = true
+nix.workspace = true
+num_enum.workspace = true
+optional_struct.workspace = true
+rkyv.workspace = true
+ron.workspace = true
+rustls = { workspace = true, optional = true }
+serde.workspace = true
+serde_derive.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+speshka = { path = "../speshka", default-features = false }
+static_assertions.workspace = true
+tokio = { workspace = true, optional = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-tracy = { workspace = true, optional = true }
+tracy-client = { workspace = true, optional = true }
+url.workspace = true
+vsock.workspace = true
+wayland-client = { workspace = true, optional = true }
+zstd.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom.workspace = true
+
+[build-dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proc-macro2.workspace = true
+proptest.workspace = true
+quote.workspace = true
+syn.workspace = true
+
+[[bench]]
+name = "serialize"
+harness = false
+
+[lints]
+workspace = true

@@ -13,7 +13,7 @@ export CARGO_TARGET_DIR := $(CURDIR)/target
 	dh $@
 
 override_dh_auto_build:
-	cargo build --locked --profile=release-lto --bins
+	cargo build -p wprs-replay -p wprsc -p wprsd -p xwayland-xdg-shell --locked --profile=release-lto --bins
 	cargo build --manifest-path audiofwd/Cargo.toml --locked --release --bins
 	cargo build --manifest-path fidofwd/Cargo.toml --locked --release --bins
 	cargo build --manifest-path shellfwd/Cargo.toml --locked --release --bins

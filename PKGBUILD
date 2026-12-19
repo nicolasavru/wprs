@@ -65,7 +65,7 @@ build() {
 	# rustc's linker cannot read without `-ffat-lto-objects`.
 	export CFLAGS="${CFLAGS:+$CFLAGS }-ffat-lto-objects"
 	export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffat-lto-objects"
-	cargo build --frozen --profile=release-lto --bins
+	cargo build -p wprs-replay -p wprsc -p wprsd -p xwayland-xdg-shell --frozen --profile=release-lto --bins
 	cargo build --manifest-path audiofwd/Cargo.toml --frozen --release --bins
 	cargo build --manifest-path fidofwd/Cargo.toml --frozen --release --bins
 	cargo build --manifest-path shellfwd/Cargo.toml --frozen --release --bins
