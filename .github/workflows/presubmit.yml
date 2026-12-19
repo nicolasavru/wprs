@@ -34,7 +34,7 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake nasm libegl1 libegl-mesa0 libgles2 dbus-daemon
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake nasm libegl1 libegl-mesa0 libgles2 dbus-daemon pipewire-bin
       - run: cargo build --workspace --locked --bins --all-features
       - run: cargo test --workspace --locked --all-features
       - run: cargo test -p wprs-replay --examples --locked
@@ -101,7 +101,7 @@ jobs:
         with:
           toolchain: nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme llvm libegl1 libegl-mesa0 libgles2
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme llvm libegl1 libegl-mesa0 libgles2 pipewire-bin
       # `crates/speshka/build.rs` and `crates/wprsd/build.rs` detect
       # `-Z sanitizer=address` in CARGO_ENCODED_RUSTFLAGS and compile their C
       # shims with `-fsanitize=address,undefined -fno-sanitize-recover=all`.
@@ -207,6 +207,7 @@ jobs:
               cargo +nightly miri test -p wprsd --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprsc --locked --no-default-features --features av1,dbus --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p xwayland-xdg-shell --locked --no-default-features --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprs-shadow --locked --target ${{ matrix.cfg.target }} --lib
               ;;
             filtering-band)
               cargo +nightly miri test -p speshka --locked --target ${{ matrix.cfg.target }} --lib -- filtering::band_dict:: filtering::band_reprow::
@@ -236,6 +237,7 @@ jobs:
               cargo +nightly miri test -p wprsd --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprsc --locked --no-default-features --features av1,dbus --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p xwayland-xdg-shell --locked --no-default-features --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprs-shadow --locked --target ${{ matrix.cfg.target }} --lib
               ;;
             filtering-band)
               cargo +nightly miri test -p speshka --locked --target ${{ matrix.cfg.target }} --lib -- filtering::band_dict:: filtering::band_reprow::
@@ -355,7 +357,7 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake libegl1 libegl-mesa0 libgles2 dbus-daemon
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake libegl1 libegl-mesa0 libgles2 dbus-daemon pipewire-bin
       - run: cargo build --workspace --locked --bins --all-features
       - run: cargo test --workspace --locked --all-features
       - run: cargo test -p wprs-replay --examples --locked

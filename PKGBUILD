@@ -22,6 +22,8 @@ makedepends_x86_64=(nasm)
 optdepends=(
 	'dbus: session lock monitoring over D-Bus in wprsc'
 	'openssh: SSH tunneling in the wprs launcher'
+	'pipewire: live desktop shadowing via wprs-shadow'
+	'xdg-desktop-portal: live desktop shadowing via wprs-shadow'
 	'xdg-utils: default URL opener for wprs-open'
 	'xorg-xwayland: X11 application support via xwayland-xdg-shell'
 	'xwayland-satellite: alternative XWayland backend'
@@ -68,6 +70,7 @@ package() {
 	install -Dm755 wprs-portable-session "$pkgdir/usr/bin/wprs-portable-session"
 	install -Dm755 target/release-lto/wprs-open "$pkgdir/usr/bin/wprs-open"
 	install -Dm755 target/release-lto/wprs-replay "$pkgdir/usr/bin/wprs-replay"
+	install -Dm755 target/release-lto/wprs-shadow "$pkgdir/usr/bin/wprs-shadow"
 	install -Dm755 target/release-lto/wprs-tray "$pkgdir/usr/bin/wprs-tray"
 	install -Dm755 target/release-lto/wprsc "$pkgdir/usr/bin/wprsc"
 	install -Dm755 target/release-lto/wprsd "$pkgdir/usr/bin/wprsd"
@@ -78,6 +81,7 @@ package() {
 		fi
 	done
 	install -Dm644 wprs-desktop.service "$pkgdir/usr/lib/systemd/user/wprs-desktop.service"
+	install -Dm644 wprs-shadow.service "$pkgdir/usr/lib/systemd/user/wprs-shadow.service"
 	install -Dm644 wprs-tray.service "$pkgdir/usr/lib/systemd/user/wprs-tray.service"
 	install -Dm644 wprsd.service "$pkgdir/usr/lib/systemd/user/wprsd.service"
 	install -Dm644 wprsd.socket "$pkgdir/usr/lib/systemd/user/wprsd.socket"

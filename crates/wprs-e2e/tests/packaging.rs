@@ -208,6 +208,19 @@ mod tests {
                 && tray_unit.contains("Wants=dbus.socket"),
             "wprs-tray.service must order after and want dbus.socket.",
         );
+        assert!(
+            disabled.contains("wprs-shadow.service"),
+            "wprs-shadow.service must be disabled by default.",
+        );
+        let shadow_unit = read_repo_file("wprs-shadow.service");
+        assert!(
+            shadow_unit.contains("Requires=wprsd.service")
+                && shadow_unit.contains("After=graphical-session.target dbus.socket wprsd.service")
+                && shadow_unit.contains("PartOf=graphical-session.target wprsd.service")
+                && shadow_unit.contains("Wants=dbus.socket")
+                && shadow_unit.contains("ExecStart=/usr/bin/wprs-shadow --no-interactive\n"),
+            "wprs-shadow.service must require wprsd.service, order after graphical-session.target/dbus.socket/wprsd.service, and run --no-interactive.",
+        );
     }
 
     #[test]

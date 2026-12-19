@@ -1,0 +1,32 @@
+[package]
+name = "wprs-shadow"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "Live remote-desktop shadowing bridge for wprsd via xdg-desktop-portal, PipeWire, and EIS"
+
+[dependencies]
+anyhow.workspace = true
+bpaf.workspace = true
+calloop.workspace = true
+futures-core.workspace = true
+getrandom.workspace = true
+home.workspace = true
+libloading.workspace = true
+nix.workspace = true
+reis.workspace = true
+smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+wayland-protocols = { workspace = true, features = ["server", "staging", "unstable"] }
+wayland-server.workspace = true
+
+[[bin]]
+name = "wprs-shadow"
+path = "src/bin/wprs-shadow/main.rs"
+
+[lints]
+workspace = true
