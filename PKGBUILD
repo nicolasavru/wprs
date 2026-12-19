@@ -76,6 +76,7 @@ package() {
 			objcopy --compress-debug-sections=zlib "$bin"
 		fi
 	done
+	install -Dm644 wprs-desktop.service "$pkgdir/usr/lib/systemd/user/wprs-desktop.service"
 	install -Dm644 wprs-tray.service "$pkgdir/usr/lib/systemd/user/wprs-tray.service"
 	install -Dm644 wprsd.service "$pkgdir/usr/lib/systemd/user/wprsd.service"
 	install -Dm644 wprsd.socket "$pkgdir/usr/lib/systemd/user/wprsd.socket"

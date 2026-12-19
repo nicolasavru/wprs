@@ -5,6 +5,7 @@ target/release-lto/wprs-tray usr/bin
 target/release-lto/wprsc usr/bin
 target/release-lto/wprsd usr/bin
 target/release-lto/xwayland-xdg-shell usr/bin
+wprs-desktop.service usr/lib/systemd/user
 wprs-tray.service usr/lib/systemd/user
 wprsd.service usr/lib/systemd/user
 wprsd.socket usr/lib/systemd/user
