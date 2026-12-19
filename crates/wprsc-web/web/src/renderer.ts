@@ -14,6 +14,19 @@
 
 import { surfaceKeyStr } from "./types.js";
 import type { CompositeLayer, DirtyRect } from "./types.js";
+import {
+  CMD_COPY_FROM_L1,
+  CMD_COPY_RECT,
+  CMD_PROMOTE_TO_L1,
+  CMD_UPLOAD_CPU_TILE,
+  CMD_WGSL_BAND_REPROW,
+  CMD_WGSL_PALETTE,
+  CMD_WGSL_SOLID,
+  VRAM_L1_ARRAYS,
+  VRAM_L1_LAYERS_PER_ARRAY,
+  WgslTileDecoder,
+  parseVramCommandStream,
+} from "./wgsl_decode.js";
 
 export type RendererBackendName = "webgpu" | "webgl2";
 
@@ -28,6 +41,8 @@ export interface VideoUploadRect {
 
 export interface DisplayRenderer {
   readonly backend: RendererBackendName;
+  readonly supportsVramL1: boolean;
+  readonly supportsWgslDirectWrite: boolean;
   resize(logicalW: number, logicalH: number, dpr: number, physW?: number, physH?: number): void;
   uploadSurfaceBgra(
     surfaceKey: string,
@@ -36,6 +51,12 @@ export interface DisplayRenderer {
     pixels: Uint8Array,
     fullUpload: boolean,
     dirtyRects: readonly DirtyRect[],
+  ): void;
+  executeVramCommands(
+    surfaceKey: string,
+    width: number,
+    height: number,
+    cmdBytes: Uint8Array,
   ): void;
   uploadVideoFrame(surfaceKey: string, frame: VideoFrame, rect: VideoUploadRect): void;
   render(layers: readonly CompositeLayer[]): void;
@@ -276,6 +297,8 @@ interface WebGpuExternalVideoEntry {
 
 class WebGpuRenderer implements DisplayRenderer {
   readonly backend: RendererBackendName = "webgpu";
+  readonly supportsVramL1 = true;
+  readonly supportsWgslDirectWrite: boolean;
   private readonly canvas: HTMLCanvasElement;
   private readonly device: GPUDevice;
   private readonly ctx: GPUCanvasContext;
@@ -283,6 +306,14 @@ class WebGpuRenderer implements DisplayRenderer {
   private readonly pipeline: GPURenderPipeline;
   private readonly externalVideoPipeline: GPURenderPipeline;
   private readonly sampler: GPUSampler;
+  private readonly wgslDecoder: WgslTileDecoder | null;
+  private readonly l1AtlasArrays: Array<GPUTexture | null> = Array.from(
+    { length: VRAM_L1_ARRAYS },
+    () => null,
+  );
+  private scrollScratch: GPUTexture | null = null;
+  private scrollScratchW = 0;
+  private scrollScratchH = 0;
   private readonly surfaces = new Map<string, WebGpuSurfaceEntry>();
   private readonly externalVideos = new Map<string, WebGpuExternalVideoEntry>();
   private readonly uniformData = new Float32Array(16);
@@ -302,6 +333,8 @@ class WebGpuRenderer implements DisplayRenderer {
     this.device = device;
     this.ctx = ctx;
     this.format = format;
+    this.wgslDecoder = WgslTileDecoder.tryCreate(device);
+    this.supportsWgslDirectWrite = this.wgslDecoder !== null;
 
     this.sampler = device.createSampler({
       magFilter: "linear",
@@ -366,7 +399,18 @@ class WebGpuRenderer implements DisplayRenderer {
       if (!adapter) {
         return null;
       }
-      const device = await adapter.requestDevice();
+      const requiredFeatures: string[] = [];
+      if (adapter.features?.has("bgra8unorm-storage")) {
+        requiredFeatures.push("bgra8unorm-storage");
+      }
+      let device: GPUDevice;
+      try {
+        device = await adapter.requestDevice(
+          requiredFeatures.length > 0 ? { requiredFeatures } : undefined,
+        );
+      } catch {
+        device = await adapter.requestDevice();
+      }
       const ctx = canvas.getContext("webgpu") as GPUCanvasContext | null;
       if (!ctx) {
         device.destroy();
@@ -405,8 +449,10 @@ class WebGpuRenderer implements DisplayRenderer {
       format: "bgra8unorm",
       usage:
         GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_SRC |
         GPUTextureUsage.COPY_DST |
-        GPUTextureUsage.RENDER_ATTACHMENT,
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        (this.wgslDecoder ? GPUTextureUsage.STORAGE_BINDING : 0),
     });
     const view = texture.createView();
     const uniformBuffer = this.device.createBuffer({
@@ -480,6 +526,156 @@ class WebGpuRenderer implements DisplayRenderer {
         { width: r.w, height: r.h },
       );
     }
+  }
+
+  private ensureL1AtlasArray(arrayIdx: number): GPUTexture {
+    const existing = this.l1AtlasArrays[arrayIdx];
+    if (existing) {
+      return existing;
+    }
+    const tex = this.device.createTexture({
+      size: { width: 256, height: 256, depthOrArrayLayers: VRAM_L1_LAYERS_PER_ARRAY },
+      format: "bgra8unorm",
+      usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+      dimension: "2d",
+    });
+    this.l1AtlasArrays[arrayIdx] = tex;
+    return tex;
+  }
+
+  private ensureScrollScratch(w: number, h: number): GPUTexture {
+    if (this.scrollScratch && this.scrollScratchW >= w && this.scrollScratchH >= h) {
+      return this.scrollScratch;
+    }
+    this.scrollScratch?.destroy();
+    const nextW = Math.max(w, this.scrollScratchW);
+    const nextH = Math.max(h, this.scrollScratchH);
+    this.scrollScratch = this.device.createTexture({
+      size: { width: nextW, height: nextH },
+      format: "bgra8unorm",
+      usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+    });
+    this.scrollScratchW = nextW;
+    this.scrollScratchH = nextH;
+    return this.scrollScratch;
+  }
+
+  executeVramCommands(
+    surfaceKey: string,
+    width: number,
+    height: number,
+    cmdBytes: Uint8Array,
+  ): void {
+    if (width <= 0 || height <= 0 || this.disposed) {
+      return;
+    }
+    this.releaseExternalVideo(surfaceKey);
+    const entry = this.ensureSurface(surfaceKey, width, height);
+    const cmds = parseVramCommandStream(cmdBytes);
+    if (cmds.length === 0) {
+      return;
+    }
+
+    const wgsl = this.wgslDecoder;
+    wgsl?.beginBatch();
+
+    let encoder: GPUCommandEncoder | null = null;
+    const ensureEncoder = (): GPUCommandEncoder => {
+      if (!encoder) {
+        encoder = this.device.createCommandEncoder();
+      }
+      return encoder;
+    };
+    const flushWgsl = (): void => {
+      if (wgsl && wgsl.hasStaged()) {
+        wgsl.flushIntoEncoder(ensureEncoder(), entry.view);
+      }
+    };
+    const flushEncoder = (): void => {
+      flushWgsl();
+      if (encoder) {
+        this.device.queue.submit([encoder.finish()]);
+        encoder = null;
+      }
+    };
+
+    for (const cmd of cmds) {
+      switch (cmd.op) {
+        case CMD_COPY_RECT: {
+          if (cmd.w === 0 || cmd.h === 0) break;
+          flushWgsl();
+          const enc = ensureEncoder();
+          const scratch = this.ensureScrollScratch(cmd.w, cmd.h);
+          enc.copyTextureToTexture(
+            { texture: entry.texture, origin: { x: cmd.srcX, y: cmd.srcY } },
+            { texture: scratch, origin: { x: 0, y: 0 } },
+            { width: cmd.w, height: cmd.h },
+          );
+          enc.copyTextureToTexture(
+            { texture: scratch, origin: { x: 0, y: 0 } },
+            { texture: entry.texture, origin: { x: cmd.dstX, y: cmd.dstY } },
+            { width: cmd.w, height: cmd.h },
+          );
+          break;
+        }
+        case CMD_COPY_FROM_L1: {
+          if (cmd.w === 0 || cmd.h === 0) break;
+          flushWgsl();
+          const arrayIdx = cmd.atlasSlot >>> 8;
+          const layerIdx = cmd.atlasSlot & 0xff;
+          const atlasTex = this.ensureL1AtlasArray(arrayIdx);
+          ensureEncoder().copyTextureToTexture(
+            { texture: atlasTex, origin: { x: cmd.srcX, y: cmd.srcY, z: layerIdx } },
+            { texture: entry.texture, origin: { x: cmd.dstX, y: cmd.dstY } },
+            { width: cmd.w, height: cmd.h, depthOrArrayLayers: 1 },
+          );
+          break;
+        }
+        case CMD_UPLOAD_CPU_TILE: {
+          if (cmd.w === 0 || cmd.h === 0) break;
+          if (encoder) {
+            flushEncoder();
+          }
+          this.device.queue.writeTexture(
+            { texture: entry.texture, origin: { x: cmd.dstX, y: cmd.dstY } },
+            cmd.pixels,
+            { offset: 0, bytesPerRow: cmd.w * 4, rowsPerImage: cmd.h },
+            { width: cmd.w, height: cmd.h },
+          );
+          break;
+        }
+        case CMD_PROMOTE_TO_L1: {
+          if (cmd.w === 0 || cmd.h === 0) break;
+          flushWgsl();
+          const arrayIdx = cmd.atlasSlot >>> 8;
+          const layerIdx = cmd.atlasSlot & 0xff;
+          const atlasTex = this.ensureL1AtlasArray(arrayIdx);
+          ensureEncoder().copyTextureToTexture(
+            { texture: entry.texture, origin: { x: cmd.srcX, y: cmd.srcY } },
+            { texture: atlasTex, origin: { x: 0, y: 0, z: layerIdx } },
+            { width: cmd.w, height: cmd.h, depthOrArrayLayers: 1 },
+          );
+          break;
+        }
+        case CMD_WGSL_SOLID:
+          if (wgsl && cmd.w > 0 && cmd.h > 0) {
+            wgsl.stageSolid(cmd);
+          }
+          break;
+        case CMD_WGSL_PALETTE:
+          if (wgsl && cmd.w > 0 && cmd.h > 0) {
+            wgsl.stagePalette(cmd);
+          }
+          break;
+        case CMD_WGSL_BAND_REPROW:
+          if (wgsl && cmd.w > 0 && cmd.h > 0) {
+            wgsl.stageBandRepRow(cmd);
+          }
+          break;
+      }
+    }
+
+    flushEncoder();
   }
 
   uploadVideoFrame(surfaceKey: string, frame: VideoFrame, rect: VideoUploadRect): void {
@@ -640,6 +836,17 @@ class WebGpuRenderer implements DisplayRenderer {
   dispose(): void {
     this.disposed = true;
     this.clearSurfaces();
+    this.wgslDecoder?.dispose();
+    for (let i = 0; i < this.l1AtlasArrays.length; i++) {
+      this.l1AtlasArrays[i]?.destroy();
+      this.l1AtlasArrays[i] = null;
+    }
+    if (this.scrollScratch) {
+      this.scrollScratch.destroy();
+      this.scrollScratch = null;
+      this.scrollScratchW = 0;
+      this.scrollScratchH = 0;
+    }
     try {
       this.ctx.unconfigure();
       this.device.destroy();
@@ -712,6 +919,8 @@ interface WebGlSurfaceEntry {
 
 class WebGl2Renderer implements DisplayRenderer {
   readonly backend: RendererBackendName = "webgl2";
+  readonly supportsVramL1 = false;
+  readonly supportsWgslDirectWrite = false;
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGL2RenderingContext;
   private readonly program: WebGLProgram;
@@ -1071,6 +1280,15 @@ class WebGl2Renderer implements DisplayRenderer {
       this.gl.deleteTexture(existing.tex);
       this.surfaces.delete(surfaceKey);
     }
+  }
+
+  executeVramCommands(
+    _surfaceKey: string,
+    _width: number,
+    _height: number,
+    _cmdBytes: Uint8Array,
+  ): void {
+    // WebGL2 uses CPU pixel upload (`uploadSurfaceBgra`); VRAM L1 is WebGPU-only.
   }
 
   clearSurfaces(): void {

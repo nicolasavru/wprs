@@ -69,6 +69,26 @@ import {
   type VideoFrameMetadata,
 } from "../src/video_decoder.js";
 import {
+  CMD_COPY_FROM_L1,
+  CMD_COPY_RECT,
+  CMD_PROMOTE_TO_L1,
+  CMD_UPLOAD_CPU_TILE,
+  CMD_WGSL_BAND_REPROW,
+  CMD_WGSL_PALETTE,
+  CMD_WGSL_SOLID,
+  VRAM_CMD_MAGIC,
+  WGSL_BAND_REPROW_SHADER,
+  WGSL_PALETTE_SHADER,
+  WGSL_SOLID_SHADER,
+  WgslTileDecoder,
+  evalWgslBandRepRowCpu,
+  evalWgslPaletteCpu,
+  evalWgslSolidCpu,
+  parseVramCommandStream,
+  subgreenFwdRgb,
+  subgreenInvBgra,
+} from "../src/wgsl_decode.js";
+import {
   WORKER_JOB_HEADER_LEN,
   WORKER_RESULT_HEADER_LEN,
   parsePackedWorkerBatch,
@@ -577,4 +597,288 @@ test("AvSyncController cancels arbitrary Delta_clock and enforces asymmetric Gam
   // Packet 14400 samples (300 ms) behind live video anchor is shed.
   assert.equal(staleSync.shouldShedStaleAudio(48000n - 14400n, localNowMs), true);
   assert.equal(staleSync.shouldShedStaleAudio(48000n - 4800n, localNowMs), false);
+});
+
+test("parseVramCommandStream roundtrips all 7 VRAM opcodes and rejects malformed headers", () => {
+  // Build a binary stream matching `vram_l1.rs` containing all 7 opcodes.
+  const chunks: number[] = [];
+  const pushU16 = (v: number): void => {
+    chunks.push(v & 0xff, (v >>> 8) & 0xff);
+  };
+  const pushU32 = (v: number): void => {
+    chunks.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+  };
+  // Header: magic + count = 7
+  pushU32(VRAM_CMD_MAGIC);
+  pushU32(7);
+  // 1. CopyRect
+  chunks.push(CMD_COPY_RECT, 0, 0, 0);
+  pushU16(4);
+  pushU16(8);
+  pushU16(12);
+  pushU16(16);
+  pushU16(32);
+  pushU16(24);
+  // 2. CopyFromL1
+  chunks.push(CMD_COPY_FROM_L1, 0);
+  pushU16(515);
+  pushU16(0);
+  pushU16(0);
+  pushU16(256);
+  pushU16(0);
+  pushU16(128);
+  pushU16(128);
+  // 3. UploadCpuTile (2x1 = 8 B)
+  chunks.push(CMD_UPLOAD_CPU_TILE, 0, 0, 0);
+  pushU16(0);
+  pushU16(0);
+  pushU16(2);
+  pushU16(1);
+  pushU32(8);
+  chunks.push(1, 2, 3, 255, 4, 5, 6, 255);
+  // 4. PromoteToL1
+  chunks.push(CMD_PROMOTE_TO_L1, 0);
+  pushU16(7);
+  pushU16(0);
+  pushU16(0);
+  pushU16(256);
+  pushU16(256);
+  // 5. WgslSolid
+  chunks.push(CMD_WGSL_SOLID, 0, 0, 0, 10, 20, 30, 255);
+  pushU16(0);
+  pushU16(0);
+  pushU16(4);
+  pushU16(4);
+  // 6. WgslPalette (2-bpp, 4x2 = 8 px -> 2 bytes, 3 colors)
+  chunks.push(CMD_WGSL_PALETTE, 2, 0, 0);
+  pushU16(4);
+  pushU16(0);
+  pushU16(4);
+  pushU16(2);
+  pushU16(3);
+  chunks.push(0, 0);
+  pushU32(2);
+  chunks.push(1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255);
+  chunks.push(0b00_10_01_00, 0b01_00_10_01);
+  // 7. WgslBandRepRow (2x2 template+repeat, stateless)
+  chunks.push(CMD_WGSL_BAND_REPROW, 0, 0, 0, 0, 0, 0, 255);
+  pushU16(0);
+  pushU16(4);
+  pushU16(2);
+  pushU16(2);
+  pushU16(0);
+  chunks.push(0, 0);
+  pushU32(0);
+  pushU32(6);
+  pushU32(0); // row 0 -> tmpl off 0
+  pushU32(0); // row 1 -> tmpl off 0
+  const sg0 = subgreenFwdRgb(11, 22, 33);
+  const sg1 = subgreenFwdRgb(44, 55, 66);
+  chunks.push(sg0[0], sg0[1], sg0[2], sg1[0], sg1[1], sg1[2]);
+
+  const parsed = parseVramCommandStream(new Uint8Array(chunks));
+  assert.equal(parsed.length, 7);
+  assert.equal(parsed[0]?.op, CMD_COPY_RECT);
+  assert.equal(parsed[1]?.op, CMD_COPY_FROM_L1);
+  if (parsed[1]?.op === CMD_COPY_FROM_L1) {
+    assert.equal(parsed[1].atlasSlot, 515);
+  }
+  assert.equal(parsed[2]?.op, CMD_UPLOAD_CPU_TILE);
+  assert.equal(parsed[3]?.op, CMD_PROMOTE_TO_L1);
+  assert.equal(parsed[4]?.op, CMD_WGSL_SOLID);
+  assert.equal(parsed[5]?.op, CMD_WGSL_PALETTE);
+  assert.equal(parsed[6]?.op, CMD_WGSL_BAND_REPROW);
+
+  // Reject bad magic and truncated stream.
+  assert.throws(() => parseVramCommandStream(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0])));
+  assert.throws(() => parseVramCommandStream(new Uint8Array(chunks.slice(0, -1))));
+});
+
+test("WGSL CPU reference evaluators match Solid, Palette (1/2/4/8 bpp), and BandRepRow (stateless & SubBg)", () => {
+  // 1. Solid
+  const surf = new Uint8Array(8 * 8 * 4);
+  evalWgslSolidCpu(
+    { op: CMD_WGSL_SOLID, bgra: [15, 25, 35, 255], dstX: 2, dstY: 1, w: 3, h: 2 },
+    surf,
+    8,
+  );
+  assert.deepEqual(Array.from(surf.subarray((1 * 8 + 2) * 4, (1 * 8 + 3) * 4)), [15, 25, 35, 255]);
+  assert.deepEqual(Array.from(surf.subarray(0, 4)), [0, 0, 0, 0]);
+
+  // 2. Palette 1/2/4/8 bpp LSB-first packing
+  for (const bpp of [1, 2, 4, 8] as const) {
+    const nColors = bpp === 1 ? 2 : bpp === 2 ? 4 : bpp === 4 ? 16 : 32;
+    const pal = new Uint8Array(nColors * 4);
+    for (let c = 0; c < nColors; c++) {
+      pal[c * 4] = c * 5;
+      pal[c * 4 + 1] = c * 3 + 1;
+      pal[c * 4 + 2] = c * 7 + 2;
+      pal[c * 4 + 3] = c % 2 === 0 ? 255 : 128;
+    }
+    const w = 5;
+    const h = 3;
+    const nPx = w * h;
+    const packedLen =
+      bpp === 1
+        ? Math.ceil(nPx / 8)
+        : bpp === 2
+          ? Math.ceil(nPx / 4)
+          : bpp === 4
+            ? Math.ceil(nPx / 2)
+            : nPx;
+    const packed = new Uint8Array(packedLen);
+    for (let i = 0; i < nPx; i++) {
+      const idx = i % nColors;
+      if (bpp === 1) packed[i >> 3]! |= idx << (i & 7);
+      else if (bpp === 2) packed[i >> 2]! |= idx << ((i & 3) * 2);
+      else if (bpp === 4) packed[i >> 1]! |= idx << ((i & 1) * 4);
+      else packed[i] = idx;
+    }
+    const out = new Uint8Array(nPx * 4);
+    evalWgslPaletteCpu(
+      {
+        op: CMD_WGSL_PALETTE,
+        bpp,
+        dstX: 0,
+        dstY: 0,
+        w,
+        h,
+        palCount: nColors,
+        paletteBgra: pal,
+        packedIndices: packed,
+      },
+      out,
+      w,
+    );
+    for (let i = 0; i < nPx; i++) {
+      const c = i % nColors;
+      assert.deepEqual(Array.from(out.subarray(i * 4, i * 4 + 4)), [
+        pal[c * 4]!,
+        pal[c * 4 + 1]!,
+        pal[c * 4 + 2]!,
+        pal[c * 4 + 3]!,
+      ]);
+    }
+  }
+
+  // 3. BandRepRow (SubBg dict mode: row 0 template, row 1 small _SC band with 1 active col + 1 blank col)
+  const dictBg: readonly [number, number, number] = [30, 34, 42];
+  const dictSg = subgreenFwdRgb(dictBg[0], dictBg[1], dictBg[2]);
+  const rowDesc = new Uint32Array([0, (2 << 30) | (0 << 8) | 0]);
+  const bandHdrs = new Uint32Array([0, 0, 6, 1]); // tmplOff=0, colRankOff=0, dataOff=6, padH=1
+  const colRanks = new Uint16Array([0xffff, 0]); // x=0 blank, x=1 active rank 0
+  const stream = new Uint8Array([
+    1, 2, 3, // tmpl x=0 delta
+    4, 5, 6, // tmpl x=1 delta
+    10, 20, 30, // active col rank=0 k=0 delta
+  ]);
+  const bandOut = new Uint8Array(2 * 2 * 4);
+  evalWgslBandRepRowCpu(
+    {
+      op: CMD_WGSL_BAND_REPROW,
+      subBg: true,
+      solidRgb: dictBg,
+      dstX: 0,
+      dstY: 0,
+      w: 2,
+      h: 2,
+      nBands: 1,
+      rowDescBytes: new Uint8Array(rowDesc.buffer),
+      bandHeaderBytes: new Uint8Array(bandHdrs.buffer),
+      colRankBytes: new Uint8Array(colRanks.buffer),
+      streamBytes: stream,
+    },
+    bandOut,
+    2,
+  );
+  const expRow0Col0 = subgreenInvBgra(
+    (1 + dictSg[0]) & 0xff,
+    (2 + dictSg[1]) & 0xff,
+    (3 + dictSg[2]) & 0xff,
+  );
+  const expRow1Col1 = subgreenInvBgra(
+    (10 + dictSg[0]) & 0xff,
+    (20 + dictSg[1]) & 0xff,
+    (30 + dictSg[2]) & 0xff,
+  );
+  assert.deepEqual(Array.from(bandOut.subarray(0, 4)), Array.from(expRow0Col0));
+  // Row 1 col 0 is blank -> equals row 0 template col 0!
+  assert.deepEqual(Array.from(bandOut.subarray(8, 12)), Array.from(expRow0Col0));
+  // Row 1 col 1 is active -> SubBg dictSg + delta [10,20,30].
+  assert.deepEqual(Array.from(bandOut.subarray(12, 16)), Array.from(expRow1Col1));
+});
+
+test("WGSL compute shader sources and WgslTileDecoder arena dispatch contract", () => {
+  for (const src of [WGSL_SOLID_SHADER, WGSL_PALETTE_SHADER, WGSL_BAND_REPROW_SHADER]) {
+    assert.ok(src.includes("texture_storage_2d<bgra8unorm, write>"));
+    assert.ok(src.includes("@compute @workgroup_size(16, 16)"));
+    assert.ok(src.includes("textureStore(dstTex"));
+  }
+
+  // Device without bgra8unorm-storage cleanly returns null (CPU fallback).
+  const noStorageDev = {
+    features: new Set<string>(),
+    createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+  } as unknown as GPUDevice;
+  assert.equal(WgslTileDecoder.tryCreate(noStorageDev), null);
+
+  // Device WITH bgra8unorm-storage stages multiple dispatches with 256B-aligned offsets.
+  const prevGpuBufferUsage = (globalThis as { GPUBufferUsage?: unknown }).GPUBufferUsage;
+  (globalThis as { GPUBufferUsage?: unknown }).GPUBufferUsage = {
+    COPY_DST: 0x08,
+    UNIFORM: 0x40,
+    STORAGE: 0x80,
+  };
+  const dispatches: Array<[number, number]> = [];
+  const uniformOffsets: number[] = [];
+  let writeBufCalls = 0;
+  const mockDev = {
+    features: new Set(["bgra8unorm-storage"]),
+    queue: {
+      writeBuffer: () => {
+        writeBufCalls += 1;
+      },
+    },
+    createShaderModule: () => ({}),
+    createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createBuffer: () => ({ destroy: () => {} }),
+    createBindGroup: (desc: { entries: Array<{ binding: number; resource: { offset?: number } }> }) => {
+      const off = desc.entries[0]?.resource?.offset;
+      if (typeof off === "number") {
+        uniformOffsets.push(off);
+      }
+      return {};
+    },
+  } as unknown as GPUDevice;
+  const mockEncoder = {
+    beginComputePass: () => ({
+      setPipeline: () => {},
+      setBindGroup: () => {},
+      dispatchWorkgroups: (x: number, y = 1) => {
+        dispatches.push([x, y]);
+      },
+      end: () => {},
+    }),
+  } as unknown as GPUCommandEncoder;
+  try {
+    const decoder = WgslTileDecoder.tryCreate(mockDev);
+    assert.ok(decoder !== null);
+    decoder.beginBatch();
+    decoder.stageSolid({ op: CMD_WGSL_SOLID, bgra: [1, 2, 3, 255], dstX: 0, dstY: 0, w: 32, h: 16 });
+    decoder.stageSolid({ op: CMD_WGSL_SOLID, bgra: [4, 5, 6, 255], dstX: 32, dstY: 0, w: 17, h: 33 });
+    decoder.flushIntoEncoder(mockEncoder, {});
+    assert.deepEqual(dispatches, [
+      [2, 1],
+      [2, 3],
+    ]);
+    assert.deepEqual(uniformOffsets, [0, 256]);
+    assert.equal(writeBufCalls, 1);
+    decoder.dispose();
+  } finally {
+    if (prevGpuBufferUsage === undefined) {
+      delete (globalThis as { GPUBufferUsage?: unknown }).GPUBufferUsage;
+    } else {
+      (globalThis as { GPUBufferUsage?: unknown }).GPUBufferUsage = prevGpuBufferUsage;
+    }
+  }
 });

@@ -2542,6 +2542,244 @@ pub(super) fn unfilter_band_reprow_leaf_with_dict<const HAS_ALPHA: bool>(
     Ok(stream_rows)
 }
 
+/// Flattened, validated, per-pixel O(1)-indexed `BandRepRow` descriptor ready
+/// for WebGPU `bgra8unorm-storage` WGSL compute direct-write (`62.3.3` Stage 2).
+#[cfg(feature = "decode")]
+#[derive(Debug, Clone)]
+pub struct BandRepRowGpuPrep {
+    pub sub_bg: bool,
+    pub solid_rgb: [u8; 3],
+    /// Per-row descriptor (`len == tile_h`):
+    /// - `mode 0` (`(0 << 30) | tmpl_byte_off`): template / repeat row
+    /// - `mode 1` (`(1 << 30) | bigrow_byte_off`): full-width BigRow
+    /// - `mode 2` (`(2 << 30) | (band_idx << 8) | k_in_band`): sparse-column band row
+    pub row_desc: Vec<u32>,
+    /// Per-small-band header `[tmpl_byte_off (or u32::MAX), col_rank_off, data_byte_off, pad_h]`.
+    pub band_headers: Vec<[u32; 4]>,
+    /// Precomputed active column index per small band (`0xFFFF` = blank column).
+    pub col_ranks: Vec<u16>,
+    /// Decompressed post-Zstd `SubGreen` BGR3 stream bytes.
+    pub stream: Vec<u8>,
+}
+
+/// Decompresses and validates a [`crate::format::LeafPayload::BandRepRow`] leaf
+/// into a flat per-pixel GPU compute descriptor, returning `Ok(None)` when the
+/// tile uses translucent per-pixel alpha or a split `BigRow` (so callers fall
+/// back cleanly to CPU decode).
+#[cfg(feature = "decode")]
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_band_reprow_gpu_stream(
+    rect: TileRect,
+    has_alpha: bool,
+    dict_id: u32,
+    fallback_bg: Option<[u8; 3]>,
+    is_rep: &[u8],
+    color: &EncodedBytes,
+    alpha: &AlphaChannel,
+    band_dicts: Option<&crate::filtering::band_dict::ClientBandDictTable>,
+    decompressor: &mut crate::sharding_compression::ShardingDecompressor,
+) -> Result<Option<BandRepRowGpuPrep>> {
+    if has_alpha && !matches!(alpha, AlphaChannel::Omitted | AlphaChannel::Constant(0xFF)) {
+        return Ok(None);
+    }
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    if tw == 0 || th == 0 || th > TILE_H || tw.saturating_mul(th) > TILE_PIXELS {
+        bail!("invalid BandRepRow tile dimensions {tw}x{th}");
+    }
+
+    let dict_ctx = if dict_id != 0 {
+        let Some(table) = band_dicts else {
+            bail!("BandRepRow references dict_id {dict_id} without active band dictionary table.");
+        };
+        let Some(dict) = table.get_live(dict_id) else {
+            bail!("BandRepRow references unknown band dict_id {dict_id}.");
+        };
+        Some((dict.meta(), dict.ddict()))
+    } else {
+        None
+    };
+
+    let plan = match dict_ctx {
+        Some((meta, _)) => {
+            if fallback_bg.is_some() {
+                bail!("dict-backed BandRepRow cannot carry fallback_bg");
+            }
+            BandRepRowPlan::from_wire_bytes_dict(tw, th, is_rep, meta.dict_pad_h, true)
+                .location(loc!())?
+        },
+        None => {
+            let plan = BandRepRowPlan::from_wire_bytes(tw, th, is_rep).location(loc!())?;
+            if fallback_bg.is_some() != plan.needs_fallback_bg {
+                bail!(
+                    "BandRepRow fallback_bg presence ({}) disagrees with plan ({})",
+                    fallback_bg.is_some(),
+                    plan.needs_fallback_bg
+                );
+            }
+            plan
+        },
+    };
+
+    let state = decompressor.pool.inline_state_mut();
+    let stream = match dict_ctx {
+        Some((_, ddict)) => crate::filtering::decode::decode_encoded_bytes_range_with_ddict(
+            color,
+            plan.min_stream_len,
+            plan.max_stream_len,
+            ddict,
+            &mut state.filt_bgr,
+            &mut state.decompressor,
+        )
+        .location(loc!())?,
+        None => decode_encoded_bytes_range(
+            color,
+            plan.min_stream_len,
+            plan.max_stream_len,
+            &mut state.filt_bgr,
+            &mut state.decompressor,
+        )
+        .location(loc!())?,
+    };
+
+    let row_b = tw * 3;
+    let mask_bytes = tw.div_ceil(8);
+    let masks_start = plan.n_tmpl * row_b;
+    let masks_end = masks_start + plan.n_small * mask_bytes;
+    if masks_end > stream.len() {
+        bail!(
+            "BandRepRow stream len {} shorter than templates+masks {masks_end}",
+            stream.len()
+        );
+    }
+
+    let sub_bg = dict_ctx.is_some();
+    let solid_rgb = dict_ctx.map_or(fallback_bg.unwrap_or([0, 0, 0]), |(m, _)| m.dict_bg);
+    let rem_bits = tw & 7;
+    let mut tmpl_sp = 0usize;
+    let mut band_sp = masks_end;
+    let mut cur_tmpl_off = u32::MAX;
+    let mut preloaded_next_tmpl = false;
+
+    let mut row_desc = vec![0u32; th];
+    let mut band_headers = Vec::with_capacity(plan.n_small);
+    let mut col_ranks = Vec::with_capacity(plan.n_small * tw);
+
+    let bands = plan.bands();
+    let mut band_idx = 0usize;
+    let mut small_idx = 0usize;
+    let mut ry = 0usize;
+
+    while ry < th {
+        if band_idx < bands.len() && bands[band_idx].y0 as usize == ry {
+            let b = bands[band_idx];
+            let bh = b.h as usize;
+            band_idx += 1;
+
+            if bh > BAND_REPROW_BIGROW_MAX_H {
+                if sub_bg {
+                    if band_sp >= stream.len() {
+                        bail!("truncated BandRepRow dict BigRow x_split byte");
+                    }
+                    let sx = stream[band_sp];
+                    band_sp += 1;
+                    if sx != 0 {
+                        // Split BigRow falls back to CPU decode cleanly.
+                        return Ok(None);
+                    }
+                }
+                let needed = band_sp
+                    .checked_add(bh * row_b)
+                    .context(loc!(), "BandRepRow BigRow length overflow")?;
+                if needed > stream.len() {
+                    bail!("BandRepRow BigRow truncated");
+                }
+                for k in 0..bh {
+                    row_desc[ry + k] = (1u32 << 30) | (band_sp as u32);
+                    band_sp += row_b;
+                }
+                ry += bh;
+                continue;
+            }
+
+            let tmpl_off = if ry > 0 {
+                cur_tmpl_off
+            } else if ry + bh < th {
+                let off = tmpl_sp as u32;
+                tmpl_sp += row_b;
+                cur_tmpl_off = off;
+                preloaded_next_tmpl = true;
+                off
+            } else {
+                u32::MAX
+            };
+
+            let mask_off = masks_start + small_idx * mask_bytes;
+            let mask = &stream[mask_off..mask_off + mask_bytes];
+            if rem_bits != 0 && (mask[mask_bytes - 1] >> rem_bits) != 0 {
+                bail!("non-zero trailing bits in BandRepRow column mask");
+            }
+            let col_rank_off = col_ranks.len() as u32;
+            let mut active_col = 0u16;
+            for x in 0..tw {
+                if ((mask[x >> 3] >> (x & 7)) & 1) != 0 {
+                    col_ranks.push(u16::MAX);
+                } else {
+                    col_ranks.push(active_col);
+                    active_col += 1;
+                }
+            }
+            let band_hdr_idx = band_headers.len() as u32;
+            band_headers.push([tmpl_off, col_rank_off, band_sp as u32, u32::from(b.pad_h)]);
+            let band_bytes = usize::from(active_col)
+                .checked_mul(usize::from(b.pad_h) * 3)
+                .context(loc!(), "BandRepRow small band overflow")?;
+            band_sp = band_sp
+                .checked_add(band_bytes)
+                .context(loc!(), "BandRepRow small band offset overflow")?;
+            if band_sp > stream.len() {
+                bail!("BandRepRow small band truncated");
+            }
+            for k in 0..bh {
+                row_desc[ry + k] = (2u32 << 30) | (band_hdr_idx << 8) | (k as u32);
+            }
+            small_idx += 1;
+            ry += bh;
+        } else {
+            if preloaded_next_tmpl {
+                preloaded_next_tmpl = false;
+            } else {
+                cur_tmpl_off = tmpl_sp as u32;
+                tmpl_sp += row_b;
+            }
+            let mut run_end = ry + 1;
+            while run_end < th && (plan.rep_words[run_end >> 6] & (1u64 << (run_end & 63))) != 0 {
+                run_end += 1;
+            }
+            for slot in &mut row_desc[ry..run_end] {
+                *slot = cur_tmpl_off;
+            }
+            ry = run_end;
+        }
+    }
+
+    if tmpl_sp != masks_start || band_sp != stream.len() {
+        bail!(
+            "BandRepRow stream len {} != expected {band_sp} (tmpl_sp={tmpl_sp}, masks_start={masks_start})",
+            stream.len()
+        );
+    }
+
+    Ok(Some(BandRepRowGpuPrep {
+        sub_bg,
+        solid_rgb,
+        row_desc,
+        band_headers,
+        col_ranks,
+        stream: stream.to_vec(),
+    }))
+}
+
 #[cfg(test)]
 #[cfg(all(feature = "encode", feature = "decode"))]
 #[path = "band_reprow_tests.rs"]

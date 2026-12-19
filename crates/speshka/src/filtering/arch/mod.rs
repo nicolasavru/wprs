@@ -50,6 +50,7 @@ mod simd_bytes;
 
 #[cfg(any(
     test,
+    feature = "decode",
     all(target_arch = "wasm32", target_feature = "simd128"),
     all(
         target_arch = "x86_64",

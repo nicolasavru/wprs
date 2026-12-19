@@ -207,6 +207,7 @@ pub struct SurfaceRecord {
     pub metadata: Option<BufferMetadata>,
     pub pixels: Vec<u8>,
     pub has_buffer: bool,
+    pub vram_resident: bool,
     pub video_active: bool,
     pub last_frame_seq: u64,
 }
@@ -259,6 +260,7 @@ impl SurfaceRecord {
             metadata: None,
             pixels: Vec::new(),
             has_buffer: false,
+            vram_resident: false,
             video_active: false,
             last_frame_seq: 0,
         }
@@ -540,7 +542,47 @@ impl SurfaceStore {
         }
         surf.metadata = Some(meta);
         surf.has_buffer = true;
+        surf.vram_resident = false;
         Ok((size_changed, tight_stride))
+    }
+
+    /// Ensures `key` is registered as a VRAM-resident WebGPU surface with
+    /// `meta`, reclaiming any previously allocated CPU pixel buffer (`0 B`
+    /// WASM pixel RAM) and returning `true` when dimensions changed or the
+    /// surface was not previously VRAM-resident.
+    pub fn ensure_vram_surface(&mut self, key: SurfaceKey, meta: BufferMetadata) -> Result<bool> {
+        meta.validate()?;
+        let prev_bytes = {
+            let surf = self.ensure_surface(key)?;
+            surf.pixels.len()
+        };
+        let surf = self.surfaces.get_mut(&key).expect("surface ensured above");
+        let changed = !surf.vram_resident
+            || surf
+                .metadata
+                .is_none_or(|prev| prev.width != meta.width || prev.height != meta.height);
+        if prev_bytes > 0 {
+            surf.pixels = Vec::new();
+            self.total_pixel_bytes = self.total_pixel_bytes.saturating_sub(prev_bytes);
+        }
+        surf.metadata = Some(meta);
+        surf.has_buffer = true;
+        surf.vram_resident = true;
+        Ok(changed)
+    }
+
+    /// Marks every VRAM-resident surface as lost (for example after a WebGPU
+    /// `device.lost` event) and returns their keys so the client can request
+    /// full keyframes.
+    pub fn mark_all_vram_lost(&mut self) -> Vec<SurfaceKey> {
+        let mut lost = Vec::new();
+        for (&key, surf) in &mut self.surfaces {
+            if surf.vram_resident {
+                surf.vram_resident = false;
+                lost.push(key);
+            }
+        }
+        lost
     }
 
     /// Releases `key`'s CPU pixel buffer (for example when switching to a
@@ -753,6 +795,7 @@ impl SurfaceStore {
                 match buf {
                     BufferAssignment::Removed => {
                         surf.has_buffer = false;
+                        surf.vram_resident = false;
                         surf.video_active = false;
                         surf.metadata = None;
                         detach_buffer = true;

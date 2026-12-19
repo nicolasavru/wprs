@@ -4100,6 +4100,17 @@ impl SyncL1Slots<'_> {
     }
 }
 
+/// Public wrapper resolving `(src_x, src_y, region_w, region_h)` within a
+/// `slot_w x slot_h` cached tile for `region`.
+#[inline]
+pub fn resolve_cache_hit_region(
+    slot_w: u32,
+    slot_h: u32,
+    region: CacheHitRegion,
+) -> Result<(usize, usize, u32, u32)> {
+    resolve_hit_region(slot_w, slot_h, region)
+}
+
 /// Resolves `(src_x, src_y, region_w, region_h)` within a `slot_w x slot_h`
 /// cached tile for `region`.
 #[inline]
@@ -4320,6 +4331,17 @@ impl ClientTileCache {
     #[inline]
     pub fn band_dicts(&self) -> &ClientBandDictTable {
         &self.band_dicts
+    }
+
+    /// Returns `(tile_width, tile_height, has_alpha, &TilePayload)` for an
+    /// occupied L2 slot so external VRAM L1 caches can decode L2-only misses
+    /// directly without retaining a duplicate CPU L1 pixel copy.
+    #[inline]
+    pub fn l2_slot_payload(&self, slot_id: u32) -> Option<(u16, u16, bool, &TilePayload)> {
+        match self.l2_slots.get(slot_id as usize)? {
+            L2Slot::Occupied(entry) => Some((entry.w, entry.h, entry.has_alpha, &entry.payload)),
+            L2Slot::Empty | L2Slot::PendingPut(_) => None,
+        }
     }
 
     /// O(1) incremental XOR digest over all occupied L2 slots

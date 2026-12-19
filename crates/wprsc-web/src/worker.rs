@@ -101,27 +101,23 @@ pub fn tiles_reference_band_dict(tiles: &[CompressedTile]) -> bool {
     })
 }
 
-/// Packs all offloadable tiles from `tiles` into a single contiguous binary
-/// batch directly without cloning `LeafPayload` buffers, returning
-/// `(job_count, packed_bytes)`.
-///
-/// `CacheHit` and `Solid` tiles are skipped (handled directly on the main
-/// thread).
-///
-/// Format: `[job_count: u32 LE]` followed by `job_count` entries of:
-/// `[tile_idx: u32 LE][x: u32 LE][y: u32 LE][w: u32 LE][h: u32 LE][has_alpha: u8][0, 0, 0][payload_len: u32 LE][framed TilePayload]`.
-pub fn pack_worker_tile_batch(
+/// Packs offloadable tiles from `tiles` matching `include_tile` into a single
+/// contiguous binary batch directly without cloning `LeafPayload` buffers,
+/// returning `(job_count, packed_bytes)`.
+pub fn pack_worker_tile_batch_filtered(
     tile_rects: &[TileRect],
     tiles: &[CompressedTile],
     has_alpha: bool,
     allow_band_dicts: bool,
+    mut include_tile: impl FnMut(usize, &CompressedTile) -> bool,
 ) -> Result<(u32, Vec<u8>)> {
     let mut batch = Vec::with_capacity(4 + tiles.len() * (WORKER_JOB_HEADER_LEN + 512));
     batch.extend_from_slice(&0u32.to_le_bytes());
 
     let mut count = 0u32;
-    for tile in tiles {
-        if !is_worker_offload_candidate(&tile.payload, allow_band_dicts) {
+    for (idx, tile) in tiles.iter().enumerate() {
+        if !include_tile(idx, tile) || !is_worker_offload_candidate(&tile.payload, allow_band_dicts)
+        {
             continue;
         }
         let rect = *tile_rects
@@ -147,6 +143,24 @@ pub fn pack_worker_tile_batch(
 
     batch[0..4].copy_from_slice(&count.to_le_bytes());
     Ok((count, batch))
+}
+
+/// Packs all offloadable tiles from `tiles` into a single contiguous binary
+/// batch directly without cloning `LeafPayload` buffers, returning
+/// `(job_count, packed_bytes)`.
+///
+/// `CacheHit` and `Solid` tiles are skipped (handled directly on the main
+/// thread).
+///
+/// Format: `[job_count: u32 LE]` followed by `job_count` entries of:
+/// `[tile_idx: u32 LE][x: u32 LE][y: u32 LE][w: u32 LE][h: u32 LE][has_alpha: u8][0, 0, 0][payload_len: u32 LE][framed TilePayload]`.
+pub fn pack_worker_tile_batch(
+    tile_rects: &[TileRect],
+    tiles: &[CompressedTile],
+    has_alpha: bool,
+    allow_band_dicts: bool,
+) -> Result<(u32, Vec<u8>)> {
+    pack_worker_tile_batch_filtered(tile_rects, tiles, has_alpha, allow_band_dicts, |_, _| true)
 }
 
 /// Encodes a slice of [`BandDictOp`]s for replication to Web Workers:
@@ -325,6 +339,61 @@ impl TileDecodeWorker {
     }
 }
 
+/// Decodes a packed batch of worker tile jobs inline into `scratch` (reused
+/// per tile) and invokes `on_tile(rect, bgra_pixels)` for each tile. Used by
+/// VRAM-resident surfaces on worker fallback so `surf.pixels` is never
+/// allocated.
+pub fn decode_worker_batch_inline_each(
+    packed_batch: &[u8],
+    band_dicts: Option<&ClientBandDictTable>,
+    decompressor: &mut ShardingDecompressor,
+    scratch: &mut Vec<u8>,
+    mut on_tile: impl FnMut(TileRect, &[u8]) -> Result<()>,
+) -> Result<usize> {
+    let jobs = parse_worker_tile_batch(packed_batch)?;
+    let mut decoded = 0usize;
+    for (_tile_idx, rect, job) in jobs {
+        let has_alpha = job[20] != 0;
+        let local_rect = TileRect {
+            x: 0,
+            y: 0,
+            w: rect.w,
+            h: rect.h,
+        };
+        let n_px = local_rect.checked_pixels()?;
+        let byte_len = n_px
+            .checked_mul(4)
+            .context("Worker fallback tile byte len overflow.")?;
+        let stride = (rect.w as usize)
+            .checked_mul(4)
+            .context("Worker fallback tile stride overflow.")?;
+        let mut cur = &job[WORKER_JOB_HEADER_LEN..];
+        let payload = TilePayload::read_worker_framed(local_rect, has_alpha, &mut cur)?;
+        if !cur.is_empty() {
+            bail!(
+                "Trailing {} bytes in worker tile job payload during inline fallback.",
+                cur.len()
+            );
+        }
+        scratch.clear();
+        scratch.resize(byte_len, 0);
+        unfilter_single_tile_with_stride(
+            local_rect,
+            0,
+            0,
+            has_alpha,
+            &payload,
+            band_dicts,
+            decompressor,
+            scratch,
+            stride,
+        )?;
+        on_tile(rect, &scratch[..byte_len])?;
+        decoded += 1;
+    }
+    Ok(decoded)
+}
+
 /// Decodes a packed batch of worker tile jobs inline into `dst` (used when
 /// falling back from a crashed/timed-out Web Worker chunk without losing
 /// lockstep S3-FIFO state).
@@ -369,18 +438,14 @@ pub fn decode_worker_batch_inline(
     Ok(decoded)
 }
 
-/// Blits a packed worker decoded-tile result batch into `dst` (with row stride
-/// `dst_stride` bytes and total frame dimensions `frame_w x frame_h`).
-///
-/// Format: `[count: u32 LE]` followed by `count` entries of:
-/// `[tile_idx: u32 LE][x: u32 LE][y: u32 LE][w: u32 LE][h: u32 LE][pixel_len: u32 LE][BGRA pixels]`.
-pub fn apply_worker_decoded_batch(
+/// Validates and iterates over every decoded tile entry inside a worker result
+/// batch, invoking `on_tile(rect, bgra_pixels)` in order.
+pub fn for_each_worker_decoded_tile(
     decoded_batch: &[u8],
     tile_rects: &[TileRect],
-    dst: &mut [u8],
-    dst_stride: usize,
     frame_w: u32,
     frame_h: u32,
+    mut on_tile: impl FnMut(TileRect, &[u8]) -> Result<()>,
 ) -> Result<usize> {
     if decoded_batch.len() < 4 {
         bail!("Truncated worker decoded batch header.");
@@ -429,12 +494,7 @@ pub fn apply_worker_decoded_batch(
         }
 
         let src = &decoded_batch[pos..pos + pixel_len];
-        let row_bytes = (w as usize) * 4;
-        for row in 0..(h as usize) {
-            let src_off = row * row_bytes;
-            let dst_off = ((y as usize) + row) * dst_stride + (x as usize) * 4;
-            dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
-        }
+        on_tile(expected_rect, src)?;
         pos += pixel_len;
     }
 
@@ -445,6 +505,30 @@ pub fn apply_worker_decoded_batch(
         );
     }
     Ok(count)
+}
+
+/// Blits a packed worker decoded-tile result batch into `dst` (with row stride
+/// `dst_stride` bytes and total frame dimensions `frame_w x frame_h`).
+///
+/// Format: `[count: u32 LE]` followed by `count` entries of:
+/// `[tile_idx: u32 LE][x: u32 LE][y: u32 LE][w: u32 LE][h: u32 LE][pixel_len: u32 LE][BGRA pixels]`.
+pub fn apply_worker_decoded_batch(
+    decoded_batch: &[u8],
+    tile_rects: &[TileRect],
+    dst: &mut [u8],
+    dst_stride: usize,
+    frame_w: u32,
+    frame_h: u32,
+) -> Result<usize> {
+    for_each_worker_decoded_tile(decoded_batch, tile_rects, frame_w, frame_h, |rect, src| {
+        let row_bytes = (rect.w as usize) * 4;
+        for row in 0..(rect.h as usize) {
+            let src_off = row * row_bytes;
+            let dst_off = ((rect.y as usize) + row) * dst_stride + (rect.x as usize) * 4;
+            dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+        }
+        Ok(())
+    })
 }
 
 /// Appends one decoded tile entry in the format expected by

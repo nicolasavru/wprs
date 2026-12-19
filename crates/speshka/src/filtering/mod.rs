@@ -178,6 +178,12 @@ use std::mem::MaybeUninit;
 pub(crate) use arch::ScalarKernel;
 pub use band_dict::ClientBandDictTable;
 #[cfg(feature = "decode")]
+pub use band_reprow::BandRepRowGpuPrep;
+#[cfg(feature = "decode")]
+pub use band_reprow::prepare_band_reprow_gpu_stream;
+#[cfg(feature = "decode")]
+pub use decode::PaletteGpuPrep;
+#[cfg(feature = "decode")]
 pub use decode::TileDecodeCapture;
 #[cfg(feature = "decode")]
 pub use decode::decompress_and_unfilter;
@@ -199,6 +205,8 @@ pub use decode::decompress_cache_puts_only;
 pub use decode::decompress_cache_puts_only_owned_tiles;
 #[cfg(feature = "decode")]
 pub use decode::decompress_cache_puts_only_tiles;
+#[cfg(feature = "decode")]
+pub use decode::prepare_palette_gpu_stream;
 #[cfg(feature = "decode")]
 pub use decode::resolve_cache_hits_and_commit_owned_with_stride;
 #[cfg(feature = "decode")]
@@ -273,6 +281,7 @@ pub use scroll::detect_copy_rects;
 pub use scroll::detect_copy_rects_with_hints;
 pub use tile_cache::ClientTileCache;
 pub use tile_cache::ServerTileCache;
+pub use tile_cache::resolve_cache_hit_region;
 
 pub use crate::format::TileOverlayKind;
 pub use crate::format::TileOverlaySpan;

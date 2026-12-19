@@ -2563,6 +2563,72 @@ pub fn unfilter_single_tile_with_stride(
     }
 }
 
+/// Validated `Palette` tile data (`1/2/4/8` bpp, `BGRA8888` lookup table +
+/// LSB-first packed indices) ready for WebGPU `bgra8unorm-storage` WGSL
+/// direct-write (`62.3.3` Stage 2).
+#[derive(Debug, Clone)]
+pub struct PaletteGpuPrep {
+    pub bpp: u8,
+    pub palette_bgra: Vec<[u8; 4]>,
+    pub packed_indices: Vec<u8>,
+}
+
+/// Validates and decompresses a [`LeafPayload::Palette`] leaf using
+/// `decompressor`'s reusable inline Zstd context, rejecting translucent
+/// palettes on opaque buffers, non-zero trailing padding bits, and out-of-range
+/// palette indices identically to CPU decode.
+#[instrument(skip_all, level = "debug")]
+pub fn prepare_palette_gpu_stream(
+    rect: TileRect,
+    has_alpha: bool,
+    pal_has_alpha: bool,
+    palette: &[u8],
+    data: &crate::format::EncodedBytes,
+    decompressor: &mut ShardingDecompressor,
+) -> Result<PaletteGpuPrep> {
+    if pal_has_alpha && !has_alpha {
+        bail!("translucent Palette tile on Xrgb8888 buffer");
+    }
+    let n_px = rect.checked_pixels().location(loc!())?;
+    let (n_colors, expected_len) =
+        parse_palette_header(pal_has_alpha, palette, n_px).location(loc!())?;
+    let state = decompressor.pool.inline_state_mut();
+    let packed = decode_encoded_bytes(
+        data,
+        expected_len,
+        &mut state.filt_bgr,
+        &mut state.decompressor,
+    )
+    .location(loc!())?;
+    crate::filtering::palette::validate_palette_packed(arch::ScalarKernel, n_colors, packed, n_px)
+        .location(loc!())?;
+
+    let bpp = if n_colors <= 2 {
+        1
+    } else if n_colors <= 4 {
+        2
+    } else if n_colors <= 16 {
+        4
+    } else {
+        8
+    };
+    let mut palette_bgra = Vec::with_capacity(n_colors);
+    if pal_has_alpha {
+        for &chunk in palette.as_chunks::<4>().0.iter().take(n_colors) {
+            palette_bgra.push(chunk);
+        }
+    } else {
+        for &[b, g, r] in palette.as_chunks::<3>().0.iter().take(n_colors) {
+            palette_bgra.push([b, g, r, 0xFF]);
+        }
+    }
+    Ok(PaletteGpuPrep {
+        bpp,
+        palette_bgra,
+        packed_indices: packed.to_vec(),
+    })
+}
+
 /// Decodes an owned `Vec<CompressedTile>` against a pre-validated
 /// [`ValidatedHeader`] into `output_buf`, moving `CachePut` payloads directly
 /// into `tile_cache` without cloning.
