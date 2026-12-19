@@ -2800,13 +2800,15 @@ impl WprsServerState {
                                 if self.dmabuf_backend.is_some() {
                                     let has_matching_backing =
                                         tracked.dmabuf.has_matching_backing(pending.metadata);
+                                    let has_gles_backing =
+                                        tracked.dmabuf.has_matching_cpu_backing(pending.metadata);
                                     let readback_damage =
                                         tracked.dmabuf.readback_damage.take_rects();
                                     let read_rect = plan_dmabuf_read_rect(
                                         pending.metadata.width,
                                         pending.metadata.height,
                                         readback_damage.as_deref(),
-                                        has_matching_backing,
+                                        has_gles_backing,
                                     );
                                     let job_id = self.dispatch_dmabuf_readback(
                                         surface_id,
@@ -2884,6 +2886,45 @@ impl WprsServerState {
                                     &mut tracked.state,
                                     scan_damage,
                                 ))
+                            } else if let Some(outcome) = {
+                                #[cfg(feature = "vulkan")]
+                                {
+                                    if tracked.committed_wl_buffer.is_none()
+                                        && let Some(vk_meta) = tracked.dmabuf.vulkan_shadow_meta
+                                    {
+                                        if !tracked.dmabuf.vulkan_shadow_desynced
+                                            && let Some(out) = self
+                                                .encode_and_send_existing_synced_shadow(
+                                                    surface_id,
+                                                    vk_meta,
+                                                    &mut tracked.state,
+                                                )
+                                        {
+                                            Some(out)
+                                        } else if self.dmabuf_backend.is_some() {
+                                            let job_id = self.dispatch_vulkan_shadow_readback(
+                                                surface_id,
+                                                tracked.dmabuf.generation,
+                                                vk_meta,
+                                            )?;
+                                            tracked.dmabuf.readback_in_flight = Some(job_id);
+                                            tracked.pending_damage.mark_full();
+                                            tracked.pending_buffer_delta = pending_buffer_delta;
+                                            tracked.dirty = true;
+                                            return Ok(DeferredFlushOutcome::ReadbackInFlight);
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                                #[cfg(not(feature = "vulkan"))]
+                                {
+                                    None
+                                }
+                            } {
+                                Some(outcome)
                             } else if let Some((meta, shadow)) =
                                 tracked.shm_resync_snapshot.as_mut()
                             {
@@ -4110,10 +4151,15 @@ impl WprsServerState {
                             } else {
                                 priority_class
                             };
+                            #[cfg(feature = "vulkan")]
+                            let has_vulkan_shadow = tracked.dmabuf.vulkan_shadow_meta.is_some();
+                            #[cfg(not(feature = "vulkan"))]
+                            let has_vulkan_shadow = false;
                             if tracked.committed_wl_buffer.is_none()
                                 && (tracked.dmabuf.pending_dmabuf.is_some()
                                     || tracked.dmabuf.readback_in_flight.is_some()
                                     || tracked.dmabuf.cpu_backing.is_some()
+                                    || has_vulkan_shadow
                                     || tracked.dmabuf.last_local_dmabuf.is_some())
                             {
                                 if tracked.dmabuf.readback_in_flight.is_some() {
@@ -4154,13 +4200,16 @@ impl WprsServerState {
                                                 let has_matching_backing = tracked
                                                     .dmabuf
                                                     .has_matching_backing(pending.metadata);
+                                                let has_gles_backing = tracked
+                                                    .dmabuf
+                                                    .has_matching_cpu_backing(pending.metadata);
                                                 let readback_damage =
                                                     tracked.dmabuf.readback_damage.take_rects();
                                                 let read_rect = plan_dmabuf_read_rect(
                                                     pending.metadata.width,
                                                     pending.metadata.height,
                                                     readback_damage.as_deref(),
-                                                    has_matching_backing,
+                                                    has_gles_backing,
                                                 );
                                                 match self.dispatch_dmabuf_readback(
                                                     surface_id,
@@ -4251,6 +4300,48 @@ impl WprsServerState {
                                     {
                                         let _ = backing;
                                         surface_state_to_send.buffer = None;
+                                    }
+                                } else if has_vulkan_shadow {
+                                    #[cfg(feature = "vulkan")]
+                                    {
+                                        if !self.can_start_encode_for(class) {
+                                            tracked.pending_damage.mark_full();
+                                            tracked.dirty = true;
+                                            self.session_mut().frame_backpressure.defer(surface_id);
+                                            self.notify_backpressure_defer(Instant::now());
+                                            self.session_mut()
+                                                .record_initial_sync_deferred(surface_id);
+                                            return;
+                                        }
+                                        let vk_meta = tracked
+                                            .dmabuf
+                                            .vulkan_shadow_meta
+                                            .expect("checked has_vulkan_shadow above");
+                                        if self.dmabuf_backend.is_some() {
+                                            match self.dispatch_vulkan_shadow_readback(
+                                                surface_id,
+                                                tracked.dmabuf.generation,
+                                                vk_meta,
+                                            ) {
+                                                Ok(job_id) => {
+                                                    tracked.dmabuf.readback_in_flight =
+                                                        Some(job_id);
+                                                    tracked.pending_damage.mark_full();
+                                                    tracked.dirty = true;
+                                                    self.session_mut()
+                                                        .record_initial_sync_deferred(surface_id);
+                                                    return;
+                                                },
+                                                Err(err) => {
+                                                    warn!(
+                                                        "skipping unreadable Vulkan shadow during surface sync: {err:?}"
+                                                    );
+                                                    surface_state_to_send.buffer = None;
+                                                },
+                                            }
+                                        } else {
+                                            surface_state_to_send.buffer = None;
+                                        }
                                     }
                                 } else if let Some((weak_dmabuf, meta, acquire_point)) =
                                     tracked.dmabuf.last_local_dmabuf.clone()

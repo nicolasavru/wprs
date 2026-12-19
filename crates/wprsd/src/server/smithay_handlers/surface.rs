@@ -78,7 +78,7 @@ use wprs_protocol::serialization::SendType;
 use wprs_protocol::serialization::VideoColorSpace;
 use wprs_protocol::serialization::framing::RawBufferHeader;
 use wprs_protocol::serialization::framing::StreamingCompressedTiles;
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", feature = "vulkan"))]
 use wprs_protocol::serialization::framing::TileRect;
 use wprs_protocol::serialization::geometry::Point;
 use wprs_protocol::serialization::geometry::Rectangle;
@@ -167,6 +167,18 @@ use crate::server::link_estimator::LinkSpeedTier;
 use crate::server::link_estimator::degraded_epoch_tick;
 use crate::server::presentation;
 use crate::server::presentation::PresentationFeedbackBatch;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanDirtyFrame;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanFrameOutcome;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::abi::apply_vulkan_frame_in_place;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::abi::build_pixels_from_vulkan_patches;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::abi::is_full_coverage_vulkan_frame;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::abi::plan_speshka_tile_rects_from_vulkan_patches;
 #[cfg(feature = "av1")]
 use crate::video;
 #[cfg(feature = "av1")]
@@ -788,11 +800,12 @@ fn commit_dmabuf_buffer(
                 },
             }
             let readback_damage = tracked.dmabuf.readback_damage.take_rects();
+            let has_gles_backing = tracked.dmabuf.has_matching_cpu_backing(metadata);
             let read_rect = plan_dmabuf_read_rect(
                 metadata.width,
                 metadata.height,
                 readback_damage.as_deref(),
-                has_matching_backing,
+                has_gles_backing,
             );
             return match state.dispatch_dmabuf_readback(
                 surface_id,
@@ -1581,6 +1594,33 @@ struct PreparedEncodeInputs {
     #[cfg(feature = "av1")]
     video_target: Option<VideoSnapshotTarget>,
     force_full_speshka: bool,
+}
+
+#[cfg(feature = "vulkan")]
+enum VulkanEncodeOutcome {
+    Encoded(EncodeBufferOutcome),
+    NeedsShadowReadback,
+}
+
+#[cfg(feature = "dmabuf")]
+fn recycle_dmabuf_payload_buffer(
+    state: &WprsServerState,
+    payload: Option<Result<DmabufReadbackPayload>>,
+) {
+    match payload {
+        Some(Ok(DmabufReadbackPayload::GlesRect { pixels, .. })) => {
+            state.recycle_dmabuf_readback_buffer(pixels);
+        },
+        #[cfg(feature = "vulkan")]
+        Some(Ok(DmabufReadbackPayload::Vulkan(VulkanFrameOutcome::Dirty(frame)))) => {
+            state.recycle_dmabuf_readback_buffer(frame.packed_pixels);
+        },
+        #[cfg(feature = "vulkan")]
+        Some(Ok(DmabufReadbackPayload::VulkanShadowFull { pixels })) => {
+            state.recycle_dmabuf_readback_buffer(pixels);
+        },
+        _ => {},
+    }
 }
 
 impl WprsServerState {
@@ -3028,6 +3068,513 @@ impl WprsServerState {
         Ok(job_id)
     }
 
+    /// Dispatches a full VRAM shadow readback for `surface_id` to
+    /// `"wprsd-gl-readback"` (used on reconnect, deferred-encode recovery, or
+    /// missing-shadow fallback after dropping Vulkan `DmabufCpuBacking`).
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn dispatch_vulkan_shadow_readback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        metadata: BufferMetadata,
+    ) -> Result<u64> {
+        let backend = self
+            .dmabuf_backend
+            .as_ref()
+            .context(loc!(), "DMA-BUF backend is not initialized.")?;
+        let job_id = self
+            .next_dmabuf_job_id
+            .checked_add(1)
+            .expect("dmabuf job_id counter overflowed u64");
+        self.next_dmabuf_job_id = job_id;
+        backend
+            .enqueue_vulkan_shadow_readback(job_id, surface_id, generation, metadata)
+            .location(loc!())?;
+        self.gles_readbacks_dispatched += 1;
+        self.in_flight_dmabuf_readbacks.insert(
+            job_id,
+            InFlightDmabufReadback {
+                surface_id,
+                _release: None,
+            },
+        );
+        Ok(job_id)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn try_splice_vulkan_frame_into_synced_shadow(
+        &mut self,
+        surface_id: WlSurfaceId,
+        metadata: BufferMetadata,
+        frame: &VulkanDirtyFrame,
+    ) -> bool {
+        let expected_len = match metadata.validate().ok().and_then(|px| px.checked_mul(4)) {
+            Some(len) => len,
+            None => return false,
+        };
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let Some(synced) = session
+            .surfaces
+            .get_mut(&surface_id)
+            .and_then(|s| s.synced_buffer.as_mut())
+        else {
+            return false;
+        };
+        if synced.metadata != metadata {
+            return false;
+        }
+        if synced.shadow.is_compressed() {
+            let Some(compressor) = self.compressor.as_mut() else {
+                return false;
+            };
+            synced.shadow.ensure_raw_mut(compressor, expected_len);
+        }
+        let raw = synced.shadow.pixels_mut();
+        if raw.len() < expected_len {
+            return false;
+        }
+        if apply_vulkan_frame_in_place(raw, metadata, frame).is_err() {
+            return false;
+        }
+        synced.last_active = Instant::now();
+        true
+    }
+
+    /// Encodes a full frame directly from `session`'s existing matching
+    /// `SyncedSurfaceBuffer.shadow` without re-reading VRAM (`68.2.A` Stage B).
+    /// Returns `None` when no matching shadow is owned on the main thread (or
+    /// when `local_shm` / AV1 video mode requires full pixels).
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn encode_and_send_existing_synced_shadow(
+        &mut self,
+        surface_id: WlSurfaceId,
+        metadata: BufferMetadata,
+        surface_state: &mut SurfaceState,
+    ) -> Option<EncodeBufferOutcome> {
+        assert!(
+            self.encode_in_flight.is_none(),
+            "encode_and_send_existing_synced_shadow called while an encode job is in flight."
+        );
+        if self.session_ref().local_shm.is_some() {
+            return None;
+        }
+        let inputs = self.prepare_encode_inputs(surface_state);
+        #[cfg(feature = "av1")]
+        if inputs.video_target.is_some() {
+            if let Some(prev) = inputs.prev_synced {
+                self.session_mut().set_synced_buffer(surface_id, prev);
+            }
+            return None;
+        }
+        let mut synced = inputs.prev_synced?;
+        if synced.metadata != metadata {
+            self.session_mut().set_synced_buffer(surface_id, synced);
+            return None;
+        }
+        let opaque_region =
+            surface_opaque_region_from_state(surface_state, (metadata.width, metadata.height));
+        let full_opaque_override =
+            metadata.format == BufferFormat::Argb8888 && opaque_region.is_fully_opaque();
+        let expected_len = match metadata.validate().and_then(|px| {
+            px.checked_mul(4)
+                .context(loc!(), "Vulkan shadow pixel byte length overflow.")
+        }) {
+            Ok(len) => len,
+            Err(_) => {
+                self.session_mut().set_synced_buffer(surface_id, synced);
+                return None;
+            },
+        };
+        if synced.shadow.was_opaque_override() && !full_opaque_override {
+            let compressor = self
+                .compressor
+                .as_mut()
+                .expect("compressor must be owned before shadow encode");
+            synced
+                .shadow
+                .normalize_alpha_to_opaque(compressor, expected_len);
+        }
+        synced.shadow.set_opaque_override(full_opaque_override);
+        synced.last_active = Instant::now();
+        surface_state.buffer = Some(BufferAssignment::New(metadata));
+        let compressor = self
+            .compressor
+            .as_mut()
+            .expect("compressor must be owned before shadow encode");
+        let tile_cache = self
+            .tile_cache
+            .as_mut()
+            .expect("tile_cache must be owned before shadow encode");
+        let (header, mut prepared) = filtering::prepare_shadow_full_frame(
+            &mut synced.shadow,
+            surface_state.client.0,
+            surface_id.0,
+            metadata,
+            inputs.encode_params.mode,
+            Some(tile_cache),
+            compressor,
+        );
+        if metadata.format == BufferFormat::Argb8888 && opaque_region.has_partial() {
+            prepared.set_partial_opaque_region(opaque_region);
+        }
+        self.dispatch_prepared_frame(
+            header,
+            prepared,
+            synced,
+            inputs.encode_params.tier0_mode,
+            inputs.encode_params.tier_idx,
+            inputs.encode_params.optimize_jpeg_coding,
+            surface_state.content_type,
+            None,
+        );
+        Some(EncodeBufferOutcome::Sent {
+            metadata,
+            damage: None,
+        })
+    }
+
+    /// Directly ingests a [`VulkanDirtyFrame`] into `SyncedSurfaceBuffer.shadow`
+    /// and dispatches exact GPU dirty quads (plus any GPU `CopyRect`) to
+    /// `speshka::filtering::prepare_shadow_refresh_frame` without maintaining
+    /// `DmabufCpuBacking` or flattening rects through `compute_partial_row_bands`
+    /// (`68.2.A` Stage A + Stage B).
+    #[cfg(feature = "vulkan")]
+    fn encode_and_send_vulkan_frame(
+        &mut self,
+        metadata: BufferMetadata,
+        frame: &VulkanDirtyFrame,
+        surface_state: &mut SurfaceState,
+        shadow_desynced: bool,
+        force_full_encode: bool,
+    ) -> VulkanEncodeOutcome {
+        assert!(
+            self.encode_in_flight.is_none(),
+            "encode_and_send_vulkan_frame called while an encode job is in flight."
+        );
+        let surface_id = surface_state.id;
+        let expected_len = match metadata.validate().and_then(|px| {
+            px.checked_mul(4)
+                .context(loc!(), "Vulkan frame pixel byte length overflow.")
+        }) {
+            Ok(len) => len,
+            Err(err) => return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err)),
+        };
+
+        let opaque_region =
+            surface_opaque_region_from_state(surface_state, (metadata.width, metadata.height));
+
+        // Handle `local_shm` and active/full-AV1 `SVT-AV1` video mode by feeding
+        // a full tightly packed CPU buffer to `encode_and_send_cpu_buffer` while
+        // keeping `tracked.dmabuf.cpu_backing = None`.
+        let needs_cpu_pipeline = self.session_ref().local_shm.is_some() || {
+            #[cfg(feature = "av1")]
+            {
+                let session = self.session_ref();
+                let surface_entry = session.surfaces.get(&surface_id);
+                let active_video = surface_entry.is_some_and(|s| s.video_tracker.is_active());
+                let full_check_alpha =
+                    metadata.format == BufferFormat::Argb8888 && !opaque_region.is_fully_opaque();
+                let skip_translucent = full_check_alpha
+                    && !shadow_desynced
+                    && surface_entry.is_some_and(|s| {
+                        s.video_tracker.is_translucent_fallback()
+                            && s.synced_buffer
+                                .as_ref()
+                                .is_some_and(|synced| synced.metadata == metadata)
+                    });
+                let full_av1_candidate = matches!(self.video_policy(), VideoPolicy::FullAv1)
+                    && session.peer_supports_av1
+                    && !matches!(surface_state.role, Some(Role::Cursor(_)))
+                    && !skip_translucent
+                    && video_geometry_eligible(
+                        &self.video_mode,
+                        VideoPolicy::FullAv1,
+                        metadata.width as u32,
+                        metadata.height as u32,
+                    )
+                    && session.video_encoder_pool.can_admit(
+                        surface_id,
+                        Some(estimated_encoder_rss_bytes(
+                            metadata.width as u32,
+                            metadata.height as u32,
+                        )),
+                        Instant::now(),
+                    );
+                active_video || full_av1_candidate
+            }
+            #[cfg(not(feature = "av1"))]
+            {
+                false
+            }
+        };
+        if needs_cpu_pipeline {
+            if is_full_coverage_vulkan_frame(metadata, frame) {
+                let pixels = match build_pixels_from_vulkan_patches(metadata, frame) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err));
+                    },
+                };
+                return VulkanEncodeOutcome::Encoded(self.encode_and_send_cpu_buffer(
+                    speshka::buffer_pointer::BufferPointer::from_slice(&pixels),
+                    metadata,
+                    surface_state,
+                    ScanDamage::Full,
+                ));
+            }
+            if !shadow_desynced {
+                let mut next_pixels = {
+                    let compressor = self.compressor.as_mut();
+                    self.session
+                        .as_mut()
+                        .and_then(|session| session.surfaces.get_mut(&surface_id))
+                        .and_then(|s| s.synced_buffer.as_mut())
+                        .filter(|synced| synced.metadata == metadata)
+                        .and_then(|synced| {
+                            if synced.shadow.is_compressed() {
+                                let comp = compressor?;
+                                synced.shadow.ensure_raw(comp);
+                            }
+                            Some(synced.shadow.pixels().to_vec())
+                        })
+                };
+                if let Some(pixels) = next_pixels.as_mut() {
+                    if let Err(err) = apply_vulkan_frame_in_place(pixels, metadata, frame) {
+                        return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err));
+                    }
+                    return VulkanEncodeOutcome::Encoded(self.encode_and_send_cpu_buffer(
+                        speshka::buffer_pointer::BufferPointer::from_slice(pixels),
+                        metadata,
+                        surface_state,
+                        ScanDamage::Full,
+                    ));
+                }
+            }
+            return VulkanEncodeOutcome::NeedsShadowReadback;
+        }
+
+        let inputs = self.prepare_encode_inputs(surface_state);
+        let full_opaque_override =
+            metadata.format == BufferFormat::Argb8888 && opaque_region.is_fully_opaque();
+
+        let has_matching_synced = !shadow_desynced
+            && inputs
+                .prev_synced
+                .as_ref()
+                .is_some_and(|s| s.metadata == metadata);
+
+        if has_matching_synced {
+            let mut synced = inputs.prev_synced.expect("checked matching synced above");
+            {
+                let compressor = self
+                    .compressor
+                    .as_mut()
+                    .expect("compressor must be owned before Vulkan shadow splice");
+                if synced.shadow.was_opaque_override() && !full_opaque_override {
+                    synced
+                        .shadow
+                        .normalize_alpha_to_opaque(compressor, expected_len);
+                }
+                let dst = synced.shadow.ensure_raw_mut(compressor, expected_len);
+                if let Err(err) = apply_vulkan_frame_in_place(dst, metadata, frame) {
+                    self.session_mut().set_synced_buffer(surface_id, synced);
+                    return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err));
+                }
+            }
+            synced.shadow.set_opaque_override(full_opaque_override);
+            synced.last_active = Instant::now();
+            surface_state.buffer = Some(BufferAssignment::New(metadata));
+
+            let send_full = force_full_encode || inputs.force_full_speshka;
+            if send_full {
+                let compressor = self
+                    .compressor
+                    .as_mut()
+                    .expect("compressor must be owned before full Vulkan encode");
+                let tile_cache = self
+                    .tile_cache
+                    .as_mut()
+                    .expect("tile_cache must be owned before full Vulkan encode");
+                let (header, mut prepared) = filtering::prepare_shadow_full_frame(
+                    &mut synced.shadow,
+                    surface_state.client.0,
+                    surface_id.0,
+                    metadata,
+                    inputs.encode_params.mode,
+                    Some(tile_cache),
+                    compressor,
+                );
+                if metadata.format == BufferFormat::Argb8888 && opaque_region.has_partial() {
+                    prepared.set_partial_opaque_region(opaque_region);
+                }
+                self.dispatch_prepared_frame(
+                    header,
+                    prepared,
+                    synced,
+                    inputs.encode_params.tier0_mode,
+                    inputs.encode_params.tier_idx,
+                    inputs.encode_params.optimize_jpeg_coding,
+                    surface_state.content_type,
+                    None,
+                );
+                return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Sent {
+                    metadata,
+                    damage: None,
+                });
+            }
+
+            let width_u32 = metadata.width as u32;
+            let height_u32 = metadata.height as u32;
+            let mut tile_rects =
+                plan_speshka_tile_rects_from_vulkan_patches(&frame.patches, width_u32, height_u32);
+            if tile_rects.is_empty() {
+                // Pure CopyRect frame with 0 dirty pixels after VRAM shift:
+                // `prepare_shadow_refresh_frame` requires >= 1 TileRect.
+                tile_rects.push(TileRect {
+                    x: 0,
+                    y: 0,
+                    w: width_u32.min(128),
+                    h: height_u32.min(128),
+                });
+            }
+
+            let compressor = self
+                .compressor
+                .as_mut()
+                .expect("compressor must be owned before incremental Vulkan encode");
+            let tile_cache = self
+                .tile_cache
+                .as_mut()
+                .expect("tile_cache must be owned before incremental Vulkan encode");
+            let (mut header, mut prepared) = filtering::prepare_shadow_refresh_frame(
+                &mut synced.shadow,
+                surface_state.client.0,
+                surface_id.0,
+                metadata,
+                inputs.encode_params.mode,
+                tile_rects,
+                Some(tile_cache),
+                compressor,
+            );
+            if let Some(cr) = frame.copy_rect {
+                header.copy_rects = vec![cr];
+                synced
+                    .last_copy_rects
+                    .set(&header.copy_rects, width_u32, height_u32);
+                #[cfg(feature = "av1")]
+                if let Some(surface_entry) = self.session_mut().surfaces.get_mut(&surface_id) {
+                    surface_entry
+                        .video_tracker
+                        .promote_dirty_video_refresh_to_full();
+                }
+            } else {
+                synced.last_copy_rects.clear();
+            }
+            if metadata.format == BufferFormat::Argb8888 && opaque_region.has_partial() {
+                prepared.set_partial_opaque_region(opaque_region);
+            }
+            let total_damage = header.copy_rects.len() + header.tile_rects.len();
+            let damage = (total_damage < constants::SENT_DAMAGE_LIMIT).then(|| {
+                let mut rects = Vec::with_capacity(total_damage);
+                rects.extend(
+                    header
+                        .copy_rects
+                        .iter()
+                        .map(|cr| Rectangle::from(cr.dst_damage_rect())),
+                );
+                rects.extend(
+                    header
+                        .tile_rects
+                        .iter()
+                        .map(|r| Rectangle::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32)),
+                );
+                rects
+            });
+            let motion_hint = (frame.copy_rect.is_none() && frame.motion.coherent_motion)
+                .then_some((frame.motion.dx, frame.motion.dy));
+            self.dispatch_prepared_frame(
+                header,
+                prepared,
+                synced,
+                inputs.encode_params.tier0_mode,
+                inputs.encode_params.tier_idx,
+                inputs.encode_params.optimize_jpeg_coding,
+                surface_state.content_type,
+                motion_hint,
+            );
+            return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Sent { metadata, damage });
+        }
+
+        if is_full_coverage_vulkan_frame(metadata, frame) {
+            let pixels = match build_pixels_from_vulkan_patches(metadata, frame) {
+                Ok(p) => p,
+                Err(err) => {
+                    if let Some(prev) = inputs.prev_synced {
+                        self.session_mut().set_synced_buffer(surface_id, prev);
+                    }
+                    return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Failed(err));
+                },
+            };
+            #[cfg(feature = "av1")]
+            if inputs.prev_dims != Some((metadata.width as u32, metadata.height as u32))
+                && let Some(surface_entry) = self.session_mut().surfaces.get_mut(&surface_id)
+            {
+                surface_entry.video_tracker.note_resize(Instant::now());
+            }
+            let mut shadow = filtering::ShadowBuffer::from_pixels(pixels);
+            shadow.set_opaque_override(full_opaque_override);
+            let mut synced = SyncedSurfaceBuffer {
+                metadata,
+                shadow,
+                last_copy_rects: filtering::LastCopyRects::EMPTY,
+                last_active: Instant::now(),
+                degraded_quads: DegradedQuads::default(),
+            };
+            surface_state.buffer = Some(BufferAssignment::New(metadata));
+            let compressor = self
+                .compressor
+                .as_mut()
+                .expect("compressor must be owned before full Vulkan encode");
+            let tile_cache = self
+                .tile_cache
+                .as_mut()
+                .expect("tile_cache must be owned before full Vulkan encode");
+            let (header, mut prepared) = filtering::prepare_shadow_full_frame(
+                &mut synced.shadow,
+                surface_state.client.0,
+                surface_id.0,
+                metadata,
+                inputs.encode_params.mode,
+                Some(tile_cache),
+                compressor,
+            );
+            if metadata.format == BufferFormat::Argb8888 && opaque_region.has_partial() {
+                prepared.set_partial_opaque_region(opaque_region);
+            }
+            self.dispatch_prepared_frame(
+                header,
+                prepared,
+                synced,
+                inputs.encode_params.tier0_mode,
+                inputs.encode_params.tier_idx,
+                inputs.encode_params.optimize_jpeg_coding,
+                surface_state.content_type,
+                None,
+            );
+            return VulkanEncodeOutcome::Encoded(EncodeBufferOutcome::Sent {
+                metadata,
+                damage: None,
+            });
+        }
+
+        if let Some(prev) = inputs.prev_synced {
+            self.session_mut().set_synced_buffer(surface_id, prev);
+        }
+        VulkanEncodeOutcome::NeedsShadowReadback
+    }
+
     #[cfg(feature = "dmabuf")]
     #[instrument(
         skip(self, done),
@@ -3055,17 +3602,13 @@ impl WprsServerState {
         let mut done_payload = Some(done.payload);
         let surface_id = done.surface_id;
         let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
-            if let Some(Ok(DmabufReadbackPayload::GlesRect { pixels, .. })) = done_payload.take() {
-                self.recycle_dmabuf_readback_buffer(pixels);
-            }
+            recycle_dmabuf_payload_buffer(self, done_payload.take());
             self.discard_surface_presentation_feedbacks(surface_id);
             self.maybe_emit_initial_sync_complete();
             return;
         };
         if !surface.is_alive() {
-            if let Some(Ok(DmabufReadbackPayload::GlesRect { pixels, .. })) = done_payload.take() {
-                self.recycle_dmabuf_readback_buffer(pixels);
-            }
+            recycle_dmabuf_payload_buffer(self, done_payload.take());
             self.discard_surface_presentation_feedbacks(surface_id);
             self.maybe_emit_initial_sync_complete();
             return;
@@ -3087,9 +3630,14 @@ impl WprsServerState {
         };
         let children_dirty = !drained_dirty.is_empty();
 
-        let mut recycled_gles_buf: Option<Vec<u8>> = None;
+        let mut recycled_buf: Option<Vec<u8>> = None;
+        #[cfg(feature = "vulkan")]
+        let mut vulkan_dirty_frame: Option<VulkanDirtyFrame> = None;
+        #[cfg(feature = "vulkan")]
+        let mut vulkan_shadow_full_pixels: Option<Vec<u8>> = None;
         let completion = compositor::with_states(&surface, |surface_data| {
             let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                recycle_dmabuf_payload_buffer(self, done_payload.take());
                 return ReadbackCompletion::StaleOrDisconnected;
             };
             let mut tracked_guard = locked_state.0.lock().unwrap();
@@ -3105,7 +3653,7 @@ impl WprsServerState {
                         &pixels,
                         self.compressor.as_mut(),
                     );
-                    recycled_gles_buf = Some(pixels);
+                    recycled_buf = Some(pixels);
                     match res {
                         Ok(true) => {
                             let is_full = rect.is_full(done.metadata.width, done.metadata.height);
@@ -3143,34 +3691,39 @@ impl WprsServerState {
                 },
                 #[cfg(feature = "vulkan")]
                 Ok(DmabufReadbackPayload::Vulkan(outcome)) => {
-                    match tracked.dmabuf.apply_completed_vulkan_readback(
+                    if !tracked.dmabuf.complete_vulkan_readback(
                         done.job_id,
                         done.generation,
                         done.metadata,
-                        outcome,
-                        self.compressor.as_mut(),
                     ) {
-                        Ok(AppliedReadback::Stale) => Some(AppliedReadback::Stale),
-                        Ok(AppliedReadback::Unchanged) => Some(AppliedReadback::Unchanged),
-                        Ok(AppliedReadback::Full) => {
-                            tracked.pending_damage.mark_full();
-                            Some(AppliedReadback::Full)
-                        },
-                        Ok(AppliedReadback::Rects(rects)) => {
-                            tracked.pending_damage.merge(rects);
-                            Some(AppliedReadback::Rects(Vec::new()))
-                        },
-                        Err(err) => {
-                            warn!(?err, "Failed applying completed Vulkan dmabuf readback.");
-                            self.notify_dmabuf_surface_cleared(surface_id);
-                            if !tracked
-                                .dmabuf
-                                .on_readback_failed(done.job_id, done.generation)
-                            {
-                                return ReadbackCompletion::StaleOrDisconnected;
-                            }
-                            None
-                        },
+                        if let VulkanFrameOutcome::Dirty(frame) = outcome {
+                            recycled_buf = Some(frame.packed_pixels);
+                        }
+                        Some(AppliedReadback::Stale)
+                    } else {
+                        match outcome {
+                            VulkanFrameOutcome::Unchanged => Some(AppliedReadback::Unchanged),
+                            VulkanFrameOutcome::Dirty(frame) => {
+                                vulkan_dirty_frame = Some(frame);
+                                Some(AppliedReadback::Rects(Vec::new()))
+                            },
+                        }
+                    }
+                },
+                #[cfg(feature = "vulkan")]
+                Ok(DmabufReadbackPayload::VulkanShadowFull { pixels }) => {
+                    if !tracked.dmabuf.complete_vulkan_readback(
+                        done.job_id,
+                        done.generation,
+                        done.metadata,
+                    ) {
+                        recycled_buf = Some(pixels);
+                        Some(AppliedReadback::Stale)
+                    } else {
+                        tracked.dmabuf.vulkan_shadow_desynced = false;
+                        tracked.pending_damage.mark_full();
+                        vulkan_shadow_full_pixels = Some(pixels);
+                        Some(AppliedReadback::Full)
                     }
                 },
                 Err(err) => {
@@ -3190,6 +3743,14 @@ impl WprsServerState {
             }
 
             if !self.is_connected() {
+                #[cfg(feature = "vulkan")]
+                if let Some(frame) = vulkan_dirty_frame.take() {
+                    recycled_buf = Some(frame.packed_pixels);
+                }
+                #[cfg(feature = "vulkan")]
+                if let Some(pixels) = vulkan_shadow_full_pixels.take() {
+                    recycled_buf = Some(pixels);
+                }
                 return ReadbackCompletion::StaleOrDisconnected;
             }
 
@@ -3199,6 +3760,37 @@ impl WprsServerState {
                 priority_class
             };
             if tracked.dmabuf.pending_dmabuf.is_some() {
+                #[cfg(feature = "vulkan")]
+                if let Some(frame) = vulkan_dirty_frame.take() {
+                    if !tracked.dmabuf.vulkan_shadow_desynced
+                        && self.try_splice_vulkan_frame_into_synced_shadow(
+                            surface_id,
+                            done.metadata,
+                            &frame,
+                        )
+                    {
+                        if frame.copy_rect.is_some() {
+                            tracked.pending_damage.mark_full();
+                        } else {
+                            let rects: Vec<Rectangle<i32>> = frame
+                                .patches
+                                .iter()
+                                .map(|p| Rectangle::new(p.rect.x, p.rect.y, p.rect.w, p.rect.h))
+                                .collect();
+                            tracked.pending_damage.merge(rects);
+                        }
+                    } else {
+                        tracked.dmabuf.vulkan_shadow_desynced = true;
+                        tracked.pending_damage.mark_full();
+                    }
+                    recycled_buf = Some(frame.packed_pixels);
+                }
+                #[cfg(feature = "vulkan")]
+                if let Some(pixels) = vulkan_shadow_full_pixels.take() {
+                    tracked.dmabuf.vulkan_shadow_desynced = true;
+                    tracked.pending_damage.mark_full();
+                    recycled_buf = Some(pixels);
+                }
                 if is_paused {
                     tracked.pending_damage.mark_full();
                     tracked.dirty = true;
@@ -3299,12 +3891,13 @@ impl WprsServerState {
                     (next.release, next.acquire_point)
                 };
                 let has_matching_backing = tracked.dmabuf.has_matching_backing(next.metadata);
+                let has_gles_backing = tracked.dmabuf.has_matching_cpu_backing(next.metadata);
                 let readback_damage = tracked.dmabuf.readback_damage.take_rects();
                 let read_rect = plan_dmabuf_read_rect(
                     next.metadata.width,
                     next.metadata.height,
                     readback_damage.as_deref(),
-                    has_matching_backing,
+                    has_gles_backing,
                 );
                 match self.dispatch_dmabuf_readback(
                     surface_id,
@@ -3348,16 +3941,46 @@ impl WprsServerState {
                 return ReadbackCompletion::SkippedUnchanged;
             }
 
-            if is_paused {
-                tracked.pending_damage.mark_full();
-                tracked.dirty = true;
-                return ReadbackCompletion::DeferredOrChained;
-            }
-
-            if !self.can_start_encode_for(encode_class) {
-                tracked.dirty = true;
-                self.session_mut().frame_backpressure.defer(surface_id);
-                self.notify_backpressure_defer(Instant::now());
+            if is_paused || !self.can_start_encode_for(encode_class) {
+                #[cfg(feature = "vulkan")]
+                if let Some(frame) = vulkan_dirty_frame.take() {
+                    if !tracked.dmabuf.vulkan_shadow_desynced
+                        && self.try_splice_vulkan_frame_into_synced_shadow(
+                            surface_id,
+                            done.metadata,
+                            &frame,
+                        )
+                    {
+                        if frame.copy_rect.is_some() {
+                            tracked.pending_damage.mark_full();
+                        } else {
+                            let rects: Vec<Rectangle<i32>> = frame
+                                .patches
+                                .iter()
+                                .map(|p| Rectangle::new(p.rect.x, p.rect.y, p.rect.w, p.rect.h))
+                                .collect();
+                            tracked.pending_damage.merge(rects);
+                        }
+                    } else {
+                        tracked.dmabuf.vulkan_shadow_desynced = true;
+                        tracked.pending_damage.mark_full();
+                    }
+                    recycled_buf = Some(frame.packed_pixels);
+                }
+                #[cfg(feature = "vulkan")]
+                if let Some(pixels) = vulkan_shadow_full_pixels.take() {
+                    tracked.dmabuf.vulkan_shadow_desynced = true;
+                    tracked.pending_damage.mark_full();
+                    recycled_buf = Some(pixels);
+                }
+                if is_paused {
+                    tracked.pending_damage.mark_full();
+                    tracked.dirty = true;
+                } else {
+                    tracked.dirty = true;
+                    self.session_mut().frame_backpressure.defer(surface_id);
+                    self.notify_backpressure_defer(Instant::now());
+                }
                 return ReadbackCompletion::DeferredOrChained;
             }
 
@@ -3372,29 +3995,127 @@ impl WprsServerState {
             }
             tracked.state.z_ordered_children = surface_order;
 
-            let has_pixel_damage = !was_committed || !tracked.pending_damage.is_none();
+            let had_prior_damage = !was_committed || !tracked.pending_damage.is_none();
+            #[cfg(feature = "vulkan")]
+            let has_vulkan_pixels =
+                vulkan_dirty_frame.is_some() || vulkan_shadow_full_pixels.is_some();
+            #[cfg(not(feature = "vulkan"))]
+            let has_vulkan_pixels = false;
+            let has_pixel_damage = had_prior_damage || has_vulkan_pixels;
             let pending_damage_rects = tracked.pending_damage.take_rects();
             let pending_buffer_delta = tracked.pending_buffer_delta.take();
 
             let mut buffer_to_send = None;
             let mut damage_to_send = None;
             if has_pixel_damage {
-                let Some(backing) = tracked.dmabuf.cpu_backing.as_mut() else {
-                    return ReadbackCompletion::Failed;
+                #[cfg(feature = "vulkan")]
+                let encode_outcome = if let Some(pixels) = vulkan_shadow_full_pixels.take() {
+                    let out = self.encode_and_send_cpu_buffer(
+                        speshka::buffer_pointer::BufferPointer::from_slice(&pixels),
+                        done.metadata,
+                        &mut tracked.state,
+                        ScanDamage::Full,
+                    );
+                    if !matches!(out, EncodeBufferOutcome::Failed(_)) {
+                        tracked.dmabuf.vulkan_shadow_desynced = false;
+                    }
+                    recycled_buf = Some(pixels);
+                    Some(out)
+                } else if let Some(frame) = vulkan_dirty_frame.take() {
+                    let out = self.encode_and_send_vulkan_frame(
+                        done.metadata,
+                        &frame,
+                        &mut tracked.state,
+                        tracked.dmabuf.vulkan_shadow_desynced,
+                        had_prior_damage,
+                    );
+                    recycled_buf = Some(frame.packed_pixels);
+                    match out {
+                        VulkanEncodeOutcome::Encoded(outcome) => {
+                            if !matches!(outcome, EncodeBufferOutcome::Failed(_)) {
+                                tracked.dmabuf.vulkan_shadow_desynced = false;
+                            }
+                            Some(outcome)
+                        },
+                        VulkanEncodeOutcome::NeedsShadowReadback => {
+                            match self.dispatch_vulkan_shadow_readback(
+                                surface_id,
+                                tracked.dmabuf.generation,
+                                done.metadata,
+                            ) {
+                                Ok(job_id) => {
+                                    tracked.dmabuf.readback_in_flight = Some(job_id);
+                                    tracked.pending_damage.mark_full();
+                                    tracked.pending_buffer_delta = pending_buffer_delta;
+                                    tracked.dirty = true;
+                                    return ReadbackCompletion::DeferredOrChained;
+                                },
+                                Err(err) => {
+                                    warn!(?err, "Failed dispatching Vulkan VRAM shadow readback.");
+                                    return ReadbackCompletion::Failed;
+                                },
+                            }
+                        },
+                    }
+                } else if tracked.dmabuf.cpu_backing.is_none()
+                    && tracked.dmabuf.vulkan_shadow_meta.is_some()
+                {
+                    if !tracked.dmabuf.vulkan_shadow_desynced
+                        && let Some(out) = self.encode_and_send_existing_synced_shadow(
+                            surface_id,
+                            done.metadata,
+                            &mut tracked.state,
+                        )
+                    {
+                        Some(out)
+                    } else {
+                        match self.dispatch_vulkan_shadow_readback(
+                            surface_id,
+                            tracked.dmabuf.generation,
+                            done.metadata,
+                        ) {
+                            Ok(job_id) => {
+                                tracked.dmabuf.readback_in_flight = Some(job_id);
+                                tracked.pending_damage.mark_full();
+                                tracked.pending_buffer_delta = pending_buffer_delta;
+                                tracked.dirty = true;
+                                return ReadbackCompletion::DeferredOrChained;
+                            },
+                            Err(err) => {
+                                warn!(?err, "Failed dispatching Vulkan VRAM shadow readback.");
+                                return ReadbackCompletion::Failed;
+                            },
+                        }
+                    }
+                } else {
+                    None
                 };
-                if let Some(compressor) = self.compressor.as_mut() {
-                    backing.ensure_raw(compressor);
-                }
-                let scan_damage = match &pending_damage_rects {
-                    Some(rects) => ScanDamage::BufferRects(rects),
-                    None => ScanDamage::Full,
+                #[cfg(not(feature = "vulkan"))]
+                let encode_outcome: Option<EncodeBufferOutcome> = None;
+
+                let encode_outcome = match encode_outcome {
+                    Some(out) => out,
+                    None => {
+                        let Some(backing) = tracked.dmabuf.cpu_backing.as_mut() else {
+                            return ReadbackCompletion::Failed;
+                        };
+                        if let Some(compressor) = self.compressor.as_mut() {
+                            backing.ensure_raw(compressor);
+                        }
+                        let scan_damage = match &pending_damage_rects {
+                            Some(rects) => ScanDamage::BufferRects(rects),
+                            None => ScanDamage::Full,
+                        };
+                        self.encode_and_send_cpu_buffer(
+                            backing.as_buffer_pointer(),
+                            backing.metadata(),
+                            &mut tracked.state,
+                            scan_damage,
+                        )
+                    },
                 };
-                match self.encode_and_send_cpu_buffer(
-                    backing.as_buffer_pointer(),
-                    backing.metadata(),
-                    &mut tracked.state,
-                    scan_damage,
-                ) {
+
+                match encode_outcome {
                     EncodeBufferOutcome::Sent { metadata, damage } => {
                         buffer_to_send = Some(BufferAssignment::New(metadata));
                         damage_to_send = damage;
@@ -3405,7 +4126,7 @@ impl WprsServerState {
                     },
                     EncodeBufferOutcome::Unchanged => {},
                     EncodeBufferOutcome::Failed(err) => {
-                        warn!(?err, "Failed encoding completed dmabuf CPU backing.");
+                        warn!(?err, "Failed encoding completed dmabuf readback.");
                         return ReadbackCompletion::Failed;
                     },
                 }
@@ -3455,7 +4176,13 @@ impl WprsServerState {
             ReadbackCompletion::Sent
         });
 
-        if let Some(buf) = recycled_gles_buf {
+        #[cfg(feature = "vulkan")]
+        if recycled_buf.is_none() {
+            recycled_buf = vulkan_dirty_frame
+                .map(|frame| frame.packed_pixels)
+                .or(vulkan_shadow_full_pixels);
+        }
+        if let Some(buf) = recycled_buf {
             self.recycle_dmabuf_readback_buffer(buf);
         }
 
