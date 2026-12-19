@@ -131,8 +131,14 @@ export type ClientAction =
       layers: CompositeLayer[];
     }
   | {
-      type: "decode_tiles_parallel";
-      job_id: string;
+      type: "sync_worker_dicts";
+      sync_id: string;
+      batch_len: number;
+    }
+  | {
+      type: "decode_tile_chunk";
+      frame_id: string;
+      chunk_id: number;
       client_id: string;
       surface_id: string;
       frame_seq: string;
@@ -215,6 +221,7 @@ export interface WebClientConfig {
   tile_cache_l2_mib: number;
   tile_cache_l1_mib: number;
   parallel_workers: boolean;
+  multi_lane?: boolean;
 }
 
 export interface BrowserCapabilities {

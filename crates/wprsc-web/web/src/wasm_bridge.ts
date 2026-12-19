@@ -24,6 +24,7 @@ export interface WprscWebExports extends WebAssembly.Exports {
   wprsc_web_client_free(handle: number): void;
   wprsc_web_start_handshake(handle: number): number;
   wprsc_web_feed_bytes(handle: number, ptr: number, len: number): number;
+  wprsc_web_feed_lane_bytes(handle: number, lane: number, ptr: number, len: number): number;
   wprsc_web_push_input_json(handle: number, ptr: number, len: number): number;
   wprsc_web_pointer_motion(handle: number, x: number, y: number): number;
   wprsc_web_pointer_button(handle: number, x: number, y: number, button: number, pressed: number): number;
@@ -69,6 +70,8 @@ export interface WprscWebExports extends WebAssembly.Exports {
   wprsc_web_publish_clipboard_multi(handle: number, ptr: number, len: number): number;
   wprsc_web_take_outbound(handle: number): number;
   wprsc_web_outbound_ptr(handle: number): number;
+  wprsc_web_take_interactive_outbound(handle: number): number;
+  wprsc_web_interactive_outbound_ptr(handle: number): number;
   wprsc_web_take_bulk_chunk(handle: number): number;
   wprsc_web_bulk_chunk_ptr(handle: number): number;
   wprsc_web_has_bulk_outbound(handle: number): number;
@@ -97,14 +100,24 @@ export interface WprscWebExports extends WebAssembly.Exports {
   wprsc_web_clipboard_len(handle: number): number;
   wprsc_web_cursor_pixels_ptr(handle: number): number;
   wprsc_web_cursor_pixels_len(handle: number): number;
-  wprsc_web_parallel_jobs_ptr(handle: number): number;
-  wprsc_web_parallel_jobs_len(handle: number): number;
-  wprsc_web_finish_parallel_frame(
+  wprsc_web_worker_dict_sync_ptr(handle: number, syncLo: number, syncHi: number): number;
+  wprsc_web_worker_dict_sync_len(handle: number, syncLo: number, syncHi: number): number;
+  wprsc_web_release_worker_dict_sync(handle: number, syncLo: number, syncHi: number): void;
+  wprsc_web_chunk_jobs_ptr(handle: number, chunkId: number): number;
+  wprsc_web_chunk_jobs_len(handle: number, chunkId: number): number;
+  wprsc_web_finish_tile_chunk(
     handle: number,
-    jobLo: number,
-    jobHi: number,
+    frameLo: number,
+    frameHi: number,
+    chunkId: number,
     ptr: number,
     len: number,
+  ): number;
+  wprsc_web_fallback_tile_chunk(
+    handle: number,
+    frameLo: number,
+    frameHi: number,
+    chunkId: number,
   ): number;
   wprsc_web_worker_new(): number;
   wprsc_web_worker_free(handle: number): void;
@@ -236,12 +249,19 @@ export class WasmClient {
   }
 
   feedBytes(data: Uint8Array): void {
+    this.feedLaneBytes(0, data);
+  }
+
+  feedLaneBytes(lane: 0 | 1 | 2, data: Uint8Array): void {
+    if (data.byteLength === 0) {
+      return;
+    }
     const h = this.assertAlive();
     const rc = this.withWasmBytes(data, (ptr, len) =>
-      this.exports.wprsc_web_feed_bytes(h, ptr, len),
+      this.exports.wprsc_web_feed_lane_bytes(h, lane, ptr, len),
     );
     if (rc < 0) {
-      throw new Error(`feed_bytes failed: ${this.lastError()}`);
+      throw new Error(`feed_lane_bytes(${lane}) failed: ${this.lastError()}`);
     }
   }
 
@@ -457,6 +477,19 @@ export class WasmClient {
     return new Uint8Array(this.exports.memory.buffer, ptr, len).slice();
   }
 
+  takeInteractiveOutbound(): Uint8Array | null {
+    const h = this.assertAlive();
+    const len = this.exports.wprsc_web_take_interactive_outbound(h);
+    if (len === 0) {
+      return null;
+    }
+    const ptr = this.exports.wprsc_web_interactive_outbound_ptr(h);
+    if (ptr === 0) {
+      return null;
+    }
+    return new Uint8Array(this.exports.memory.buffer, ptr, len).slice();
+  }
+
   hasBulkOutbound(): boolean {
     if (this.handle === 0) {
       return false;
@@ -563,27 +596,54 @@ export class WasmClient {
     return new Uint8Array(this.exports.memory.buffer, ptr, len).slice();
   }
 
-  parallelJobsCopy(): Uint8Array | null {
+  takeWorkerDictSyncCopy(syncId: string): Uint8Array | null {
     const h = this.assertAlive();
-    const len = this.exports.wprsc_web_parallel_jobs_len(h);
+    const [lo, hi] = splitU64(syncId);
+    try {
+      const len = this.exports.wprsc_web_worker_dict_sync_len(h, lo, hi);
+      if (len === 0) {
+        return null;
+      }
+      const ptr = this.exports.wprsc_web_worker_dict_sync_ptr(h, lo, hi);
+      if (ptr === 0) {
+        return null;
+      }
+      return new Uint8Array(this.exports.memory.buffer, ptr, len).slice();
+    } finally {
+      this.exports.wprsc_web_release_worker_dict_sync(h, lo, hi);
+    }
+  }
+
+  chunkJobsCopy(chunkId: number): Uint8Array | null {
+    const h = this.assertAlive();
+    const len = this.exports.wprsc_web_chunk_jobs_len(h, chunkId);
     if (len === 0) {
       return null;
     }
-    const ptr = this.exports.wprsc_web_parallel_jobs_ptr(h);
+    const ptr = this.exports.wprsc_web_chunk_jobs_ptr(h, chunkId);
     if (ptr === 0) {
       return null;
     }
     return new Uint8Array(this.exports.memory.buffer, ptr, len).slice();
   }
 
-  finishParallelFrame(jobId: string, decodedBatch: Uint8Array): void {
+  finishTileChunk(frameId: string, chunkId: number, decodedBatch: Uint8Array): void {
     const h = this.assertAlive();
-    const [lo, hi] = splitU64(jobId);
+    const [lo, hi] = splitU64(frameId);
     const rc = this.withWasmBytes(decodedBatch, (ptr, len) =>
-      this.exports.wprsc_web_finish_parallel_frame(h, lo, hi, ptr, len),
+      this.exports.wprsc_web_finish_tile_chunk(h, lo, hi, chunkId, ptr, len),
     );
     if (rc < 0) {
-      throw new Error(`finish_parallel_frame failed: ${this.lastError()}`);
+      throw new Error(`finish_tile_chunk failed: ${this.lastError()}`);
+    }
+  }
+
+  fallbackTileChunk(frameId: string, chunkId: number): void {
+    const h = this.assertAlive();
+    const [lo, hi] = splitU64(frameId);
+    const rc = this.exports.wprsc_web_fallback_tile_chunk(h, lo, hi, chunkId);
+    if (rc < 0) {
+      throw new Error(`fallback_tile_chunk failed: ${this.lastError()}`);
     }
   }
 

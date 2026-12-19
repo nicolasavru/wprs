@@ -4475,7 +4475,7 @@ struct ClientDictSlot {
 }
 
 /// Client-side session dictionary table tracking active and retired-but-L2-pinned
-/// `ZSTD_DDict` instances in exact lockstep with [`ServerBandDictTable`].
+/// `ZSTD_DDict` instances in exact lockstep with `ServerBandDictTable`.
 #[derive(Debug, Default)]
 pub struct ClientBandDictTable {
     entries: HashMap<u32, ClientDictSlot>,
