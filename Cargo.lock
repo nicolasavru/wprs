@@ -5900,6 +5900,7 @@ dependencies = [
  "cc",
  "cmake",
  "crossbeam-channel",
+ "getrandom 0.4.4",
  "hashbrown",
  "hwcodec-svt-av1-src",
  "libc",

@@ -3969,6 +3969,8 @@ fn test_68_2a_vulkan_direct_quad_passthrough_copyrect_and_shadow_readback() {
                 staging_len: 0,
                 solid_px: Some([0x20 + qx as u8, 0x40 + qy as u8, 0x80, 0xFF]),
                 all_opaque: true,
+                gpu_hash: None,
+                cache_hit: false,
             });
         }
     }
@@ -4037,6 +4039,8 @@ fn test_68_2a_vulkan_direct_quad_passthrough_copyrect_and_shadow_readback() {
                     staging_len: edit_bytes.len(),
                     solid_px: None,
                     all_opaque: true,
+                    gpu_hash: None,
+                    cache_hit: false,
                 }],
                 packed_pixels: edit_bytes,
                 copy_rect: None,
@@ -4097,6 +4101,8 @@ fn test_68_2a_vulkan_direct_quad_passthrough_copyrect_and_shadow_readback() {
             staging_len: 0,
             solid_px: Some([0x10, 0x20, 0x30, 0xFF]),
             all_opaque: true,
+            gpu_hash: None,
+            cache_hit: false,
         });
     }
     server.on_dmabuf_readback_done(DmabufReadbackDone {
@@ -4172,4 +4178,672 @@ fn test_68_2a_vulkan_direct_quad_passthrough_copyrect_and_shadow_readback() {
         assert!(!tracked.dmabuf.vulkan_shadow_desynced);
         assert_eq!(tracked.dmabuf.vulkan_shadow_meta, Some(meta));
     });
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_68_6a_vulkan_tile_cache_hit_hydration_and_reset_key_rotation() {
+    use wprs_protocol::serialization::SendType;
+    use wprs_protocol::serialization::TileCacheConfig;
+
+    use crate::server::FrameAckTelemetry;
+    use crate::server::vulkan::VulkanDirtyFrame;
+    use crate::server::vulkan::VulkanDirtyPatch;
+    use crate::server::vulkan::VulkanFrameOutcome;
+    use crate::server::vulkan::VulkanMotionSummary;
+    use crate::server::vulkan::gpu_hash::hash_quad_chaskey12_cpu;
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, _sock_guard) = new_test_server_serializer("68_6a");
+    let mut server = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        None,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let (conn_id, rx) = server.serializer.connect_test_client();
+    server.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    server.session_mut().local_shm = None;
+    server.reconfigure_tile_cache(TileCacheConfig {
+        l2_budget_bytes: 16 * 1024 * 1024,
+        ..TileCacheConfig::default()
+    });
+    assert!(server.vram_tile_cache.is_enabled());
+    let key_before_reset = server.vram_tile_cache.key();
+
+    let (conn, mut queue, mut client_state) = collect_advertised_globals(&mut display, &mut server);
+    let qh = queue.handle();
+    let compositor = client_state.compositor.clone().unwrap();
+    let wl_surface = compositor.create_surface(&qh, ());
+    wl_surface.commit();
+    conn.flush().unwrap();
+    for _ in 0..8 {
+        display.dispatch_clients(&mut server).unwrap();
+        display.flush_clients().unwrap();
+        let _ = queue.dispatch_pending(&mut client_state);
+        if !server.object_map.is_empty() {
+            break;
+        }
+    }
+    let (&surface_id, _) = server.object_map.iter().next().unwrap();
+    let (_, _, server_surface) = server
+        .object_client_surface_from_id(&surface_id)
+        .ok()
+        .unwrap();
+
+    let (w, h) = (128i32, 128i32);
+    let meta = BufferMetadata {
+        width: w,
+        height: h,
+        stride: w * 4,
+        format: BufferFormat::Argb8888,
+    };
+    let mut tab_a = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..128usize {
+        for x in 0..128usize {
+            let off = (y * 128 + x) * 4;
+            tab_a[off] = (x * 2) as u8;
+            tab_a[off + 1] = (y * 2) as u8;
+            tab_a[off + 2] = ((x ^ y) & 0xFF) as u8;
+            tab_a[off + 3] = 0xFF;
+        }
+    }
+    let hash_a = hash_quad_chaskey12_cpu(key_before_reset, &tab_a, 128, 128, 0, 0, true);
+
+    let drain_raw_header = || {
+        while let Ok(req) = rx.try_recv() {
+            if let SendType::RawBuffer(rb) = req {
+                return rb.header;
+            }
+        }
+        panic!("expected RawBuffer from wprsd");
+    };
+
+    // Frame 1: cache-miss quad with valid GPU hash populates `vram_tile_cache`
+    // and `host_quad_mirror`.
+    let generation = compositor::with_states(&server_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let mut tracked = locked.0.lock().unwrap();
+        tracked.state.buffer = Some(BufferAssignment::New(meta));
+        tracked.dmabuf.readback_in_flight = Some(100);
+        tracked.dmabuf.generation
+    });
+    server.on_dmabuf_readback_done(DmabufReadbackDone {
+        job_id: 100,
+        surface_id,
+        generation,
+        metadata: meta,
+        payload: Ok(DmabufReadbackPayload::Vulkan(VulkanFrameOutcome::Dirty(
+            VulkanDirtyFrame {
+                patches: vec![VulkanDirtyPatch {
+                    quad_x: 0,
+                    quad_y: 0,
+                    quad_w: 128,
+                    quad_h: 128,
+                    rect: DmabufReadRect::full(128, 128),
+                    staging_offset: 0,
+                    staging_len: tab_a.len(),
+                    solid_px: None,
+                    all_opaque: true,
+                    gpu_hash: Some(hash_a),
+                    cache_hit: false,
+                }],
+                packed_pixels: tab_a.clone(),
+                copy_rect: None,
+                motion: VulkanMotionSummary::default(),
+            },
+        ))),
+    });
+    server.drain_pending_encode(&mut event_loop);
+    let hdr1 = drain_raw_header();
+    server.session_mut().frame_backpressure.ack(
+        hdr1.frame_seq,
+        Instant::now(),
+        FrameAckTelemetry::default(),
+    );
+    assert_eq!(server.vram_tile_cache.occupied(), 1);
+    assert_eq!(server.host_quad_mirror.len(), 1);
+
+    // Frame 2: overwrite with Tab B (solid color), then switch back to Tab A
+    // with `cache_hit = true` and `0 B` `packed_pixels`!
+    while rx.try_recv().is_ok() {}
+    compositor::with_states(&server_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let mut tracked = locked.0.lock().unwrap();
+        tracked.dmabuf.readback_in_flight = Some(101);
+    });
+    server.on_dmabuf_readback_done(DmabufReadbackDone {
+        job_id: 101,
+        surface_id,
+        generation,
+        metadata: meta,
+        payload: Ok(DmabufReadbackPayload::Vulkan(VulkanFrameOutcome::Dirty(
+            VulkanDirtyFrame {
+                patches: vec![VulkanDirtyPatch {
+                    quad_x: 0,
+                    quad_y: 0,
+                    quad_w: 128,
+                    quad_h: 128,
+                    rect: DmabufReadRect::full(128, 128),
+                    staging_offset: 0,
+                    staging_len: 0,
+                    solid_px: Some([0x10, 0x20, 0x30, 0xFF]),
+                    all_opaque: true,
+                    gpu_hash: None,
+                    cache_hit: false,
+                }],
+                packed_pixels: Vec::new(),
+                copy_rect: None,
+                motion: VulkanMotionSummary::default(),
+            },
+        ))),
+    });
+    server.drain_pending_encode(&mut event_loop);
+    let hdr2 = drain_raw_header();
+    server.session_mut().frame_backpressure.ack(
+        hdr2.frame_seq,
+        Instant::now(),
+        FrameAckTelemetry::default(),
+    );
+
+    // Frame 3: GPU cache hit on Tab A (0 B staging!). `SyncedSurfaceBuffer.shadow`
+    // must hydrate back to exact `tab_a` pixels via `host_quad_mirror`.
+    while rx.try_recv().is_ok() {}
+    compositor::with_states(&server_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let mut tracked = locked.0.lock().unwrap();
+        tracked.dmabuf.readback_in_flight = Some(102);
+    });
+    server.on_dmabuf_readback_done(DmabufReadbackDone {
+        job_id: 102,
+        surface_id,
+        generation,
+        metadata: meta,
+        payload: Ok(DmabufReadbackPayload::Vulkan(VulkanFrameOutcome::Dirty(
+            VulkanDirtyFrame {
+                patches: vec![VulkanDirtyPatch {
+                    quad_x: 0,
+                    quad_y: 0,
+                    quad_w: 128,
+                    quad_h: 128,
+                    rect: DmabufReadRect::full(128, 128),
+                    staging_offset: 0,
+                    staging_len: 0,
+                    solid_px: None,
+                    all_opaque: true,
+                    gpu_hash: Some(hash_a),
+                    cache_hit: true,
+                }],
+                packed_pixels: Vec::new(),
+                copy_rect: None,
+                motion: VulkanMotionSummary::default(),
+            },
+        ))),
+    });
+    server.drain_pending_encode(&mut event_loop);
+    let hdr3 = drain_raw_header();
+    assert!(hdr3.incremental);
+    let synced_pixels = server
+        .session_ref()
+        .surfaces
+        .get(&surface_id)
+        .and_then(|s| s.synced_buffer.as_ref())
+        .expect("synced shadow present")
+        .shadow
+        .pixels();
+    assert_eq!(synced_pixels, tab_a.as_slice());
+
+    // Resetting the tile cache for peer must rotate the CSPRNG key and clear
+    // both `vram_tile_cache` and `host_quad_mirror`.
+    server.reset_tile_cache_for_peer();
+    assert_ne!(server.vram_tile_cache.key(), key_before_reset);
+    assert_eq!(server.vram_tile_cache.occupied(), 0);
+    assert!(server.host_quad_mirror.is_empty());
+}
+
+#[cfg(all(feature = "vulkan", feature = "av1"))]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_vulkan_full_av1_mode_encodes_and_recovers_via_shadow_readback() {
+    use speshka::format::TileRect;
+    use wprs_protocol::args::VideoModeConfig;
+    use wprs_protocol::serialization::ClientAttachInfo;
+    use wprs_protocol::serialization::CompressionMode;
+    use wprs_protocol::serialization::SendType;
+    use wprs_protocol::serialization::TileCacheConfig;
+    use wprs_protocol::serialization::VideoCodec;
+
+    use crate::server::FrameAckTelemetry;
+    use crate::server::vulkan::VulkanDirtyFrame;
+    use crate::server::vulkan::VulkanDirtyPatch;
+    use crate::server::vulkan::VulkanFrameOutcome;
+    use crate::server::vulkan::VulkanMotionSummary;
+    use crate::server::vulkan::gpu_hash::hash_quad_chaskey12_cpu;
+    use crate::server::vulkan::tile_cache_mirror::CACHE_QUALITY_LOSSLESS;
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, _sock_guard) = new_test_server_serializer("vk_full_av1");
+    let mut server = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        None,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let (conn_id, rx) = server.serializer.connect_test_client();
+    server.handle_event(
+        conn_id,
+        RecvType::Connected(ClientAttachInfo {
+            supported_video_codecs: vec![VideoCodec::Av1],
+            ..ClientAttachInfo::default()
+        }),
+    );
+    server.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(Box::new(
+            wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
+        ))),
+    );
+    server.session_mut().local_shm = None;
+    // Keep AutoHybrid `video_mode.enabled = false` to verify `CompressionMode::Video`
+    // (`VideoPolicy::FullAv1`) activates AV1 directly on Vulkan DMA-BUF surfaces.
+    server
+        .set_video_mode_config(VideoModeConfig {
+            enabled: false,
+            ..VideoModeConfig::default()
+        })
+        .unwrap();
+    server.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetCompressionMode(CompressionMode::Video)),
+    );
+    server.reconfigure_tile_cache(TileCacheConfig {
+        l2_budget_bytes: 16 * 1024 * 1024,
+        ..TileCacheConfig::default()
+    });
+    while rx.try_recv().is_ok() {}
+
+    let (conn, mut queue, mut client_state) = collect_advertised_globals(&mut display, &mut server);
+    let qh = queue.handle();
+    let compositor = client_state.compositor.clone().unwrap();
+    let wl_opaque = compositor.create_surface(&qh, ());
+    wl_opaque.commit();
+    let wl_translucent = compositor.create_surface(&qh, ());
+    wl_translucent.commit();
+    conn.flush().unwrap();
+    for _ in 0..8 {
+        display.dispatch_clients(&mut server).unwrap();
+        display.flush_clients().unwrap();
+        let _ = queue.dispatch_pending(&mut client_state);
+        if server.object_map.len() >= 2 {
+            break;
+        }
+    }
+    let mut surface_ids: Vec<_> = server.object_map.keys().copied().collect();
+    surface_ids.sort_by_key(|id| id.0);
+    assert_eq!(surface_ids.len(), 2);
+    let opaque_sid = surface_ids[0];
+    let translucent_sid = surface_ids[1];
+    let (_, _, opaque_surface) = server
+        .object_client_surface_from_id(&opaque_sid)
+        .ok()
+        .unwrap();
+    let (_, _, translucent_surface) = server
+        .object_client_surface_from_id(&translucent_sid)
+        .ok()
+        .unwrap();
+
+    let (w, h) = (128i32, 128i32);
+    let meta = BufferMetadata {
+        width: w,
+        height: h,
+        stride: w * 4,
+        format: BufferFormat::Argb8888,
+    };
+
+    let drain_msgs = || -> Vec<SendType<Request>> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    };
+    let ack_video_frame = |server: &mut WprsServerState, msgs: Vec<SendType<Request>>| {
+        let mut video_count = 0usize;
+        let mut raw_count = 0usize;
+        for msg in msgs {
+            match msg {
+                SendType::VideoFrame(vf) => {
+                    video_count += 1;
+                    let frame = vf.frame.recv().unwrap().expect("AV1 encode must succeed");
+                    server.session_mut().frame_backpressure.ack(
+                        frame.frame_seq,
+                        Instant::now(),
+                        FrameAckTelemetry::default(),
+                    );
+                },
+                SendType::RawBuffer(_) => raw_count += 1,
+                SendType::Object(_) => {},
+            }
+        }
+        assert_eq!(video_count, 1, "expected exactly 1 AV1 VideoFrame");
+        assert_eq!(raw_count, 0, "expected 0 speshka RawBuffers");
+    };
+
+    // 1. First full-coverage opaque Vulkan frame enters FullAv1 directly
+    //    without allocating `DmabufCpuBacking`.
+    let opaque_gen = compositor::with_states(&opaque_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let mut tracked = locked.0.lock().unwrap();
+        tracked.state.buffer = Some(BufferAssignment::New(meta));
+        tracked.dmabuf.readback_in_flight = Some(200);
+        tracked.dmabuf.generation
+    });
+    server.on_dmabuf_readback_done(DmabufReadbackDone {
+        job_id: 200,
+        surface_id: opaque_sid,
+        generation: opaque_gen,
+        metadata: meta,
+        payload: Ok(DmabufReadbackPayload::Vulkan(VulkanFrameOutcome::Dirty(
+            VulkanDirtyFrame {
+                patches: vec![VulkanDirtyPatch {
+                    quad_x: 0,
+                    quad_y: 0,
+                    quad_w: 128,
+                    quad_h: 128,
+                    rect: DmabufReadRect::full(128, 128),
+                    staging_offset: 0,
+                    staging_len: 0,
+                    solid_px: Some([0x30, 0x60, 0x90, 0xFF]),
+                    all_opaque: true,
+                    gpu_hash: None,
+                    cache_hit: false,
+                }],
+                packed_pixels: Vec::new(),
+                copy_rect: None,
+                motion: VulkanMotionSummary::default(),
+            },
+        ))),
+    });
+    server.drain_pending_encode(&mut event_loop);
+    ack_video_frame(&mut server, drain_msgs());
+    assert!(server.is_surface_in_video_mode(opaque_sid));
+    compositor::with_states(&opaque_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let tracked = locked.0.lock().unwrap();
+        assert!(tracked.dmabuf.cpu_backing.is_none());
+        assert_eq!(tracked.dmabuf.vulkan_shadow_meta, Some(meta));
+    });
+
+    // 2. Partial Vulkan patch updates `SyncedSurfaceBuffer.shadow` and encodes
+    //    AV1 without re-reading VRAM.
+    compositor::with_states(&opaque_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let mut tracked = locked.0.lock().unwrap();
+        tracked.dmabuf.readback_in_flight = Some(201);
+    });
+    let mut patch_bytes = vec![0u8; 16 * 16 * 4];
+    for px in patch_bytes.as_chunks_mut::<4>().0 {
+        *px = [0xA0, 0x80, 0x40, 0xFF];
+    }
+    server.on_dmabuf_readback_done(DmabufReadbackDone {
+        job_id: 201,
+        surface_id: opaque_sid,
+        generation: opaque_gen,
+        metadata: meta,
+        payload: Ok(DmabufReadbackPayload::Vulkan(VulkanFrameOutcome::Dirty(
+            VulkanDirtyFrame {
+                patches: vec![VulkanDirtyPatch {
+                    quad_x: 0,
+                    quad_y: 0,
+                    quad_w: 128,
+                    quad_h: 128,
+                    rect: DmabufReadRect {
+                        x: 16,
+                        y: 16,
+                        w: 16,
+                        h: 16,
+                    },
+                    staging_offset: 0,
+                    staging_len: patch_bytes.len(),
+                    solid_px: None,
+                    all_opaque: true,
+                    gpu_hash: None,
+                    cache_hit: false,
+                }],
+                packed_pixels: patch_bytes,
+                copy_rect: None,
+                motion: VulkanMotionSummary::default(),
+            },
+        ))),
+    });
+    server.drain_pending_encode(&mut event_loop);
+    ack_video_frame(&mut server, drain_msgs());
+
+    // 3. Desynced shadow with partial Vulkan patch requests shadow readback
+    //    (does not emit a corrupt partial frame), and `VulkanShadowFull`
+    //    recovers cleanly to AV1 with `cpu_backing == None`.
+    server.invalidate_surface_shadow(opaque_sid);
+    compositor::with_states(&opaque_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let mut tracked = locked.0.lock().unwrap();
+        tracked.dmabuf.vulkan_shadow_desynced = true;
+        tracked.dmabuf.readback_in_flight = Some(202);
+    });
+    let mut partial_bytes = vec![0u8; 8 * 8 * 4];
+    for px in partial_bytes.as_chunks_mut::<4>().0 {
+        *px = [0xD0, 0xB0, 0x90, 0xFF];
+    }
+    server.on_dmabuf_readback_done(DmabufReadbackDone {
+        job_id: 202,
+        surface_id: opaque_sid,
+        generation: opaque_gen,
+        metadata: meta,
+        payload: Ok(DmabufReadbackPayload::Vulkan(VulkanFrameOutcome::Dirty(
+            VulkanDirtyFrame {
+                patches: vec![VulkanDirtyPatch {
+                    quad_x: 0,
+                    quad_y: 0,
+                    quad_w: 128,
+                    quad_h: 128,
+                    rect: DmabufReadRect {
+                        x: 0,
+                        y: 0,
+                        w: 8,
+                        h: 8,
+                    },
+                    staging_offset: 0,
+                    staging_len: partial_bytes.len(),
+                    solid_px: None,
+                    all_opaque: true,
+                    gpu_hash: None,
+                    cache_hit: false,
+                }],
+                packed_pixels: partial_bytes,
+                copy_rect: None,
+                motion: VulkanMotionSummary::default(),
+            },
+        ))),
+    });
+    server.drain_pending_encode(&mut event_loop);
+    let desynced_msgs = drain_msgs();
+    assert!(
+        !desynced_msgs
+            .iter()
+            .any(|m| matches!(m, SendType::VideoFrame(_) | SendType::RawBuffer(_))),
+        "desynced partial Vulkan frame must request full shadow readback instead of encoding"
+    );
+
+    compositor::with_states(&opaque_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let mut tracked = locked.0.lock().unwrap();
+        tracked.dmabuf.readback_in_flight = Some(203);
+        tracked.pending_damage.mark_full();
+    });
+    let mut full_shadow = vec![0u8; (w as usize) * (h as usize) * 4];
+    for px in full_shadow.as_chunks_mut::<4>().0 {
+        *px = [0x55, 0x66, 0x77, 0xFF];
+    }
+    server.on_dmabuf_readback_done(DmabufReadbackDone {
+        job_id: 203,
+        surface_id: opaque_sid,
+        generation: opaque_gen,
+        metadata: meta,
+        payload: Ok(DmabufReadbackPayload::VulkanShadowFull {
+            pixels: full_shadow,
+        }),
+    });
+    server.drain_pending_encode(&mut event_loop);
+    ack_video_frame(&mut server, drain_msgs());
+    compositor::with_states(&opaque_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let tracked = locked.0.lock().unwrap();
+        assert!(tracked.dmabuf.cpu_backing.is_none());
+        assert!(!tracked.dmabuf.vulkan_shadow_desynced);
+    });
+
+    // 4. Translucent Argb8888 Vulkan surface falls back to lossless speshka
+    //    and stays on the direct Vulkan quad path for subsequent partial edits
+    //    (recording tiles at `CACHE_QUALITY_LOSSLESS` in `vram_tile_cache`).
+    let trans_gen = compositor::with_states(&translucent_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let mut tracked = locked.0.lock().unwrap();
+        tracked.state.buffer = Some(BufferAssignment::New(meta));
+        tracked.dmabuf.readback_in_flight = Some(204);
+        tracked.dmabuf.generation
+    });
+    server.on_dmabuf_readback_done(DmabufReadbackDone {
+        job_id: 204,
+        surface_id: translucent_sid,
+        generation: trans_gen,
+        metadata: meta,
+        payload: Ok(DmabufReadbackPayload::Vulkan(VulkanFrameOutcome::Dirty(
+            VulkanDirtyFrame {
+                patches: vec![VulkanDirtyPatch {
+                    quad_x: 0,
+                    quad_y: 0,
+                    quad_w: 128,
+                    quad_h: 128,
+                    rect: DmabufReadRect::full(128, 128),
+                    staging_offset: 0,
+                    staging_len: 0,
+                    solid_px: Some([0x20, 0x40, 0x60, 0x80]),
+                    all_opaque: false,
+                    gpu_hash: None,
+                    cache_hit: false,
+                }],
+                packed_pixels: Vec::new(),
+                copy_rect: None,
+                motion: VulkanMotionSummary::default(),
+            },
+        ))),
+    });
+    server.drain_pending_encode(&mut event_loop);
+    let trans_msgs_1 = drain_msgs();
+    let raw_hdr_1 = trans_msgs_1
+        .into_iter()
+        .find_map(|m| match m {
+            SendType::RawBuffer(rb) => Some(rb.header),
+            SendType::VideoFrame(_) => panic!("translucent surface must not encode as AV1"),
+            SendType::Object(_) => None,
+        })
+        .expect("translucent surface must fall back to speshka RawBuffer");
+    server.session_mut().frame_backpressure.ack(
+        raw_hdr_1.frame_seq,
+        Instant::now(),
+        FrameAckTelemetry::default(),
+    );
+    assert!(!server.is_surface_in_video_mode(translucent_sid));
+
+    compositor::with_states(&translucent_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let mut tracked = locked.0.lock().unwrap();
+        tracked.dmabuf.readback_in_flight = Some(205);
+    });
+    let mut trans_edit = vec![0x80u8; 8 * 6 * 4];
+    for px in trans_edit.as_chunks_mut::<4>().0 {
+        *px = [0x11, 0x22, 0x33, 0x80];
+    }
+    let key = server.vram_tile_cache.key();
+    let mut expected_quad = vec![0u8; 128 * 128 * 4];
+    for px in expected_quad.as_chunks_mut::<4>().0 {
+        *px = [0x20, 0x40, 0x60, 0x80];
+    }
+    for y in 20..26usize {
+        for x in 40..48usize {
+            let off = (y * 128 + x) * 4;
+            expected_quad[off..off + 4].copy_from_slice(&[0x11, 0x22, 0x33, 0x80]);
+        }
+    }
+    let trans_hash = hash_quad_chaskey12_cpu(key, &expected_quad, 128, 128, 0, 0, true);
+    server.on_dmabuf_readback_done(DmabufReadbackDone {
+        job_id: 205,
+        surface_id: translucent_sid,
+        generation: trans_gen,
+        metadata: meta,
+        payload: Ok(DmabufReadbackPayload::Vulkan(VulkanFrameOutcome::Dirty(
+            VulkanDirtyFrame {
+                patches: vec![VulkanDirtyPatch {
+                    quad_x: 0,
+                    quad_y: 0,
+                    quad_w: 128,
+                    quad_h: 128,
+                    rect: DmabufReadRect {
+                        x: 40,
+                        y: 20,
+                        w: 8,
+                        h: 6,
+                    },
+                    staging_offset: 0,
+                    staging_len: trans_edit.len(),
+                    solid_px: None,
+                    all_opaque: false,
+                    gpu_hash: Some(trans_hash),
+                    cache_hit: false,
+                }],
+                packed_pixels: trans_edit,
+                copy_rect: None,
+                motion: VulkanMotionSummary::default(),
+            },
+        ))),
+    });
+    server.drain_pending_encode(&mut event_loop);
+    let trans_msgs_2 = drain_msgs();
+    let raw_hdr_2 = trans_msgs_2
+        .into_iter()
+        .find_map(|m| match m {
+            SendType::RawBuffer(rb) => Some(rb.header),
+            SendType::VideoFrame(_) => panic!("translucent surface must stay on speshka"),
+            SendType::Object(_) => None,
+        })
+        .expect("translucent partial edit must emit speshka RawBuffer");
+    assert!(raw_hdr_2.incremental);
+    assert_eq!(
+        raw_hdr_2.tile_rects,
+        vec![TileRect {
+            x: 40,
+            y: 20,
+            w: 8,
+            h: 6,
+        }]
+    );
+    assert_eq!(server.vram_tile_cache.occupied(), 1);
+    assert!(
+        server
+            .vram_tile_cache
+            .probe(trans_hash, true, CACHE_QUALITY_LOSSLESS, 128, 128)
+    );
+    assert_eq!(server.host_quad_mirror.len(), 1);
 }

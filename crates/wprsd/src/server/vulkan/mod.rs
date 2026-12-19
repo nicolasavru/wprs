@@ -21,15 +21,24 @@
 
 pub mod abi;
 pub(crate) mod context;
+pub mod gpu_hash;
 pub(crate) mod pipeline;
+pub mod tile_cache_mirror;
 pub mod wc_read;
 
 pub use abi::VulkanDirtyFrame;
 pub use abi::VulkanDirtyPatch;
 pub use abi::VulkanMotionSummary;
 pub(crate) use context::VulkanComputeContext;
+pub use gpu_hash::GpuTileHash;
+pub use gpu_hash::GpuTileHashKey;
 pub(crate) use pipeline::VulkanComputeEngine;
 pub use pipeline::VulkanFrameOutcome;
+pub use tile_cache_mirror::HostQuadMirror;
+pub use tile_cache_mirror::MirrorQuadKey;
+pub use tile_cache_mirror::VramCacheDelta;
+pub use tile_cache_mirror::VramCacheSlot;
+pub use tile_cache_mirror::VramTileCacheMirror;
 
 #[cfg(test)]
 #[path = "vulkan_tests.rs"]

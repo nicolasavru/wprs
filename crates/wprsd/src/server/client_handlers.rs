@@ -4728,7 +4728,8 @@ impl WprsServerState {
                 .tile_cache
                 .as_mut()
                 .expect("Validated live tile cache must be owned on warm resume.");
-            if target_seq < cache.committed_seq() {
+            let did_rollback = target_seq < cache.committed_seq();
+            if did_rollback {
                 cache
                     .rollback_to_seq(target_seq)
                     .expect("Validated WAL target_seq must roll back cleanly.");
@@ -4743,6 +4744,10 @@ impl WprsServerState {
             self.tile_cache_next_seq = self.tile_cache_committed_seq;
             self.tile_cache_last_connect_resumed = true;
             let occupied_slots = cache.occupied_slots();
+            #[cfg(feature = "vulkan")]
+            if did_rollback {
+                self.reset_vulkan_tile_cache_mirror(self.tile_cache_config);
+            }
             info!(
                 conn_id,
                 prior_seq,
