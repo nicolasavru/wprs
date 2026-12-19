@@ -6605,7 +6605,9 @@ impl WprsClientState {
             let Some(wire_info) = OutputInfo::try_from_sctk(info) else {
                 continue;
             };
-            writer.send(SendType::Object(Event::Output(OutputEvent::New(wire_info))));
+            writer.send(SendType::Object(Event::Output(Box::new(OutputEvent::New(
+                wire_info,
+            )))));
         }
         // Advertise local DMA-BUF host capabilities (and any cached per-surface
         // feedback for preserved toplevels) strictly BEFORE
@@ -6617,7 +6619,9 @@ impl WprsClientState {
         let host_caps = self.current_host_protocol_caps();
         self.last_sent_host_protocol_caps = Some(host_caps);
         writer.send(SendType::Object(Event::HostProtocolCaps(host_caps)));
-        writer.send(SendType::Object(Event::Output(OutputEvent::SyncComplete)));
+        writer.send(SendType::Object(Event::Output(Box::new(
+            OutputEvent::SyncComplete,
+        ))));
         self.initial_output_sync_sent = true;
 
         if let Some(sizes) = self

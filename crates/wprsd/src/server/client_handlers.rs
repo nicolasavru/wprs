@@ -2860,7 +2860,7 @@ impl WprsServerState {
                     .writer()
                     .send(SendType::Object(Request::Surface(SurfaceRequest {
                         surface: client_surface,
-                        payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                        payload: SurfaceRequestPayload::Commit(Box::new(surface_state_to_send)),
                     })));
                 self.mark_surface_committed_and_flush_activations(surface_id);
                 self.session_mut().clear_toplevel_icon_dirty(surface_id);
@@ -2971,7 +2971,7 @@ impl WprsServerState {
                     .writer()
                     .send(SendType::Object(Request::Surface(SurfaceRequest {
                         surface: client_surface,
-                        payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                        payload: SurfaceRequestPayload::Commit(Box::new(surface_state_to_send)),
                     })));
                 self.mark_surface_committed_and_flush_activations(ancestor_id);
             });
@@ -3250,7 +3250,7 @@ impl WprsServerState {
             .writer()
             .send(SendType::Object(Request::Surface(SurfaceRequest {
                 surface: client_surface,
-                payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                payload: SurfaceRequestPayload::Commit(Box::new(surface_state_to_send)),
             })));
         self.mark_surface_committed_and_flush_activations(surface_id);
         {
@@ -3450,7 +3450,7 @@ impl WprsServerState {
             .writer()
             .send(SendType::Object(Request::Surface(SurfaceRequest {
                 surface: client_surface,
-                payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                payload: SurfaceRequestPayload::Commit(Box::new(surface_state_to_send)),
             })));
         self.mark_surface_committed_and_flush_activations(surface_id);
         self.session_mut().video_idle_lossless_refreshes += 1;
@@ -3722,7 +3722,7 @@ impl WprsServerState {
                 .writer()
                 .send(SendType::Object(Request::Surface(SurfaceRequest {
                     surface: surface_state.client_surface(),
-                    payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                    payload: SurfaceRequestPayload::Commit(Box::new(surface_state_to_send)),
                 })));
             self.mark_surface_committed_and_flush_activations(surface_id);
             self.session_mut().clear_toplevel_icon_dirty(surface_id);
@@ -4221,7 +4221,7 @@ impl WprsServerState {
                     .writer()
                     .send(SendType::Object(Request::Surface(SurfaceRequest {
                         surface: surface_state.client_surface(),
-                        payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                        payload: SurfaceRequestPayload::Commit(Box::new(surface_state_to_send)),
                     })));
                 self.mark_surface_committed_and_flush_activations(surface_id);
                 {
@@ -5505,7 +5505,7 @@ impl WprsServerState {
                 self.handle_keyboard_shortcuts_inhibit_event(event);
                 Ok(())
             },
-            RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
+            RecvType::Object(Event::Output(output_event)) => self.handle_output(*output_event),
             RecvType::Object(Event::Selection(selection_event)) => {
                 self.handle_selection_event(selection_event)
             },

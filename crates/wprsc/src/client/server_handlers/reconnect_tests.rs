@@ -194,7 +194,7 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
             surface: s1_cs,
-            payload: SurfaceRequestPayload::Commit(s1_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(s1_state)),
         })));
 
     // 2. Create child modal dialog toplevel S2 (parent = S1).
@@ -213,7 +213,7 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
                 client: client_id,
                 surface: s2,
             },
-            payload: SurfaceRequestPayload::Commit(s2_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(s2_state)),
         })));
 
     // 3. Create child subsurface attached to S1.
@@ -232,7 +232,7 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
                 client: client_id,
                 surface: sub_id,
             },
-            payload: SurfaceRequestPayload::Commit(sub_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(sub_state)),
         })));
     let mut s1_with_sub = make_client_surface_state(
         client_id,
@@ -257,7 +257,7 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
             surface: s1_cs,
-            payload: SurfaceRequestPayload::Commit(s1_with_sub),
+            payload: SurfaceRequestPayload::Commit(Box::new(s1_with_sub)),
         })));
 
     // 4. Create nested popups: S1 -> P1 -> P2.
@@ -280,7 +280,7 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
                     client: client_id,
                     surface: popup_id,
                 },
-                payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                payload: SurfaceRequestPayload::Commit(Box::new(make_client_surface_state(
                     client_id,
                     popup_id,
                     Some(wayland::Role::XdgPopup(xdg_shell::XdgPopupState {
@@ -289,7 +289,7 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
                         grab_serial: None,
                         reposition_token: None,
                     })),
-                )),
+                ))),
             })));
     }
     h.sync();
@@ -817,7 +817,9 @@ fn test_wprsc_on_transport_reconnected_replays_host_state_and_respects_session_l
     assert_eq!(
         replayed
             .iter()
-            .filter(|ev| matches!(ev, Event::Output(OutputEvent::New(_))))
+            .filter(
+                |ev| matches!(ev, Event::Output(out) if matches!(out.as_ref(), OutputEvent::New(_)))
+            )
             .count(),
         2
     );
@@ -1473,7 +1475,7 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                 client: client_id,
                 surface: t1,
             },
-            payload: SurfaceRequestPayload::Commit(t1_state.clone()),
+            payload: SurfaceRequestPayload::Commit(Box::new(t1_state.clone())),
         })));
 
     let s1_state = make_client_surface_state(
@@ -1491,7 +1493,7 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                 client: client_id,
                 surface: s1,
             },
-            payload: SurfaceRequestPayload::Commit(s1_state.clone()),
+            payload: SurfaceRequestPayload::Commit(Box::new(s1_state.clone())),
         })));
 
     t1_state.z_ordered_children = vec![
@@ -1510,7 +1512,7 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                 client: client_id,
                 surface: t1,
             },
-            payload: SurfaceRequestPayload::Commit(t1_state.clone()),
+            payload: SurfaceRequestPayload::Commit(Box::new(t1_state.clone())),
         })));
 
     let t2_state = make_client_surface_state(
@@ -1528,7 +1530,7 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                 client: client_id,
                 surface: t2,
             },
-            payload: SurfaceRequestPayload::Commit(t2_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(t2_state)),
         })));
 
     let t3_state = make_client_surface_state(
@@ -1545,7 +1547,7 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                 client: client_id,
                 surface: t3_unconfigured,
             },
-            payload: SurfaceRequestPayload::Commit(t3_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(t3_state)),
         })));
 
     let positioner = xdg_shell::XdgPositioner {
@@ -1566,7 +1568,7 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                 client: client_id,
                 surface: p1,
             },
-            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+            payload: SurfaceRequestPayload::Commit(Box::new(make_client_surface_state(
                 client_id,
                 p1,
                 Some(wayland::Role::XdgPopup(xdg_shell::XdgPopupState {
@@ -1575,7 +1577,7 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                     grab_serial: None,
                     reposition_token: None,
                 })),
-            )),
+            ))),
         })));
 
     h.client
@@ -1584,11 +1586,11 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                 client: client_id,
                 surface: c1,
             },
-            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+            payload: SurfaceRequestPayload::Commit(Box::new(make_client_surface_state(
                 client_id,
                 c1,
                 Some(wayland::Role::Cursor((0, 0).into())),
-            )),
+            ))),
         })));
     h.client
         .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
@@ -1813,7 +1815,7 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                 client: client_id,
                 surface: t1,
             },
-            payload: SurfaceRequestPayload::Commit(t1_state.clone()),
+            payload: SurfaceRequestPayload::Commit(Box::new(t1_state.clone())),
         })));
     h.sync();
     assert_eq!(h.client.preserved_surface_count(), 2);
@@ -1865,7 +1867,7 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                 client: client_id,
                 surface: t1,
             },
-            payload: SurfaceRequestPayload::Commit(t1_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(t1_state)),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
@@ -1873,7 +1875,7 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
                 client: client_id,
                 surface: s1,
             },
-            payload: SurfaceRequestPayload::Commit(s1_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(s1_state)),
         })));
     h.client
         .handle_request(RecvType::Object(Request::InitialSyncComplete));
@@ -1958,7 +1960,7 @@ fn test_r1_r3_r4_poll_withheld_skips_detached_and_unlock_replays_host_focus_and_
                 client: client_id,
                 surface: t1,
             },
-            payload: SurfaceRequestPayload::Commit(t1_state.clone()),
+            payload: SurfaceRequestPayload::Commit(Box::new(t1_state.clone())),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
@@ -1966,7 +1968,7 @@ fn test_r1_r3_r4_poll_withheld_skips_detached_and_unlock_replays_host_focus_and_
                 client: client_id,
                 surface: t2,
             },
-            payload: SurfaceRequestPayload::Commit(t2_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(t2_state)),
         })));
     // Mark both toplevels configured so they preserve cleanly on disconnect.
     for id in [t1, t2] {
@@ -2110,7 +2112,7 @@ fn test_r1_r3_r4_poll_withheld_skips_detached_and_unlock_replays_host_focus_and_
         .expect("Reconnect initial state must emit Event::HostProtocolCaps.");
     let sync_idx = replayed
         .iter()
-        .position(|ev| matches!(ev, Event::Output(OutputEvent::SyncComplete)))
+        .position(|ev| matches!(ev, Event::Output(out) if matches!(out.as_ref(), OutputEvent::SyncComplete)))
         .expect("Reconnect initial state must emit OutputEvent::SyncComplete.");
     assert!(
         caps_idx < sync_idx,
@@ -2156,7 +2158,7 @@ fn test_r1_r3_r4_poll_withheld_skips_detached_and_unlock_replays_host_focus_and_
                 client: client_id,
                 surface: t1,
             },
-            payload: SurfaceRequestPayload::Commit(t1_state),
+            payload: SurfaceRequestPayload::Commit(Box::new(t1_state)),
         })));
     let _ = drain_receiver(&rx2);
     h.client.set_session_locked(false);

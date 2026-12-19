@@ -227,9 +227,9 @@ impl IconTestHarness {
             state.handle_event(
                 conn_id,
                 wprs_protocol::serialization::RecvType::Object(
-                    wprs_protocol::serialization::Event::Output(
+                    wprs_protocol::serialization::Event::Output(Box::new(
                         wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-                    ),
+                    )),
                 ),
             );
             (conn_id, rx)
@@ -280,9 +280,9 @@ impl IconTestHarness {
         self.state.handle_event(
             conn_id,
             wprs_protocol::serialization::RecvType::Object(
-                wprs_protocol::serialization::Event::Output(
+                wprs_protocol::serialization::Event::Output(Box::new(
                     wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-                ),
+                )),
             ),
         );
         self.state.drain_pending_encode(&mut self.event_loop);

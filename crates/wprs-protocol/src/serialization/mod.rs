@@ -408,7 +408,7 @@ pub enum Request {
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub enum Event {
-    Output(wayland::OutputEvent),
+    Output(Box<wayland::OutputEvent>),
     PointerFrame(Vec<wayland::PointerEvent>),
     PointerRelativeMotion(wayland::PointerRelativeMotionEvent),
     PointerGesture(wayland::PointerGestureEvent),
@@ -515,6 +515,12 @@ pub enum Event {
         filter: String,
     },
 }
+
+// Keep hot wire-message enums compact so channel ring slots and reader/writer
+// stack frames stay small even as rare variants grow; box large rare payloads
+// (`SurfaceState`, `OutputEvent`) instead of inflating every message.
+static_assertions::const_assert!(std::mem::size_of::<Request>() <= 128);
+static_assertions::const_assert!(std::mem::size_of::<Event>() <= 128);
 
 const CHANNEL_SIZE: usize = 1024;
 
@@ -1214,7 +1220,7 @@ fn validate_archived_request(archived: &ArchivedRequest) -> Result<()> {
     match archived {
         ArchivedRequest::Surface(req) => {
             if let wayland::ArchivedSurfaceRequestPayload::Commit(state) = &req.payload {
-                validate_archived_surface_state(state)?;
+                validate_archived_surface_state(state.as_ref())?;
             }
         },
         ArchivedRequest::Toplevel(req) => match &req.payload {
@@ -1420,7 +1426,7 @@ fn validate_archived_request(archived: &ArchivedRequest) -> Result<()> {
 
 fn validate_archived_event(archived: &ArchivedEvent) -> Result<()> {
     match archived {
-        ArchivedEvent::Output(ev) => match ev {
+        ArchivedEvent::Output(ev) => match ev.as_ref() {
             wayland::ArchivedOutputEvent::New(info)
             | wayland::ArchivedOutputEvent::Update(info)
             | wayland::ArchivedOutputEvent::Destroy(info) => validate_archived_output_info(info)?,

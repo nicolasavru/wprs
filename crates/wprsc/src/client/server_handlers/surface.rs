@@ -1098,7 +1098,7 @@ impl WprsClientState {
                 self.handle_commit(
                     request.surface.client,
                     request.surface.surface,
-                    surface_state,
+                    *surface_state,
                 )
                 .location(loc!())?;
             },

@@ -598,9 +598,9 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -884,9 +884,9 @@ fn test_subsurface_reparent_and_detach_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -1123,9 +1123,9 @@ fn test_subsurface_reparent_and_detach_wire() {
     state.handle_event(
         conn_id2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     let sync_reqs = drain_requests_from(&rx2);
@@ -1311,9 +1311,9 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -1656,9 +1656,9 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     state.handle_event(
         conn_id2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     let sync_reqs = drain_requests_from(&rx2);
@@ -1892,9 +1892,9 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -2570,9 +2570,9 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
             state.handle_event(
                 conn_id,
                 wprs_protocol::serialization::RecvType::Object(
-                    wprs_protocol::serialization::Event::Output(
+                    wprs_protocol::serialization::Event::Output(Box::new(
                         wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-                    ),
+                    )),
                 ),
             );
             (conn_id, rx)
@@ -3053,9 +3053,9 @@ fn test_toplevel_configure_forwards_suggested_bounds_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -3370,9 +3370,9 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -3476,7 +3476,7 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
     for output in [left, middle.clone(), right] {
         state.handle_event(
             conn_id,
-            RecvType::Object(Event::Output(OutputEvent::New(output))),
+            RecvType::Object(Event::Output(Box::new(OutputEvent::New(output)))),
         );
     }
     // Two roundtrips: first discovers `wl_output` globals and sends
@@ -3522,7 +3522,9 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
     updated_middle.logical_size = Some((2048, 1152).into());
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(OutputEvent::Update(updated_middle.clone()))),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::Update(
+            updated_middle.clone(),
+        )))),
     );
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
 
@@ -3540,7 +3542,9 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
     // Destroying an output withdraws its global cleanly.
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(OutputEvent::Destroy(updated_middle))),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::Destroy(
+            updated_middle,
+        )))),
     );
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
     assert_eq!(cd.output_snapshots.len(), 2);
@@ -3715,9 +3719,9 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             state.handle_event(
                 conn_id,
                 wprs_protocol::serialization::RecvType::Object(
-                    wprs_protocol::serialization::Event::Output(
+                    wprs_protocol::serialization::Event::Output(Box::new(
                         wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-                    ),
+                    )),
                 ),
             );
             (conn_id, rx)
@@ -4220,9 +4224,9 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     while rx.try_recv().is_ok() {}
@@ -4407,9 +4411,9 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     let sync_reqs = drain_requests_from(&rx2);
@@ -4649,9 +4653,9 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     while rx.try_recv().is_ok() {}
@@ -4837,9 +4841,9 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
     state.handle_event(
         conn_id2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     let sync_reqs = drain_requests_from(&rx2);
@@ -5056,9 +5060,9 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     while rx.try_recv().is_ok() {}
@@ -5193,9 +5197,9 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
     state.handle_event(
         conn_id2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     drain_requests_from(&rx2);
@@ -5363,9 +5367,9 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     while rx.try_recv().is_ok() {}
@@ -5711,9 +5715,9 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     while rx.try_recv().is_ok() {}
@@ -5793,7 +5797,7 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     for output in [make_output(10, "DP-1", 0), make_output(20, "DP-2", 1920)] {
         state.handle_event(
             conn_id,
-            RecvType::Object(Event::Output(OutputEvent::New(output))),
+            RecvType::Object(Event::Output(Box::new(OutputEvent::New(output)))),
         );
     }
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
@@ -5922,9 +5926,9 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     state.handle_event(
         conn_id2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     let sync_reqs = drain_requests_from(&rx2);
@@ -6141,9 +6145,9 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     state.handle_event(
         conn_id,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
 
@@ -6339,9 +6343,9 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     state.handle_event(
         conn_id2,
         wprs_protocol::serialization::RecvType::Object(
-            wprs_protocol::serialization::Event::Output(
+            wprs_protocol::serialization::Event::Output(Box::new(
                 wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-            ),
+            )),
         ),
     );
     let resync_msgs = drain_messages_from(&rx2);
@@ -6713,9 +6717,9 @@ impl AlphaWireHarness {
             state.handle_event(
                 conn_id,
                 wprs_protocol::serialization::RecvType::Object(
-                    wprs_protocol::serialization::Event::Output(
+                    wprs_protocol::serialization::Event::Output(Box::new(
                         wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-                    ),
+                    )),
                 ),
             );
             (conn_id, rx)
@@ -6923,9 +6927,9 @@ impl AlphaWireHarness {
         self.state.handle_event(
             conn_id,
             wprs_protocol::serialization::RecvType::Object(
-                wprs_protocol::serialization::Event::Output(
+                wprs_protocol::serialization::Event::Output(Box::new(
                     wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-                ),
+                )),
             ),
         );
     }
@@ -10674,7 +10678,7 @@ fn test_xdg_shell_parent_configure_serial_grab_reposition_and_detach_wire() {
     state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
 
     let (srv, cli) = UnixStream::pair().unwrap();
@@ -10870,7 +10874,7 @@ fn test_xdg_shell_parent_configure_serial_grab_reposition_and_detach_wire() {
     state.handle_event(conn_id2, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn_id2,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
     state.handle_event(
         conn_id2,
@@ -11289,7 +11293,7 @@ fn test_host_protocol_caps_gating_and_decoration_intent_wire() {
     );
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
     assert!(state.host_protocol_caps_received());
     assert_eq!(state.host_protocol_caps(), HostProtocolCaps::EMPTY);
@@ -11654,7 +11658,7 @@ fn test_initial_fractional_scale_unmapped_outputs_and_parent_inheritance_wire() 
     state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
 
     // Register a 2.0x output on wprsd.
@@ -12234,7 +12238,7 @@ fn test_detach_suspends_mapped_toplevel_subsurface_destroy_and_popup_focus_trans
     state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn_id,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -12673,7 +12677,7 @@ fn test_pre_ack_reactive_popup_stash_and_early_wl_shm_release_resync_wire() {
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn1,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -12865,7 +12869,7 @@ fn test_pre_ack_reactive_popup_stash_and_early_wl_shm_release_resync_wire() {
     state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
     state.handle_event(
         conn2,
-        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+        RecvType::Object(Event::Output(Box::new(OutputEvent::SyncComplete))),
     );
     state.drain_pending_encode(&mut event_loop);
     let mut resync_msgs = Vec::new();

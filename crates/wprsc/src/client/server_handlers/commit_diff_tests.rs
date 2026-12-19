@@ -51,7 +51,7 @@ fn commit_and_sync(h: &mut ClientDndHarness, state: SurfaceState) {
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
             surface,
-            payload: SurfaceRequestPayload::Commit(state),
+            payload: SurfaceRequestPayload::Commit(Box::new(state)),
         })));
     h.sync();
 }

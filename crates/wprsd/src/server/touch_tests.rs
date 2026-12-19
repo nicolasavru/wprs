@@ -362,9 +362,9 @@ impl TouchWireHarness {
             state.handle_event(
                 conn_id,
                 wprs_protocol::serialization::RecvType::Object(
-                    wprs_protocol::serialization::Event::Output(
+                    wprs_protocol::serialization::Event::Output(Box::new(
                         wprs_protocol::serialization::wayland::OutputEvent::SyncComplete,
-                    ),
+                    )),
                 ),
             );
             (conn_id, rx)
