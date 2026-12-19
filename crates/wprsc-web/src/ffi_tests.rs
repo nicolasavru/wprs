@@ -27,6 +27,7 @@ use wprs_protocol::serialization::serialization_version;
 use crate::ffi::wprsc_web_action_ptr;
 use crate::ffi::wprsc_web_alloc;
 use crate::ffi::wprsc_web_bulk_chunk_ptr;
+use crate::ffi::wprsc_web_chunk_jobs_ptr;
 use crate::ffi::wprsc_web_client_free;
 use crate::ffi::wprsc_web_client_new;
 use crate::ffi::wprsc_web_dealloc;
@@ -34,6 +35,7 @@ use crate::ffi::wprsc_web_feed_bytes;
 use crate::ffi::wprsc_web_frame_ack;
 use crate::ffi::wprsc_web_has_bulk_outbound;
 use crate::ffi::wprsc_web_heartbeat;
+use crate::ffi::wprsc_web_interactive_outbound_ptr;
 use crate::ffi::wprsc_web_keyboard_key;
 use crate::ffi::wprsc_web_keyboard_modifiers;
 use crate::ffi::wprsc_web_last_error_len;
@@ -52,8 +54,10 @@ use crate::ffi::wprsc_web_start_handshake;
 use crate::ffi::wprsc_web_surface_pixels_len;
 use crate::ffi::wprsc_web_surface_pixels_ptr;
 use crate::ffi::wprsc_web_take_bulk_chunk;
+use crate::ffi::wprsc_web_take_interactive_outbound;
 use crate::ffi::wprsc_web_take_outbound;
 use crate::ffi::wprsc_web_worker_decode_tile;
+use crate::ffi::wprsc_web_worker_dict_sync_ptr;
 use crate::ffi::wprsc_web_worker_free;
 use crate::ffi::wprsc_web_worker_new;
 use crate::ffi::wprsc_web_worker_result_ptr;
@@ -90,12 +94,16 @@ fn ffi_handle_table_null_empty_ptrs_and_lifecycle() {
 
     // Empty views must return `ptr::null()` (`U53`).
     assert!(wprsc_web_outbound_ptr(handle).is_null());
+    assert!(wprsc_web_interactive_outbound_ptr(handle).is_null());
     assert!(wprsc_web_bulk_chunk_ptr(handle).is_null());
+    assert!(wprsc_web_chunk_jobs_ptr(handle, 1).is_null());
+    assert!(wprsc_web_worker_dict_sync_ptr(handle, 1, 0).is_null());
     assert!(wprsc_web_action_ptr(handle).is_null());
     assert!(wprsc_web_last_error_ptr(handle).is_null());
     assert_eq!(wprsc_web_last_error_len(handle), 0);
     assert_eq!(wprsc_web_has_bulk_outbound(handle), 0);
     assert_eq!(wprsc_web_take_bulk_chunk(handle), 0);
+    assert_eq!(wprsc_web_take_interactive_outbound(handle), 0);
 
     assert_eq!(wprsc_web_start_handshake(handle), 0);
     let out_len = wprsc_web_take_outbound(handle);

@@ -175,7 +175,12 @@ fn incremental_byte_by_byte_stream_handshake_object_rawbuffer_interleave_and_vid
     }
 
     assert_eq!(reader.buffered_len(), 0);
-    assert_eq!(items.len(), 6);
+    // Incremental streaming order (`27.1`):
+    // 0: Handshake, 1: HeartbeatAck(42), 2: RawBufferStart(header),
+    // 3: RawBufferTileChunk([tile0]), 4: Interleaved HeartbeatAck(99),
+    // 5: RawBufferTileChunk([tile1]), 6: RawBufferEnd,
+    // 7: VideoFrame, 8: Displaced.
+    assert_eq!(items.len(), 9);
     assert!(matches!(&items[0], WireItem::Handshake(hs) if *hs == server_hs));
     assert!(matches!(
         items[1],
@@ -184,25 +189,39 @@ fn incremental_byte_by_byte_stream_handshake_object_rawbuffer_interleave_and_vid
             uplink_congested: false
         })
     ));
+    assert!(matches!(&items[2], WireItem::RawBufferStart(got_hdr) if *got_hdr == header));
+    assert!(matches!(&items[3], WireItem::RawBufferTileChunk(ts) if ts.as_slice() == [tile0]));
     assert!(matches!(
-        items[2],
+        items[4],
         WireItem::Request(Request::HeartbeatAck {
             seq: 99,
             uplink_congested: true
         })
     ));
-    match &items[3] {
-        WireItem::RawBuffer {
-            header: got_hdr,
-            tiles,
-        } => {
-            assert_eq!(got_hdr, &header);
-            assert_eq!(tiles.as_slice(), &[tile0, tile1]);
+    assert!(matches!(&items[5], WireItem::RawBufferTileChunk(ts) if ts.as_slice() == [tile1]));
+    assert!(matches!(items[6], WireItem::RawBufferEnd));
+    assert!(matches!(&items[7], WireItem::VideoFrame(got) if *got == vf));
+    assert!(matches!(items[8], WireItem::Displaced));
+
+    // Verify object-only lane reader rejects RawBuffer and accepts Objects.
+    let mut lane_reader = WireReader::new_object_lane().unwrap();
+    let mut obj_wire = Vec::new();
+    encode_server_object(
+        &Request::HeartbeatAck {
+            seq: 7,
+            uplink_congested: false,
         },
-        other => panic!("expected RawBuffer, got {other:?}"),
-    }
-    assert!(matches!(&items[4], WireItem::VideoFrame(got) if *got == vf));
-    assert!(matches!(items[5], WireItem::Displaced));
+        &mut obj_wire,
+    );
+    lane_reader.push_bytes(&obj_wire).unwrap();
+    assert!(matches!(
+        lane_reader.next_item().unwrap(),
+        Some(WireItem::Request(Request::HeartbeatAck { seq: 7, .. }))
+    ));
+    lane_reader
+        .push_bytes(&[MessageType::RawBuffer as u8])
+        .unwrap();
+    assert!(lane_reader.next_item().is_err());
 }
 
 #[test]

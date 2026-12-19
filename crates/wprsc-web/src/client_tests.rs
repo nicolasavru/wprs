@@ -1208,38 +1208,68 @@ fn pure_rust_s3fifo_cache_copyrect_and_parallel_worker_parity() {
     .unwrap();
     complete_handshake(&mut parallel, false);
     let mut worker = TileDecodeWorker::new().unwrap();
-    parallel.feed_bytes(&stream).unwrap();
 
-    let mut saw_parallel_job = false;
-    loop {
-        let actions = drain_actions(&mut parallel);
-        let mut next_job: Option<u64> = None;
-        for a in actions {
-            if let ClientAction::DecodeTilesParallel {
-                job_id, tile_count, ..
-            } = a
-            {
-                saw_parallel_job = true;
-                // Frame 1 has 2 palette tiles + 1 Solid tile; Solid tile is skipped from worker!
-                assert_eq!(tile_count, 2);
-                next_job = Some(job_id.parse().unwrap());
+    let mut saw_dict_sync = false;
+    let mut saw_chunks = 0usize;
+    let mut frame_ready_count = 0usize;
+    // Feed the wire stream in small byte slices to prove incremental streaming
+    // emits `DecodeTileChunk` actions BEFORE the end of the frame (`27.1`).
+    let mut offset = 0usize;
+    while offset < stream.len() {
+        let end = (offset + 48).min(stream.len());
+        parallel.feed_bytes(&stream[offset..end]).unwrap();
+        offset = end;
+
+        loop {
+            let actions = drain_actions(&mut parallel);
+            let mut next_chunks: Vec<(u64, u32)> = Vec::new();
+            for a in actions {
+                match a {
+                    ClientAction::SyncWorkerDicts { sync_id, .. } => {
+                        saw_dict_sync = true;
+                        let sid: u64 = sync_id.parse().unwrap();
+                        let bytes = parallel.worker_dict_sync(sid).unwrap().to_vec();
+                        worker.apply_dict_sync(&bytes).unwrap();
+                        parallel.release_worker_dict_sync(sid);
+                    },
+                    ClientAction::DecodeTileChunk {
+                        frame_id,
+                        chunk_id,
+                        tile_count,
+                        ..
+                    } => {
+                        assert!(tile_count > 0);
+                        saw_chunks += 1;
+                        next_chunks.push((frame_id.parse().unwrap(), chunk_id));
+                    },
+                    ClientAction::SurfaceFrameReady { .. } => {
+                        frame_ready_count += 1;
+                    },
+                    _ => {},
+                }
+            }
+            if next_chunks.is_empty() {
+                break;
+            }
+            for (frame_id, chunk_id) in next_chunks {
+                let packed = parallel.pending_chunk_jobs(chunk_id).unwrap().to_vec();
+                let jobs = parse_worker_tile_batch(&packed).unwrap();
+                let mut decoded = Vec::new();
+                decoded.extend_from_slice(&(jobs.len() as u32).to_le_bytes());
+                for (tile_idx, rect, job) in jobs {
+                    let (_, _, px) = worker.decode_tile_job(job).unwrap();
+                    append_decoded_tile_entry(&mut decoded, tile_idx, rect, px);
+                }
+                parallel
+                    .finish_tile_chunk(frame_id, chunk_id, &decoded)
+                    .unwrap();
             }
         }
-        let Some(job_id) = next_job else {
-            break;
-        };
-        let packed = parallel.pending_parallel_jobs().unwrap().to_vec();
-        let jobs = parse_worker_tile_batch(&packed).unwrap();
-        let mut decoded = Vec::new();
-        decoded.extend_from_slice(&(jobs.len() as u32).to_le_bytes());
-        for (tile_idx, rect, job) in jobs {
-            let (_, _, px) = worker.decode_tile_job(job).unwrap();
-            append_decoded_tile_entry(&mut decoded, tile_idx, rect, px);
-        }
-        parallel.finish_parallel_frame(job_id, &decoded).unwrap();
     }
 
-    assert!(saw_parallel_job);
+    assert!(saw_dict_sync);
+    assert!(saw_chunks >= 2);
+    assert_eq!(frame_ready_count, 2);
     assert_eq!(
         parallel.surface_pixels(1, 5).unwrap(),
         single_pixels.as_slice()
@@ -1254,6 +1284,136 @@ fn pure_rust_s3fifo_cache_copyrect_and_parallel_worker_parity() {
     );
     let parallel_acks = read_all_client_events(&parallel.take_outbound());
     assert_eq!(parallel_acks, single_acks);
+}
+
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn streaming_chunk_inline_fallback_and_multi_lane_interactive_bypass() {
+    let rect0 = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let rect1 = TileRect {
+        x: 8,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let meta = BufferMetadata {
+        width: 16,
+        height: 8,
+        stride: 64,
+        format: BufferFormat::Xrgb8888,
+    };
+    let hdr = RawBufferHeader {
+        frame_seq: 10,
+        client: 1,
+        surface: 8,
+        metadata: meta,
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: Some(TileCacheConfig::new(256 * 1024, 32).unwrap()),
+        cache_seq: 1,
+        dict_ops: Vec::new(),
+        tile_rects: vec![rect0, rect1],
+    };
+    let t0 = CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::small(0)),
+        payload: TilePayload::Leaf(LeafPayload::Palette {
+            has_alpha: false,
+            palette: vec![1, 2, 3, 4, 5, 6],
+            data: EncodedBytes::Uncompressed(vec![0x55; 8]),
+        }),
+    };
+    let t1 = CompressedTile {
+        tile_idx: 1,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid([9, 8, 7, 0xFF])),
+    };
+
+    let mut primary_stream = Vec::new();
+    MessageType::RawBuffer
+        .framed_write(&mut primary_stream)
+        .unwrap();
+    hdr.framed_write(&mut primary_stream).unwrap();
+    TileStreamMarker::Tile
+        .framed_write(&mut primary_stream)
+        .unwrap();
+    t0.write_framed(rect0, false, &mut primary_stream).unwrap();
+    let split_after_t0 = primary_stream.len();
+    TileStreamMarker::Tile
+        .framed_write(&mut primary_stream)
+        .unwrap();
+    t1.write_framed(rect1, false, &mut primary_stream).unwrap();
+
+    let mut client = WebClient::new(WebClientConfig {
+        parallel_workers: true,
+        multi_lane: true,
+        tile_cache_l2_mib: 4,
+        tile_cache_l1_mib: 4,
+        ..Default::default()
+    })
+    .unwrap();
+    complete_handshake(&mut client, false);
+
+    // Feed only header + tile 0 on Primary lane (tile 1 hasn't arrived yet).
+    client
+        .feed_lane_bytes(0, &primary_stream[..split_after_t0])
+        .unwrap();
+    let actions_mid = drain_actions(&mut client);
+    let (frame_id, chunk_id) = actions_mid
+        .iter()
+        .find_map(|a| match a {
+            ClientAction::DecodeTileChunk {
+                frame_id, chunk_id, ..
+            } => Some((frame_id.parse::<u64>().unwrap(), *chunk_id)),
+            _ => None,
+        })
+        .expect("tile 0 should dispatch immediately mid-frame");
+
+    // While Primary is mid-RawBuffer, Interactive lane (`1`) must still deliver
+    // HeartbeatAck immediately with zero HOL blocking (`20.8.A`).
+    let mut interactive_wire = Vec::new();
+    write_server_request(
+        &Request::HeartbeatAck {
+            seq: 55,
+            uplink_congested: false,
+        },
+        &mut interactive_wire,
+    );
+    client.feed_lane_bytes(1, &interactive_wire).unwrap();
+    let inter_actions = drain_actions(&mut client);
+    assert!(inter_actions.iter().any(|a| matches!(
+        a,
+        ClientAction::HeartbeatAck { seq, .. } if seq == "55"
+    )));
+
+    // Finish primary stream (tile 1 Solid arrives and RawBufferEnd waits for chunk_id).
+    client
+        .feed_lane_bytes(0, &primary_stream[split_after_t0..])
+        .unwrap();
+    assert!(drain_actions(&mut client).is_empty());
+
+    // Simulate worker failure -> inline fallback completes the frame cleanly
+    // and routes FrameAck onto the Interactive outbound lane!
+    client.fallback_tile_chunk(frame_id, chunk_id).unwrap();
+    let done_actions = drain_actions(&mut client);
+    assert!(
+        done_actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::SurfaceFrameReady { .. }))
+    );
+    assert!(client.has_interactive_outbound());
+    assert!(!client.has_outbound());
+    let inter_evs = read_all_client_events(&client.take_interactive_outbound());
+    assert!(
+        inter_evs
+            .iter()
+            .any(|e| matches!(e, Event::FrameAck { seq: 10, .. }))
+    );
 }
 
 #[test]
