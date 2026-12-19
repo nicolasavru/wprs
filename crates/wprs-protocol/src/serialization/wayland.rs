@@ -2483,8 +2483,9 @@ pub enum OutputEvent {
     Destroy(OutputInfo),
     /// Sent by a client once its initial batch of [`OutputEvent::New`] events
     /// (plus initial session configuration such as compression mode and lock
-    /// state) has been emitted for the current connection, signaling `wprsd` to
-    /// dispatch initial surface sync.
+    /// state) has been emitted for the current connection, allowing `wprsd` to
+    /// prune any stale outputs carried over from a previous session atomically
+    /// and dispatch initial surface sync.
     SyncComplete,
 }
 

@@ -511,6 +511,8 @@ impl Default for ClientOptions {
     }
 }
 
+pub(crate) struct InitialOutputSyncData;
+
 #[derive(Debug, Default)]
 pub struct CapabilitiesLatch {
     state: Mutex<Option<Capabilities>>,
@@ -2223,8 +2225,6 @@ fn clear_remote_display_ordered(
     clear_remote_display_clients_ordered(&mut remote_display.clients);
     object_bimap.clear();
 }
-
-pub(crate) struct InitialOutputSyncData;
 
 /// Default timeout used by `wprsc`'s control socket when awaiting replies from
 /// the `calloop` event loop or remote `wprsd` info queries.

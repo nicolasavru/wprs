@@ -8054,6 +8054,7 @@ def build_desktop_launch_spec(
     *,
     isolate_dbus: bool = False,
     env: Mapping[str, str] | None = None,
+    mirror_host_outputs: bool = True,
 ) -> DesktopLaunchSpec:
   """Constructs argv, env overrides, and warnings for a nested Wayland DE.
 
@@ -8067,6 +8068,9 @@ def build_desktop_launch_spec(
       reachable session D-Bus already exists.
     env: Optional environment mapping used for session D-Bus detection
       (defaults to `os.environ`).
+    mirror_host_outputs: Whether nested KWin (`plasma`) should enable opt-in
+      dynamic host output mirroring (`KWIN_WAYLAND_MIRROR_HOST_OUTPUTS=1`)
+      while retaining `--output-count` as a fallback for unpatched KWin.
 
   Returns:
     A frozen `DesktopLaunchSpec` describing the compositor launch command.
@@ -8119,6 +8123,11 @@ def build_desktop_launch_spec(
     env_set['WLR_WL_OUTPUTS'] = str(outputs)
     argv = (*dbus_prefix, 'labwc')
   elif resolved_de == 'plasma':
+    if mirror_host_outputs:
+      env_set['KWIN_WAYLAND_MIRROR_HOST_OUTPUTS'] = '1'
+    else:
+      env_unset.add('KWIN_WAYLAND_MIRROR_HOST_OUTPUTS')
+
     plasma_argv = [
         *dbus_prefix,
         'kwin_wayland',
@@ -8296,6 +8305,19 @@ def _parse_desktop_outputs_env(raw_outputs: str) -> int:
     return value
 
 
+def _parse_desktop_mirror_outputs_env(raw_value: str) -> bool:
+  stripped = raw_value.strip().lower()
+  if not stripped or stripped in ('1', 'true', 'yes', 'on'):
+    return True
+  elif stripped in ('0', 'false', 'no', 'off'):
+    return False
+  else:
+    raise ValueError(
+        f'Invalid WPRS_DESKTOP_MIRROR_OUTPUTS={raw_value!r}: expected a'
+        " boolean ('0'/'1', 'true'/'false')."
+    )
+
+
 def run_desktop_session(args: argparse.Namespace) -> None:
   """Execs the configured nested Wayland desktop under `dbus-run-session`."""
   if args.de is not None:
@@ -8305,8 +8327,12 @@ def run_desktop_session(args: argparse.Namespace) -> None:
 
   if args.outputs is not None:
     outputs = args.outputs
+    mirror_host_outputs = False
   else:
     outputs = _parse_desktop_outputs_env(os.getenv('WPRS_DESKTOP_OUTPUTS', '1'))
+    mirror_host_outputs = _parse_desktop_mirror_outputs_env(
+        os.getenv('WPRS_DESKTOP_MIRROR_OUTPUTS', '1')
+    )
 
   if args.wayland_display is not None:
     wayland_display = args.wayland_display
@@ -8327,6 +8353,7 @@ def run_desktop_session(args: argparse.Namespace) -> None:
       wayland_display,
       has_gpu_dmabuf,
       isolate_dbus=isolate_dbus,
+      mirror_host_outputs=mirror_host_outputs,
   )
   for warning in spec.warnings:
     print(f'Warning: {warning}', file=sys.stderr)
@@ -8340,6 +8367,7 @@ _REMOTE_DESKTOP_INLINE_LAUNCH_SCRIPT = (
     f'{_REMOTE_DIR_RESOLVE}\n'
     'req_de=${WPRS_DESKTOP_DE:-auto}\n'
     'outputs=${WPRS_DESKTOP_OUTPUTS:-1}\n'
+    'mirror_outputs=${WPRS_DESKTOP_MIRROR_OUTPUTS:-1}\n'
     'display=${WAYLAND_DISPLAY:-wprs-0}\n'
     'case "$outputs" in\n'
     '  ""|0*|*[!0-9]*)\n'
@@ -8512,6 +8540,12 @@ _REMOTE_DESKTOP_INLINE_LAUNCH_SCRIPT = (
     '    exec_desktop labwc\n'
     '    ;;\n'
     '  plasma)\n'
+    '    if [ "$mirror_outputs" = 0 ]; then\n'
+    '      unset KWIN_WAYLAND_MIRROR_HOST_OUTPUTS\n'
+    '    else\n'
+    '      KWIN_WAYLAND_MIRROR_HOST_OUTPUTS=1\n'
+    '      export KWIN_WAYLAND_MIRROR_HOST_OUTPUTS\n'
+    '    fi\n'
     '    if command -v plasma_session >/dev/null 2>&1; then\n'
     '      exec_desktop kwin_wayland --xwayland --output-count'
     ' "$outputs" --no-lockscreen --exit-with-session=plasma_session\n'
@@ -8571,7 +8605,8 @@ _REMOTE_DESKTOP_START_SCRIPT = (
     'outputs_explicit=$4\n'
     'req_display=$5\n'
     'inline_launch=$6\n'
-    'req_isolate_dbus=${7:-0}\n'
+    'req_mirror=${7:-1}\n'
+    'req_isolate_dbus=${8:-0}\n'
     'envfile="$dir/wprs-desktop.env"\n'
     'activefile="$dir/wprs-desktop.active"\n'
     'pidfile="$dir/wprs-desktop.pid"\n'
@@ -8600,12 +8635,14 @@ _REMOTE_DESKTOP_START_SCRIPT = (
     '  active_display=""\n'
     '  active_de=""\n'
     '  active_outputs=""\n'
+    '  active_mirror=""\n'
     '  if [ -r "$activefile" ]; then\n'
     '    while IFS="=" read -r k v || [ -n "$k" ]; do\n'
     '      case "$k" in\n'
     '        WAYLAND_DISPLAY) active_display=$v ;;\n'
     '        WPRS_DESKTOP_DE) active_de=$v ;;\n'
     '        WPRS_DESKTOP_OUTPUTS) active_outputs=$v ;;\n'
+    '        WPRS_DESKTOP_MIRROR_OUTPUTS) active_mirror=$v ;;\n'
     '      esac\n'
     '    done < "$activefile"\n'
     '  fi\n'
@@ -8616,17 +8653,30 @@ _REMOTE_DESKTOP_START_SCRIPT = (
     '  target_display=$req_display\n'
     '  target_de=$req_de\n'
     '  target_outputs=$req_outputs\n'
+    '  target_mirror=$req_mirror\n'
     '  if [ "$is_active" = 1 ]; then\n'
     '    read_active\n'
     '    resolved_active_de=$(resolve_auto_de "$active_de")\n'
+    '    is_active_plasma=0\n'
+    '    if [ "$resolved_active_de" = plasma ]; then\n'
+    '      is_active_plasma=1\n'
+    '    fi\n'
     '    if [ -n "$active_display" ] && [ "$active_display" != "$req_display" ]; then\n'
     '      need_restart=1\n'
     '    fi\n'
     '    if [ "$req_de" != auto ] && [ "$resolved_active_de" != "$req_de" ]; then\n'
     '      need_restart=1\n'
     '    fi\n'
-    '    if [ "$outputs_explicit" = 1 ] && [ "$active_outputs" != "$req_outputs" ]; then\n'
-    '      need_restart=1\n'
+    '    if [ "$outputs_explicit" = 1 ]; then\n'
+    '      if [ "$is_active_plasma" = 1 ] && [ "${active_mirror:-1}" != 0 ]'
+    ' && [ "$req_mirror" = 1 ]; then\n'
+    '        :\n'
+    '      elif [ "$active_outputs" != "$req_outputs" ]; then\n'
+    '        need_restart=1\n'
+    '      elif [ "$is_active_plasma" = 1 ]'
+    ' && [ "${active_mirror:-1}" != "$req_mirror" ]; then\n'
+    '        need_restart=1\n'
+    '      fi\n'
     '    fi\n'
     '    if [ "$need_restart" = 1 ]; then\n'
     '      if [ "$de_explicit" = 0 ] && [ -n "$resolved_active_de" ]; then\n'
@@ -8636,6 +8686,9 @@ _REMOTE_DESKTOP_START_SCRIPT = (
     '        case "$active_outputs" in\n'
     '          ""|0*|*[!0-9]*) ;;\n'
     '          *) target_outputs=$active_outputs ;;\n'
+    '        esac\n'
+    '        case "$active_mirror" in\n'
+    '          0|1) target_mirror=$active_mirror ;;\n'
     '        esac\n'
     '      fi\n'
     '    fi\n'
@@ -8653,7 +8706,7 @@ _REMOTE_DESKTOP_START_SCRIPT = (
     '      if [ "$preserve_existing" = 1 ] && [ -r "$target_path" ]; then\n'
     '        while IFS= read -r line || [ -n "$line" ]; do\n'
     '          case "$line" in\n'
-    '            WAYLAND_DISPLAY=*|WPRS_DESKTOP_DE=*|WPRS_DESKTOP_OUTPUTS=*) ;;\n'
+    '            WAYLAND_DISPLAY=*|WPRS_DESKTOP_DE=*|WPRS_DESKTOP_OUTPUTS=*|WPRS_DESKTOP_MIRROR_OUTPUTS=*) ;;\n'
     '            WPRS_DESKTOP_ISOLATE_DBUS=*)\n'
     '              if [ "$req_isolate_dbus" != 1 ]; then\n'
     '                printf "%s\\n" "$line"\n'
@@ -8663,8 +8716,8 @@ _REMOTE_DESKTOP_START_SCRIPT = (
     '          esac\n'
     '        done < "$target_path"\n'
     '      fi\n'
-    '      printf "WAYLAND_DISPLAY=%s\\nWPRS_DESKTOP_DE=%s\\nWPRS_DESKTOP_OUTPUTS=%s\\n"'
-    ' "$target_display" "$target_de" "$target_outputs"\n'
+    '      printf "WAYLAND_DISPLAY=%s\\nWPRS_DESKTOP_DE=%s\\nWPRS_DESKTOP_OUTPUTS=%s\\nWPRS_DESKTOP_MIRROR_OUTPUTS=%s\\n"'
+    ' "$target_display" "$target_de" "$target_outputs" "$target_mirror"\n'
     '      if [ "$req_isolate_dbus" = 1 ]; then\n'
     '        printf "WPRS_DESKTOP_ISOLATE_DBUS=1\\n"\n'
     '      fi\n'
@@ -8789,7 +8842,8 @@ _REMOTE_DESKTOP_START_SCRIPT = (
     '      --setenv="XDG_RUNTIME_DIR=$dir" \\\n'
     '      --setenv="WAYLAND_DISPLAY=$target_display" \\\n'
     '      --setenv="WPRS_DESKTOP_DE=$target_de" \\\n'
-    '      --setenv="WPRS_DESKTOP_OUTPUTS=$target_outputs"\n'
+    '      --setenv="WPRS_DESKTOP_OUTPUTS=$target_outputs" \\\n'
+    '      --setenv="WPRS_DESKTOP_MIRROR_OUTPUTS=$target_mirror"\n'
     '    if [ -n "${PATH:-}" ]; then\n'
     '      set -- "$@" --setenv="PATH=$PATH"\n'
     '    fi\n'
@@ -8858,20 +8912,24 @@ _REMOTE_DESKTOP_START_SCRIPT = (
     '  if [ -n "$wprs_bin" ]; then\n'
     '    XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=$target_display'
     ' WPRS_DESKTOP_DE=$target_de WPRS_DESKTOP_OUTPUTS=$target_outputs'
+    ' WPRS_DESKTOP_MIRROR_OUTPUTS=$target_mirror'
     ' setsid "$wprs_bin" desktop-session </dev/null >>"$logfile" 2>&1 &\n'
     '  else\n'
     '    XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=$target_display'
     ' WPRS_DESKTOP_DE=$target_de WPRS_DESKTOP_OUTPUTS=$target_outputs'
+    ' WPRS_DESKTOP_MIRROR_OUTPUTS=$target_mirror'
     ' setsid sh -c "$inline_launch" </dev/null >>"$logfile" 2>&1 &\n'
     '  fi\n'
     'else\n'
     '  if [ -n "$wprs_bin" ]; then\n'
     '    XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=$target_display'
     ' WPRS_DESKTOP_DE=$target_de WPRS_DESKTOP_OUTPUTS=$target_outputs'
+    ' WPRS_DESKTOP_MIRROR_OUTPUTS=$target_mirror'
     ' nohup "$wprs_bin" desktop-session </dev/null >>"$logfile" 2>&1 &\n'
     '  else\n'
     '    XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=$target_display'
     ' WPRS_DESKTOP_DE=$target_de WPRS_DESKTOP_OUTPUTS=$target_outputs'
+    ' WPRS_DESKTOP_MIRROR_OUTPUTS=$target_mirror'
     ' nohup sh -c "$inline_launch" </dev/null >>"$logfile" 2>&1 &\n'
     '  fi\n'
     'fi\n'
@@ -8958,6 +9016,7 @@ def _build_remote_desktop_start_cmd(
     outputs_explicit: bool,
     wayland_display: str,
     isolate_dbus: bool = False,
+    mirror_outputs: bool = True,
 ) -> list[str]:
   if de not in _DESKTOP_DE_CHOICES:
     choices = ', '.join(_DESKTOP_DE_CHOICES)
@@ -8980,6 +9039,7 @@ def _build_remote_desktop_start_cmd(
       '1' if outputs_explicit else '0',
       validated_display,
       _REMOTE_DESKTOP_INLINE_LAUNCH_SCRIPT,
+      '1' if mirror_outputs else '0',
   ]
   if isolate_dbus:
     cmd.append('1')
@@ -9015,13 +9075,16 @@ def run_desktop(args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
 
+  outputs_explicit = bool(getattr(args, 'desktop_outputs_explicit', False))
+  mirror_outputs = (not outputs_explicit) or (args.outputs == 'auto')
   start_cmd = _build_remote_desktop_start_cmd(
       args.de,
       de_explicit=bool(getattr(args, 'desktop_de_explicit', False)),
       outputs=resolved_outputs,
-      outputs_explicit=bool(getattr(args, 'desktop_outputs_explicit', False)),
+      outputs_explicit=outputs_explicit,
       wayland_display=args.wprsd_wayland_display,
       isolate_dbus=bool(getattr(args, 'isolate_dbus', False)),
+      mirror_outputs=mirror_outputs,
   )
   return run_remote_command(args, start_cmd, {})
 
@@ -9660,12 +9723,14 @@ def run_portable_session(args: argparse.Namespace) -> int:
         else:
           return 1
 
+      mirror_outputs = (not outputs_explicit) or (raw_outputs == 'auto')
       start_cmd = _build_remote_desktop_start_cmd(
           de,
           de_explicit=de_explicit,
           outputs=resolved_outputs,
           outputs_explicit=outputs_explicit,
           wayland_display=wayland_display,
+          mirror_outputs=mirror_outputs,
       )
       desktop_res = subprocess.run(start_cmd)
       if desktop_res.returncode != 0:
