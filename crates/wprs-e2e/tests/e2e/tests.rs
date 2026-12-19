@@ -15197,6 +15197,7 @@ fn e2e_systemd_socket_activation_notify_watchdog_and_restart() {
                 ": > '{}'\n",
                 "for fd in 3 4; do [ -e \"/proc/$$/fd/$fd\" ] && readlink \"/proc/$$/fd/$fd\" >> '{}' || true; done\n",
                 "touch '{}'\n",
+                "exec sleep 60\n",
             ),
             probe_sigblk.display(),
             probe_env.display(),
@@ -15278,6 +15279,33 @@ fn e2e_systemd_socket_activation_notify_watchdog_and_restart() {
             "READY=1\nSTATUS=Listening (detached)",
             DEFAULT_TIMEOUT,
         );
+
+        // Lazy activation: query the dynamically pre-bound X11 display via the
+        // control socket and connect to trigger the XWayland probe script.
+        let control_sock = temp_dir.path().join("wprsd-ctrl.sock");
+        let ctrl_deadline = Instant::now() + DEFAULT_TIMEOUT;
+        while !control_sock.exists() {
+            assert!(
+                Instant::now() < ctrl_deadline,
+                "Timed out waiting for wprsd control socket."
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !probe_done.exists(),
+            "XWayland backend must remain unspawned until an X11 client connects."
+        );
+        let mut ctrl_stream = UnixStream::connect(&control_sock).unwrap();
+        ctrl_stream.set_read_timeout(Some(DEFAULT_TIMEOUT)).unwrap();
+        std::io::Write::write_all(&mut ctrl_stream, b"{\"cmd\":\"info\"}\n").unwrap();
+        let mut info_line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(ctrl_stream), &mut info_line)
+            .unwrap();
+        let info_resp: serde_json::Value = serde_json::from_str(&info_line).unwrap();
+        let info_payload: serde_json::Value =
+            serde_json::from_str(info_resp["payload"].as_str().unwrap()).unwrap();
+        let x11_display = info_payload["xwayland_display"].as_u64().unwrap() as u32;
+        let _x11_trigger = UnixStream::connect(format!("/tmp/.X11-unix/X{x11_display}")).unwrap();
 
         // Verify XWayland child observed scrubbed systemd env, FD_CLOEXEC on
         // inherited listening sockets, derived WAYLAND_DISPLAY, and unblocked signals.
@@ -19770,6 +19798,7 @@ fn e2e_xwayland_xdg_shell_survives_wprsd_restart() {
         XwaylandOptions {
             display: None,
             env: [] as [(&OsStr, &OsStr); 0],
+            listen_fds: Vec::new(),
         },
     )
     .expect("Failed to create xwayland-xdg-shell WprsState.");

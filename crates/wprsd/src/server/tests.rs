@@ -5691,6 +5691,11 @@ fn test_server_clear_xwayland_display_updates_subsequent_capabilities() {
     )
     .unwrap();
 
+    state.set_xwayland_session(
+        Some(109),
+        Some("/run/user/1000/wprsd-xauth.xauth".to_string()),
+    );
+
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
     let mut caps1 = None;
     while let Ok(msg) = rx1.try_recv() {
@@ -5701,9 +5706,17 @@ fn test_server_clear_xwayland_display_updates_subsequent_capabilities() {
     let caps1 = caps1.expect("Initial connect must emit Capabilities.");
     assert!(caps1.xwayland);
     assert_eq!(caps1.xwayland_display, Some(109));
+    assert_eq!(
+        caps1.xwayland_xauthority.as_deref(),
+        Some("/run/user/1000/wprsd-xauth.xauth")
+    );
+    assert_eq!(
+        state.collect_info().xwayland_xauthority.as_deref(),
+        Some("/run/user/1000/wprsd-xauth.xauth")
+    );
 
-    // Once the supervised XWayland child exits, clearing xwayland_display makes
-    // subsequent Capabilities truthfully report XWayland as unavailable.
+    // Once XWayland is unavailable, clearing xwayland_display clears both
+    // display and xauthority so subsequent Capabilities report it cleanly.
     state.clear_xwayland_display();
     let (conn2, rx2) = state.serializer.connect_test_client();
     state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
@@ -5716,6 +5729,8 @@ fn test_server_clear_xwayland_display_updates_subsequent_capabilities() {
     let caps2 = caps2.expect("Reconnect must emit Capabilities.");
     assert!(!caps2.xwayland);
     assert_eq!(caps2.xwayland_display, None);
+    assert_eq!(caps2.xwayland_xauthority, None);
+    assert_eq!(state.collect_info().xwayland_xauthority, None);
 }
 
 #[test]

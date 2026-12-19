@@ -24,6 +24,8 @@ fn test_xwayland_xdg_shell_config_defaults_and_ron_roundtrip() {
     assert!(!default_cfg.auto_reconnect);
     assert_eq!(default_cfg.outer_wayland_display, None);
     assert_eq!(default_cfg.display, None);
+    assert_eq!(default_cfg.xauthority, None);
+    assert!(default_cfg.listen_fds.is_empty());
     assert_eq!(default_cfg.wayland_display, "xwayland-xdg-shell-0");
 
     let printed =
@@ -99,4 +101,29 @@ fn test_xwayland_xdg_shell_config_reconnect_and_outer_display_ron_and_cli() {
             .run_inner(&["--auto-reconnect", "--no-auto-reconnect"][..])
             .is_err()
     );
+
+    // `--xauthority` and repeatable `--listenfd` parse cleanly on CLI.
+    let cli_prebound = OptionalXwaylandXdgShellConfig::args_parser()
+        .to_options()
+        .run_inner(
+            &[
+                "--display",
+                "112",
+                "--xauthority",
+                "/run/user/1000/wprsd.xauth",
+                "--listenfd",
+                "11",
+                "--listenfd",
+                "12",
+            ][..],
+        )
+        .unwrap();
+    let mut prebound_cfg = XwaylandXdgShellConfig::default();
+    cli_prebound.apply_to(&mut prebound_cfg);
+    assert_eq!(prebound_cfg.display, Some(112));
+    assert_eq!(
+        prebound_cfg.xauthority,
+        Some(PathBuf::from("/run/user/1000/wprsd.xauth"))
+    );
+    assert_eq!(prebound_cfg.listen_fds, vec![11, 12]);
 }

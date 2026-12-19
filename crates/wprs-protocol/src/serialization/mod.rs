@@ -187,6 +187,11 @@ pub struct Capabilities {
     /// Configured X11 display number (e.g. `100` for `:100`) when XWayland is
     /// enabled on `wprsd`, or `None` when XWayland is disabled.
     pub xwayland_display: Option<u32>,
+    /// Path to the `0600` `MIT-MAGIC-COOKIE-1` `.Xauthority` file enforced on
+    /// `wprsd`'s XWayland display when applicable, or `None` when XWayland is
+    /// disabled or does not use a `wprsd`-managed `.Xauthority` file.
+    #[serde(default)]
+    pub xwayland_xauthority: Option<String>,
     /// Process-lifetime 128-bit identity minted once by `wprsd` on startup and
     /// never rotated across reconnects or tile-cache resets.
     pub server_instance_id: [u8; 16],

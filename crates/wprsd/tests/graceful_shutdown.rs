@@ -15,6 +15,9 @@
 use std::env;
 use std::fs;
 use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
@@ -194,6 +197,33 @@ fn wait_for_path(path: &Path, description: &str) {
     }
 }
 
+fn query_xwayland_display(control_sock: &Path) -> u32 {
+    let mut stream = UnixStream::connect(control_sock)
+        .expect("Failed to connect to wprsd control socket for info query.");
+    stream
+        .set_read_timeout(Some(TIMEOUT))
+        .expect("Failed to set read timeout on control socket.");
+    stream
+        .write_all(b"{\"cmd\":\"info\"}\n")
+        .expect("Failed to send info request to wprsd.");
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .expect("Failed to read info response from wprsd.");
+    let resp: serde_json::Value =
+        serde_json::from_str(&line).expect("Invalid JSON control response from wprsd.");
+    assert_eq!(resp["status"], "Ok", "wprsd info failed: {resp}");
+    let payload: serde_json::Value = serde_json::from_str(
+        resp["payload"]
+            .as_str()
+            .expect("Expected JSON string payload in wprsd info response."),
+    )
+    .expect("Invalid JSON payload inside wprsd info response.");
+    payload["xwayland_display"]
+        .as_u64()
+        .expect("Expected numeric xwayland_display in wprsd info.") as u32
+}
+
 fn wait_for_notify_datagram(notify_rx: &UnixDatagram, expected: &str) {
     let deadline = Instant::now() + TIMEOUT;
     let mut seen = Vec::new();
@@ -277,6 +307,29 @@ mod tests {
         wait_for_path(&transport_sock, "self-bound transport socket");
         wait_for_path(&control_sock, "self-bound control socket");
         wait_for_path(&wayland_sock, "self-bound Wayland socket");
+
+        let xwayland_display = query_xwayland_display(&control_sock);
+        let x11_sock = PathBuf::from(format!("/tmp/.X11-unix/X{xwayland_display}"));
+        let x11_lock = PathBuf::from(format!("/tmp/.X{xwayland_display}-lock"));
+        wait_for_path(&x11_sock, "pre-bound X11 listening socket");
+        assert_eq!(
+            fs::symlink_metadata(&x11_sock)
+                .expect("Failed to stat pre-bound X11 socket.")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "Pre-bound X11 socket must be mode 0600.",
+        );
+        // Lazy activation: mock XWayland must not spawn before an X11 client connects.
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            !pid_file.exists(),
+            "XWayland backend must stay lazily unspawned before any X11 connection.",
+        );
+
+        let _x11_trigger = UnixStream::connect(&x11_sock)
+            .expect("Failed connecting to pre-bound X11 socket to trigger lazy activation.");
         wait_for_path(&pid_file, "mock XWayland PID file");
 
         let xwayland_pid: u32 = fs::read_to_string(&pid_file)
@@ -309,6 +362,16 @@ mod tests {
             fs::symlink_metadata(&wayland_sock).unwrap_err().kind(),
             io::ErrorKind::NotFound,
             "wprsd must unlink its self-bound Wayland socket on graceful shutdown.",
+        );
+        assert_eq!(
+            fs::symlink_metadata(&x11_sock).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "wprsd must unlink its pre-bound X11 socket on graceful shutdown.",
+        );
+        assert_eq!(
+            fs::symlink_metadata(&x11_lock).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "wprsd must unlink its X11 lockfile on graceful shutdown.",
         );
 
         let term_marker = fs::read_to_string(&term_file)
@@ -412,6 +475,17 @@ mod tests {
 
         wait_for_notify_datagram(&notify_rx, "READY=1\nSTATUS=Listening (detached)");
         wait_for_path(&control_sock, "self-bound control socket");
+        let xwayland_display = query_xwayland_display(&control_sock);
+        let x11_sock = PathBuf::from(format!("/tmp/.X11-unix/X{xwayland_display}"));
+        let x11_lock = PathBuf::from(format!("/tmp/.X{xwayland_display}-lock"));
+        wait_for_path(&x11_sock, "pre-bound X11 listening socket");
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            !pid_file.exists(),
+            "Socket-activated wprsd must keep XWayland lazy until first X11 connect.",
+        );
+        let _x11_trigger = UnixStream::connect(&x11_sock)
+            .expect("Failed connecting to pre-bound X11 socket to trigger lazy activation.");
         wait_for_path(&pid_file, "mock XWayland PID file");
 
         let xwayland_pid: u32 = fs::read_to_string(&pid_file)
@@ -439,6 +513,16 @@ mod tests {
             fs::symlink_metadata(&control_sock).unwrap_err().kind(),
             io::ErrorKind::NotFound,
             "wprsd must unlink its self-bound control socket even when transport/Wayland sockets are systemd-inherited.",
+        );
+        assert_eq!(
+            fs::symlink_metadata(&x11_sock).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "wprsd must unlink its pre-bound X11 socket on graceful shutdown.",
+        );
+        assert_eq!(
+            fs::symlink_metadata(&x11_lock).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "wprsd must unlink its X11 lockfile on graceful shutdown.",
         );
         let _transport_probe = UnixStream::connect(&transport_sock)
             .expect("Systemd transport socket must remain connectable after wprsd exits.");

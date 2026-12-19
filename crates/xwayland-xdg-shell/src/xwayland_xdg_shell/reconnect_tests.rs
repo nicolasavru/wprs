@@ -4561,6 +4561,7 @@ mod wire_tests {
             crate::xwayland_xdg_shell::compositor::XwaylandOptions {
                 display: None,
                 env: Vec::<(&str, &str)>::new(),
+                listen_fds: Vec::new(),
             },
         )
         .unwrap();

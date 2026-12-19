@@ -7,7 +7,7 @@ After=wprsd.socket
 Type=notify
 Environment=WAYLAND_DISPLAY=wprs-0
 Environment="RUST_BACKTRACE=1"
-ExecStart=/usr/bin/xwayland-xdg-shell --auto-reconnect --display 100
+ExecStart=/usr/bin/xwayland-xdg-shell --auto-reconnect
 WatchdogSec=30
 LimitNOFILE=65536
 Restart=on-failure

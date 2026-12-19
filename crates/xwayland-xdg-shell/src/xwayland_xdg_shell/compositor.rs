@@ -39,7 +39,11 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
+use calloop::Interest;
+use calloop::Mode;
+use calloop::PostAction;
 use calloop::RegistrationToken;
+use calloop::generic::Generic;
 use nix::unistd;
 use serde_derive::Deserialize;
 use serde_derive::Serialize;
@@ -165,12 +169,18 @@ where
 {
     pub display: Option<u32>,
     pub env: I,
+    /// Inherited pre-bound X11 listening socket descriptors passed to
+    /// `Xwayland -listenfd <fd>` when a parent supervisor (such as `wprsd`)
+    /// owns `/tmp/.X<N>-lock` and `/tmp/.X11-unix/X<N>`.
+    pub listen_fds: Vec<i32>,
 }
 
 const MIT_MAGIC_COOKIE_1: &[u8] = b"MIT-MAGIC-COOKIE-1";
 const XAUTH_FAMILY_WILD: u16 = 0xFFFF;
+const MAX_XAUTH_FILE_BYTES: u64 = 64 * 1024;
 const X11_DYNAMIC_DISPLAY_FALLBACK_START: u32 = 33;
 const X11_DYNAMIC_DISPLAY_FALLBACK_END: u32 = 1024;
+const X11_PREBOUND_INTERNAL_DISPLAY_START: u32 = 512;
 
 /// Encodes a single `FamilyWild` `MIT-MAGIC-COOKIE-1` `.Xauthority` entry in
 /// big-endian `libXau` binary format (matching any local hostname and display
@@ -188,12 +198,68 @@ pub(crate) fn encode_xauth_cookie_entry(cookie: [u8; 16]) -> Vec<u8> {
     out
 }
 
-/// Private `0o600` `.Xauthority` file holding a freshly generated 128-bit
-/// `MIT-MAGIC-COOKIE-1` for a single `Xwayland` instance; removed on [`Drop`].
+fn read_xauth_u16(data: &[u8], cursor: &mut usize) -> io::Result<u16> {
+    let end = cursor
+        .checked_add(2)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated Xauthority header field.",
+            )
+        })?;
+    let bytes = [data[*cursor], data[*cursor + 1]];
+    *cursor = end;
+    Ok(u16::from_be_bytes(bytes))
+}
+
+fn read_xauth_slice<'a>(data: &'a [u8], cursor: &mut usize) -> io::Result<&'a [u8]> {
+    let len = usize::from(read_xauth_u16(data, cursor)?);
+    let end = cursor
+        .checked_add(len)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Truncated Xauthority payload field.",
+            )
+        })?;
+    let slice = &data[*cursor..end];
+    *cursor = end;
+    Ok(slice)
+}
+
+/// Decodes the first 16-byte `MIT-MAGIC-COOKIE-1` entry from `libXau` binary
+/// `.Xauthority` bytes.
+pub(crate) fn decode_xauth_cookie_entry(data: &[u8]) -> io::Result<[u8; 16]> {
+    let mut cursor = 0usize;
+    while cursor < data.len() {
+        let _family = read_xauth_u16(data, &mut cursor)?;
+        let _address = read_xauth_slice(data, &mut cursor)?;
+        let _display = read_xauth_slice(data, &mut cursor)?;
+        let name = read_xauth_slice(data, &mut cursor)?;
+        let cookie_bytes = read_xauth_slice(data, &mut cursor)?;
+        if name == MIT_MAGIC_COOKIE_1
+            && let Ok(cookie) = <[u8; 16]>::try_from(cookie_bytes)
+        {
+            return Ok(cookie);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "No 16-byte MIT-MAGIC-COOKIE-1 entry found in Xauthority file.",
+    ))
+}
+
+/// Private `0o600` `.Xauthority` file holding a 128-bit `MIT-MAGIC-COOKIE-1`
+/// for a single `Xwayland` instance. Self-created files are removed on
+/// [`Drop`]; externally managed files loaded via [`Self::from_existing`] are
+/// left intact.
 #[derive(Debug)]
 pub struct XauthorityFile {
     path: PathBuf,
     cookie: [u8; 16],
+    owned_file: bool,
 }
 
 impl XauthorityFile {
@@ -225,7 +291,11 @@ impl XauthorityFile {
                         let _ = fs::remove_file(&path);
                         return Err(err);
                     }
-                    return Ok(Self { path, cookie });
+                    return Ok(Self {
+                        path,
+                        cookie,
+                        owned_file: true,
+                    });
                 },
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
@@ -235,6 +305,30 @@ impl XauthorityFile {
             io::ErrorKind::AlreadyExists,
             "Failed to allocate a unique Xauthority filename.",
         ))
+    }
+
+    /// Loads an existing `.Xauthority` file managed by an external supervisor
+    /// (such as `wprsd`) without taking deletion ownership of the file.
+    pub fn from_existing(path: PathBuf) -> io::Result<Self> {
+        let file = File::open(&path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_XAUTH_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_XAUTH_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Xauthority file {} exceeds {MAX_XAUTH_FILE_BYTES} bytes.",
+                    path.display(),
+                ),
+            ));
+        }
+        let cookie = decode_xauth_cookie_entry(&bytes)?;
+        Ok(Self {
+            path,
+            cookie,
+            owned_file: false,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -248,6 +342,9 @@ impl XauthorityFile {
 
 impl Drop for XauthorityFile {
     fn drop(&mut self) {
+        if !self.owned_file {
+            return;
+        }
         if let Err(err) = fs::remove_file(&self.path)
             && err.kind() != io::ErrorKind::NotFound
         {
@@ -599,6 +696,50 @@ pub struct WprsCompositorState {
     pub(crate) test_cursor_name_override: Option<String>,
 }
 
+/// Validates that an inherited `--listenfd` number refers to an open socket
+/// descriptor above stdio without using unsafe raw-fd adoption.
+pub(crate) fn validate_inherited_listen_fd(fd: i32) -> io::Result<()> {
+    if fd < 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid --listenfd {fd}: descriptor must be >= 3."),
+        ));
+    }
+    let link_target = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("Inherited --listenfd {fd} is not an open descriptor: {err}."),
+        )
+    })?;
+    let is_socket = link_target
+        .to_str()
+        .is_some_and(|target| target.starts_with("socket:["));
+    if !is_socket {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Inherited --listenfd {fd} must be a listening socket, got {}.",
+                link_target.display(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_inherited_listen_fds(listen_fds: &[i32]) -> io::Result<()> {
+    let mut seen = HashSet::with_capacity(listen_fds.len());
+    for &fd in listen_fds {
+        if !seen.insert(fd) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Duplicate --listenfd {fd}."),
+            ));
+        }
+        validate_inherited_listen_fd(fd)?;
+    }
+    Ok(())
+}
+
 #[cfg(all(test, not(miri)))]
 #[derive(Default)]
 pub(crate) struct TestXWaylandClientData {
@@ -613,6 +754,47 @@ impl smithay::reexports::wayland_server::backend::ClientData for TestXWaylandCli
         _client_id: smithay::reexports::wayland_server::backend::ClientId,
         _reason: smithay::reexports::wayland_server::backend::DisconnectReason,
     ) {
+    }
+}
+
+fn handle_xwayland_source_event(
+    event: XWaylandEvent,
+    data: &mut WprsState,
+    client: &Client,
+    auth_cookie: Option<[u8; 16]>,
+    public_display_override: Option<u32>,
+) {
+    match event {
+        XWaylandEvent::Ready {
+            x11_socket,
+            display_number: internal_display,
+        } => {
+            tighten_x11_socket_permissions(internal_display);
+            let effective_display = public_display_override.unwrap_or(internal_display);
+            let wm = X11Wm::start_wm(
+                data.event_loop_handle.clone(),
+                &data.compositor_state.dh,
+                x11_socket,
+                client.clone(),
+            )
+            .expect("Failed to attach X11 Window Manager.");
+
+            // Oh Java...
+            if let Err(err) = wmname::set_wmname_with_auth(effective_display, auth_cookie, "LG3D") {
+                warn!(
+                    display_number = effective_display,
+                    "Failed to update WM name: {err:#}"
+                );
+            }
+
+            data.client_compositor_state(client)
+                .set_client_scale(data.compositor_state.xwayland_client_scale);
+            data.compositor_state.xwm = Some(wm);
+            data.on_xwayland_ready(effective_display);
+        },
+        XWaylandEvent::Error => {
+            data.on_xwayland_error();
+        },
     }
 }
 
@@ -742,11 +924,27 @@ impl WprsCompositorState {
         state.xauthority_file = xauth;
 
         let requested_display = xwayland_options.display;
+        let listen_fds = xwayland_options.listen_fds;
         let env_pairs: Vec<(OsString, OsString)> = xwayland_options
             .env
             .into_iter()
             .map(|(k, v)| (k.as_ref().to_os_string(), v.as_ref().to_os_string()))
             .collect();
+
+        let public_display_override = if !listen_fds.is_empty() {
+            let Some(public_display) = requested_display else {
+                bail!("--listenfd requires --display <NUM> to identify the pre-bound X11 display.");
+            };
+            validate_inherited_listen_fds(&listen_fds).location(loc!())?;
+            for &fd in &listen_fds {
+                extra_args.push(OsString::from("-listenfd"));
+                extra_args.push(OsString::from(fd.to_string()));
+            }
+            Some(public_display)
+        } else {
+            None
+        };
+
         let spawn_once = |display: Option<u32>| {
             XWayland::spawn(
                 &dh,
@@ -761,32 +959,68 @@ impl WprsCompositorState {
                 |_| {},
             )
         };
-        let spawned = match spawn_once(requested_display) {
-            Ok(pair) => Ok(pair),
-            Err(err) if requested_display.is_none() && err.kind() == io::ErrorKind::AddrInUse => {
-                // Smithay's `display = None` probes only `0..=32`; continue
-                // probing higher display numbers before giving up on busy hosts.
-                let mut result = Err(err);
-                for candidate in
-                    X11_DYNAMIC_DISPLAY_FALLBACK_START..=X11_DYNAMIC_DISPLAY_FALLBACK_END
-                {
-                    match spawn_once(Some(candidate)) {
-                        Ok(pair) => {
-                            result = Ok(pair);
-                            break;
-                        },
-                        Err(next_err) if next_err.kind() == io::ErrorKind::AddrInUse => {
-                            result = Err(next_err);
-                        },
-                        Err(next_err) => {
-                            result = Err(next_err);
-                            break;
-                        },
-                    }
+        let spawned = if let Some(public_display) = public_display_override {
+            // Smithay's `XWayland::spawn` requires acquiring an X11 lock to
+            // produce `XWaylandClientData` (required by `X11Wm`,
+            // `XWaylandShellState`, and `XWaylandKeyboardGrab`). Probe a high
+            // internal display slot while forwarding the parent's pre-bound
+            // `-listenfd` descriptor(s) to the same `Xwayland` instance.
+            let mut result = Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "No free internal X11 display slot was available for prebound Xwayland.",
+            ));
+            for candidate in (X11_PREBOUND_INTERNAL_DISPLAY_START
+                ..=X11_DYNAMIC_DISPLAY_FALLBACK_END)
+                .chain(X11_DYNAMIC_DISPLAY_FALLBACK_START..X11_PREBOUND_INTERNAL_DISPLAY_START)
+            {
+                if candidate == public_display {
+                    continue;
                 }
-                result
-            },
-            Err(err) => Err(err),
+                match spawn_once(Some(candidate)) {
+                    Ok(pair) => {
+                        result = Ok(pair);
+                        break;
+                    },
+                    Err(next_err) if next_err.kind() == io::ErrorKind::AddrInUse => {
+                        result = Err(next_err);
+                    },
+                    Err(next_err) => {
+                        result = Err(next_err);
+                        break;
+                    },
+                }
+            }
+            result
+        } else {
+            match spawn_once(requested_display) {
+                Ok(pair) => Ok(pair),
+                Err(err)
+                    if requested_display.is_none() && err.kind() == io::ErrorKind::AddrInUse =>
+                {
+                    // Smithay's `display = None` probes only `0..=32`; continue
+                    // probing higher display numbers before giving up on busy hosts.
+                    let mut result = Err(err);
+                    for candidate in
+                        X11_DYNAMIC_DISPLAY_FALLBACK_START..=X11_DYNAMIC_DISPLAY_FALLBACK_END
+                    {
+                        match spawn_once(Some(candidate)) {
+                            Ok(pair) => {
+                                result = Ok(pair);
+                                break;
+                            },
+                            Err(next_err) if next_err.kind() == io::ErrorKind::AddrInUse => {
+                                result = Err(next_err);
+                            },
+                            Err(next_err) => {
+                                result = Err(next_err);
+                                break;
+                            },
+                        }
+                    }
+                    result
+                },
+                Err(err) => Err(err),
+            }
         };
         let (xwayland, client) = match spawned {
             Ok(pair) => pair,
@@ -799,37 +1033,33 @@ impl WprsCompositorState {
             xw_data
                 .compositor_state
                 .set_client_scale(state.xwayland_client_scale);
+            if public_display_override.is_some()
+                && let Some(pidfd) = xw_data.pidfd()
+                && let Ok(pidfd_owned) = pidfd.try_clone_to_owned()
+            {
+                match event_loop_handle.insert_source(
+                    Generic::new(pidfd_owned, Interest::READ, Mode::Level),
+                    |_, _, data| {
+                        warn!("Prebound Xwayland process exited; signaling xwayland-xdg-shell teardown.");
+                        data.on_xwayland_error();
+                        Ok(PostAction::Remove)
+                    },
+                ) {
+                    Ok(token) => registration_tokens.push(token),
+                    Err(err) => warn!("Failed to register Xwayland pidfd exit watcher: {err}"),
+                }
+            }
         }
         state.xwayland_client = Some(client.clone());
 
-        let ret = event_loop_handle.insert_source(xwayland, move |event, _, data| match event {
-            XWaylandEvent::Ready {
-                x11_socket,
-                display_number,
-            } => {
-                tighten_x11_socket_permissions(display_number);
-                let wm = X11Wm::start_wm(
-                    data.event_loop_handle.clone(),
-                    &data.compositor_state.dh,
-                    x11_socket,
-                    client.clone(),
-                )
-                .expect("Failed to attach X11 Window Manager.");
-
-                // Oh Java...
-                if let Err(err) = wmname::set_wmname_with_auth(display_number, auth_cookie, "LG3D")
-                {
-                    warn!(display_number, "Failed to update WM name: {err:#}");
-                }
-
-                data.client_compositor_state(&client)
-                    .set_client_scale(data.compositor_state.xwayland_client_scale);
-                data.compositor_state.xwm = Some(wm);
-                data.on_xwayland_ready(display_number);
-            },
-            XWaylandEvent::Error => {
-                data.on_xwayland_error();
-            },
+        let ret = event_loop_handle.insert_source(xwayland, move |event, _, data| {
+            handle_xwayland_source_event(
+                event,
+                data,
+                &client,
+                auth_cookie,
+                public_display_override,
+            );
         });
 
         match ret {

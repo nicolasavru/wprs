@@ -2281,6 +2281,7 @@ pub struct WprsServerState {
     wayland_display: Option<String>,
     xwayland_backend: XwaylandBackend,
     pub xwayland_display: Option<u32>,
+    pub xwayland_xauthority: Option<String>,
     instance_id: [u8; 16],
     remote_host_id: [u8; 16],
     pub xdg_shell_state: XdgShellState,
@@ -2607,6 +2608,7 @@ impl WprsServerState {
                 XwaylandBackend::Disabled
             },
             xwayland_display,
+            xwayland_xauthority: None,
             instance_id: state_dir::mint_random_id_128([0u8; 16]),
             remote_host_id,
             xdg_shell_state: XdgShellState::new::<Self>(&dh),
@@ -2953,11 +2955,20 @@ impl WprsServerState {
         self.xwayland_backend = backend;
     }
 
-    /// Clears the advertised XWayland display number after the XWayland
-    /// backend process exits so future `Capabilities` announcements truthfully
-    /// report XWayland as unavailable.
+    /// Records the pre-bound X11 display number and optional `.Xauthority`
+    /// file path advertised in [`wprs_protocol::serialization::Capabilities`]
+    /// and [`WprsdInfo`].
+    pub fn set_xwayland_session(&mut self, display: Option<u32>, xauthority: Option<String>) {
+        self.xwayland_display = display;
+        self.xwayland_xauthority = xauthority;
+    }
+
+    /// Clears the advertised XWayland display number and `.Xauthority` path so
+    /// future `Capabilities` announcements truthfully report XWayland as
+    /// unavailable.
     pub fn clear_xwayland_display(&mut self) {
         self.xwayland_display = None;
+        self.xwayland_xauthority = None;
     }
 
     pub(crate) fn notify_systemd_status(&self, status: &str) {
@@ -3446,6 +3457,7 @@ impl WprsServerState {
             wayland_display: self.wayland_display.clone(),
             xwayland_backend: self.xwayland_backend.to_string(),
             xwayland_display: self.xwayland_display,
+            xwayland_xauthority: self.xwayland_xauthority.clone(),
             dmabuf_mode: self.dmabuf_mode.to_string(),
             dmabuf_backend,
             dmabuf_explicit_sync,

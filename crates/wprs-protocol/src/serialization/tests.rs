@@ -2557,6 +2557,7 @@ fn test_capabilities_wire_roundtrip() {
         Request::Capabilities(Capabilities {
             xwayland: true,
             xwayland_display: Some(101),
+            xwayland_xauthority: Some("/run/user/1000/wprsd-xauth.xauth".to_string()),
             server_instance_id: [0xA5; 16],
             remote_host_id: [0x3C; 16],
             tile_cache_session_id: [0xAB; 16],
@@ -2582,6 +2583,7 @@ fn test_capabilities_json_serialization() {
     let enabled = Capabilities {
         xwayland: true,
         xwayland_display: Some(101),
+        xwayland_xauthority: Some("/run/user/1000/wprsd-xauth.xauth".to_string()),
         server_instance_id: [0xA5; 16],
         remote_host_id: [0x3C; 16],
         tile_cache_session_id: [0x5A; 16],
@@ -2595,6 +2597,10 @@ fn test_capabilities_json_serialization() {
     assert_eq!(
         enabled_val["xwayland_display"],
         serde_json::Value::from(101u32)
+    );
+    assert_eq!(
+        enabled_val["xwayland_xauthority"],
+        serde_json::Value::from("/run/user/1000/wprsd-xauth.xauth")
     );
     assert_eq!(
         enabled_val["tile_cache_resumed"],
@@ -2622,6 +2628,7 @@ fn test_capabilities_json_serialization() {
     let disabled_val: serde_json::Value = serde_json::from_str(&disabled_json).unwrap();
     assert_eq!(disabled_val["xwayland"], serde_json::Value::Bool(false));
     assert_eq!(disabled_val["xwayland_display"], serde_json::Value::Null);
+    assert_eq!(disabled_val["xwayland_xauthority"], serde_json::Value::Null);
 
     assert_eq!(
         serde_json::to_string(&Option::<Capabilities>::None).unwrap(),

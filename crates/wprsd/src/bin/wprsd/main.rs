@@ -20,6 +20,7 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -56,8 +57,6 @@ use wprs_protocol::args::DmabufMode;
 use wprs_protocol::args::FramerateSetting;
 use wprs_protocol::args::VideoModeConfig;
 use wprs_protocol::args::XwaylandBackend;
-use wprs_protocol::child_supervisor::ChildExitMonitor;
-use wprs_protocol::child_supervisor::SupervisedChild;
 use wprs_protocol::control_server;
 use wprs_protocol::prelude::*;
 use wprs_protocol::serialization::Serializer;
@@ -82,12 +81,21 @@ use wprsd::server;
 use wprsd::server::ServerControlCommand;
 use wprsd::server::WprsServerState;
 use wprsd::server::smithay_handlers::ClientState;
+use wprsd::xwayland_listen::LazyXwaylandSupervisor;
+use wprsd::xwayland_listen::PreboundX11Display;
+use wprsd::xwayland_listen::WprsdXauthorityFile;
+use wprsd::xwayland_listen::XwaylandLaunchSpec;
+#[cfg(test)]
+use wprsd::xwayland_listen::build_xwayland_command;
+use wprsd::xwayland_listen::resolve_executable_path;
+use wprsd::xwayland_listen::resolve_xwayland_program;
 
-fn xwayland_display() -> impl Parser<Option<u32>> {
+fn xwayland_display() -> impl Parser<Option<Option<u32>>> {
     bpaf::long("xwayland-display")
         .argument::<u32>("NUM")
-        .help("X11 display number for the XWayland backend (default 100, i.e., :100).")
+        .help("X11 display number for the XWayland backend (defaults to automatic free display selection).")
         .optional()
+        .map(|display| display.map(Some))
 }
 
 fn xwayland_path() -> impl Parser<Option<Option<String>>> {
@@ -143,7 +151,7 @@ wprs_protocol::define_bin_config! {
         video_mode: VideoModeConfig = VideoModeConfig::default() => args::video_mode(),
         content_type_rules: Vec<ContentTypeRule> = Vec::new() => args::content_type_rules(),
         xwayland: XwaylandBackend = XwaylandBackend::default() => args::xwayland(),
-        xwayland_display: u32 = 100 => xwayland_display(),
+        xwayland_display: Option<u32> = None => xwayland_display(),
         xwayland_path: Option<String> = None => xwayland_path(),
         xwayland_wayland_debug: bool = false => xwayland_wayland_debug(),
         xwayland_args: Vec<String> = Vec::new() => xwayland_args(),
@@ -316,62 +324,60 @@ fn init_wayland_listener(
     Ok(())
 }
 
-fn resolve_xwayland_program(
-    explicit_path: Option<&str>,
-    default_binary: &str,
-    current_exe: Option<&Path>,
-) -> PathBuf {
-    if let Some(path) = explicit_path {
-        return PathBuf::from(path);
-    }
-    if let Some(sibling) = current_exe
-        .and_then(Path::parent)
-        .map(|dir| dir.join(default_binary))
-        && sibling.is_file()
-    {
-        return sibling;
-    }
-    PathBuf::from(default_binary)
-}
-
+#[cfg(test)]
 fn build_xwayland_command_with_exe(
     config: &WprsdConfig,
     runtime_dir: &Path,
     current_exe: Option<&Path>,
+    display_number: u32,
+    listen_fds: &[i32],
+    xauthority: Option<&Path>,
 ) -> Option<Command> {
     let default_binary = config.xwayland.default_binary()?;
     let program =
         resolve_xwayland_program(config.xwayland_path.as_deref(), default_binary, current_exe);
-    let mut cmd = Command::new(program);
-    cmd.env("XDG_RUNTIME_DIR", runtime_dir)
-        .env("WAYLAND_DISPLAY", &config.wayland_display)
-        .env(
-            "WAYLAND_DEBUG",
-            if config.xwayland_wayland_debug {
-                "1"
-            } else {
-                "0"
-            },
-        );
-    match config.xwayland {
-        XwaylandBackend::Disabled => unreachable!("default_binary returned Some"),
-        XwaylandBackend::XwaylandXdgShell => {
-            cmd.args(["--display", &config.xwayland_display.to_string()]);
-        },
-        XwaylandBackend::XwaylandSatellite => {
-            cmd.arg(format!(":{}", config.xwayland_display));
-        },
-    }
-    cmd.args(&config.xwayland_args);
-    Some(cmd)
-}
-
-fn build_xwayland_command(config: &WprsdConfig, runtime_dir: &Path) -> Option<Command> {
-    build_xwayland_command_with_exe(config, runtime_dir, env::current_exe().ok().as_deref())
+    let spec = XwaylandLaunchSpec {
+        backend: config.xwayland,
+        program,
+        runtime_dir: runtime_dir.to_path_buf(),
+        wayland_display: config.wayland_display.clone(),
+        wayland_debug: config.xwayland_wayland_debug,
+        extra_args: config.xwayland_args.clone(),
+    };
+    Some(build_xwayland_command(
+        &spec,
+        display_number,
+        listen_fds,
+        xauthority,
+    ))
 }
 
 fn should_degrade_xwayland_spawn_error(xwayland_explicit: bool, err: &io::Error) -> bool {
     !xwayland_explicit && err.kind() == io::ErrorKind::NotFound
+}
+
+fn inspect_xwayland_program(program: &Path) -> io::Result<PathBuf> {
+    if let Some(resolved) = resolve_executable_path(program) {
+        return Ok(resolved);
+    }
+    if program.components().count() > 1
+        && let Ok(meta) = std::fs::metadata(program)
+    {
+        if meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("XWayland binary {} is not executable.", program.display()),
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("XWayland path {} is not a file.", program.display()),
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("XWayland binary {} not found.", program.display()),
+    ))
 }
 
 fn start_xwayland(
@@ -380,19 +386,22 @@ fn start_xwayland(
     xwayland_explicit: bool,
     state: &mut WprsServerState,
     loop_handle: &LoopHandle<'static, WprsServerState>,
-) -> Result<Option<ChildExitMonitor<'static, WprsServerState>>> {
-    let Some(mut cmd) = build_xwayland_command(config, runtime_dir) else {
+) -> Result<Option<LazyXwaylandSupervisor<WprsServerState>>> {
+    let Some(default_binary) = config.xwayland.default_binary() else {
+        state.clear_xwayland_display();
         return Ok(None);
     };
-    systemd::scrub_child_command_env(&mut cmd);
     let backend = config.xwayland;
-    let xwayland_display = config.xwayland_display;
-    let program = cmd.get_program().to_os_string();
-    let child = match SupervisedChild::spawn(cmd) {
-        Ok(child) => child,
+    let candidate_program = resolve_xwayland_program(
+        config.xwayland_path.as_deref(),
+        default_binary,
+        env::current_exe().ok().as_deref(),
+    );
+    let resolved_program = match inspect_xwayland_program(&candidate_program) {
+        Ok(program) => program,
         Err(err) if should_degrade_xwayland_spawn_error(xwayland_explicit, &err) => {
             warn!(
-                program = ?program,
+                program = %candidate_program.display(),
                 "XWayland backend {backend} not found; running Wayland-only (pass --xwayland=disabled to silence).",
             );
             state.clear_xwayland_display();
@@ -400,29 +409,60 @@ fn start_xwayland(
         },
         Err(err) => {
             return Err(err).with_context(loc!(), || {
-                format!("Failed executing {backend} on :{xwayland_display}.")
+                format!(
+                    "Failed locating XWayland backend {backend} ({}).",
+                    candidate_program.display(),
+                )
             });
         },
     };
-    let pid = child.id();
-    let monitor = ChildExitMonitor::register(child, loop_handle, move |status, state| {
-        if status.success() {
-            info!(
-                pid,
-                "XWayland backend {backend} on :{xwayland_display} exited cleanly with status {status}.",
-            );
-        } else {
-            error!(
-                pid,
-                "XWayland backend {backend} on :{xwayland_display} exited with status {status}.",
-            );
-        }
-        state.clear_xwayland_display();
-    })
-    .with_context(loc!(), || {
-        format!("Failed registering exit monitor for {backend} on :{xwayland_display}.")
-    })?;
-    Ok(Some(monitor))
+
+    let bound_display =
+        PreboundX11Display::bind(config.xwayland_display).with_context(loc!(), || match config
+            .xwayland_display
+        {
+            Some(dpy) => format!("Failed to pre-bind X11 display :{dpy} for {backend}."),
+            None => format!("Failed to pre-bind a free dynamic X11 display for {backend}."),
+        })?;
+    let display_number = bound_display.display_number();
+    let xauthority = match backend {
+        XwaylandBackend::XwaylandXdgShell => Some(
+            WprsdXauthorityFile::create_in(runtime_dir).with_context(loc!(), || {
+                format!(
+                    "Failed creating Xauthority file for {backend} in {}.",
+                    runtime_dir.display(),
+                )
+            })?,
+        ),
+        XwaylandBackend::XwaylandSatellite | XwaylandBackend::Disabled => None,
+    };
+    let xauth_str = xauthority
+        .as_ref()
+        .map(|auth| auth.path().to_string_lossy().into_owned());
+
+    let spec = XwaylandLaunchSpec {
+        backend,
+        program: resolved_program,
+        runtime_dir: runtime_dir.to_path_buf(),
+        wayland_display: config.wayland_display.clone(),
+        wayland_debug: config.xwayland_wayland_debug,
+        extra_args: config.xwayland_args.clone(),
+    };
+    let supervisor =
+        LazyXwaylandSupervisor::start(spec, bound_display, xauthority, loop_handle.clone())
+            .with_context(loc!(), || {
+                format!(
+                    "Failed registering lazy XWayland listener for {backend} on :{display_number}."
+                )
+            })?;
+    state.set_xwayland_session(Some(display_number), xauth_str.clone());
+    info!(
+        display = %format!(":{display_number}"),
+        backend = %backend,
+        xauthority = ?xauth_str,
+        "Pre-bound X11 display for lazy on-demand XWayland activation.",
+    );
+    Ok(Some(supervisor))
 }
 
 #[cfg(feature = "quic")]
@@ -458,7 +498,9 @@ pub fn main() -> Result<()> {
         OptionalWprsdConfig,
     >(wprsd::build_info())
     .location(loc!())?;
-    let xwayland_explicit = overrides.xwayland.is_some() || overrides.xwayland_path.is_some();
+    let xwayland_explicit = overrides.xwayland.is_some()
+        || overrides.xwayland_path.is_some()
+        || overrides.xwayland_display.is_some();
     if !config.content_type_rules.is_empty() {
         let mut merged = config.content_type_rules.clone();
         merged.append(&mut config.video_mode.content_type_rules);
@@ -679,10 +721,7 @@ pub fn main() -> Result<()> {
         display.handle(),
         event_loop.handle(),
         serializer,
-        config
-            .xwayland
-            .is_enabled()
-            .then_some(config.xwayland_display),
+        None,
         frame_interval,
         config.kde_server_side_decorations,
         state_dir::default_wprs_state_dir(),
