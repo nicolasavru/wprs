@@ -242,6 +242,11 @@ use crate::server::WprsServerState;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::VulkanComputeContext;
 #[cfg(feature = "vulkan")]
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::GpuTileHashKey;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VramCacheDelta;
+#[cfg(feature = "vulkan")]
 use crate::server::vulkan::VulkanComputeEngine;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::VulkanDirtyFrame;
@@ -3779,6 +3784,13 @@ pub(crate) enum DmabufReadbackPayload {
     /// fallback after dropping Vulkan `DmabufCpuBacking`).
     #[cfg(feature = "vulkan")]
     VulkanShadowFull { pixels: Vec<u8> },
+    /// Targeted quadrant-rect readback from a surface's authoritative VRAM
+    /// shadow image (recovers rare in-flight `HostQuadMirror` eviction races
+    /// without reading back the entire surface).
+    #[cfg(feature = "vulkan")]
+    VulkanShadowRects {
+        rects: Vec<(DmabufReadRect, Vec<u8>)>,
+    },
 }
 
 #[cfg(feature = "vulkan")]
@@ -3812,6 +3824,8 @@ pub(crate) struct DmabufReadbackJob {
     pub(crate) force_full: bool,
     #[cfg(feature = "vulkan")]
     pub(crate) damage_rects: Option<Vec<Rectangle<i32>>>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) require_lossless: bool,
     #[cfg(feature = "vulkan")]
     pub(crate) release_point: SignalSyncobjOnDrop,
 }
@@ -3848,6 +3862,23 @@ enum DmabufWorkerCommand {
         surface_id: WlSurfaceId,
         generation: u64,
         metadata: BufferMetadata,
+    },
+    #[cfg(feature = "vulkan")]
+    ReadbackShadowRects {
+        job_id: u64,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        metadata: BufferMetadata,
+        rects: Vec<DmabufReadRect>,
+    },
+    #[cfg(feature = "vulkan")]
+    UpdateTileCacheMirror {
+        deltas: Vec<VramCacheDelta>,
+    },
+    #[cfg(feature = "vulkan")]
+    ResetTileCacheMirror {
+        new_key: GpuTileHashKey,
+        enabled: bool,
     },
     #[cfg(feature = "vulkan")]
     DestroySurface(WlSurfaceId),
@@ -4042,6 +4073,7 @@ impl DmabufReadbackWorker {
                                     job.damage_rects.as_deref(),
                                     &mut acquire_sync_fd,
                                     &mut release_guard.0,
+                                    job.require_lossless,
                                     &mut vk_buf,
                                 );
                                 match res {
@@ -4185,6 +4217,55 @@ impl DmabufReadbackWorker {
                             };
                             if done_tx.send(done).is_err() {
                                 break;
+                            }
+                        },
+                        #[cfg(feature = "vulkan")]
+                        DmabufWorkerCommand::ReadbackShadowRects {
+                            job_id,
+                            surface_id,
+                            generation,
+                            metadata,
+                            rects,
+                        } => {
+                            let (done_meta, payload) = if let Some(vk) = vulkan_engine.as_mut() {
+                                match vk.readback_shadow_rects(surface_id, &rects) {
+                                    Ok((actual_meta, buffers)) => (
+                                        actual_meta,
+                                        Ok(DmabufReadbackPayload::VulkanShadowRects {
+                                            rects: rects.into_iter().zip(buffers).collect(),
+                                        }),
+                                    ),
+                                    Err(err) => (metadata, Err(err)),
+                                }
+                            } else {
+                                (
+                                    metadata,
+                                    Err(anyhow!(
+                                        "Vulkan compute engine unavailable for VRAM shadow rect readback."
+                                    )),
+                                )
+                            };
+                            let done = DmabufReadbackDone {
+                                job_id,
+                                surface_id,
+                                generation,
+                                metadata: done_meta,
+                                payload,
+                            };
+                            if done_tx.send(done).is_err() {
+                                break;
+                            }
+                        },
+                        #[cfg(feature = "vulkan")]
+                        DmabufWorkerCommand::UpdateTileCacheMirror { deltas } => {
+                            if let Some(vk) = vulkan_engine.as_mut() {
+                                vk.queue_tile_cache_deltas(deltas);
+                            }
+                        },
+                        #[cfg(feature = "vulkan")]
+                        DmabufWorkerCommand::ResetTileCacheMirror { new_key, enabled } => {
+                            if let Some(vk) = vulkan_engine.as_mut() {
+                                vk.reset_tile_cache_mirror(new_key, enabled);
                             }
                         },
                         #[cfg(feature = "vulkan")]
@@ -4862,6 +4943,50 @@ impl DmabufBackend {
                 metadata,
             })
             .map_err(|_| anyhow!("wprsd-gl-readback worker thread stopped unexpectedly."))
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enqueue_vulkan_shadow_rects_readback(
+        &self,
+        job_id: u64,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        metadata: BufferMetadata,
+        rects: Vec<DmabufReadRect>,
+    ) -> Result<()> {
+        if !self.vulkan_active {
+            bail!("Vulkan compute backend is not active for VRAM shadow rect readback.");
+        }
+        self.worker
+            .cmd_tx
+            .as_ref()
+            .context(loc!(), "wprsd-gl-readback channel is closed.")?
+            .send(DmabufWorkerCommand::ReadbackShadowRects {
+                job_id,
+                surface_id,
+                generation,
+                metadata,
+                rects,
+            })
+            .map_err(|_| anyhow!("wprsd-gl-readback worker thread stopped unexpectedly."))
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn update_vulkan_tile_cache_mirror(&self, deltas: Vec<VramCacheDelta>) {
+        if !self.vulkan_active || deltas.is_empty() {
+            return;
+        }
+        self.worker
+            .send_control(DmabufWorkerCommand::UpdateTileCacheMirror { deltas });
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn reset_vulkan_tile_cache_mirror(&self, new_key: GpuTileHashKey, enabled: bool) {
+        if !self.vulkan_active {
+            return;
+        }
+        self.worker
+            .send_control(DmabufWorkerCommand::ResetTileCacheMirror { new_key, enabled });
     }
 }
 

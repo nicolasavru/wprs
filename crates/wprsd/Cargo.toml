@@ -9,7 +9,7 @@ build = "build.rs"
 default = ["av1", "dmabuf"]
 av1 = ["dep:yuv", "dep:hwcodec-svt-av1-src", "dep:cmake", "dep:cc"]
 dmabuf = ["smithay/backend_drm", "smithay/backend_egl", "smithay/renderer_gl"]
-vulkan = ["dmabuf", "dep:ash"]
+vulkan = ["dmabuf", "dep:ash", "dep:getrandom"]
 quic = ["wprs-protocol/quic"]
 tracy = ["wprs-protocol/tracy"]
 tracy-allocator = ["tracy", "wprs-protocol/tracy-allocator"]
@@ -22,6 +22,7 @@ bytemuck.workspace = true
 bytes.workspace = true
 calloop.workspace = true
 crossbeam-channel.workspace = true
+getrandom = { workspace = true, optional = true }
 hashbrown.workspace = true
 libc.workspace = true
 nix.workspace = true

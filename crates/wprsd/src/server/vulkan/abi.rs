@@ -31,6 +31,9 @@ use wprs_protocol::serialization::geometry::Rectangle;
 use wprs_protocol::serialization::wayland::BufferMetadata;
 
 use crate::server::dmabuf::DmabufReadRect;
+use crate::server::vulkan::gpu_hash::GpuTileHash;
+use crate::server::vulkan::tile_cache_mirror::HostQuadMirror;
+use crate::server::vulkan::tile_cache_mirror::MirrorQuadKey;
 
 /// Quadrant width in pixels, matching `speshka::format::SUBTILE_W`.
 pub const QUAD_W: u32 = speshka::format::SUBTILE_W as u32;
@@ -72,12 +75,29 @@ pub const DIFF_FLAG_Y_INVERT: u32 = 1 << 2;
 /// spatial Interleaved Gradient Noise dithering during 10-bit -> 8-bit packing.
 pub const DIFF_FLAG_DITHER_10BIT: u32 = 1 << 3;
 
+/// Push-constant flag: compute keyed 128-bit Chaskey-12 hashes and probe the
+/// `320 KiB` VRAM `ServerTileCache` mirror for dirty non-solid full/heavy quads.
+pub const DIFF_FLAG_CACHE_MIRROR_ENABLED: u32 = 1 << 4;
+
+/// Push-constant flag: require `CACHE_QUALITY_LOSSLESS` (`>= 1`) when probing
+/// the VRAM tile-cache mirror (rejecting lossy-only cached quadrants).
+pub const DIFF_FLAG_CACHE_REQUIRE_LOSSLESS: u32 = 1 << 5;
+
 /// `DirtyQuadMeta::flags` bit: every pixel in the quadrant matches `solid_px`
 /// (and zero staging bytes were emitted for this quadrant).
 pub const META_FLAG_IS_SOLID: u32 = 1 << 0;
 
 /// `DirtyQuadMeta::flags` bit: every pixel in the quadrant has alpha `0xFF`.
 pub const META_FLAG_ALL_OPAQUE: u32 = 1 << 1;
+
+/// `DirtyQuadMeta::flags` bit: the quadrant hit the VRAM `ServerTileCache`
+/// mirror (zero staging bytes emitted; host hydrates pixels from its mirror or
+/// falls back to `readback_shadow_rects` on an eviction race).
+pub const META_FLAG_CACHE_HIT: u32 = 1 << 2;
+
+/// `DirtyQuadMeta::flags` bit: `hash0..hash3` carry the keyed 128-bit GPU hash
+/// of the full `quad_w x quad_h` quadrant.
+pub const META_FLAG_HASH_VALID: u32 = 1 << 3;
 
 /// Push constants for `diff_and_scan.comp` (`std430` / Vulkan push constant block).
 #[repr(C)]
@@ -91,9 +111,13 @@ pub struct DiffScanPushConstants {
     pub damage_rect_count: u32,
     pub max_dirty_quads: u32,
     pub staging_capacity_bytes: u32,
+    pub hash_key0: u32,
+    pub hash_key1: u32,
+    pub hash_key2: u32,
+    pub hash_key3: u32,
 }
 
-const_assert_eq!(mem::size_of::<DiffScanPushConstants>(), 32);
+const_assert_eq!(mem::size_of::<DiffScanPushConstants>(), 48);
 const_assert_eq!(mem::align_of::<DiffScanPushConstants>(), 4);
 const_assert_eq!(mem::offset_of!(DiffScanPushConstants, width), 0);
 const_assert_eq!(mem::offset_of!(DiffScanPushConstants, height), 4);
@@ -109,6 +133,10 @@ const_assert_eq!(
     mem::offset_of!(DiffScanPushConstants, staging_capacity_bytes),
     28
 );
+const_assert_eq!(mem::offset_of!(DiffScanPushConstants, hash_key0), 32);
+const_assert_eq!(mem::offset_of!(DiffScanPushConstants, hash_key1), 36);
+const_assert_eq!(mem::offset_of!(DiffScanPushConstants, hash_key2), 40);
+const_assert_eq!(mem::offset_of!(DiffScanPushConstants, hash_key3), 44);
 
 /// Push constants for `pack_dirty_tiles.comp`.
 #[repr(C)]
@@ -367,7 +395,7 @@ const_assert_eq!(mem::offset_of!(DamageRectGpu, x1), 8);
 const_assert_eq!(mem::offset_of!(DamageRectGpu, y1), 12);
 
 /// Per-dirty-quadrant descriptor written by `diff_and_scan.comp` and consumed
-/// by `pack_dirty_tiles.comp` and the host readback loop (`48` bytes, zero
+/// by `pack_dirty_tiles.comp` and the host readback loop (`64` bytes, zero
 /// implicit padding).
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
@@ -384,9 +412,13 @@ pub struct DirtyQuadMeta {
     pub flags: u32,
     pub quad_w: u32,
     pub quad_h: u32,
+    pub hash0: u32,
+    pub hash1: u32,
+    pub hash2: u32,
+    pub hash3: u32,
 }
 
-const_assert_eq!(mem::size_of::<DirtyQuadMeta>(), 48);
+const_assert_eq!(mem::size_of::<DirtyQuadMeta>(), 64);
 const_assert_eq!(mem::align_of::<DirtyQuadMeta>(), 4);
 const_assert_eq!(mem::offset_of!(DirtyQuadMeta, quad_x), 0);
 const_assert_eq!(mem::offset_of!(DirtyQuadMeta, quad_y), 4);
@@ -400,6 +432,10 @@ const_assert_eq!(mem::offset_of!(DirtyQuadMeta, solid_px), 32);
 const_assert_eq!(mem::offset_of!(DirtyQuadMeta, flags), 36);
 const_assert_eq!(mem::offset_of!(DirtyQuadMeta, quad_w), 40);
 const_assert_eq!(mem::offset_of!(DirtyQuadMeta, quad_h), 44);
+const_assert_eq!(mem::offset_of!(DirtyQuadMeta, hash0), 48);
+const_assert_eq!(mem::offset_of!(DirtyQuadMeta, hash1), 52);
+const_assert_eq!(mem::offset_of!(DirtyQuadMeta, hash2), 56);
+const_assert_eq!(mem::offset_of!(DirtyQuadMeta, hash3), 60);
 
 impl DirtyQuadMeta {
     /// Returns the canonical solid BGRA pixel when the entire quadrant is a
@@ -418,6 +454,24 @@ impl DirtyQuadMeta {
     pub const fn all_opaque(&self) -> bool {
         (self.flags & META_FLAG_ALL_OPAQUE) != 0
     }
+
+    /// Returns whether the quadrant hit the VRAM `ServerTileCache` mirror.
+    #[inline]
+    pub const fn is_cache_hit(&self) -> bool {
+        (self.flags & META_FLAG_CACHE_HIT) != 0
+    }
+
+    /// Returns the keyed 128-bit GPU hash when `META_FLAG_HASH_VALID` is set.
+    #[inline]
+    pub const fn gpu_hash(&self) -> Option<GpuTileHash> {
+        if (self.flags & META_FLAG_HASH_VALID) != 0 {
+            Some(GpuTileHash::from_words([
+                self.hash0, self.hash1, self.hash2, self.hash3,
+            ]))
+        } else {
+            None
+        }
+    }
 }
 
 /// Validated host-side splice plan for a single dirty quadrant patch returned
@@ -433,6 +487,8 @@ pub struct VulkanDirtyPatch {
     pub staging_len: usize,
     pub solid_px: Option<[u8; 4]>,
     pub all_opaque: bool,
+    pub gpu_hash: Option<GpuTileHash>,
+    pub cache_hit: bool,
 }
 
 /// Host-side summary of GPU coarse motion estimation telemetry.
@@ -684,7 +740,36 @@ pub fn validate_dirty_quad_meta(
     let crop_w = meta.max_x - meta.min_x + 1;
     let crop_h = meta.max_y - meta.min_y + 1;
     let solid_px = meta.solid_pixel();
-    let expected_byte_len = if solid_px.is_some() {
+    let cache_hit = meta.is_cache_hit();
+    let gpu_hash = meta.gpu_hash();
+    if cache_hit && solid_px.is_some() {
+        bail!("DirtyQuadMeta cannot mark both META_FLAG_IS_SOLID and META_FLAG_CACHE_HIT.");
+    }
+    if cache_hit {
+        let Some(hash) = gpu_hash else {
+            bail!("Cache-hit DirtyQuadMeta must set META_FLAG_HASH_VALID.");
+        };
+        if !hash.has_gpu_domain_bit() {
+            bail!("Cache-hit DirtyQuadMeta hash is missing GPU_HASH_DOMAIN_BIT.");
+        }
+        if meta.min_x != 0 || meta.min_y != 0 || crop_w != meta.quad_w || crop_h != meta.quad_h {
+            bail!(
+                "Cache-hit DirtyQuadMeta must span full quadrant {}x{} (got ({},{})..=({},{})).",
+                meta.quad_w,
+                meta.quad_h,
+                meta.min_x,
+                meta.min_y,
+                meta.max_x,
+                meta.max_y
+            );
+        }
+    } else if let Some(hash) = gpu_hash
+        && !hash.has_gpu_domain_bit()
+    {
+        bail!("DirtyQuadMeta hash is missing GPU_HASH_DOMAIN_BIT.");
+    }
+    let zero_staging = solid_px.is_some() || cache_hit;
+    let expected_byte_len = if zero_staging {
         0
     } else {
         crop_w
@@ -706,8 +791,8 @@ pub fn validate_dirty_quad_meta(
     }
     let staging_offset = meta.staging_byte_offset as usize;
     let staging_byte_len = meta.staging_byte_len as usize;
-    if solid_px.is_some() && staging_offset != 0 {
-        bail!("Solid DirtyQuadMeta must have staging_byte_offset 0 (got {staging_offset}).");
+    if zero_staging && staging_offset != 0 {
+        bail!("Zero-staging DirtyQuadMeta must have staging_byte_offset 0 (got {staging_offset}).");
     }
     let staging_end = staging_offset
         .checked_add(staging_byte_len)
@@ -737,6 +822,8 @@ pub fn validate_dirty_quad_meta(
         staging_len: staging_byte_len,
         solid_px,
         all_opaque: meta.all_opaque(),
+        gpu_hash,
+        cache_hit,
     })
 }
 
@@ -866,6 +953,9 @@ pub fn splice_vulkan_patch_into_buffer(
     let row_bytes = (rect.w as usize) * 4;
     let x_byte_offset = (rect.x as usize) * 4;
 
+    if patch.cache_hit {
+        bail!("Cache-hit Vulkan dirty patch requires HostQuadMirror hydration.");
+    }
     if let Some(mut solid_px) = patch.solid_px {
         if patch.staging_len != 0 {
             bail!(
@@ -994,6 +1084,210 @@ pub fn apply_vulkan_frame_in_place(
         )?;
     }
     Ok(())
+}
+
+/// Copies a tightly packed `rect.w * rect.h * 4` BGRA pixel slice into
+/// `dst_pixels` at `(rect.x, rect.y)` matching `metadata`.
+pub fn splice_rect_pixels_into_buffer(
+    dst_pixels: &mut [u8],
+    metadata: BufferMetadata,
+    rect: DmabufReadRect,
+    src_pixels: &[u8],
+) -> Result<usize> {
+    let end_x = rect
+        .x
+        .checked_add(rect.w)
+        .context(loc!(), "Rect splice x + w overflow.")?;
+    let end_y = rect
+        .y
+        .checked_add(rect.h)
+        .context(loc!(), "Rect splice y + h overflow.")?;
+    if rect.x < 0
+        || rect.y < 0
+        || rect.w <= 0
+        || rect.h <= 0
+        || end_x > metadata.width
+        || end_y > metadata.height
+    {
+        bail!(
+            "Rect splice {rect:?} exceeds buffer bounds {}x{}.",
+            metadata.width,
+            metadata.height
+        );
+    }
+    let expected_len = rect
+        .byte_len()
+        .context(loc!(), "Rect splice byte length overflow.")?;
+    if src_pixels.len() != expected_len {
+        bail!(
+            "Rect splice pixel len {} != expected {expected_len}.",
+            src_pixels.len()
+        );
+    }
+    let dst_stride = metadata.stride as usize;
+    let row_bytes = (rect.w as usize) * 4;
+    let x_byte_offset = (rect.x as usize) * 4;
+    for row in 0..(rect.h as usize) {
+        let src_start = row * row_bytes;
+        let dst_start = ((rect.y as usize) + row) * dst_stride + x_byte_offset;
+        dst_pixels[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&src_pixels[src_start..src_start + row_bytes]);
+    }
+    Ok((rect.w as usize) * (rect.h as usize))
+}
+
+/// Extracts a tightly packed `quad_w * quad_h * 4` canonical BGRA pixel buffer
+/// for `(quad_x, quad_y)` from `src_pixels` (forcing `0xFF` alpha for `Xrgb8888`).
+pub fn extract_quad_pixels_from_buffer(
+    src_pixels: &[u8],
+    metadata: BufferMetadata,
+    quad_x: u32,
+    quad_y: u32,
+    quad_w: u32,
+    quad_h: u32,
+) -> Result<Vec<u8>> {
+    let x0 = (quad_x * QUAD_W) as usize;
+    let y0 = (quad_y * QUAD_H) as usize;
+    let qw = quad_w as usize;
+    let qh = quad_h as usize;
+    if x0 + qw > metadata.width as usize || y0 + qh > metadata.height as usize {
+        bail!(
+            "Extract quad ({quad_x},{quad_y}) {quad_w}x{quad_h} exceeds {}x{}.",
+            metadata.width,
+            metadata.height
+        );
+    }
+    let stride = metadata.stride as usize;
+    let row_bytes = qw * 4;
+    let mut out = vec![0u8; row_bytes * qh];
+    let force_opaque = !metadata.format.has_alpha();
+    for row in 0..qh {
+        let src_start = (y0 + row) * stride + x0 * 4;
+        let dst_start = row * row_bytes;
+        let dst_row = &mut out[dst_start..dst_start + row_bytes];
+        dst_row.copy_from_slice(&src_pixels[src_start..src_start + row_bytes]);
+        if force_opaque {
+            for px in dst_row.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Applies `frame.copy_rect` and splices all patches in place into `dst_pixels`,
+/// hydrating `META_FLAG_CACHE_HIT` patches directly from `host_cache` (`0 B`
+/// PCIe readback).
+///
+/// Returns the list of any cache-hit rects missing from `host_cache` (an
+/// in-flight eviction race) so the caller can recover only those quads via
+/// `VulkanComputeEngine::readback_shadow_rects`.
+pub fn apply_vulkan_frame_with_cache_in_place(
+    dst_pixels: &mut [u8],
+    metadata: BufferMetadata,
+    frame: &VulkanDirtyFrame,
+    host_cache: &mut HostQuadMirror,
+) -> Result<Vec<DmabufReadRect>> {
+    let total_pixels = metadata.validate().location(loc!())?;
+    let expected_len = total_pixels
+        .checked_mul(4)
+        .context(loc!(), "Vulkan target buffer byte length overflow.")?;
+    if dst_pixels.len() < expected_len {
+        bail!(
+            "Vulkan target buffer length {} < expected {expected_len}.",
+            dst_pixels.len()
+        );
+    }
+    let dst = &mut dst_pixels[..expected_len];
+    if let Some(cr) = frame.copy_rect {
+        cr.validate_in_bounds(metadata.width as u32, metadata.height as u32)
+            .location(loc!())?;
+        filtering::apply_copy_rects_in_place(dst, metadata.stride as usize, &[cr]);
+    }
+    let has_alpha = metadata.format.has_alpha();
+    let mut missing_rects = Vec::new();
+    for patch in &frame.patches {
+        if patch.cache_hit {
+            let hash = patch
+                .gpu_hash
+                .context(loc!(), "Cache-hit patch missing gpu_hash.")?;
+            let key = MirrorQuadKey::new(hash, has_alpha, patch.quad_w, patch.quad_h);
+            if let Some(cached) = host_cache.get(&key) {
+                splice_rect_pixels_into_buffer(dst, metadata, patch.rect, cached)?;
+            } else {
+                missing_rects.push(patch.rect);
+            }
+        } else {
+            splice_vulkan_patch_into_buffer(dst, metadata, patch, &frame.packed_pixels)?;
+        }
+    }
+    Ok(missing_rects)
+}
+
+/// Builds a fresh tightly packed full-frame BGRA8/BGRX8 pixel buffer from a
+/// full-coverage [`VulkanDirtyFrame`], hydrating `META_FLAG_CACHE_HIT` patches
+/// from `host_cache`. Returns `Ok(None)` if any cache-hit quadrant was evicted
+/// from `host_cache` mid-flight (signaling caller to read back VRAM shadow).
+pub fn build_pixels_from_vulkan_patches_with_cache(
+    metadata: BufferMetadata,
+    frame: &VulkanDirtyFrame,
+    host_cache: &mut HostQuadMirror,
+) -> Result<Option<Vec<u8>>> {
+    if frame.copy_rect.is_some() {
+        bail!("Full-frame Vulkan pixel reconstruction cannot carry an incremental CopyRect.");
+    }
+    let total_pixels = metadata.validate().location(loc!())?;
+    let expected_stride = metadata
+        .width
+        .checked_mul(4)
+        .context(loc!(), "Vulkan pixel buffer stride overflow.")?;
+    if metadata.stride != expected_stride {
+        bail!(
+            "Vulkan pixel buffer requires tightly packed stride {} (got {}).",
+            expected_stride,
+            metadata.stride
+        );
+    }
+    let expected_len = total_pixels
+        .checked_mul(4)
+        .context(loc!(), "Vulkan pixel buffer byte length overflow.")?;
+    let has_alpha = metadata.format.has_alpha();
+    for patch in &frame.patches {
+        if patch.cache_hit {
+            let hash = patch
+                .gpu_hash
+                .context(loc!(), "Cache-hit patch missing gpu_hash.")?;
+            let key = MirrorQuadKey::new(hash, has_alpha, patch.quad_w, patch.quad_h);
+            if !host_cache.contains(&key) {
+                return Ok(None);
+            }
+        }
+    }
+    let mut pixels = vec![0u8; expected_len];
+    let mut covered_pixels = 0usize;
+    for patch in &frame.patches {
+        let written = if patch.cache_hit {
+            let hash = patch
+                .gpu_hash
+                .expect("validated cache_hit patch has gpu_hash");
+            let key = MirrorQuadKey::new(hash, has_alpha, patch.quad_w, patch.quad_h);
+            let cached = host_cache
+                .get(&key)
+                .expect("checked host_cache.contains(&key) above");
+            splice_rect_pixels_into_buffer(&mut pixels, metadata, patch.rect, cached)?
+        } else {
+            splice_vulkan_patch_into_buffer(&mut pixels, metadata, patch, &frame.packed_pixels)?
+        };
+        covered_pixels = covered_pixels
+            .checked_add(written)
+            .context(loc!(), "Vulkan full-frame pixel coverage overflow.")?;
+    }
+    if covered_pixels != total_pixels {
+        bail!(
+            "Full-frame Vulkan readback covered {covered_pixels} pixels (expected {total_pixels})."
+        );
+    }
+    Ok(Some(pixels))
 }
 
 /// Returns whether `frame` carries complete full-frame pixel coverage (no

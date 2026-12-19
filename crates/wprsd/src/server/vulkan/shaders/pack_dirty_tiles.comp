@@ -36,6 +36,10 @@ struct DirtyQuadMeta {
     uint flags;
     uint quad_w;
     uint quad_h;
+    uint hash0;
+    uint hash1;
+    uint hash2;
+    uint hash3;
 };
 
 layout(push_constant) uniform PackPushConstants {
