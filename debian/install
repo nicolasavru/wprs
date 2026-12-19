@@ -1,4 +1,5 @@
 wprs usr/bin
+wprs-portable-session usr/bin
 target/release-lto/wprs-open usr/bin
 target/release-lto/wprs-replay usr/bin
 target/release-lto/wprs-tray usr/bin
@@ -22,6 +23,7 @@ wprsd.socket usr/lib/systemd/user
 xwayland-xdg-shell.service usr/lib/systemd/user
 fidofwd/systemd/fidofwdd.service usr/lib/systemd/system
 fidofwd/systemd/fidofwdd.socket usr/lib/systemd/system
+wprs-portable.desktop usr/share/wayland-sessions
 debian/50-wprsd.preset usr/lib/systemd/user-preset
 debian/50-fidofwdd.preset usr/lib/systemd/system-preset
 fidofwd/udev/71-fidofwd.rules usr/lib/udev/rules.d

@@ -36,6 +36,7 @@ struct InstalledArtifacts {
     system_units: BTreeSet<String>,
     system_presets: BTreeSet<String>,
     udev_rules: BTreeSet<String>,
+    wayland_sessions: BTreeSet<String>,
 }
 
 fn parse_debian_install(content: &str) -> InstalledArtifacts {
@@ -72,6 +73,9 @@ fn parse_debian_install(content: &str) -> InstalledArtifacts {
             "usr/lib/udev/rules.d" => {
                 artifacts.udev_rules.insert(name);
             },
+            "usr/share/wayland-sessions" => {
+                artifacts.wayland_sessions.insert(name);
+            },
             other => panic!("Unexpected debian/install destination directory: {other}"),
         }
     }
@@ -102,6 +106,8 @@ fn parse_pkgbuild_install(content: &str) -> InstalledArtifacts {
             artifacts.system_presets.insert(name.to_owned());
         } else if let Some(name) = dest.strip_prefix("$pkgdir/usr/lib/udev/rules.d/") {
             artifacts.udev_rules.insert(name.to_owned());
+        } else if let Some(name) = dest.strip_prefix("$pkgdir/usr/share/wayland-sessions/") {
+            artifacts.wayland_sessions.insert(name.to_owned());
         } else {
             panic!("Unexpected PKGBUILD install destination: {dest}");
         }
@@ -213,6 +219,14 @@ mod tests {
         assert!(
             deb.udev_rules.contains("71-fidofwd.rules"),
             "Both packages must install fidofwd/udev/71-fidofwd.rules.",
+        );
+        assert_eq!(
+            deb.wayland_sessions, arch.wayland_sessions,
+            "debian/install and PKGBUILD must install the same Wayland session entries.",
+        );
+        assert!(
+            deb.wayland_sessions.contains("wprs-portable.desktop"),
+            "Both packages must install wprs-portable.desktop.",
         );
     }
 

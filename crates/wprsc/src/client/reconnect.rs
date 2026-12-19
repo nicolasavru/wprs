@@ -15,6 +15,9 @@
 //! Non-blocking automatic reconnection policy, exponential backoff state
 //! machine, and `calloop` transport driver for `wprsc`.
 
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -28,12 +31,14 @@ use calloop::channel::Event as ChannelEvent;
 use calloop::timer::TimeoutAction;
 use calloop::timer::Timer;
 use wprs_protocol::constants;
+use wprs_protocol::control_server::ReattachState;
 use wprs_protocol::prelude::*;
 use wprs_protocol::serialization::ClientConnectOptions;
 use wprs_protocol::serialization::DisconnectReason;
 use wprs_protocol::serialization::Event;
 use wprs_protocol::serialization::Request;
 use wprs_protocol::serialization::Serializer;
+use wprs_protocol::systemd;
 use wprs_protocol::time::BootTime;
 use wprs_protocol::transport::MultiStreamDialer;
 use wprs_protocol::transport::TransportConnectOptions;
@@ -63,6 +68,24 @@ pub const DEFAULT_STABILITY_WINDOW: Duration = Duration::from_secs(5);
 #[inline]
 pub const fn should_retry_disconnect(auto_reconnect: bool, reason: &DisconnectReason) -> bool {
     auto_reconnect && reason.should_reconnect()
+}
+
+/// Returns whether `wprsc` should stay alive in idle standby instead of exiting
+/// after `reason` when `--standby-on-displace` is enabled.
+///
+/// Displacement by a newer client always enters standby. `--no-force` startup or
+/// reattach collisions (`AlreadyConnected` with `force == false`) also enter
+/// standby so supervised kiosk sessions never crash-loop while another client
+/// holds `wprsd`.
+#[inline]
+pub const fn should_enter_standby(
+    standby_on_displace: bool,
+    force: bool,
+    reason: &DisconnectReason,
+) -> bool {
+    standby_on_displace
+        && (matches!(reason, DisconnectReason::Displaced)
+            || (!force && matches!(reason, DisconnectReason::AlreadyConnected)))
 }
 
 /// Returns whether `wprsc` should keep configured host `xdg_toplevel` windows
@@ -251,6 +274,9 @@ pub struct ReconnectConfig {
     pub quic_dialer: Option<Arc<dyn MultiStreamDialer>>,
     pub connect_options: ClientConnectOptions,
     pub auto_reconnect: bool,
+    pub standby_on_displace: bool,
+    pub on_displace_command: Option<String>,
+    pub control_socket_path: Option<PathBuf>,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub stability_window: Duration,
@@ -271,6 +297,9 @@ impl ReconnectConfig {
             quic_dialer: None,
             connect_options,
             auto_reconnect,
+            standby_on_displace: false,
+            on_displace_command: None,
+            control_socket_path: None,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
             stability_window: DEFAULT_STABILITY_WINDOW,
@@ -295,6 +324,21 @@ impl ReconnectConfig {
 
     pub fn with_quic_dialer(mut self, quic_dialer: Option<Arc<dyn MultiStreamDialer>>) -> Self {
         self.quic_dialer = quic_dialer;
+        self
+    }
+
+    pub const fn with_standby_on_displace(mut self, standby_on_displace: bool) -> Self {
+        self.standby_on_displace = standby_on_displace;
+        self
+    }
+
+    pub fn with_on_displace_command(mut self, on_displace_command: Option<String>) -> Self {
+        self.on_displace_command = on_displace_command;
+        self
+    }
+
+    pub fn with_control_socket_path(mut self, control_socket_path: Option<PathBuf>) -> Self {
+        self.control_socket_path = control_socket_path;
         self
     }
 }
@@ -322,7 +366,11 @@ enum TransportPhase {
         result_token: RegistrationToken,
         cancelled: Arc<AtomicBool>,
         warm_cache_resume: bool,
+        force_used: bool,
     },
+    /// Parked after displacement (or `--no-force` collision) with `--standby-on-displace`.
+    /// Host Wayland globals, control socket, and session lock monitoring remain active.
+    Standby,
     Stopped,
 }
 
@@ -335,6 +383,7 @@ pub(crate) struct ClientTransportDriver {
     connected_sessions: u64,
     reconnect_attempts: u64,
     stop_loop_signal: Option<LoopSignal>,
+    displace_hook_running: Arc<AtomicBool>,
 }
 
 impl ClientTransportDriver {
@@ -352,6 +401,7 @@ impl ClientTransportDriver {
             connected_sessions: 0,
             reconnect_attempts: 0,
             stop_loop_signal,
+            displace_hook_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -380,6 +430,10 @@ impl ClientTransportDriver {
 
     pub(crate) fn is_stopped(&self) -> bool {
         matches!(self.phase, TransportPhase::Stopped)
+    }
+
+    pub(crate) fn is_standby(&self) -> bool {
+        matches!(self.phase, TransportPhase::Standby)
     }
 
     pub(crate) fn connected_sessions(&self) -> u64 {
@@ -427,10 +481,88 @@ impl WprsClientState {
                 cancelled.store(true, Ordering::Release);
                 self.lh.remove(result_token);
             },
-            TransportPhase::Stopped => {},
+            TransportPhase::Standby | TransportPhase::Stopped => {},
         }
         if let Some(signal) = stop_signal {
             signal.stop();
+        }
+    }
+
+    fn enter_standby(&mut self, reason: &DisconnectReason, invoke_hook: bool) {
+        let hook_info = {
+            let Some(driver) = self.transport_driver.as_mut() else {
+                return;
+            };
+            driver.phase = TransportPhase::Standby;
+            info!(
+                %reason,
+                endpoint = %driver.config.endpoint,
+                "Entered displaced standby; staying alive until host unlock or `wprs ctl reattach`.",
+            );
+            if invoke_hook {
+                driver.config.on_displace_command.clone().map(|cmd| {
+                    (
+                        cmd,
+                        driver.config.control_socket_path.clone(),
+                        Arc::clone(&driver.displace_hook_running),
+                    )
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some((cmd_path, control_socket_path, running)) = hook_info {
+            if running.swap(true, Ordering::AcqRel) {
+                debug!(
+                    command = %cmd_path,
+                    "Displace command already running; skipping duplicate invocation.",
+                );
+                return;
+            }
+            if let Err(err) = thread::Builder::new()
+                .name("wprsc-displace-hook".to_string())
+                .spawn(move || {
+                    struct ResetOnDrop(Arc<AtomicBool>);
+                    impl Drop for ResetOnDrop {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _guard = ResetOnDrop(running);
+                    let mut cmd = Command::new(&cmd_path);
+                    systemd::scrub_child_command_env(&mut cmd);
+                    if let Some(ctrl) = control_socket_path {
+                        cmd.env("WPRS_CONTROL_SOCKET", ctrl);
+                    }
+                    cmd.stdin(Stdio::null());
+                    match cmd.status() {
+                        Ok(status) if status.success() => {
+                            debug!(command = %cmd_path, "Displace command completed cleanly.");
+                        },
+                        Ok(status) => {
+                            warn!(
+                                command = %cmd_path,
+                                ?status,
+                                "Displace command exited with non-zero status.",
+                            );
+                        },
+                        Err(err) => {
+                            warn!(
+                                command = %cmd_path,
+                                %err,
+                                "Failed to spawn --on-displace-command.",
+                            );
+                        },
+                    }
+                })
+            {
+                // Spawn failed synchronously before the worker thread could take ownership.
+                if let Some(driver) = self.transport_driver.as_ref() {
+                    driver.displace_hook_running.store(false, Ordering::Release);
+                }
+                warn!("Failed to spawn displace-hook worker thread: {err}");
+            }
         }
     }
 
@@ -566,6 +698,7 @@ impl WprsClientState {
         quic_dialer: Option<Arc<dyn MultiStreamDialer>>,
         mut connect_options: ClientConnectOptions,
     ) {
+        let force_used = connect_options.force;
         connect_options.tile_cache_l2 = self.tile_cache_l2.clamped();
         connect_options.cache_resume = self.tile_cache_resume_token();
         let warm_cache_resume = !connect_options.cache_resume.is_none();
@@ -623,6 +756,7 @@ impl WprsClientState {
                         result_token,
                         cancelled,
                         warm_cache_resume,
+                        force_used,
                     };
                 }
             },
@@ -634,8 +768,7 @@ impl WprsClientState {
         }
     }
 
-    #[instrument(skip(self), level = "debug")]
-    fn on_backoff_timer_fired(&mut self, expected_backoff_id: u64) {
+    fn begin_connect_attempt(&mut self, force_override: Option<bool>) {
         let Some((
             attempt_id,
             endpoint,
@@ -643,17 +776,7 @@ impl WprsClientState {
             transport_options,
             quic_dialer,
             connect_options,
-        )) = self.transport_driver.as_mut().and_then(|driver| {
-            if !matches!(
-                driver.phase,
-                TransportPhase::WaitingBackoff { backoff_id, .. }
-                    if backoff_id == expected_backoff_id
-            ) {
-                return None;
-            }
-            // Timer callback returns `TimeoutAction::Drop`, so calloop
-            // removes `timer_token` itself.
-            driver.phase = TransportPhase::Stopped;
+        )) = self.transport_driver.as_mut().map(|driver| {
             driver.reconnect_attempts = driver
                 .reconnect_attempts
                 .checked_add(1)
@@ -664,7 +787,11 @@ impl WprsClientState {
             } else {
                 None
             };
-            Some((
+            let mut options = driver.config.connect_options.clone();
+            if let Some(force) = force_override {
+                options.force = force;
+            }
+            (
                 attempt_id,
                 driver.config.endpoint.clone(),
                 fallback_endpoint,
@@ -673,8 +800,8 @@ impl WprsClientState {
                     tcp_bbr: driver.config.tcp_bbr,
                 },
                 driver.config.quic_dialer.clone(),
-                driver.config.connect_options.clone(),
-            ))
+                options,
+            )
         })
         else {
             return;
@@ -687,6 +814,26 @@ impl WprsClientState {
             quic_dialer,
             connect_options,
         );
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn on_backoff_timer_fired(&mut self, expected_backoff_id: u64) {
+        let should_begin = self.transport_driver.as_mut().is_some_and(|driver| {
+            if !matches!(
+                driver.phase,
+                TransportPhase::WaitingBackoff { backoff_id, .. }
+                    if backoff_id == expected_backoff_id
+            ) {
+                return false;
+            }
+            // Timer callback returns `TimeoutAction::Drop`, so calloop
+            // removes `timer_token` itself.
+            driver.phase = TransportPhase::Stopped;
+            true
+        });
+        if should_begin {
+            self.begin_connect_attempt(None);
+        }
     }
 
     /// Cancels and restarts any in-flight reconnect dial whose connect options
@@ -716,6 +863,7 @@ impl WprsClientState {
             let TransportPhase::Connecting {
                 result_token,
                 cancelled,
+                force_used,
                 ..
             } = std::mem::replace(&mut driver.phase, TransportPhase::Stopped)
             else {
@@ -731,6 +879,8 @@ impl WprsClientState {
             } else {
                 None
             };
+            let mut connect_options = driver.config.connect_options.clone();
+            connect_options.force = force_used;
             Some((
                 result_token,
                 cancelled,
@@ -742,7 +892,7 @@ impl WprsClientState {
                     tcp_bbr: driver.config.tcp_bbr,
                 },
                 driver.config.quic_dialer.clone(),
-                driver.config.connect_options.clone(),
+                connect_options,
             ))
         })
         else {
@@ -772,7 +922,7 @@ impl WprsClientState {
         >,
         now: BootTime,
     ) {
-        let Some((result_token, auto_reconnect)) =
+        let Some((result_token, auto_reconnect, standby_on_displace, force_used)) =
             self.transport_driver.as_mut().and_then(|driver| {
                 if !matches!(
                     driver.phase,
@@ -781,12 +931,20 @@ impl WprsClientState {
                 ) {
                     return None;
                 }
-                let TransportPhase::Connecting { result_token, .. } =
-                    std::mem::replace(&mut driver.phase, TransportPhase::Stopped)
+                let TransportPhase::Connecting {
+                    result_token,
+                    force_used,
+                    ..
+                } = std::mem::replace(&mut driver.phase, TransportPhase::Stopped)
                 else {
                     unreachable!("phase matched TransportPhase::Connecting");
                 };
-                Some((result_token, driver.config.auto_reconnect))
+                Some((
+                    result_token,
+                    driver.config.auto_reconnect,
+                    driver.config.standby_on_displace,
+                    force_used,
+                ))
             })
         else {
             if let Ok((serializer, _)) = outcome {
@@ -811,6 +969,8 @@ impl WprsClientState {
                 self.last_disconnect_reason = Some(reason.clone());
                 if should_retry_disconnect(auto_reconnect, &reason) {
                     self.schedule_reconnect_backoff(now, &reason);
+                } else if should_enter_standby(standby_on_displace, force_used, &reason) {
+                    self.enter_standby(&reason, matches!(reason, DisconnectReason::Displaced));
                 } else {
                     warn!(
                         %reason,
@@ -856,7 +1016,7 @@ impl WprsClientState {
         fallback_reason: DisconnectReason,
         now: BootTime,
     ) {
-        let Some((reader_token, heartbeat_token, auto_reconnect)) =
+        let Some((reader_token, heartbeat_token, auto_reconnect, standby_on_displace, force)) =
             self.transport_driver.as_mut().and_then(|driver| {
                 if !matches!(
                     driver.phase,
@@ -873,7 +1033,13 @@ impl WprsClientState {
                 else {
                     unreachable!("phase matched TransportPhase::Connected");
                 };
-                Some((reader_token, heartbeat_token, driver.config.auto_reconnect))
+                Some((
+                    reader_token,
+                    heartbeat_token,
+                    driver.config.auto_reconnect,
+                    driver.config.standby_on_displace,
+                    driver.config.connect_options.force,
+                ))
             })
         else {
             return;
@@ -889,6 +1055,8 @@ impl WprsClientState {
         let reason = self.reset_for_disconnect(fallback_reason);
         if should_retry_disconnect(auto_reconnect, &reason) {
             self.schedule_reconnect_backoff(now, &reason);
+        } else if should_enter_standby(standby_on_displace, force, &reason) {
+            self.enter_standby(&reason, matches!(reason, DisconnectReason::Displaced));
         } else {
             info!(
                 %reason,
@@ -982,6 +1150,92 @@ impl WprsClientState {
         self.schedule_reconnect_backoff(now, &initial_reason);
     }
 
+    /// Starts the `calloop` transport driver directly in idle standby (for
+    /// example, `--standby-on-displace --no-force` when another client already
+    /// holds `wprsd`).
+    pub fn start_standby_transport(
+        &mut self,
+        config: ReconnectConfig,
+        stop_loop_signal: Option<LoopSignal>,
+        initial_reason: DisconnectReason,
+    ) {
+        assert!(
+            self.transport_driver.is_none(),
+            "Client transport driver was already started.",
+        );
+        assert!(
+            !self.serializer.other_end_connected(),
+            "start_standby_transport requires a disconnected Serializer.",
+        );
+        assert!(
+            should_enter_standby(
+                config.standby_on_displace,
+                config.connect_options.force,
+                &initial_reason,
+            ),
+            "start_standby_transport called with non-standby reason: {initial_reason}",
+        );
+        self.last_disconnect_reason = Some(initial_reason.clone());
+        self.transport_closed = true;
+        self.transport_driver = Some(ClientTransportDriver::new(config, stop_loop_signal));
+        self.enter_standby(&initial_reason, false);
+    }
+
+    /// Initiates an immediate reconnect attempt from displaced standby or
+    /// reconnect backoff, resetting backoff delay.
+    ///
+    /// Returns [`ReattachState::AlreadyConnected`] or
+    /// [`ReattachState::AlreadyConnecting`] without disturbing an active or
+    /// in-flight connection.
+    pub fn reattach_transport(&mut self, force_override: Option<bool>) -> Result<ReattachState> {
+        let timer_to_remove = {
+            let Some(driver) = self.transport_driver.as_mut() else {
+                bail!("wprsc transport driver is not initialized.");
+            };
+            match &driver.phase {
+                TransportPhase::Connected { .. } => return Ok(ReattachState::AlreadyConnected),
+                TransportPhase::Connecting { .. } => return Ok(ReattachState::AlreadyConnecting),
+                TransportPhase::Stopped => bail!("wprsc transport driver is stopped."),
+                TransportPhase::Standby => {
+                    driver.phase = TransportPhase::Stopped;
+                    driver.backoff = ReconnectBackoff::new(
+                        driver.config.initial_backoff,
+                        driver.config.max_backoff,
+                        driver.config.stability_window,
+                    );
+                    None
+                },
+                TransportPhase::WaitingBackoff { timer_token, .. } => {
+                    let token = *timer_token;
+                    driver.phase = TransportPhase::Stopped;
+                    driver.backoff = ReconnectBackoff::new(
+                        driver.config.initial_backoff,
+                        driver.config.max_backoff,
+                        driver.config.stability_window,
+                    );
+                    Some(token)
+                },
+            }
+        };
+        if let Some(token) = timer_to_remove {
+            self.lh.remove(token);
+        }
+        info!(
+            force_override = ?force_override,
+            "Initiating immediate transport reattach to wprsd.",
+        );
+        self.begin_connect_attempt(force_override);
+        Ok(ReattachState::Reattaching)
+    }
+
+    /// Returns `true` when `wprsc` is parked in displaced standby waiting for
+    /// host unlock or `wprs ctl reattach`.
+    pub fn is_in_standby(&self) -> bool {
+        self.transport_driver
+            .as_ref()
+            .is_some_and(ClientTransportDriver::is_standby)
+    }
+
     /// Drives a heartbeat tick at `now`, triggering the transport driver's
     /// disconnect and reconnect/stop transition immediately on stall timeout.
     pub fn drive_heartbeat_tick(&mut self, now: BootTime) -> HeartbeatTickAction {
@@ -1067,9 +1321,9 @@ impl WprsClientState {
                             timer_token,
                         }
                     },
-                    TransportPhase::Connecting { .. } | TransportPhase::Stopped => {
-                        ResumeAction::Noop
-                    },
+                    TransportPhase::Connecting { .. }
+                    | TransportPhase::Standby
+                    | TransportPhase::Stopped => ResumeAction::Noop,
                 };
                 (action, dialer)
             },

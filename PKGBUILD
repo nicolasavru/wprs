@@ -74,6 +74,7 @@ build() {
 package() {
 	cd "$srcdir/wprs"
 	install -Dm755 wprs "$pkgdir/usr/bin/wprs"
+	install -Dm755 wprs-portable-session "$pkgdir/usr/bin/wprs-portable-session"
 	install -Dm755 target/release-lto/wprs-open "$pkgdir/usr/bin/wprs-open"
 	install -Dm755 target/release-lto/wprs-replay "$pkgdir/usr/bin/wprs-replay"
 	install -Dm755 target/release-lto/wprs-tray "$pkgdir/usr/bin/wprs-tray"
@@ -105,4 +106,5 @@ package() {
 	install -Dm644 debian/50-wprsd.preset "$pkgdir/usr/lib/systemd/user-preset/50-wprsd.preset"
 	install -Dm644 debian/50-fidofwdd.preset "$pkgdir/usr/lib/systemd/system-preset/50-fidofwdd.preset"
 	install -Dm644 fidofwd/udev/71-fidofwd.rules "$pkgdir/usr/lib/udev/rules.d/71-fidofwd.rules"
+	install -Dm644 wprs-portable.desktop "$pkgdir/usr/share/wayland-sessions/wprs-portable.desktop"
 }

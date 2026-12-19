@@ -528,6 +528,7 @@ impl OutputHandler for WprsClientState {
             .send(SendType::Object(Event::Output(Box::new(OutputEvent::New(
                 output_info,
             )))));
+        self.reconcile_client_fullscreen_outputs(None);
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -548,6 +549,7 @@ impl OutputHandler for WprsClientState {
             .send(SendType::Object(Event::Output(Box::new(
                 OutputEvent::Update(output_info),
             ))));
+        self.reconcile_client_fullscreen_outputs(None);
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -559,11 +561,13 @@ impl OutputHandler for WprsClientState {
         else {
             return;
         };
+        let destroyed_id = output_info.id;
         self.serializer
             .writer()
             .send(SendType::Object(Event::Output(Box::new(
                 OutputEvent::Destroy(output_info),
             ))));
+        self.reconcile_client_fullscreen_outputs(Some(destroyed_id));
     }
 }
 
@@ -630,7 +634,7 @@ impl WindowHandler for WprsClientState {
         let mut wire_configure =
             ToplevelConfigure::from_sctk_configure(&surface_id, configure, serial);
         let client_fullscreen = self.client_fullscreen;
-        let (was_configured, configure_to_send, arm_timer, pause_transition) = {
+        let (was_configured, session_restored, configure_to_send, arm_timer, pause_transition) = {
             let Ok(surface) = client.surface(&surface_id) else {
                 return;
             };
@@ -673,6 +677,7 @@ impl WindowHandler for WprsClientState {
             let pause_transition = surface.pause_tracker.on_suspended(is_suspended);
             (
                 was_configured,
+                session_restored,
                 configure_to_send,
                 arm_timer,
                 pause_transition,
@@ -684,6 +689,9 @@ impl WindowHandler for WprsClientState {
             self.flush_committed_pointer_constraints_for_tree(client_id, surface_id);
         } else {
             sync_and_commit_toplevel_border_if_changed(client, surface_id, &border_ctx);
+        }
+        if !was_configured && !session_restored && client_fullscreen {
+            self.reconcile_client_fullscreen_outputs(None);
         }
 
         // Send `Paused(true)` before `Configure(Suspended)` so `wprsd` is
