@@ -933,6 +933,7 @@ impl StripRansKernel for ScalarKernel {
         target_feature = "neon",
         target_endian = "little"
     ),
+    all(target_arch = "wasm32", target_feature = "simd128"),
 )))]
 mod tier {
     use super::ScalarKernel;
@@ -1007,5 +1008,6 @@ mod tier {
         target_feature = "neon",
         target_endian = "little"
     ),
+    all(target_arch = "wasm32", target_feature = "simd128"),
 )))]
 pub(in crate::filtering) use tier::Tier;

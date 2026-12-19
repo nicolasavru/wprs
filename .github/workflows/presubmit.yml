@@ -417,12 +417,20 @@ jobs:
           rustup component add clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y cmake nasm clang llvm
-      - name: Check and build speshka and wprs-protocol for wasm32
+      - name: Check and build speshka and wprs-protocol for wasm32 (scalar)
         run: |
           cargo check -p speshka --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p speshka --target wasm32-unknown-unknown --no-default-features --features wasm --locked
           cargo check -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --locked
+          cargo clippy -p speshka -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --locked -- -D warnings
+      - name: Check, build, and lint speshka and wprs-protocol for wasm32 (+simd128)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          cargo check -p speshka --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p speshka --target wasm32-unknown-unknown --no-default-features --features wasm --locked
+          cargo check -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --locked
           cargo build -p speshka --target wasm32-unknown-unknown --no-default-features --features wasm --profile wasm-release --locked
           cargo build -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --profile wasm-release --locked
           cargo clippy -p speshka -p wprs-protocol --target wasm32-unknown-unknown --no-default-features --features wasm --locked -- -D warnings

@@ -27,6 +27,8 @@
 //!   method inlines directly into the loop with zero per-row calls and zero ISA
 //!   leakage into baseline code.
 //! - `aarch64`: AArch64 NEON backend in `neon`.
+//! - `wasm32 +simd128`: WebAssembly 128-bit SIMD decode backend in
+//!   `wasm_simd128`.
 //! - Other architectures: portable scalar backend in `scalar`.
 
 #[cfg(target_arch = "x86_64")]
@@ -48,6 +50,7 @@ mod simd_bytes;
 
 #[cfg(any(
     test,
+    all(target_arch = "wasm32", target_feature = "simd128"),
     all(
         target_arch = "x86_64",
         not(target_feature = "ssse3"),
@@ -67,6 +70,7 @@ pub(crate) use scalar::ScalarKernel;
         target_feature = "neon",
         target_endian = "little"
     ),
+    all(target_arch = "wasm32", target_feature = "simd128"),
 )))]
 pub(super) use scalar::Tier;
 
@@ -83,6 +87,12 @@ mod neon;
     target_endian = "little",
 ))]
 pub(super) use neon::Tier;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_simd128;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) use wasm_simd128::Tier;
 
 /// Visitor executed inside a verified architecture tier's `#[target_feature]`
 /// context with that tier's zero-sized [`RowKernel`] token.

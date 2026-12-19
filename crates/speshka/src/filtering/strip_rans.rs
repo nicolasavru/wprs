@@ -299,6 +299,7 @@ impl StripRansDecScratch {
                 target_feature = "neon",
                 target_endian = "little",
             ),
+            all(target_arch = "wasm32", target_feature = "simd128"),
         ),
     ),
     allow(dead_code)
@@ -352,6 +353,7 @@ pub(crate) const fn ctx8_from_score(gs: i32) -> u8 {
                 target_feature = "neon",
                 target_endian = "little",
             ),
+            all(target_arch = "wasm32", target_feature = "simd128"),
         ),
     ),
     allow(dead_code)
@@ -560,6 +562,7 @@ pub(crate) fn bgra_to_planes_scalar(
                 target_feature = "neon",
                 target_endian = "little",
             ),
+            all(target_arch = "wasm32", target_feature = "simd128"),
         ),
     ),
     allow(dead_code)
@@ -826,6 +829,7 @@ pub(crate) fn encode_32way_scalar(
                 target_feature = "neon",
                 target_endian = "little",
             ),
+            all(target_arch = "wasm32", target_feature = "simd128"),
         ),
     ),
     allow(dead_code)
@@ -938,6 +942,7 @@ pub(crate) fn verify_decode_eos(
                 target_feature = "neon",
                 target_endian = "little",
             ),
+            all(target_arch = "wasm32", target_feature = "simd128"),
         ),
     ),
     allow(dead_code)
