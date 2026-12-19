@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::mem;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -116,7 +117,23 @@ use crate::client_utils::rects_complement;
 use crate::client_utils::rects_complement_bounded;
 use crate::client_utils::snapshot_rect_history;
 use crate::client_utils::subtract_rects_bounded;
+#[cfg(test)]
 use crate::client_utils::tile_rects_in_bounds_and_disjoint;
+use crate::local_dmabuf::DmabufV3SyncData;
+use crate::local_dmabuf::HostDmabufDefaultFeedback;
+use crate::local_dmabuf::HostDmabufParamsFactory;
+use crate::local_dmabuf::HostDmabufSurfaceFeedback;
+use crate::local_dmabuf::HostSyncobjManager;
+use crate::local_dmabuf::HostSyncobjSurface;
+use crate::local_dmabuf::LocalDmabufClientState;
+use crate::local_dmabuf::LocalDmabufSurfaceBuffer;
+use crate::local_shm::LocalShmBuffer;
+use crate::local_shm::LocalShmClientState;
+use speshka::filtering;
+use speshka::filtering::SlotCopyRegion;
+use speshka::sharding_compression::ShardingDecompressor;
+use speshka::sharding_compression::default_worker_count;
+use speshka::vec4u8::Vec4u8;
 use wprs_protocol::constants;
 use wprs_protocol::control_server::ControlReplySender;
 use wprs_protocol::control_server::DebugOverlayAction;
@@ -134,21 +151,9 @@ use wprs_protocol::control_server::control_reply_channel;
 use wprs_protocol::file_dnd::FileDropStoreHost;
 use wprs_protocol::file_dnd::ManagedDropStagingStore;
 use wprs_protocol::file_dnd::OutboundFileDropTracker;
-use speshka::filtering;
-use speshka::filtering::SlotCopyRegion;
-use crate::local_dmabuf::DmabufV3SyncData;
-use crate::local_dmabuf::HostDmabufDefaultFeedback;
-use crate::local_dmabuf::HostDmabufParamsFactory;
-use crate::local_dmabuf::HostDmabufSurfaceFeedback;
-use crate::local_dmabuf::HostSyncobjManager;
-use crate::local_dmabuf::HostSyncobjSurface;
-use crate::local_dmabuf::LocalDmabufClientState;
-use crate::local_dmabuf::LocalDmabufSurfaceBuffer;
-use wprs_protocol::local_fd::LocalFdChannel;
 #[cfg(target_os = "linux")]
 use wprs_protocol::local_fd::FdChannelMsg;
-use crate::local_shm::LocalShmBuffer;
-use crate::local_shm::LocalShmClientState;
+use wprs_protocol::local_fd::LocalFdChannel;
 use wprs_protocol::loopback_forward::ClientLoopbackForwarder;
 use wprs_protocol::loopback_forward::LoopbackClientHost;
 use wprs_protocol::pipe_pump::PipePump;
@@ -165,6 +170,7 @@ use wprs_protocol::serialization::ClientId;
 use wprs_protocol::serialization::CompressionMode;
 use wprs_protocol::serialization::DisconnectReason;
 use wprs_protocol::serialization::Event;
+use wprs_protocol::serialization::HostProtocolCaps;
 use wprs_protocol::serialization::LogTarget;
 use wprs_protocol::serialization::Request;
 use wprs_protocol::serialization::SendType;
@@ -187,11 +193,15 @@ use wprs_protocol::serialization::wayland::CursorShape;
 use wprs_protocol::serialization::wayland::DataDestinationEvent;
 use wprs_protocol::serialization::wayland::DataEvent;
 use wprs_protocol::serialization::wayland::DataSourceEvent;
+use wprs_protocol::serialization::wayland::FifoCommitState;
 use wprs_protocol::serialization::wayland::IdleNotifyEvent;
 use wprs_protocol::serialization::wayland::IdleNotifyKey;
 use wprs_protocol::serialization::wayland::KeyboardEvent;
 use wprs_protocol::serialization::wayland::KeyboardShortcutsInhibitEvent;
+#[cfg(target_os = "linux")]
+use wprs_protocol::serialization::wayland::LocalDmabufFormat;
 use wprs_protocol::serialization::wayland::LocalDmabufHostCaps;
+use wprs_protocol::serialization::wayland::LocalDmabufSurfaceFeedback;
 use wprs_protocol::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use wprs_protocol::serialization::wayland::MAX_TOPLEVEL_ICON_SIZES;
 use wprs_protocol::serialization::wayland::OutputEvent;
@@ -201,6 +211,7 @@ use wprs_protocol::serialization::wayland::PointerConstraintId;
 use wprs_protocol::serialization::wayland::PointerConstraintKind;
 use wprs_protocol::serialization::wayland::PointerGestureEvent;
 use wprs_protocol::serialization::wayland::PointerRelativeMotionEvent;
+use wprs_protocol::serialization::wayland::PresentationHint;
 use wprs_protocol::serialization::wayland::RawModifiers;
 use wprs_protocol::serialization::wayland::Region;
 use wprs_protocol::serialization::wayland::RepeatInfo;
@@ -218,20 +229,12 @@ use wprs_protocol::serialization::wayland::WlSurfaceId;
 use wprs_protocol::serialization::wayland::normalize_alpha_multiplier;
 use wprs_protocol::serialization::wayland::normalize_blur_region;
 use wprs_protocol::serialization::xdg_shell::ToplevelSessionBinding;
-use speshka::sharding_compression::ShardingDecompressor;
-use speshka::sharding_compression::default_worker_count;
+use wprs_protocol::state_dir;
+use wprs_protocol::state_dir::DebouncedStateWriter;
 use wprs_protocol::time::BootTime;
 use wprs_protocol::utils;
 use wprs_protocol::utils::LogReloader;
-use speshka::vec4u8::Vec4u8;
 use wprs_protocol::wire_trace;
-use wprs_protocol::serialization::HostProtocolCaps;
-#[cfg(target_os = "linux")]
-use wprs_protocol::serialization::wayland::LocalDmabufFormat;
-use wprs_protocol::serialization::wayland::LocalDmabufSurfaceFeedback;
-use wprs_protocol::serialization::wayland::PresentationHint;
-use wprs_protocol::state_dir;
-use wprs_protocol::state_dir::DebouncedStateWriter;
 
 mod alpha_modifier;
 pub(crate) mod av_sync;
@@ -248,6 +251,7 @@ mod pointer_coalescer;
 mod pointer_constraints;
 mod pointer_gestures;
 mod pointer_warp;
+mod presentation;
 pub mod reconnect;
 mod relative_pointer;
 pub mod secctx;
@@ -308,6 +312,15 @@ use pointer_gestures::HostPointerGestures;
 use pointer_gestures::HostPointerGesturesManager;
 use pointer_gestures::PointerGestureTracker;
 use pointer_warp::HostPointerWarpManager;
+use presentation::HostCommitTimerSurface;
+use presentation::HostCommitTimingManager;
+use presentation::HostFifoManager;
+use presentation::HostFifoSurface;
+use presentation::HostPresentation;
+use presentation::HostPresentationFeedbackData;
+use presentation::build_output_presentation_feedback;
+use presentation::compute_commit_timing_timestamp;
+use presentation::host_monotonic_now_ns;
 use reconnect::ClientTransportDriver;
 pub use reconnect::ReconnectBackoff;
 pub use reconnect::ReconnectConfig;
@@ -717,6 +730,9 @@ pub(crate) struct WaylandGlobals {
     pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
     pub(crate) wp_content_type_manager: Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
     pub(crate) tearing_control_manager: Option<HostTearingControlManager>,
+    pub(crate) presentation: Option<HostPresentation>,
+    pub(crate) fifo_manager: Option<HostFifoManager>,
+    pub(crate) commit_timing_manager: Option<HostCommitTimingManager>,
     pub(crate) alpha_modifier_manager: Option<HostAlphaModifierManager>,
     pub(crate) background_effect_manager: Option<HostBackgroundEffectManager>,
     pub(crate) wp_fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
@@ -792,6 +808,9 @@ impl WaylandGlobals {
                 .ok(),
             alpha_modifier_manager: HostAlphaModifierManager::bind(globals, qh),
             tearing_control_manager: HostTearingControlManager::bind(globals, qh),
+            presentation: HostPresentation::bind(globals, qh),
+            fifo_manager: HostFifoManager::bind(globals, qh),
+            commit_timing_manager: HostCommitTimingManager::bind(globals, qh),
             background_effect_manager: HostBackgroundEffectManager::bind(globals, qh),
             wp_fractional_scale_manager: SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(
                 globals, qh,
@@ -3378,6 +3397,8 @@ impl WprsClientState {
         self.clear_all_host_window_borders();
         self.clear_all_host_alpha_modifiers();
         self.clear_all_host_tearing_controls();
+        self.clear_all_host_fifos();
+        self.clear_all_host_commit_timers();
         self.clear_all_host_background_effects();
         self.clear_all_host_syncobj_surfaces();
         self.clear_all_host_dmabuf_surface_feedbacks();
@@ -5660,6 +5681,151 @@ impl WprsClientState {
         self.globals.tearing_control_manager = None;
     }
 
+    pub(crate) fn on_presentation_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.presentation.is_some() {
+            return;
+        }
+        let Some(presentation) =
+            HostPresentation::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.presentation = Some(presentation);
+    }
+
+    pub(crate) fn on_presentation_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .presentation
+            .as_ref()
+            .is_some_and(|pres| pres.global_name() == name)
+        {
+            return;
+        }
+        self.globals.presentation = None;
+    }
+
+    pub(crate) fn on_host_presentation_clock_id(&mut self, clock_id: u32) {
+        if let Some(pres) = self.globals.presentation.as_mut() {
+            pres.set_clock_id(clock_id);
+        }
+    }
+
+    pub(crate) fn on_host_presentation_presented(
+        &mut self,
+        data: &HostPresentationFeedbackData,
+        tv_sec_hi: u32,
+        tv_sec_lo: u32,
+        tv_nsec: u32,
+        refresh_ns: u32,
+        flags: u32,
+    ) {
+        let clock_id = if let Some(pres) = self.globals.presentation.as_ref() {
+            pres.on_feedback_presented();
+            pres.clock_id()
+        } else {
+            return;
+        };
+        let Some(sync_output) = data.take_sync_output() else {
+            return;
+        };
+        let Some(output_id) = self
+            .globals
+            .output_state
+            .info(&sync_output)
+            .map(|info| info.id)
+        else {
+            return;
+        };
+        let now_ns = host_monotonic_now_ns();
+        let Some(feedback) = build_output_presentation_feedback(
+            output_id, tv_sec_hi, tv_sec_lo, tv_nsec, refresh_ns, flags, clock_id, now_ns,
+        ) else {
+            warn!(
+                output_id,
+                tv_nsec, "Ignoring host wp_presentation_feedback with invalid tv_nsec."
+            );
+            return;
+        };
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::OutputPresentationFeedback(
+                feedback,
+            )));
+    }
+
+    pub(crate) fn on_host_presentation_discarded(&mut self, data: &HostPresentationFeedbackData) {
+        let _ = data.take_sync_output();
+        if let Some(pres) = self.globals.presentation.as_ref() {
+            pres.on_feedback_discarded();
+        }
+    }
+
+    fn clear_all_host_fifos(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                surface.clear_host_fifo();
+            }
+        }
+    }
+
+    pub(crate) fn on_fifo_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.fifo_manager.is_some() {
+            return;
+        }
+        let Some(manager) = HostFifoManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.fifo_manager = Some(manager);
+    }
+
+    pub(crate) fn on_fifo_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .fifo_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        self.clear_all_host_fifos();
+        self.globals.fifo_manager = None;
+    }
+
+    fn clear_all_host_commit_timers(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                surface.clear_host_commit_timer();
+            }
+        }
+    }
+
+    pub(crate) fn on_commit_timing_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.commit_timing_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostCommitTimingManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.commit_timing_manager = Some(manager);
+    }
+
+    pub(crate) fn on_commit_timing_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .commit_timing_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        self.clear_all_host_commit_timers();
+        self.globals.commit_timing_manager = None;
+    }
+
     fn clear_all_host_background_effects(&mut self) {
         for client in self.remote_display.clients.values_mut() {
             for surface in client.surfaces.values_mut() {
@@ -6895,6 +7061,8 @@ impl Drop for WprsClientState {
         self.clear_all_host_window_borders();
         self.clear_all_host_alpha_modifiers();
         self.clear_all_host_tearing_controls();
+        self.clear_all_host_fifos();
+        self.clear_all_host_commit_timers();
         self.clear_all_host_background_effects();
         self.host_session_writer.flush_now();
         self.clear_all_host_syncobj_surfaces();
@@ -7160,7 +7328,8 @@ fn prepare_remote_swapchain<P, B>(
 ) -> Result<bool> {
     let frame_pixels = u64::from(width) * u64::from(height);
     let cur_pixels = cur_rects.map_or(frame_pixels, |cur| {
-        debug_assert!(
+        #[cfg(test)]
+        assert!(
             tile_rects_in_bounds_and_disjoint(cur, width, height),
             "cur_rects must be in-bounds and pairwise disjoint for {width}x{height}",
         );
@@ -7616,6 +7785,9 @@ pub(crate) struct SurfaceFlushContext<'a> {
     pub(crate) wp_content_type_manager: &'a Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
     pub(crate) alpha_modifier_manager: Option<&'a HostAlphaModifierManager>,
     pub(crate) tearing_control_manager: Option<&'a HostTearingControlManager>,
+    pub(crate) presentation: Option<&'a HostPresentation>,
+    pub(crate) fifo_manager: Option<&'a HostFifoManager>,
+    pub(crate) commit_timing_manager: Option<&'a HostCommitTimingManager>,
     pub(crate) background_effect_manager: Option<&'a HostBackgroundEffectManager>,
     pub(crate) qh: &'a QueueHandle<WprsClientState>,
 }
@@ -7631,6 +7803,9 @@ impl<'a> SurfaceFlushContext<'a> {
             wp_content_type_manager: &globals.wp_content_type_manager,
             alpha_modifier_manager: globals.alpha_modifier_manager.as_ref(),
             tearing_control_manager: globals.tearing_control_manager.as_ref(),
+            presentation: globals.presentation.as_ref(),
+            fifo_manager: globals.fifo_manager.as_ref(),
+            commit_timing_manager: globals.commit_timing_manager.as_ref(),
             background_effect_manager: globals.background_effect_manager.as_ref(),
             qh,
         }
@@ -7655,6 +7830,8 @@ pub(crate) struct PendingSurfaceAttributes {
     pub(crate) blur_region: Option<Option<Region>>,
     pub(crate) input_region: Option<Option<Region>>,
     pub(crate) opaque_region: Option<Option<Region>>,
+    pub(crate) fifo: FifoCommitState,
+    pub(crate) commit_timing_delay_ns: Option<u64>,
 }
 
 impl PendingSurfaceAttributes {
@@ -7668,6 +7845,8 @@ impl PendingSurfaceAttributes {
             && self.blur_region.is_none()
             && self.input_region.is_none()
             && self.opaque_region.is_none()
+            && self.fifo.is_empty()
+            && self.commit_timing_delay_ns.is_none()
     }
 }
 
@@ -7696,6 +7875,8 @@ pub struct RemoteSurface {
     pub(crate) desired_alpha_multiplier: Option<u32>,
     pub(crate) applied_alpha_multiplier: Option<u32>,
     pub(crate) tearing_control_surface: Option<HostTearingControlSurface>,
+    pub(crate) fifo_surface: Option<HostFifoSurface>,
+    pub(crate) commit_timer_surface: Option<HostCommitTimerSurface>,
     pub(crate) desired_presentation_hint: PresentationHint,
     pub(crate) applied_presentation_hint: PresentationHint,
     pub(crate) reconnecting_dimmed: bool,
@@ -7784,6 +7965,8 @@ impl RemoteSurface {
             desired_alpha_multiplier: None,
             applied_alpha_multiplier: None,
             tearing_control_surface: None,
+            fifo_surface: None,
+            commit_timer_surface: None,
             desired_presentation_hint: PresentationHint::Vsync,
             applied_presentation_hint: PresentationHint::Vsync,
             reconnecting_dimmed: false,
@@ -7970,6 +8153,27 @@ impl RemoteSurface {
         }
         self.flush_pending_non_buffer_attributes(ctx)
             .location(loc!())?;
+        let fifo = mem::take(&mut self.pending_attrs.fifo);
+        if !fifo.is_empty()
+            && let Some(manager) = ctx.fifo_manager
+        {
+            let wl_surface = self.wl_surface().clone();
+            let obj = self
+                .fifo_surface
+                .get_or_insert_with(|| manager.get_fifo(&wl_surface, ctx.qh));
+            obj.apply(fifo);
+        }
+        if let Some(delay_ns) = self.pending_attrs.commit_timing_delay_ns.take()
+            && let Some(manager) = ctx.commit_timing_manager
+            && let Some((tv_sec_hi, tv_sec_lo, tv_nsec)) =
+                compute_commit_timing_timestamp(host_monotonic_now_ns(), delay_ns)
+        {
+            let wl_surface = self.wl_surface().clone();
+            let obj = self
+                .commit_timer_surface
+                .get_or_insert_with(|| manager.get_timer(&wl_surface, ctx.qh));
+            obj.set_timestamp(tv_sec_hi, tv_sec_lo, tv_nsec);
+        }
         Ok(())
     }
 
@@ -8435,6 +8639,12 @@ impl RemoteSurface {
             self.frame_callback_completed = false;
             self.pause_tracker.on_frame_requested(Instant::now());
         }
+        if (attached || any_child_attached)
+            && frame_qh.is_some()
+            && let Some(presentation) = flush_ctx.presentation
+        {
+            presentation.maybe_request_feedback(wl_surface, flush_ctx.qh, Instant::now());
+        }
         self.commit();
         Ok(attached)
     }
@@ -8592,6 +8802,14 @@ impl RemoteSurface {
     pub(crate) fn clear_host_tearing_control(&mut self) {
         self.tearing_control_surface = None;
         self.applied_presentation_hint = PresentationHint::Vsync;
+    }
+
+    pub(crate) fn clear_host_fifo(&mut self) {
+        self.fifo_surface = None;
+    }
+
+    pub(crate) fn clear_host_commit_timer(&mut self) {
+        self.commit_timer_surface = None;
     }
 
     pub(crate) fn prepare_for_reconnect_preserve(&mut self) {
@@ -8838,6 +9056,8 @@ impl Drop for RemoteSurface {
     fn drop(&mut self) {
         self.alpha_modifier_surface = None;
         self.tearing_control_surface = None;
+        self.fifo_surface = None;
+        self.commit_timer_surface = None;
         self.background_effect_surface = None;
         self.syncobj_surface = None;
         self.dmabuf_surface_feedback = None;

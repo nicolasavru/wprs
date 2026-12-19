@@ -253,6 +253,7 @@ pub(crate) fn rect_covered_by(rect: TileRect, cover: &[TileRect]) -> bool {
 /// Verifies that every non-empty rectangle in `rects` lies strictly inside
 /// `[0, width) x [0, height)` and that all non-empty rectangles are pairwise
 /// disjoint.
+#[cfg(test)]
 pub(crate) fn tile_rects_in_bounds_and_disjoint(
     rects: &[TileRect],
     width: u32,

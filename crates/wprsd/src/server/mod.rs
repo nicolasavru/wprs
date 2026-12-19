@@ -33,6 +33,8 @@ use smithay::input::Seat;
 use smithay::input::SeatState;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
 use smithay::output::Output;
+use smithay::output::PhysicalProperties;
+use smithay::output::Subpixel;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::channel as calloop_channel;
@@ -52,6 +54,7 @@ use smithay::utils::Serial;
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::compositor;
+use smithay::wayland::compositor::Barrier;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeState;
@@ -63,6 +66,7 @@ use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::pointer_warp::PointerWarpManager;
+use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::PopupSurface;
@@ -76,17 +80,40 @@ use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xdg_system_bell::XdgSystemBellState;
 use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 
+use crate::compositor_utils;
+use crate::local_shm::LocalShmServerPool;
+use crate::proto_conv::ClientIdExt;
+use crate::proto_conv::SurfaceStateExt;
+use crate::proto_conv::WlSurfaceIdExt;
+use crate::serial_map::SerialKind;
+use crate::serial_map::SerialMap;
+#[cfg(feature = "av1")]
+use crate::video::motion::MotionProbeSnapshot;
+#[cfg(feature = "av1")]
+use crate::video::motion::SCROLL_INERTIA_WINDOW;
+#[cfg(feature = "av1")]
+use crate::video::svt_av1::Av1Encoder;
+use crate::video::tracker::ActiveVideoRegion;
+use crate::video::tracker::GameBehaviorTracker;
+#[cfg(feature = "av1")]
+use crate::video::tracker::SpeshkaFrameObservation;
+#[cfg(feature = "av1")]
+use crate::video::tracker::VideoModeTracker;
+use speshka::filtering::ServerTileCache;
+use speshka::filtering::ShadowBuffer;
+use speshka::sharding_compression::ShardingCompressor;
+use speshka::sharding_compression::default_worker_count;
 use wprs_protocol::args::AdaptiveHybridConfig;
 use wprs_protocol::args::DmabufConfig;
 use wprs_protocol::args::DmabufMode;
 use wprs_protocol::args::FramerateSetting;
 use wprs_protocol::args::VideoModeConfig;
 use wprs_protocol::args::XwaylandBackend;
-use crate::compositor_utils;
 use wprs_protocol::constants;
 use wprs_protocol::control_server::ControlReplySender;
 use wprs_protocol::control_server::FrameCountersSummary;
 use wprs_protocol::control_server::LinkEstimatorSummary;
+use wprs_protocol::control_server::LocalShmServerStats;
 use wprs_protocol::control_server::LogLevels;
 use wprs_protocol::control_server::ServerTileCacheSummary;
 use wprs_protocol::control_server::ShadowBufferSummary;
@@ -97,11 +124,7 @@ use wprs_protocol::control_server::control_reply_channel;
 use wprs_protocol::file_dnd::FileDropStoreHost;
 use wprs_protocol::file_dnd::ManagedDropStagingStore;
 use wprs_protocol::file_dnd::OutboundFileDropTracker;
-use speshka::filtering::ServerTileCache;
-use speshka::filtering::ShadowBuffer;
 use wprs_protocol::local_fd::LocalFdChannel;
-use crate::local_shm::LocalShmServerPool;
-use wprs_protocol::control_server::LocalShmServerStats;
 use wprs_protocol::loopback_forward::LoopbackDialAddrs;
 use wprs_protocol::loopback_forward::LoopbackServerHost;
 use wprs_protocol::loopback_forward::ServerLoopbackForwarder;
@@ -131,6 +154,7 @@ use wprs_protocol::serialization::wayland::ContentType;
 use wprs_protocol::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
 use wprs_protocol::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use wprs_protocol::serialization::wayland::PointerGestureKind;
+use wprs_protocol::serialization::wayland::PresentationHint;
 use wprs_protocol::serialization::wayland::Role;
 use wprs_protocol::serialization::wayland::SurfaceRequest;
 use wprs_protocol::serialization::wayland::SurfaceRequestPayload;
@@ -139,11 +163,6 @@ use wprs_protocol::serialization::wayland::ToplevelIcon;
 use wprs_protocol::serialization::wayland::ToplevelIconUpdate;
 use wprs_protocol::serialization::wayland::WlSurfaceId;
 use wprs_protocol::serialization::wayland::fractional_scale_to_f64;
-use crate::proto_conv::ClientIdExt;
-use crate::proto_conv::SurfaceStateExt;
-use crate::proto_conv::WlSurfaceIdExt;
-use speshka::sharding_compression::ShardingCompressor;
-use speshka::sharding_compression::default_worker_count;
 use wprs_protocol::state_dir;
 use wprs_protocol::systemd::SystemdNotifier;
 use wprs_protocol::time::BootTime;
@@ -152,20 +171,6 @@ use wprs_protocol::transport::QUIC_FEATURE_REQUIRED_MSG;
 use wprs_protocol::url_open;
 use wprs_protocol::utils::InputTimestampRebaser;
 use wprs_protocol::utils::LogReloader;
-use crate::serial_map::SerialKind;
-use crate::serial_map::SerialMap;
-#[cfg(feature = "av1")]
-use crate::video::motion::MotionProbeSnapshot;
-#[cfg(feature = "av1")]
-use crate::video::motion::SCROLL_INERTIA_WINDOW;
-#[cfg(feature = "av1")]
-use crate::video::svt_av1::Av1Encoder;
-use crate::video::tracker::ActiveVideoRegion;
-use crate::video::tracker::GameBehaviorTracker;
-#[cfg(feature = "av1")]
-use crate::video::tracker::SpeshkaFrameObservation;
-#[cfg(feature = "av1")]
-use crate::video::tracker::VideoModeTracker;
 
 pub mod client_handlers;
 pub mod data_device;
@@ -198,7 +203,13 @@ use link_estimator::AdaptiveHybridStatus;
 use link_estimator::DegradedQuads;
 use link_estimator::FrameDeliverySample;
 use link_estimator::LinkEstimator;
+use presentation::DeferredPresentation;
+use presentation::PresentationFeedbackBatch;
 use presentation::PresentationPacer;
+use presentation::SurfacePresentationSlot;
+use smithay_handlers::ClientState;
+use smithay_handlers::CommitTimingManagerState;
+use smithay_handlers::FifoManagerState;
 use smithay_handlers::IdleInhibitManagerState;
 use smithay_handlers::IdleNotifyManagerState;
 use smithay_handlers::KeyboardShortcutsInhibitManagerState;
@@ -1034,6 +1045,9 @@ pub(crate) struct SessionSurfaceState {
     pub(crate) committed: bool,
     /// Frame callbacks held while this surface is deferred under backpressure.
     pub(crate) held_frame_callbacks: Option<HeldFrameCallbacks>,
+    /// Pending `wp_presentation_feedback` callbacks deferred waiting for
+    /// transmission or scheduled for paced delivery on this surface.
+    pub(crate) presentation: SurfacePresentationSlot<PresentationFeedbackBatch>,
     /// Latest host `wp_fractional_scale_v1.preferred_scale` numerator
     /// (`scale120 / 120`) received from the active `wprsc` connection.
     pub(crate) preferred_fractional_scale: Option<NonZeroU32>,
@@ -1081,6 +1095,7 @@ impl SessionSurfaceState {
             && self.pending_pointer_hint.is_none()
             && !self.committed
             && self.held_frame_callbacks.is_none()
+            && self.presentation.is_empty()
             && self.preferred_fractional_scale.is_none()
             && self.preferred_buffer_scale.is_none()
             && self.preferred_buffer_transform.is_none()
@@ -1887,6 +1902,102 @@ impl ClientSession {
                 .unwrap_or(false)
         }
     }
+
+    pub(crate) fn replace_deferred_presentation_feedback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        feedback: Option<PresentationFeedbackBatch>,
+        ready_at: Instant,
+    ) {
+        let feedback = feedback.and_then(PresentationFeedbackBatch::into_non_empty);
+        if feedback.is_some() {
+            drop(
+                self.surfaces
+                    .entry(surface_id)
+                    .or_default()
+                    .presentation
+                    .replace_deferred(feedback, ready_at),
+            );
+        } else {
+            self.clear_surface_field(surface_id, |s| {
+                drop(s.presentation.replace_deferred(None, ready_at));
+            });
+        }
+    }
+
+    pub(crate) fn update_deferred_presentation_feedback_bufferless(
+        &mut self,
+        surface_id: WlSurfaceId,
+        feedback: Option<PresentationFeedbackBatch>,
+        ready_at: Instant,
+    ) {
+        let feedback = feedback.and_then(PresentationFeedbackBatch::into_non_empty);
+        if feedback.is_some() {
+            drop(
+                self.surfaces
+                    .entry(surface_id)
+                    .or_default()
+                    .presentation
+                    .update_deferred_bufferless(feedback, ready_at),
+            );
+        }
+    }
+
+    pub(crate) fn take_deferred_presentation_feedback(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> Option<DeferredPresentation<PresentationFeedbackBatch>> {
+        self.clear_surface_field(surface_id, |s| s.presentation.take_deferred())
+            .flatten()
+    }
+
+    pub(crate) fn discard_surface_presentation_feedbacks(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> bool {
+        self.clear_surface_field(surface_id, |s| {
+            let had = !s.presentation.is_empty();
+            s.presentation.clear_all();
+            had
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn reserve_scheduled_presentation_feedback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        token: u64,
+        feedback: Option<PresentationFeedbackBatch>,
+    ) {
+        self.surfaces
+            .entry(surface_id)
+            .or_default()
+            .presentation
+            .reserve_scheduled(token, feedback);
+    }
+
+    pub(crate) fn attach_scheduled_presentation_feedback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        token: u64,
+        feedback: PresentationFeedbackBatch,
+    ) -> std::result::Result<(), PresentationFeedbackBatch> {
+        let Some(surface_state) = self.surfaces.get_mut(&surface_id) else {
+            return Err(feedback);
+        };
+        surface_state
+            .presentation
+            .attach_to_scheduled(token, feedback)
+    }
+
+    pub(crate) fn take_scheduled_presentation_feedback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        token: u64,
+    ) -> Option<Option<PresentationFeedbackBatch>> {
+        self.clear_surface_field(surface_id, |s| s.presentation.take_scheduled(token))
+            .flatten()
+    }
 }
 
 impl Drop for ClientSession {
@@ -1978,6 +2089,9 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .is_some_and(|session| session.remove_surface(surface_state.id).was_deferred);
         state.retire_surface_band_dict(surface_state.client, surface_state.id);
         state.discard_in_flight_shadow_for(surface_state.id);
+        state
+            .presentation_pacer
+            .on_surface_destroyed(surface_state.id);
         (surface_state.id, was_deferred, output_ids)
     });
     for output_id in output_ids {
@@ -2000,6 +2114,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     state.on_xdg_toplevel_drag_surface_destroyed(surface_id);
     state.on_session_surface_destroyed(surface_id);
     state.on_activation_surface_destroyed(surface_id);
+    state.release_pending_barriers_for_surface(surface_id);
 }
 
 /// Tile-cache mutation requested while [`ServerTileCache`] is checked out to
@@ -2063,6 +2178,42 @@ pub struct ServerTileCacheStats {
     pub total_puts: u64,
 }
 
+/// `wp_presentation_feedback` batch waiting for an off-main-thread Phase-B
+/// encode job to complete before paced delivery.
+#[derive(Debug)]
+pub(crate) struct InFlightPresentationFeedback {
+    pub(crate) surface: WlSurface,
+    pub(crate) present_at: Instant,
+    pub(crate) scheduled_token: Option<u64>,
+    pub(crate) batch: PresentationFeedbackBatch,
+}
+
+/// Unified paced delivery item managed by [`WprsServerState`]'s single
+/// coalesced timer queue.
+#[derive(Debug)]
+enum ScheduledPacedItem {
+    FrameCallbacks {
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        callbacks: Vec<WlCallback>,
+    },
+    Presentation {
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        token: u64,
+    },
+    FifoBarrier {
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        barrier: Barrier,
+    },
+    CommitTimer {
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        barrier: Barrier,
+    },
+}
+
 /// Tracking state for a single Phase-B frame encode currently running on
 /// `"wprsd-encode"`.
 #[derive(Debug)]
@@ -2078,6 +2229,7 @@ pub(crate) struct InFlightEncode {
     pub(crate) pending_cache_op: Option<PendingTileCacheOp>,
     pub(crate) pending_dict_retires: Vec<(ClientId, WlSurfaceId)>,
     pub(crate) pending_cache_acks: Vec<(u64, u64)>,
+    pub(crate) presentation_feedback: Option<InFlightPresentationFeedback>,
 }
 
 impl InFlightEncode {
@@ -2119,7 +2271,7 @@ pub struct WprsServerState {
     worker_count: usize,
     pub(crate) idle_refresh_timer_deadline: Option<Instant>,
     pub(crate) idle_refresh_timer_gen: u64,
-    scheduled_frame_callbacks: BTreeMap<Instant, Vec<(WlSurface, WlSurfaceId, Vec<WlCallback>)>>,
+    scheduled_paced_items: BTreeMap<Instant, Vec<ScheduledPacedItem>>,
     frame_callback_timer_deadline: Option<Instant>,
     frame_callback_timer_gen: u64,
     wayland_display: Option<String>,
@@ -2156,6 +2308,11 @@ pub struct WprsServerState {
     pub(crate) next_dmabuf_job_id: u64,
     pub seat_state: SeatState<Self>,
     pub output_manager_state: OutputManagerState,
+    pub presentation_state: PresentationState,
+    pub fifo_manager_state: FifoManagerState,
+    pub commit_timing_manager_state: CommitTimingManagerState,
+    fallback_presentation_output: Output,
+    next_presentation_token: u64,
     pub data_device_state: WprsDataDeviceState,
     pub viewporter_state: ViewporterState,
     pub content_type_state: ContentTypeState,
@@ -2432,7 +2589,7 @@ impl WprsServerState {
             worker_count: workers.get(),
             idle_refresh_timer_deadline: None,
             idle_refresh_timer_gen: 0,
-            scheduled_frame_callbacks: BTreeMap::new(),
+            scheduled_paced_items: BTreeMap::new(),
             frame_callback_timer_deadline: None,
             frame_callback_timer_gen: 0,
             wayland_display: None,
@@ -2465,6 +2622,23 @@ impl WprsServerState {
             next_dmabuf_job_id: 0,
             seat_state,
             output_manager_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
+            presentation_state: PresentationState::new::<Self>(
+                &dh,
+                presentation::PRESENTATION_CLOCK_ID,
+            ),
+            fifo_manager_state: FifoManagerState::new(&dh),
+            commit_timing_manager_state: CommitTimingManagerState::new(&dh),
+            fallback_presentation_output: Output::new(
+                "wprs-fallback".to_string(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "wprs".to_string(),
+                    model: "headless".to_string(),
+                    serial_number: String::new(),
+                },
+            ),
+            next_presentation_token: 1,
             data_device_state: WprsDataDeviceState::new(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             content_type_state: ContentTypeState::new::<Self>(&dh),
@@ -3722,6 +3896,7 @@ impl WprsServerState {
         {
             in_flight.discard_shadow = true;
             in_flight.mark_discard_video_encoder();
+            drop(in_flight.presentation_feedback.take());
         }
     }
 
@@ -3870,12 +4045,12 @@ impl WprsServerState {
         level = "debug"
     )]
     pub(crate) fn handle_encode_done(&mut self, mut done: EncodeJobDone) {
-        let in_flight = self
+        let mut in_flight = self
             .encode_in_flight
             .take()
             .expect("EncodeJobDone arrived without active InFlightEncode");
-        debug_assert_eq!(in_flight.surface_id, done.surface_id);
-        debug_assert_eq!(in_flight.generation, done.generation);
+        assert_eq!(in_flight.surface_id, done.surface_id);
+        assert_eq!(in_flight.generation, done.generation);
 
         self.compressor = Some(done.compressor);
         let mut tile_cache = done.tile_cache;
@@ -3951,9 +4126,23 @@ impl WprsServerState {
         #[cfg(not(feature = "av1"))]
         let video_failed = false;
 
+        let encode_succeeded = !video_failed
+            && !done.disconnected
+            && !in_flight.discard_shadow
+            && self.is_connected()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.conn_id == in_flight.conn_id);
+
         if let Some(session) = self.session.as_mut()
             && session.conn_id == in_flight.conn_id
         {
+            if !video_failed && !done.disconnected {
+                session
+                    .link_estimator
+                    .record_encode_duration(done.encode_duration);
+            }
             if video_failed {
                 session.frame_backpressure.cancel_seq(done.frame_seq);
             } else if let Some(sample) = session.frame_backpressure.record_wire_bytes(
@@ -4099,6 +4288,50 @@ impl WprsServerState {
                         }
                     }
                 },
+            }
+        }
+        if let Some(pending) = in_flight.presentation_feedback.take() {
+            if encode_succeeded
+                && pending.surface.is_alive()
+                && !self.is_surface_or_ancestor_paused(&pending.surface, done.surface_id)
+            {
+                let remaining = match pending.scheduled_token {
+                    Some(token) => self
+                        .session_mut()
+                        .attach_scheduled_presentation_feedback(
+                            done.surface_id,
+                            token,
+                            pending.batch,
+                        )
+                        .err(),
+                    None => Some(pending.batch),
+                };
+                if let Some(batch) = remaining {
+                    let output_ids = self.surface_output_ids(&pending.surface);
+                    let delay = pending.present_at.saturating_duration_since(Instant::now());
+                    if delay.is_zero() {
+                        let now_ns = presentation::monotonic_now_ns();
+                        self.deliver_presentation_feedback_at(
+                            &pending.surface,
+                            done.surface_id,
+                            &output_ids,
+                            batch,
+                            now_ns,
+                        );
+                    } else {
+                        self.schedule_or_fire_callbacks_and_presentation(
+                            pending.surface,
+                            done.surface_id,
+                            &output_ids,
+                            Vec::new(),
+                            Some(batch),
+                            pending.present_at,
+                            pending.present_at,
+                        );
+                    }
+                }
+            } else {
+                pending.batch.discard();
             }
         }
         self.flush_deferred_surfaces();
@@ -4407,53 +4640,227 @@ impl WprsServerState {
         ids
     }
 
-    pub(crate) fn frame_callback_ready_at(
-        &self,
-        now: Instant,
-        content_type: ContentType,
-        last_frame_callback_at: Option<Instant>,
-    ) -> Instant {
-        if content_type == ContentType::Game
-            && self.active_session().is_none_or(|session| {
-                session
-                    .link_estimator
-                    .allows_immediate_game_frame_wake(session.frame_backpressure.in_flight_count())
-            })
-        {
-            return now;
-        }
-        // "The server should give some time for the client to draw and commit
-        // after sending the frame callback events to let it hit the next output
-        // refresh."
-        let (period, extra_pace, allow_idle_wake) = if let Some(session) = self.active_session() {
-            let in_flight = session.frame_backpressure.in_flight_count();
-            let (period, extra_pace) = session
-                .link_estimator
-                .frame_callback_pacing(self.frame_interval, in_flight);
-            let allow_idle_wake = session
-                .link_estimator
-                .allows_immediate_idle_frame_wake(in_flight);
-            (period, extra_pace, allow_idle_wake)
-        } else {
-            (self.frame_interval, Duration::ZERO, true)
-        };
-        if allow_idle_wake
-            && extra_pace.is_zero()
-            && !period.is_zero()
-            && last_frame_callback_at
-                .is_none_or(|prev| now.saturating_duration_since(prev) >= period)
-        {
-            return now;
-        }
-        self.presentation_pacer
-            .next_frame_wake(now, period, extra_pace)
+    fn available_output_refreshes(&self) -> Vec<(u32, Option<i32>)> {
+        self.outputs
+            .iter()
+            .map(|(&id, (output, _))| (id, output.current_mode().map(|mode| mode.refresh)))
+            .collect()
     }
 
-    pub(crate) fn fire_frame_callbacks(&self, surface: &WlSurface, callbacks: Vec<WlCallback>) {
-        if !surface.is_alive() {
+    /// Computes `(frame_ready_at, present_ready_at)` for a surface commit on
+    /// its resolved output, combining per-output mixed-refresh pacing (`G6`),
+    /// rolling asymmetric `encode + net + decode` lead time (`24.2`), idle and
+    /// game/async-tearing immediate wakes, and any `wp_commit_timing_v1` target.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn frame_and_presentation_ready_at(
+        &self,
+        now: Instant,
+        surface_id: WlSurfaceId,
+        output_ids: &[u32],
+        content_type: ContentType,
+        presentation_hint: PresentationHint,
+        has_fifo_constraint: bool,
+        commit_timing_target_ns: Option<u64>,
+        last_frame_callback_at: Option<Instant>,
+    ) -> (Instant, Instant) {
+        let available = self.available_output_refreshes();
+        let selected = self
+            .presentation_pacer
+            .resolve_output_for_surface(surface_id, output_ids, &available);
+        let output_key = selected.map(|(id, _)| id);
+        let output_refresh = Duration::from_nanos(u64::from(presentation::refresh_ns_from_mhz(
+            selected.and_then(|(_, mhz)| mhz),
+        )));
+
+        let (link_period, extra_pace, allow_idle_wake, allow_immediate_game, custom_lead) =
+            if let Some(session) = self.active_session() {
+                let in_flight = session.frame_backpressure.in_flight_count();
+                let (period, extra_pace) = session
+                    .link_estimator
+                    .frame_callback_pacing(self.frame_interval, in_flight);
+                let allow_idle_wake = session
+                    .link_estimator
+                    .allows_immediate_idle_frame_wake(in_flight);
+                let allow_immediate_game = session
+                    .link_estimator
+                    .allows_immediate_game_frame_wake(in_flight);
+                let effective_period = if self.frame_interval.is_zero() {
+                    Duration::ZERO
+                } else {
+                    output_refresh.max(period)
+                };
+                let lead = session.link_estimator.frame_lead_time(
+                    effective_period,
+                    PresentationPacer::default_lead_time(effective_period),
+                );
+                (
+                    effective_period,
+                    extra_pace,
+                    allow_idle_wake,
+                    allow_immediate_game,
+                    lead,
+                )
+            } else {
+                let effective_period = if self.frame_interval.is_zero() {
+                    Duration::ZERO
+                } else {
+                    output_refresh.max(self.frame_interval)
+                };
+                (
+                    effective_period,
+                    Duration::ZERO,
+                    true,
+                    true,
+                    PresentationPacer::default_lead_time(effective_period),
+                )
+            };
+
+        let commit_target_instant = commit_timing_target_ns.map(|target_ns| {
+            let now_ns = presentation::monotonic_now_ns();
+            let remaining_ns = target_ns
+                .saturating_sub(now_ns)
+                .min(wprs_protocol::serialization::wayland::MAX_COMMIT_TIMING_DELAY_NS);
+            now + Duration::from_nanos(remaining_ns)
+        });
+
+        let immediate_frame = ((content_type == ContentType::Game
+            || (presentation_hint == PresentationHint::Async && !has_fifo_constraint))
+            && allow_immediate_game)
+            || (allow_idle_wake
+                && extra_pace.is_zero()
+                && !link_period.is_zero()
+                && !has_fifo_constraint
+                && last_frame_callback_at
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= link_period));
+
+        let frame_ready_at = if immediate_frame {
+            now
+        } else {
+            self.presentation_pacer.next_frame_wake_for_output(
+                output_key,
+                now,
+                link_period,
+                custom_lead,
+                extra_pace,
+            )
+        };
+
+        let base_present_at = if self.frame_interval.is_zero() {
+            now
+        } else {
+            self.presentation_pacer
+                .next_vblank_for_output(output_key, now, link_period)
+                .checked_add(extra_pace)
+                .unwrap_or(now)
+        };
+        let mut present_ready_at = base_present_at.max(frame_ready_at);
+        if let Some(target_instant) = commit_target_instant {
+            present_ready_at = present_ready_at.max(target_instant);
+        }
+        (frame_ready_at, present_ready_at)
+    }
+
+    pub(crate) fn fifo_barrier_clear_at(
+        &self,
+        now: Instant,
+        surface_id: WlSurfaceId,
+        output_ids: &[u32],
+        present_ready_at: Instant,
+    ) -> Instant {
+        if present_ready_at > now {
+            return present_ready_at;
+        }
+        let available = self.available_output_refreshes();
+        let selected = self
+            .presentation_pacer
+            .resolve_output_for_surface(surface_id, output_ids, &available);
+        let output_key = selected.map(|(id, _)| id);
+        let output_refresh = Duration::from_nanos(u64::from(presentation::refresh_ns_from_mhz(
+            selected.and_then(|(_, mhz)| mhz),
+        )));
+        self.presentation_pacer
+            .next_vblank_for_output(output_key, now, output_refresh)
+    }
+
+    fn allocate_presentation_token(&mut self) -> u64 {
+        let token = self.next_presentation_token;
+        self.next_presentation_token = self
+            .next_presentation_token
+            .checked_add(1)
+            .expect("presentation token counter overflowed u64");
+        token
+    }
+
+    fn surface_output_ids(&self, surface: &WlSurface) -> Vec<u32> {
+        compositor::with_states(surface, |surface_data| {
+            surface_data
+                .data_map
+                .get::<LockedSurfaceState>()
+                .map(|locked| locked.0.lock().unwrap().state.output_ids.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    #[instrument(
+        skip(self, surface, output_ids, batch),
+        fields(surface = surface_id.0),
+        level = "debug"
+    )]
+    pub(crate) fn deliver_presentation_feedback_at(
+        &mut self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+        output_ids: &[u32],
+        batch: PresentationFeedbackBatch,
+        now_ns: u64,
+    ) {
+        if batch.is_empty() {
             return;
         }
-        let now_ms = self.start_time.elapsed().as_millis() as u32;
+        if !surface.is_alive() || !self.is_connected() {
+            batch.discard();
+            return;
+        }
+        let available = self.available_output_refreshes();
+        let delivery = self
+            .presentation_pacer
+            .present(surface_id, output_ids, &available, now_ns);
+        let output = delivery
+            .output_id
+            .and_then(|id| self.outputs.get(&id).map(|(output, _)| output))
+            .unwrap_or(&self.fallback_presentation_output);
+        batch.present(output, delivery);
+    }
+
+    pub(crate) fn discard_surface_presentation_feedbacks(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> bool {
+        let mut discarded = false;
+        if let Some(in_flight) = &mut self.encode_in_flight
+            && in_flight.surface_id == surface_id
+            && let Some(in_flight_fb) = in_flight.presentation_feedback.take()
+        {
+            in_flight_fb.batch.discard();
+            discarded = true;
+        }
+        if let Some(session) = self.session.as_mut() {
+            discarded |= session.discard_surface_presentation_feedbacks(surface_id);
+        }
+        discarded
+    }
+
+    pub(crate) fn fire_frame_callbacks_at(
+        &mut self,
+        surface: &WlSurface,
+        callbacks: Vec<WlCallback>,
+        now_ns: u64,
+    ) {
+        if callbacks.is_empty() || !surface.is_alive() {
+            return;
+        }
+        self.presentation_pacer.record_frame_callback(now_ns);
+        let now_ms = presentation::monotonic_ms(now_ns);
         for callback in callbacks {
             debug!(
                 "Sending callback for surface {:?}: {:?}",
@@ -4462,6 +4869,14 @@ impl WprsServerState {
             );
             callback.done(now_ms);
         }
+    }
+
+    pub(crate) fn fire_frame_callbacks(&mut self, surface: &WlSurface, callbacks: Vec<WlCallback>) {
+        if callbacks.is_empty() || !surface.is_alive() {
+            return;
+        }
+        let now_ns = presentation::monotonic_now_ns();
+        self.fire_frame_callbacks_at(surface, callbacks, now_ns);
     }
 
     pub(crate) fn hold_frame_callbacks(
@@ -4481,35 +4896,228 @@ impl WprsServerState {
         }
     }
 
-    fn flush_due_frame_callbacks(&mut self, now: Instant) {
-        while let Some(&deadline) = self.scheduled_frame_callbacks.keys().next() {
-            if deadline > now {
-                break;
+    fn notify_clients_blocker_cleared(&mut self, clients: Vec<Client>) {
+        let dh = self.dh.clone();
+        let mut seen = HashSet::new();
+        for client in clients {
+            if !seen.insert(client.id()) {
+                continue;
             }
-            let Some(entries) = self.scheduled_frame_callbacks.remove(&deadline) else {
-                break;
-            };
-            for (surface, surface_id, callbacks) in entries {
-                if !surface.is_alive() {
-                    continue;
-                }
-                if self
-                    .active_session()
-                    .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id))
-                    || self.is_surface_or_ancestor_paused(&surface, surface_id)
-                    || self.has_dmabuf_readback_in_flight(surface_id)
-                {
-                    self.hold_frame_callbacks(&surface, surface_id, callbacks, now);
-                } else {
-                    self.fire_frame_callbacks(&surface, callbacks);
-                }
+            if let Some(client_state) = client.get_data::<ClientState>() {
+                client_state.compositor_state.blocker_cleared(self, &dh);
             }
         }
+    }
+
+    pub(crate) fn schedule_fifo_barrier(
+        &mut self,
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        barrier: Barrier,
+        clear_at: Instant,
+    ) {
+        if barrier.is_signaled() {
+            return;
+        }
+        let now = Instant::now();
+        self.scheduled_paced_items
+            .entry(clear_at.max(now))
+            .or_default()
+            .push(ScheduledPacedItem::FifoBarrier {
+                surface,
+                surface_id,
+                barrier,
+            });
         self.arm_next_frame_callback_timer(now);
     }
 
+    pub(crate) fn schedule_commit_timer_barrier(
+        &mut self,
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        barrier: Barrier,
+        wake_at: Instant,
+    ) {
+        if barrier.is_signaled() {
+            return;
+        }
+        let now = Instant::now();
+        self.scheduled_paced_items
+            .entry(wake_at.max(now))
+            .or_default()
+            .push(ScheduledPacedItem::CommitTimer {
+                surface,
+                surface_id,
+                barrier,
+            });
+        self.arm_next_frame_callback_timer(now);
+    }
+
+    /// Immediately signals and clears any pending `wp_fifo_v1` or
+    /// `wp_commit_timing_v1` blockers for `surface_id` (used on pause, unmap,
+    /// and surface destruction so paused/hidden clients never wedge).
+    pub(crate) fn release_pending_barriers_for_surface(&mut self, target_id: WlSurfaceId) {
+        let mut clients = Vec::new();
+        self.scheduled_paced_items.retain(|_, items| {
+            items.retain(|item| match item {
+                ScheduledPacedItem::FifoBarrier {
+                    surface,
+                    surface_id,
+                    barrier,
+                }
+                | ScheduledPacedItem::CommitTimer {
+                    surface,
+                    surface_id,
+                    barrier,
+                } if *surface_id == target_id => {
+                    barrier.signal();
+                    if let Some(client) = surface.client() {
+                        clients.push(client);
+                    }
+                    false
+                },
+                _ => true,
+            });
+            !items.is_empty()
+        });
+        if !clients.is_empty() {
+            self.notify_clients_blocker_cleared(clients);
+        }
+    }
+
+    /// Immediately signals and clears all queued `wp_fifo_v1` and
+    /// `wp_commit_timing_v1` blockers across every surface (used on `wprsc`
+    /// disconnect).
+    pub(crate) fn release_all_pending_barriers(&mut self) {
+        let mut clients = Vec::new();
+        self.scheduled_paced_items.retain(|_, items| {
+            items.retain(|item| match item {
+                ScheduledPacedItem::FifoBarrier {
+                    surface, barrier, ..
+                }
+                | ScheduledPacedItem::CommitTimer {
+                    surface, barrier, ..
+                } => {
+                    barrier.signal();
+                    if let Some(client) = surface.client() {
+                        clients.push(client);
+                    }
+                    false
+                },
+                _ => true,
+            });
+            !items.is_empty()
+        });
+        if !clients.is_empty() {
+            self.notify_clients_blocker_cleared(clients);
+        }
+    }
+
+    fn flush_due_frame_callbacks(&mut self, now: Instant) {
+        let mut barrier_clients_to_clear = Vec::new();
+        let mut any_delivered = false;
+        while let Some(&deadline) = self.scheduled_paced_items.keys().next() {
+            if deadline > now {
+                break;
+            }
+            let Some(entries) = self.scheduled_paced_items.remove(&deadline) else {
+                break;
+            };
+            let now_ns = presentation::monotonic_now_ns();
+            let mut deferred_presentations = Vec::new();
+            let mut due_barriers = Vec::new();
+
+            // 1. Fire `wl_surface.frame` callbacks first so `presented_ts >=
+            //    frame_callback_time` always holds when both share a deadline.
+            for item in entries {
+                match item {
+                    ScheduledPacedItem::FrameCallbacks {
+                        surface,
+                        surface_id,
+                        callbacks,
+                    } => {
+                        if !surface.is_alive() {
+                            continue;
+                        }
+                        if self.active_session().is_some_and(|session| {
+                            session.frame_backpressure.is_deferred(surface_id)
+                        }) || self.is_surface_or_ancestor_paused(&surface, surface_id)
+                            || self.has_dmabuf_readback_in_flight(surface_id)
+                        {
+                            self.hold_frame_callbacks(&surface, surface_id, callbacks, now);
+                        } else {
+                            self.fire_frame_callbacks_at(&surface, callbacks, now_ns);
+                            any_delivered = true;
+                        }
+                    },
+                    ScheduledPacedItem::Presentation {
+                        surface,
+                        surface_id,
+                        token,
+                    } => {
+                        deferred_presentations.push((surface, surface_id, token));
+                    },
+                    ScheduledPacedItem::FifoBarrier {
+                        surface, barrier, ..
+                    }
+                    | ScheduledPacedItem::CommitTimer {
+                        surface, barrier, ..
+                    } => {
+                        due_barriers.push((surface, barrier));
+                    },
+                }
+            }
+
+            // 2. Deliver `wp_presentation_feedback`: emit `discarded` (never
+            //    `presented`) when paused/occluded (G7) or dead.
+            for (surface, surface_id, token) in deferred_presentations {
+                let Some(Some(batch)) = self.session.as_mut().and_then(|session| {
+                    session.take_scheduled_presentation_feedback(surface_id, token)
+                }) else {
+                    continue;
+                };
+                if !surface.is_alive()
+                    || !self.is_connected()
+                    || self.is_surface_or_ancestor_paused(&surface, surface_id)
+                {
+                    batch.discard();
+                    any_delivered = true;
+                    continue;
+                }
+                let output_ids = self.surface_output_ids(&surface);
+                self.deliver_presentation_feedback_at(
+                    &surface,
+                    surface_id,
+                    &output_ids,
+                    batch,
+                    now_ns,
+                );
+                any_delivered = true;
+            }
+
+            // 3. Signal FIFO and commit-timing barriers after all callbacks and
+            //    presentations for this tick have settled (G8).
+            for (surface, barrier) in due_barriers {
+                barrier.signal();
+                if surface.is_alive()
+                    && let Some(client) = surface.client()
+                {
+                    barrier_clients_to_clear.push(client);
+                }
+            }
+        }
+        if !barrier_clients_to_clear.is_empty() {
+            self.notify_clients_blocker_cleared(barrier_clients_to_clear);
+            any_delivered = true;
+        }
+        if any_delivered {
+            let _ = self.dh.flush_clients();
+        }
+        self.arm_next_frame_callback_timer(Instant::now());
+    }
+
     fn arm_next_frame_callback_timer(&mut self, now: Instant) {
-        let Some(&next_deadline) = self.scheduled_frame_callbacks.keys().next() else {
+        let Some(&next_deadline) = self.scheduled_paced_items.keys().next() else {
             self.frame_callback_timer_deadline = None;
             return;
         };
@@ -4535,10 +5143,10 @@ impl WprsServerState {
     }
 
     /// Schedules `callbacks` for delivery at `ready_at`, or fires them
-    /// immediately when already due and no earlier callback is queued.
+    /// immediately when already due and no earlier item is queued.
     ///
-    /// Safe to call while holding `compositor::with_states`: when earlier
-    /// callbacks are already queued, this only arms the timer so
+    /// Safe to call while holding `compositor::with_states`: when earlier items
+    /// are already queued, this only arms the timer so
     /// [`Self::flush_due_frame_callbacks`] runs outside any Smithay surface
     /// lock and cannot self-deadlock on [`Self::is_surface_or_ancestor_paused`].
     pub(crate) fn schedule_or_fire_frame_callbacks(
@@ -4552,15 +5160,209 @@ impl WprsServerState {
             return;
         }
         let now = Instant::now();
-        if ready_at <= now && self.scheduled_frame_callbacks.is_empty() {
+        if ready_at <= now && self.scheduled_paced_items.is_empty() {
             self.fire_frame_callbacks(&surface, callbacks);
             return;
         }
-        self.scheduled_frame_callbacks
+        self.scheduled_paced_items
             .entry(ready_at)
             .or_default()
-            .push((surface, surface_id, callbacks));
+            .push(ScheduledPacedItem::FrameCallbacks {
+                surface,
+                surface_id,
+                callbacks,
+            });
         self.arm_next_frame_callback_timer(now);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[instrument(
+        skip(self, surface, output_ids, callbacks, presentation),
+        fields(surface = surface_id.0),
+        level = "debug"
+    )]
+    pub(crate) fn schedule_or_fire_callbacks_and_presentation(
+        &mut self,
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        output_ids: &[u32],
+        callbacks: Vec<WlCallback>,
+        presentation: Option<PresentationFeedbackBatch>,
+        frame_ready_at: Instant,
+        present_ready_at: Instant,
+    ) {
+        if !surface.is_alive() {
+            drop(presentation);
+            return;
+        }
+        let presentation = if self.is_connected() {
+            presentation.and_then(PresentationFeedbackBatch::into_non_empty)
+        } else {
+            drop(presentation);
+            None
+        };
+        if callbacks.is_empty() && presentation.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let queue_empty = self.scheduled_paced_items.is_empty();
+        if frame_ready_at <= now && present_ready_at <= now && queue_empty {
+            let now_ns = presentation::monotonic_now_ns();
+            self.fire_frame_callbacks_at(&surface, callbacks, now_ns);
+            if let Some(batch) = presentation {
+                self.deliver_presentation_feedback_at(
+                    &surface, surface_id, output_ids, batch, now_ns,
+                );
+            }
+            return;
+        }
+        let mut armed = false;
+        if !callbacks.is_empty() {
+            if frame_ready_at <= now && queue_empty {
+                self.fire_frame_callbacks(&surface, callbacks);
+            } else {
+                self.scheduled_paced_items
+                    .entry(frame_ready_at)
+                    .or_default()
+                    .push(ScheduledPacedItem::FrameCallbacks {
+                        surface: surface.clone(),
+                        surface_id,
+                        callbacks,
+                    });
+                armed = true;
+            }
+        }
+        if let Some(batch) = presentation {
+            let token = self.allocate_presentation_token();
+            self.session_mut().reserve_scheduled_presentation_feedback(
+                surface_id,
+                token,
+                Some(batch),
+            );
+            self.scheduled_paced_items
+                .entry(present_ready_at)
+                .or_default()
+                .push(ScheduledPacedItem::Presentation {
+                    surface,
+                    surface_id,
+                    token,
+                });
+            armed = true;
+        }
+        if armed {
+            self.arm_next_frame_callback_timer(now);
+        }
+    }
+
+    #[instrument(
+        skip(self, surface, callbacks, presentation),
+        fields(surface = surface_id.0),
+        level = "debug"
+    )]
+    pub(crate) fn schedule_or_fire_for_async_encode(
+        &mut self,
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        callbacks: Vec<WlCallback>,
+        presentation: Option<PresentationFeedbackBatch>,
+        frame_ready_at: Instant,
+        present_ready_at: Instant,
+    ) {
+        let Some(batch) = presentation.and_then(PresentationFeedbackBatch::into_non_empty) else {
+            self.schedule_or_fire_frame_callbacks(surface, surface_id, callbacks, frame_ready_at);
+            return;
+        };
+        if !surface.is_alive() || !self.is_connected() {
+            batch.discard();
+            self.schedule_or_fire_frame_callbacks(surface, surface_id, callbacks, frame_ready_at);
+            return;
+        }
+        self.schedule_or_fire_frame_callbacks(
+            surface.clone(),
+            surface_id,
+            callbacks,
+            frame_ready_at,
+        );
+        let now = Instant::now();
+        let scheduled_token = if present_ready_at <= now {
+            None
+        } else {
+            let token = self.allocate_presentation_token();
+            self.session_mut()
+                .reserve_scheduled_presentation_feedback(surface_id, token, None);
+            self.scheduled_paced_items
+                .entry(present_ready_at)
+                .or_default()
+                .push(ScheduledPacedItem::Presentation {
+                    surface: surface.clone(),
+                    surface_id,
+                    token,
+                });
+            self.arm_next_frame_callback_timer(now);
+            Some(token)
+        };
+        let in_flight = self
+            .encode_in_flight
+            .as_mut()
+            .expect("schedule_or_fire_for_async_encode requires active encode_in_flight");
+        assert_eq!(in_flight.surface_id, surface_id);
+        assert!(in_flight.presentation_feedback.is_none());
+        in_flight.presentation_feedback = Some(InFlightPresentationFeedback {
+            surface,
+            present_at: present_ready_at,
+            scheduled_token,
+            batch,
+        });
+    }
+
+    pub(crate) fn complete_deferred_callbacks_and_presentation(
+        &mut self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+        has_async_encode: bool,
+        present: bool,
+    ) {
+        let (held_callbacks, deferred_presentation) = match self.session.as_mut() {
+            Some(session) => (
+                session.take_held_frame_callbacks(surface_id),
+                session.take_deferred_presentation_feedback(surface_id),
+            ),
+            None => (None, None),
+        };
+        let (callbacks, frame_ready_at, present_ready_at) =
+            match (held_callbacks, &deferred_presentation) {
+                (Some(held), Some(deferred)) => (held.callbacks, held.ready_at, deferred.ready_at),
+                (Some(held), None) => (held.callbacks, held.ready_at, held.ready_at),
+                (None, Some(deferred)) => (Vec::new(), deferred.ready_at, deferred.ready_at),
+                (None, None) => return,
+            };
+        let presentation = if present {
+            deferred_presentation.map(|deferred| deferred.feedback)
+        } else {
+            drop(deferred_presentation);
+            None
+        };
+        if has_async_encode {
+            self.schedule_or_fire_for_async_encode(
+                surface.clone(),
+                surface_id,
+                callbacks,
+                presentation,
+                frame_ready_at,
+                present_ready_at,
+            );
+        } else {
+            let output_ids = self.surface_output_ids(surface);
+            self.schedule_or_fire_callbacks_and_presentation(
+                surface.clone(),
+                surface_id,
+                &output_ids,
+                callbacks,
+                presentation,
+                frame_ready_at,
+                present_ready_at,
+            );
+        }
     }
 
     pub(crate) fn release_held_frame_callbacks(&mut self, surface_id: WlSurfaceId) {

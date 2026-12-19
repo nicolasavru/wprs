@@ -1822,6 +1822,58 @@ pub enum PresentationHint {
     Async,
 }
 
+/// One-shot per-commit `wp_fifo_v1` barrier flags forwarded from `wprsd` to
+/// `wprsc` for video and Vulkan FIFO pacing.
+///
+/// Interactive desktop surfaces that do not bind `wp_fifo_v1` leave both flags
+/// `false`, keeping immediate mailbox presentation on `wprsc`.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct FifoCommitState {
+    pub set_barrier: bool,
+    pub wait_barrier: bool,
+}
+
+impl FifoCommitState {
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        !self.set_barrier && !self.wait_barrier
+    }
+}
+
+/// Maximum relative presentation delay (`10 s`) accepted on the wire for a
+/// single `wp_commit_timing_v1` commit constraint.
+pub const MAX_COMMIT_TIMING_DELAY_NS: u64 = 10_000_000_000;
+
+/// Strict upper bound (`1_000_000_000`) for Wayland `tv_nsec` presentation
+/// and commit-timing nanosecond fields.
+pub const MAX_VALID_TV_NSEC: u32 = 999_999_999;
+
+/// Host `wp_presentation_feedback.presented` scanout phase and refresh-rate
+/// sample forwarded from `wprsc` to `wprsd`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct OutputPresentationFeedback {
+    /// Host `wl_output` ID from `wp_presentation_feedback.sync_output`.
+    pub output_id: u32,
+    /// Host scanout seconds (`(tv_sec_hi << 32) | tv_sec_lo`).
+    pub tv_sec: u64,
+    /// Host scanout nanoseconds (strictly `< 1_000_000_000`).
+    pub tv_nsec: u32,
+    /// Host refresh period in nanoseconds (`0` signals VRR / unknown refresh).
+    pub refresh_ns: u32,
+    /// Elapsed nanoseconds on `wprsc` between host scanout and event dispatch
+    /// (`0` when unavailable or when host clock differs from `CLOCK_MONOTONIC`).
+    pub age_ns: u32,
+    /// Host `wp_presentation_feedback.kind` bitmask.
+    pub flags: u32,
+}
+
+impl OutputPresentationFeedback {
+    #[inline]
+    pub const fn has_valid_timestamp(&self) -> bool {
+        self.tv_nsec <= MAX_VALID_TV_NSEC
+    }
+}
+
 /// Normalizes a `wp_alpha_modifier_v1` multiplier to canonical wire form.
 ///
 /// Per `alpha-modifier-v1.xml`, `u32::MAX` is the default (`1.0`, opaque) and
@@ -1864,6 +1916,12 @@ pub struct SurfaceState {
     pub viewport_state: Option<ViewportState>,
     pub content_type: ContentType,
     pub presentation_hint: PresentationHint,
+    /// One-shot per-commit `wp_fifo_v1` barrier flags; never persisted across
+    /// commits.
+    pub fifo: FifoCommitState,
+    /// One-shot per-commit `wp_commit_timing_v1` relative presentation delay
+    /// (`<= MAX_COMMIT_TIMING_DELAY_NS`); never persisted across commits.
+    pub commit_timing_delay_ns: Option<u64>,
     /// Double-buffered `wp_alpha_modifier_v1` surface alpha factor (`factor /
     /// u32::MAX`), or `None` for the protocol default (`u32::MAX` / `1.0`).
     pub alpha_multiplier: Option<u32>,
@@ -1893,6 +1951,8 @@ impl SurfaceState {
             viewport_state: None,
             content_type: ContentType::None,
             presentation_hint: PresentationHint::Vsync,
+            fifo: FifoCommitState::default(),
+            commit_timing_delay_ns: None,
             alpha_multiplier: None,
             blur_region: None,
             xdg_surface_state: None,
@@ -1916,6 +1976,8 @@ impl SurfaceState {
     pub fn clone_without_buffer(&self) -> Self {
         let mut clone = self.clone();
         clone.buffer = None;
+        clone.fifo = FifoCommitState::default();
+        clone.commit_timing_delay_ns = None;
         clone
     }
 

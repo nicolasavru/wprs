@@ -66,8 +66,12 @@ use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client:
 use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
+use smithay_client_toolkit::reexports::protocols::wp::commit_timing::v1::client::wp_commit_timer_v1::WpCommitTimerV1;
+use smithay_client_toolkit::reexports::protocols::wp::commit_timing::v1::client::wp_commit_timing_manager_v1::WpCommitTimingManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
+use smithay_client_toolkit::reexports::protocols::wp::fifo::v1::client::wp_fifo_manager_v1::WpFifoManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::fifo::v1::client::wp_fifo_v1::WpFifoV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
@@ -85,6 +89,10 @@ use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::cli
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
+use smithay_client_toolkit::reexports::protocols::wp::presentation_time::client::wp_presentation;
+use smithay_client_toolkit::reexports::protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
+use smithay_client_toolkit::reexports::protocols::wp::presentation_time::client::wp_presentation_feedback;
+use smithay_client_toolkit::reexports::protocols::wp::presentation_time::client::wp_presentation_feedback::WpPresentationFeedback;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
@@ -136,12 +144,12 @@ use wayland_protocols_experimental::session_management::v1::client::xx_session_v
 use wayland_protocols_experimental::session_management::v1::client::xx_toplevel_session_v1;
 use wayland_protocols_experimental::session_management::v1::client::xx_toplevel_session_v1::XxToplevelSessionV1;
 
-use wprs_protocol::args;
 use crate::client::ActivationTokenData;
 use crate::client::HostAlphaModifierManager;
 use crate::client::HostBackgroundEffectManager;
-use crate::client::xdg_shell::HostToplevelDecorationData;
+use crate::client::HostCommitTimingManager;
 use crate::client::HostDataControlDevice;
+use crate::client::HostFifoManager;
 use crate::client::HostIdleInhibitManager;
 use crate::client::HostIdleNotifier;
 use crate::client::HostKeyboardShortcutsInhibitManager;
@@ -149,6 +157,8 @@ use crate::client::HostPointer;
 use crate::client::HostPointerConstraintsManager;
 use crate::client::HostPointerGesturesManager;
 use crate::client::HostPointerWarpManager;
+use crate::client::HostPresentation;
+use crate::client::HostPresentationFeedbackData;
 use crate::client::HostRelativePointerManager;
 use crate::client::HostSelectionOffer;
 use crate::client::HostSessionProxyRef;
@@ -171,24 +181,32 @@ use crate::client::SinglePixelBufferData;
 use crate::client::SurfaceFlushContext;
 use crate::client::WprsClientState;
 use crate::client::draw_surface_with_border;
-use crate::proto_conv::FromSctk;
-use crate::proto_conv::PointerEventExt;
-use crate::proto_conv::PopupConfigureExt;
-use crate::proto_conv::ToplevelConfigureExt;
 use crate::client::pointer_coalescer::PointerCoalesceContext;
-use crate::proto_conv::OutputInfoExt;
 use crate::client::server_handlers::is_resize_edge_cursor;
 use crate::client::subsurface;
 use crate::client::sync_and_commit_toplevel_border_if_changed;
 use crate::client::window_border::BorderSyncContext;
-use wprs_protocol::file_dnd;
-use wprs_protocol::constants::WAN_CONSTRAINED_MIN_RTT;
+use crate::client::xdg_shell::HostToplevelDecorationData;
 use crate::local_dmabuf::DmabufV3SyncData;
 use crate::local_dmabuf::HostDmabufParamsData;
 use crate::local_dmabuf::HostDmabufParamsFactoryData;
 use crate::local_dmabuf::HostSyncobjManager;
 use crate::local_dmabuf::host_caps_from_dmabuf_feedback;
 use crate::local_dmabuf::host_caps_from_v3_modifiers;
+use crate::local_dmabuf::surface_feedback_from_dmabuf_feedback;
+use crate::proto_conv::FromSctk;
+use crate::proto_conv::OutputInfoExt;
+use crate::proto_conv::PointerEventExt;
+use crate::proto_conv::PopupConfigureExt;
+use crate::proto_conv::ToplevelConfigureExt;
+use crate::xdg_session_protocol::client::xdg_session_manager_v1::XdgSessionManagerV1;
+use crate::xdg_session_protocol::client::xdg_session_v1;
+use crate::xdg_session_protocol::client::xdg_session_v1::XdgSessionV1;
+use crate::xdg_session_protocol::client::xdg_toplevel_session_v1;
+use crate::xdg_session_protocol::client::xdg_toplevel_session_v1::XdgToplevelSessionV1;
+use wprs_protocol::args;
+use wprs_protocol::constants::WAN_CONSTRAINED_MIN_RTT;
+use wprs_protocol::file_dnd;
 use wprs_protocol::prelude::*;
 use wprs_protocol::selection;
 use wprs_protocol::selection::HostSelectionBackend;
@@ -197,6 +215,9 @@ use wprs_protocol::serialization::Event;
 use wprs_protocol::serialization::SendType;
 use wprs_protocol::serialization::wayland;
 use wprs_protocol::serialization::wayland::ClientSurface;
+use wprs_protocol::serialization::wayland::CursorImage;
+use wprs_protocol::serialization::wayland::CursorImageStatus;
+use wprs_protocol::serialization::wayland::CursorShape;
 use wprs_protocol::serialization::wayland::DataDestinationEvent;
 use wprs_protocol::serialization::wayland::DataEvent;
 use wprs_protocol::serialization::wayland::DataSourceEvent;
@@ -205,11 +226,11 @@ use wprs_protocol::serialization::wayland::KeyInner;
 use wprs_protocol::serialization::wayland::KeyState;
 use wprs_protocol::serialization::wayland::KeyboardEvent;
 use wprs_protocol::serialization::wayland::MAX_ACTIVATION_TOKEN_LEN;
-use wprs_protocol::serialization::wayland::RawModifiers as SerRawModifiers;
 use wprs_protocol::serialization::wayland::Output;
 use wprs_protocol::serialization::wayland::OutputEvent;
 use wprs_protocol::serialization::wayland::OutputInfo;
 use wprs_protocol::serialization::wayland::PointerConstraintEvent;
+use wprs_protocol::serialization::wayland::RawModifiers as SerRawModifiers;
 use wprs_protocol::serialization::wayland::RepeatInfo as SerRepeatInfo;
 use wprs_protocol::serialization::wayland::SelectionKind;
 use wprs_protocol::serialization::wayland::SurfaceEvent;
@@ -217,22 +238,13 @@ use wprs_protocol::serialization::wayland::SurfaceEventPayload::OutputsChanged;
 use wprs_protocol::serialization::wayland::SurfaceEventPayload::PreferredFractionalScale;
 use wprs_protocol::serialization::wayland::WlSurfaceId;
 use wprs_protocol::serialization::wayland::sanitize_activation_token;
+use wprs_protocol::serialization::xdg_shell::DecorationMode;
 use wprs_protocol::serialization::xdg_shell::PopupConfigure;
 use wprs_protocol::serialization::xdg_shell::PopupEvent;
 use wprs_protocol::serialization::xdg_shell::ToplevelClose;
 use wprs_protocol::serialization::xdg_shell::ToplevelConfigure;
 use wprs_protocol::serialization::xdg_shell::ToplevelEvent;
 use wprs_protocol::time::BootTime;
-use crate::local_dmabuf::surface_feedback_from_dmabuf_feedback;
-use wprs_protocol::serialization::wayland::CursorImage;
-use wprs_protocol::serialization::wayland::CursorImageStatus;
-use wprs_protocol::serialization::wayland::CursorShape;
-use wprs_protocol::serialization::xdg_shell::DecorationMode;
-use crate::xdg_session_protocol::client::xdg_session_manager_v1::XdgSessionManagerV1;
-use crate::xdg_session_protocol::client::xdg_session_v1;
-use crate::xdg_session_protocol::client::xdg_session_v1::XdgSessionV1;
-use crate::xdg_session_protocol::client::xdg_toplevel_session_v1;
-use crate::xdg_session_protocol::client::xdg_toplevel_session_v1::XdgToplevelSessionV1;
 
 impl WprsClientState {
     pub(crate) fn send_surface_outputs(&self, surface: &WlSurface) {
@@ -506,6 +518,9 @@ impl OutputHandler for WprsClientState {
             warn!("Ignoring new_output with missing SCTK OutputInfo or modes.");
             return;
         };
+        if let Some(pres) = self.globals.presentation.as_ref() {
+            pres.reset_probe_throttle();
+        }
         self.serializer
             .writer()
             .send(SendType::Object(Event::Output(Box::new(OutputEvent::New(
@@ -523,6 +538,9 @@ impl OutputHandler for WprsClientState {
             warn!("Ignoring update_output with missing SCTK OutputInfo or modes.");
             return;
         };
+        if let Some(pres) = self.globals.presentation.as_ref() {
+            pres.reset_probe_throttle();
+        }
         self.serializer
             .writer()
             .send(SendType::Object(Event::Output(Box::new(
@@ -1937,6 +1955,10 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpAlp
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpAlphaModifierSurfaceV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpTearingControlManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpTearingControlV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFifoManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFifoV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpCommitTimingManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpCommitTimerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtBackgroundEffectSurfaceV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
@@ -2087,6 +2109,9 @@ impl ProvidesRegistryState for WprsClientState {
         SeatState,
         HostAlphaModifierManager,
         HostTearingControlManager,
+        HostPresentation,
+        HostFifoManager,
+        HostCommitTimingManager,
         HostBackgroundEffectManager,
         HostSyncobjManager,
         HostPointerGesturesManager,
@@ -2455,6 +2480,61 @@ impl Dispatch<XxToplevelSessionV1, HostXdgToplevelSessionData> for WprsClientSta
     ) {
         if matches!(event, xx_toplevel_session_v1::Event::Restored { .. }) {
             state.on_host_toplevel_session_restored(HostToplevelSessionProxyRef::Xx(proxy), *data);
+        }
+    }
+}
+
+impl Dispatch<WpPresentation, ()> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        _proxy: &WpPresentation,
+        event: wp_presentation::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.on_host_presentation_clock_id(clk_id);
+        }
+    }
+}
+
+impl Dispatch<WpPresentationFeedback, HostPresentationFeedbackData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        _proxy: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        data: &HostPresentationFeedbackData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::SyncOutput { output } => {
+                data.set_sync_output(output);
+            },
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                seq_hi: _,
+                seq_lo: _,
+                flags,
+            } => {
+                let flags_raw = match flags {
+                    WEnum::Value(value) => value.bits(),
+                    WEnum::Unknown(raw) => raw,
+                };
+                state.on_host_presentation_presented(
+                    data, tv_sec_hi, tv_sec_lo, tv_nsec, refresh, flags_raw,
+                );
+            },
+            wp_presentation_feedback::Event::Discarded => {
+                state.on_host_presentation_discarded(data);
+            },
+            _ => {},
         }
     }
 }

@@ -15,6 +15,7 @@
 //! Handlers for events from Smithay.
 
 mod cursor_shape;
+pub(crate) mod fifo_commit_timing;
 #[cfg(test)]
 mod fixes_tests;
 pub(crate) mod idle_inhibit;
@@ -22,6 +23,8 @@ pub(crate) mod idle_notify;
 pub(crate) mod keyboard_shortcuts_inhibit;
 pub(crate) mod pointer_constraints;
 mod pointer_warp;
+#[cfg(test)]
+mod presentation_tests;
 mod seat;
 pub(crate) mod session_management;
 mod surface;
@@ -45,6 +48,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 pub use cursor_shape::WprsCursorShapeManagerState;
+pub use fifo_commit_timing::CommitTimingManagerState;
+pub use fifo_commit_timing::FifoManagerState;
 pub use idle_inhibit::IdleInhibitManagerState;
 pub use idle_notify::IdleNotifyManagerState;
 pub use keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitManagerState;
@@ -110,7 +115,7 @@ use crate::server::dmabuf::WprsSyncobjState;
 
 pub struct ClientState {
     id: serialization::ClientId,
-    compositor_state: CompositorClientState,
+    pub(crate) compositor_state: CompositorClientState,
     pub writer: SerializerWriter<Request>,
     disconnected: AtomicBool,
     dead_clients: Option<(Arc<Mutex<Vec<BackendClientId>>>, Ping)>,

@@ -701,6 +701,8 @@ fn test_sync_subsurface_role() {
         viewport_state: None,
         content_type: ContentType::None,
         presentation_hint: wprs_protocol::serialization::wayland::PresentationHint::Vsync,
+        fifo: wprs_protocol::serialization::wayland::FifoCommitState::default(),
+        commit_timing_delay_ns: None,
         alpha_multiplier: None,
         blur_region: None,
         xdg_surface_state: None,

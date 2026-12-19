@@ -829,7 +829,11 @@ pub struct LinkEstimator {
     last_wire_bytes: Option<u64>,
     last_sent_at: Option<Instant>,
     last_ack_at: Option<Instant>,
+    last_encode_time: Duration,
     last_decode_time: Duration,
+    /// Asymmetric rolling `encode + one-way net + decode` pipeline budget
+    /// (fast-up / slow-decay) replacing hardcoded lead-time constants.
+    frame_pipeline_budget: Option<Duration>,
     rtt_trendline: TrendlineEstimator,
     owd_tracker: OwdTracker,
     last_bandwidth_usage: BandwidthUsage,
@@ -881,7 +885,9 @@ impl LinkEstimator {
             last_wire_bytes: None,
             last_sent_at: None,
             last_ack_at: None,
+            last_encode_time: Duration::ZERO,
             last_decode_time: Duration::ZERO,
+            frame_pipeline_budget: None,
             rtt_trendline: TrendlineEstimator::default(),
             owd_tracker: OwdTracker::default(),
             last_bandwidth_usage: BandwidthUsage::Normal,
@@ -1280,6 +1286,72 @@ impl LinkEstimator {
             self.target_framerate_hz
         } else {
             self.base_framerate_hz
+        }
+    }
+
+    /// Returns the current rolling minimum network RTT, if observed.
+    #[inline]
+    pub fn min_rtt(&self) -> Option<Duration> {
+        self.min_rtt.min_rtt()
+    }
+
+    /// Records the latest server-side frame encode duration into the asymmetric
+    /// `encode + net + decode` pipeline budget.
+    pub fn record_encode_duration(&mut self, encode_time: Duration) {
+        self.last_encode_time = encode_time;
+        if let Some(min_rtt) = self.min_rtt.min_rtt() {
+            let sample = encode_time
+                .saturating_add(min_rtt / 2)
+                .saturating_add(self.last_decode_time);
+            self.update_frame_pipeline_budget(sample);
+        }
+    }
+
+    fn update_frame_pipeline_budget(&mut self, sample: Duration) {
+        // Fast-up (50%) / slow-decay (5%) asymmetric sawtooth EWMA so sudden
+        // heavy frames immediately increase lead time while transient light
+        // frames do not drop lead time prematurely and miss the next vblank.
+        const FAST_UP_ALPHA: f64 = 0.50;
+        const SLOW_DECAY_ALPHA: f64 = 0.05;
+        const MAX_TRACKED_BUDGET: Duration = Duration::from_millis(50);
+
+        let clamped = sample.min(MAX_TRACKED_BUDGET);
+        self.frame_pipeline_budget = Some(match self.frame_pipeline_budget {
+            None => clamped,
+            Some(prev) => {
+                let alpha = if clamped > prev {
+                    FAST_UP_ALPHA
+                } else {
+                    SLOW_DECAY_ALPHA
+                };
+                Duration::from_secs_f64(
+                    prev.as_secs_f64() * (1.0 - alpha) + clamped.as_secs_f64() * alpha,
+                )
+            },
+        });
+    }
+
+    /// Returns the measured rolling asymmetric `encode + net + decode`
+    /// pipeline budget, or `None` before any frame delivery sample arrives.
+    #[inline]
+    pub fn frame_pipeline_budget(&self) -> Option<Duration> {
+        self.frame_pipeline_budget
+    }
+
+    /// Returns the `wl_surface.frame` lead time before each virtual vblank,
+    /// derived from the asymmetric rolling `encode + net + decode` budget
+    /// (clamped to `[0.5 ms, period / 2]`), or `fallback` before any delivery
+    /// sample has arrived.
+    #[inline]
+    pub fn frame_lead_time(&self, period: Duration, fallback: Duration) -> Duration {
+        const MIN_LEAD_TIME: Duration = Duration::from_micros(500);
+        if period.is_zero() {
+            return Duration::ZERO;
+        }
+        let half_period = period / 2;
+        match self.frame_pipeline_budget {
+            Some(budget) => budget.clamp(MIN_LEAD_TIME.min(half_period), half_period),
+            None => fallback.min(half_period),
         }
     }
 
@@ -1777,6 +1849,12 @@ impl LinkEstimator {
         self.last_sent_at = Some(effective_sent_at);
         self.last_ack_at = Some(now);
         self.last_decode_time = sample.client_decode_time;
+        let one_way_net = (min_rtt / 2).saturating_add(queue_delay);
+        let pipeline_sample = self
+            .last_encode_time
+            .saturating_add(one_way_net)
+            .saturating_add(sample.client_decode_time);
+        self.update_frame_pipeline_budget(pipeline_sample);
 
         let max_in_flight = self.max_in_flight_frames();
         self.update_fast_link_on_sample(sample, queue_delay, max_in_flight);

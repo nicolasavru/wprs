@@ -6877,6 +6877,8 @@ fn make_client_surface_state(
         viewport_state: None,
         content_type: wayland::ContentType::None,
         presentation_hint: wayland::PresentationHint::Vsync,
+        fifo: wayland::FifoCommitState::default(),
+        commit_timing_delay_ns: None,
         alpha_multiplier: None,
         blur_region: None,
         xdg_surface_state: None,

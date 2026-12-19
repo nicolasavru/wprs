@@ -4004,6 +4004,110 @@ fn test_validate_archived_rejects_invalid_log_level_wire_messages() {
     }
 }
 
+#[test]
+fn test_validate_archived_presentation_feedback_and_commit_timing() {
+    let valid_fb = Event::OutputPresentationFeedback(wayland::OutputPresentationFeedback {
+        output_id: 7,
+        tv_sec: 1234,
+        tv_nsec: 999_999_999,
+        refresh_ns: 16_666_667,
+        age_ns: 120_000,
+        flags: 0,
+    });
+    let bytes = rkyv::to_bytes::<RancorError>(&valid_fb).unwrap();
+    assert_eq!(deserialize_object::<Event>(&bytes).unwrap(), valid_fb);
+
+    // VRR `refresh_ns == 0` is valid.
+    let vrr_fb = Event::OutputPresentationFeedback(wayland::OutputPresentationFeedback {
+        output_id: 7,
+        tv_sec: 1234,
+        tv_nsec: 0,
+        refresh_ns: 0,
+        age_ns: 0,
+        flags: 0,
+    });
+    let bytes = rkyv::to_bytes::<RancorError>(&vrr_fb).unwrap();
+    assert_eq!(deserialize_object::<Event>(&bytes).unwrap(), vrr_fb);
+
+    // `tv_nsec >= 1_000_000_000` must be rejected cleanly on the wire (46.3.A).
+    for bad_nsec in [1_000_000_000u32, 1_000_000_001, u32::MAX] {
+        let invalid_fb = Event::OutputPresentationFeedback(wayland::OutputPresentationFeedback {
+            output_id: 7,
+            tv_sec: 1234,
+            tv_nsec: bad_nsec,
+            refresh_ns: 16_666_667,
+            age_ns: 0,
+            flags: 0,
+        });
+        assert!(!match invalid_fb {
+            Event::OutputPresentationFeedback(fb) => fb.has_valid_timestamp(),
+            _ => unreachable!(),
+        });
+        let bytes = rkyv::to_bytes::<RancorError>(&invalid_fb).unwrap();
+        assert!(
+            deserialize_object::<Event>(&bytes).is_err(),
+            "tv_nsec={bad_nsec} must be rejected"
+        );
+    }
+
+    // Coalescing replaces older sample on the same output and preserves distinct outputs.
+    let mut coalesced = valid_fb;
+    assert!(coalesced.try_coalesce(vrr_fb.clone()).is_ok());
+    assert_eq!(coalesced, vrr_fb);
+    let other_out = Event::OutputPresentationFeedback(wayland::OutputPresentationFeedback {
+        output_id: 9,
+        tv_sec: 1235,
+        tv_nsec: 500,
+        refresh_ns: 8_333_333,
+        age_ns: 50,
+        flags: 0,
+    });
+    assert!(coalesced.try_coalesce(other_out).is_err());
+
+    // `clone_without_buffer` clears one-shot `fifo` and `commit_timing_delay_ns`.
+    let mut surface_state = wayland::SurfaceState::new(ClientId(1), wayland::WlSurfaceId(2), None);
+    surface_state.fifo = wayland::FifoCommitState {
+        set_barrier: true,
+        wait_barrier: true,
+    };
+    surface_state.commit_timing_delay_ns = Some(wayland::MAX_COMMIT_TIMING_DELAY_NS);
+    let cloned = surface_state.clone_without_buffer();
+    assert!(cloned.fifo.is_empty());
+    assert_eq!(cloned.commit_timing_delay_ns, None);
+}
+
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_validate_archived_rejects_oversized_commit_timing_delay() {
+    let mut valid_state = wayland::SurfaceState::new(ClientId(1), wayland::WlSurfaceId(2), None);
+    valid_state.fifo = wayland::FifoCommitState {
+        set_barrier: true,
+        wait_barrier: false,
+    };
+    valid_state.commit_timing_delay_ns = Some(wayland::MAX_COMMIT_TIMING_DELAY_NS);
+    let valid_req = Request::Surface(wayland::SurfaceRequest {
+        surface: wayland::ClientSurface {
+            client: ClientId(1),
+            surface: wayland::WlSurfaceId(2),
+        },
+        payload: wayland::SurfaceRequestPayload::Commit(Box::new(valid_state.clone())),
+    });
+    let bytes = rkyv::to_bytes::<RancorError>(&valid_req).unwrap();
+    assert_eq!(deserialize_object::<Request>(&bytes).unwrap(), valid_req);
+
+    let mut oversized_state = valid_state;
+    oversized_state.commit_timing_delay_ns = Some(wayland::MAX_COMMIT_TIMING_DELAY_NS + 1);
+    let bad_req = Request::Surface(wayland::SurfaceRequest {
+        surface: wayland::ClientSurface {
+            client: ClientId(1),
+            surface: wayland::WlSurfaceId(2),
+        },
+        payload: wayland::SurfaceRequestPayload::Commit(Box::new(oversized_state)),
+    });
+    let bytes = rkyv::to_bytes::<RancorError>(&bad_req).unwrap();
+    assert!(deserialize_object::<Request>(&bytes).is_err());
+}
+
 #[derive(Debug)]
 struct MockWaitCloseHandle {
     peer_code: Mutex<Option<u32>>,

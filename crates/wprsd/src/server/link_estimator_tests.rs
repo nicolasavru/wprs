@@ -466,6 +466,77 @@ fn test_adaptive_framerate_and_frame_callback_pacing() {
 }
 
 #[test]
+fn test_rolling_asymmetric_frame_pipeline_budget_and_lead_time() {
+    let t0 = Instant::now();
+    let mut est = LinkEstimator::new(
+        AdaptiveHybridConfig::default(),
+        CompressionMode::hybrid_default(),
+        8,
+        60,
+        3,
+    );
+    let period_60 = FramerateSetting::frame_interval_for_hz(60);
+    let period_240 = FramerateSetting::frame_interval_for_hz(240);
+    let fallback = Duration::from_millis(4);
+
+    // Before any delivery sample, falls back to `min(fallback, period / 2)`.
+    assert_eq!(est.frame_pipeline_budget(), None);
+    assert_eq!(est.frame_lead_time(period_60, fallback), fallback);
+    assert_eq!(est.frame_lead_time(period_240, fallback), period_240 / 2);
+    assert_eq!(
+        est.frame_lead_time(Duration::ZERO, fallback),
+        Duration::ZERO
+    );
+
+    // First sample seeds `encode (1 ms) + one-way net (1 ms) + decode (1 ms) = 3 ms`.
+    est.record_encode_duration(Duration::from_millis(1));
+    let mut s1 = FrameDeliverySample::new(t0, t0 + Duration::from_millis(3), 100_000, 1);
+    s1.client_decode_time = Duration::from_millis(1);
+    est.record_delivery(s1);
+    let b1 = est.frame_pipeline_budget().expect("budget seeded");
+    assert_eq!(b1, Duration::from_millis(3));
+    assert_eq!(
+        est.frame_lead_time(period_60, fallback),
+        Duration::from_millis(3)
+    );
+
+    // Spike (`encode 4ms + net 1ms + decode 2ms = 7ms`) rises fast (+50% = 5ms).
+    est.record_encode_duration(Duration::from_millis(4));
+    let mut s2 = FrameDeliverySample::new(
+        t0 + Duration::from_millis(20),
+        t0 + Duration::from_millis(24),
+        100_000,
+        1,
+    );
+    s2.client_decode_time = Duration::from_millis(2);
+    est.record_delivery(s2);
+    let b2 = est.frame_pipeline_budget().unwrap();
+    assert!(
+        b2 >= Duration::from_millis(5),
+        "fast-up must jump toward spike, got {b2:?}"
+    );
+
+    // Single light frame (`0.5ms`) decays slowly (~5%), staying well above 4ms.
+    est.record_encode_duration(Duration::from_micros(200));
+    let mut s3 = FrameDeliverySample::new(
+        t0 + Duration::from_millis(40),
+        t0 + Duration::from_millis(41),
+        100_000,
+        1,
+    );
+    s3.client_decode_time = Duration::from_micros(200);
+    est.record_delivery(s3);
+    let b3 = est.frame_pipeline_budget().unwrap();
+    assert!(
+        b3 < b2 && b3 > Duration::from_millis(4),
+        "slow-decay must preserve headroom after spike: b2={b2:?}, b3={b3:?}"
+    );
+
+    // Lead time is always clamped strictly to `<= period / 2` (even at 240 Hz).
+    assert_eq!(est.frame_lead_time(period_240, fallback), period_240 / 2);
+}
+
+#[test]
 fn test_degraded_quads_selective_tracking_copy_rect_and_coalescing() {
     let mut dq = DegradedQuads::default();
     assert!(dq.is_empty());
