@@ -348,12 +348,14 @@ fn count_open_fds_matching_inode(target: BorrowedFd<'_>) -> usize {
     use std::os::unix::fs::MetadataExt;
 
     let target_stat = nix::sys::stat::fstat(target).expect("fstat on probe fd must succeed");
+    #[allow(clippy::useless_conversion)]
+    let target_ino = u64::from(target_stat.st_ino);
     std::fs::read_dir("/proc/self/fd")
         .expect("reading /proc/self/fd must work on Linux")
         .filter_map(Result::ok)
         .filter(|entry| {
             std::fs::metadata(entry.path())
-                .is_ok_and(|m| m.dev() == target_stat.st_dev && m.ino() == target_stat.st_ino)
+                .is_ok_and(|m| m.dev() == target_stat.st_dev && m.ino() == target_ino)
         })
         .count()
 }
@@ -388,7 +390,7 @@ fn test_seqpacket_multiplexed_dmabuf_planes_timeline_and_shm_interleaved() {
                 make_memfd_with_bytes(c"wprs-test-plane", bytes.as_bytes())
             })
             .collect();
-        let expected_inos: Vec<u64> = fds
+        let expected_inos: Vec<_> = fds
             .iter()
             .map(|fd| stat::fstat(fd).unwrap().st_ino)
             .collect();

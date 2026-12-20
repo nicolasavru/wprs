@@ -110,8 +110,14 @@ pub struct SerialMap {
 }
 
 impl SerialMap {
+    #[cfg(not(miri))]
     const PRUNE_THRESHOLD: usize = 2000;
+    #[cfg(miri)]
+    const PRUNE_THRESHOLD: usize = 64;
+    #[cfg(not(miri))]
     const PRUNE_AGE: u32 = 1000;
+    #[cfg(miri)]
+    const PRUNE_AGE: u32 = 32;
 
     pub fn new() -> Self {
         Self {

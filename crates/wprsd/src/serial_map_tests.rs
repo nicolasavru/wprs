@@ -159,10 +159,10 @@ fn test_serial_map_prune_wraparound_post_zero_evicts_stale_pre_wrap() {
     let client = ClientId(9);
     let threshold = SerialMap::PRUNE_THRESHOLD as u32;
     let prune_age = SerialMap::PRUNE_AGE;
-    let post_zero = 500u32;
+    let post_zero = prune_age / 2;
     let start = post_zero.wrapping_sub(threshold);
 
-    // Insert 2001 consecutive wrapping serials ending at `last_serial == 500`.
+    // Insert `threshold + 1` consecutive wrapping serials ending at `post_zero`.
     for offset in 0..=threshold {
         let s = start.wrapping_add(offset);
         map.insert_with_server_serial(s, client, SerialKind::KeyboardEnter, offset);

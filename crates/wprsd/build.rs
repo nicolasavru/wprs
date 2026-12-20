@@ -122,12 +122,21 @@ fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=src/svt_av1_shim.c");
     println!("cargo:rerun-if-env-changed=SVT_AV1_SOURCE");
     println!("cargo:rerun-if-env-changed=SVT_AV1_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=SVT_AV1_INCLUDE_DIR");
 
+    let explicit_source = env::var("SVT_AV1_SOURCE").as_deref() == Ok("explicit");
     let svt_src = hwcodec_svt_av1_src::source_dir();
-    let svt_api_dir = svt_src.join("Source/API");
+    let svt_api_dir = if explicit_source
+        && let Ok(include_dir) = env::var("SVT_AV1_INCLUDE_DIR")
+        && !include_dir.is_empty()
+    {
+        PathBuf::from(include_dir)
+    } else {
+        svt_src.join("Source/API")
+    };
     if !svt_api_dir.join("EbSvtAv1Enc.h").is_file() {
         return Err(format!(
-            "missing <EbSvtAv1Enc.h> in bundled SVT-AV1 source ({})",
+            "missing <EbSvtAv1Enc.h> in SVT-AV1 include directory ({})",
             svt_api_dir.display()
         )
         .into());
@@ -148,7 +157,7 @@ fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
     apply_shim_sanitizer(&mut shim, sanitizer);
     shim.compile("wprs_svt_av1_shim");
 
-    if env::var("SVT_AV1_SOURCE").as_deref() == Ok("explicit") {
+    if explicit_source {
         if let Ok(lib_dir) = env::var("SVT_AV1_LIB_DIR") {
             println!("cargo:rustc-link-search=native={lib_dir}");
         }
@@ -160,6 +169,7 @@ fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
     let svt_bin_dir = out_dir.join("svt_bin");
     let mut cmake_cfg = cmake::Config::new(&svt_src);
     cmake_cfg
+        .env("DESTDIR", "")
         .profile("Release")
         .define("RTC_BUILD", "OFF")
         .define("BUILD_SHARED_LIBS", "OFF")
@@ -173,6 +183,9 @@ fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
         .define("CMAKE_ARCHIVE_OUTPUT_DIRECTORY", &svt_bin_dir)
         .define("CMAKE_LIBRARY_OUTPUT_DIRECTORY", &svt_bin_dir)
         .define("CMAKE_RUNTIME_OUTPUT_DIRECTORY", &svt_bin_dir);
+    if sanitizer == ShimSanitizer::Thread {
+        cmake_cfg.define("SANITIZER", "Thread");
+    }
     for &(key, val) in SVT_AV1_DEFINES {
         cmake_cfg.cflag(format!("-D{key}={val}"));
     }

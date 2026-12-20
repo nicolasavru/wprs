@@ -48,6 +48,15 @@ jobs:
           cargo test -p speshka --locked --no-default-features --features encode,jpeg
           cargo test -p speshka --locked --no-default-features --features decode,jpeg
           cargo test -p speshka --locked --no-default-features --features decode,pure-rust-decode
+      - name: Check intermediate Cargo feature combinations
+        run: |
+          cargo check -p wprsd --locked --no-default-features --features dmabuf --all-targets
+          cargo check -p wprsd --locked --no-default-features --features vulkan --all-targets
+          cargo check -p wprsd --locked --no-default-features --features av1 --all-targets
+          cargo check -p wprsc --locked --no-default-features --features av1 --all-targets
+          cargo check -p wprsc --locked --no-default-features --features vulkan --all-targets
+          cargo check -p wprsc --locked --no-default-features --features dbus --all-targets
+          cargo check -p wprs-protocol --locked --no-default-features --features quic --all-targets
       - run: cargo test --manifest-path fidofwd/Cargo.toml --locked
       - run: cargo test --manifest-path audiofwd/Cargo.toml --locked
       - run: cargo test --manifest-path audiofwd/Cargo.toml --locked --all-features
@@ -218,13 +227,15 @@ jobs:
           cargo +nightly build --workspace --locked --target x86_64-unknown-linux-gnu --bins --all-features
           cargo +nightly test --workspace --locked --target x86_64-unknown-linux-gnu --lib --all-features
           cargo +nightly test -p wprs-e2e --locked --target x86_64-unknown-linux-gnu --test e2e -- --test-threads=4
-      - name: LSan (non-Wayland-backend unit tests & C shims)
+          cargo +nightly test -p wprs-e2e --locked --target x86_64-unknown-linux-gnu --test video_roundtrip
+          cargo +nightly test -p wprs-web-proxy --locked --target x86_64-unknown-linux-gnu --test multi_user_e2e
+      - name: LSan (non-Wayland-backend unit tests, companions & C shims)
         env:
           RUSTFLAGS: "-C target-cpu=x86-64-v3 -Z sanitizer=address --cfg=rustix_use_libc"
           ASAN_OPTIONS: "detect_leaks=1:symbolize=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          cargo +nightly test -p speshka -p wprs-protocol -p wprs-replay --locked --target x86_64-unknown-linux-gnu --lib
+          cargo +nightly test -p speshka -p wprs-protocol -p wprs-replay -p wprs-web-session -p wprs-web-proxy -p wprsc-web --locked --target x86_64-unknown-linux-gnu --lib
           cargo +nightly test -p wprsd --locked --target x86_64-unknown-linux-gnu --lib -- \
             --skip server:: \
             --skip compositor_utils::tests::sigbus_tests::
@@ -234,6 +245,9 @@ jobs:
             server::encode_worker::
           cargo +nightly test -p wprsc --locked --target x86_64-unknown-linux-gnu --lib -- \
             --skip client::
+          cargo +nightly test --manifest-path fidofwd/Cargo.toml --locked --target x86_64-unknown-linux-gnu --lib
+          cargo +nightly test --manifest-path audiofwd/Cargo.toml --locked --all-features --target x86_64-unknown-linux-gnu --lib
+          cargo +nightly test --manifest-path shellfwd/Cargo.toml --locked --target x86_64-unknown-linux-gnu --lib
 
   miri:
     name: Miri (${{ matrix.cfg.label }}, ${{ matrix.shard.name }})
@@ -298,15 +312,21 @@ jobs:
           case "${{ matrix.shard.name }}" in
             core-proto)
               cargo +nightly miri test -p speshka --locked --target ${{ matrix.cfg.target }} --lib -- --skip filtering::
+              cargo +nightly miri test -p speshka --locked --no-default-features --features pure-rust-decode --target ${{ matrix.cfg.target }} --lib pure_rust_decode
               cargo +nightly miri test -p wprs-protocol --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-replay --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-web-session --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-web-proxy --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprsc-web --locked --target ${{ matrix.cfg.target }} --lib
+              if [ "${{ matrix.cfg.label }}" = "x86_64-baseline" ]; then
+                cargo +nightly miri test --manifest-path fidofwd/Cargo.toml --locked --target ${{ matrix.cfg.target }} --lib
+                cargo +nightly miri test --manifest-path audiofwd/Cargo.toml --locked --target ${{ matrix.cfg.target }} --lib
+                cargo +nightly miri test --manifest-path shellfwd/Cargo.toml --locked --target ${{ matrix.cfg.target }} --lib
+              fi
               ;;
             core-wayland)
-              cargo +nightly miri test -p wprsd --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
-              cargo +nightly miri test -p wprsc --locked --no-default-features --features av1,dbus --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprsd --locked --no-default-features --features av1,vulkan --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprsc --locked --no-default-features --features av1,dbus,vulkan --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p xwayland-xdg-shell --locked --no-default-features --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-shadow --locked --target ${{ matrix.cfg.target }} --lib
               ;;
@@ -331,15 +351,21 @@ jobs:
           case "${{ matrix.shard.name }}" in
             core-proto)
               cargo +nightly miri test -p speshka --locked --target ${{ matrix.cfg.target }} --lib -- --skip filtering::
+              cargo +nightly miri test -p speshka --locked --no-default-features --features pure-rust-decode --target ${{ matrix.cfg.target }} --lib pure_rust_decode
               cargo +nightly miri test -p wprs-protocol --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-replay --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-web-session --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-web-proxy --locked --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprsc-web --locked --target ${{ matrix.cfg.target }} --lib
+              if [ "${{ matrix.cfg.label }}" = "x86_64-baseline" ]; then
+                cargo +nightly miri test --manifest-path fidofwd/Cargo.toml --locked --target ${{ matrix.cfg.target }} --lib
+                cargo +nightly miri test --manifest-path audiofwd/Cargo.toml --locked --target ${{ matrix.cfg.target }} --lib
+                cargo +nightly miri test --manifest-path shellfwd/Cargo.toml --locked --target ${{ matrix.cfg.target }} --lib
+              fi
               ;;
             core-wayland)
-              cargo +nightly miri test -p wprsd --locked --no-default-features --features av1 --target ${{ matrix.cfg.target }} --lib
-              cargo +nightly miri test -p wprsc --locked --no-default-features --features av1,dbus --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprsd --locked --no-default-features --features av1,vulkan --target ${{ matrix.cfg.target }} --lib
+              cargo +nightly miri test -p wprsc --locked --no-default-features --features av1,dbus,vulkan --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p xwayland-xdg-shell --locked --no-default-features --target ${{ matrix.cfg.target }} --lib
               cargo +nightly miri test -p wprs-shadow --locked --target ${{ matrix.cfg.target }} --lib
               ;;
@@ -429,6 +455,41 @@ jobs:
               cargo kani -Z stubbing --manifest-path shellfwd/Cargo.toml --lib -j 2 --output-format terse
               ;;
           esac
+
+  miri-32bit:
+    name: Miri (i686 32-bit, pure-Rust core & web)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master (2026-12-10)
+        with:
+          toolchain: nightly
+          components: miri
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: miri-i686-32bit
+      # `speshka` and `wprsc-web` dev-dependencies run `zstd-sys` and
+      # `turbojpeg-sys` build scripts targeting `i686`, which invoke `gcc -m32`.
+      - name: Install 32-bit multilib build dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib g++-multilib cmake nasm
+      - name: Miri Stacked Borrows (i686-unknown-linux-gnu)
+        run: |
+          cargo +nightly miri test -p speshka --locked --no-default-features --features pure-rust-decode --target i686-unknown-linux-gnu --lib -- --skip filtering::
+          cargo +nightly miri test -p speshka --locked --no-default-features --features pure-rust-decode --target i686-unknown-linux-gnu --lib -- filtering::scroll:: filtering::decode:: filtering::tile_cache::
+          cargo +nightly miri test -p wprs-protocol --locked --target i686-unknown-linux-gnu --lib
+          cargo +nightly miri test -p wprsc-web --locked --target i686-unknown-linux-gnu --lib
+      - name: Miri Tree Borrows (i686-unknown-linux-gnu)
+        env:
+          MIRIFLAGS: "-Zmiri-tree-borrows"
+          RUSTFLAGS: "--cfg miri_tree_borrows"
+        run: |
+          cargo +nightly miri test -p speshka --locked --no-default-features --features pure-rust-decode --target i686-unknown-linux-gnu --lib -- --skip filtering::
+          cargo +nightly miri test -p speshka --locked --no-default-features --features pure-rust-decode --target i686-unknown-linux-gnu --lib -- filtering::scroll:: filtering::decode:: filtering::tile_cache::
+          cargo +nightly miri test -p wprs-protocol --locked --target i686-unknown-linux-gnu --lib
+          cargo +nightly miri test -p wprsc-web --locked --target i686-unknown-linux-gnu --lib
 
   rustfmt:
     name: cargo +nightly fmt --all -- --check

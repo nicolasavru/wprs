@@ -2268,7 +2268,7 @@ impl WithRowKernel for PackPaletteIndices<'_> {
 /// tests both epoch and key in one 64-bit load and one compare (`diff < 256`,
 /// yielding `val = diff as u8`), while `(diff >> 48) != 0` identifies an
 /// empty/stale slot and inserts write one 64-bit word (`want | val`).
-#[repr(transparent)]
+#[repr(C, align(8))]
 #[derive(Copy, Clone, Default)]
 struct ColorEntry(u64);
 

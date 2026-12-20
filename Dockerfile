@@ -58,7 +58,7 @@ RUN set -eux; \
         "https://static.rust-lang.org/rustup/archive/1.27.1/${rust_arch}/rustup-init" && \
     echo "${rustup_sha256}  rustup-init" | sha256sum --check && \
     chmod +x rustup-init && \
-    ./rustup-init -y && \
+    ./rustup-init -y --default-toolchain none --profile minimal && \
     rm -f rustup-init
 
 ENV PATH="$PATH:/root/.cargo/bin"
