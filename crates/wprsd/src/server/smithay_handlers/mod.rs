@@ -22,10 +22,10 @@ pub(crate) mod fifo_commit_timing;
 mod fixes_tests;
 pub(crate) mod idle_inhibit;
 pub(crate) mod idle_notify;
-pub(crate) mod keyboard_shortcuts_inhibit;
+pub mod keyboard_shortcuts_inhibit;
 #[cfg(test)]
 mod output_hotplug_tests;
-pub(crate) mod pointer_constraints;
+pub mod pointer_constraints;
 mod pointer_warp;
 #[cfg(test)]
 mod presentation_tests;
@@ -37,7 +37,7 @@ pub(crate) mod tablet;
 pub(crate) mod tearing_control;
 #[cfg(test)]
 mod tests;
-pub(crate) mod text_input;
+pub mod text_input;
 pub(crate) mod toplevel_icon;
 mod toplevel_tag;
 pub(crate) mod xdg_activation;

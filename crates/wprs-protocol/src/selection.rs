@@ -218,7 +218,7 @@ pub const fn active_selection_backend(
 }
 
 /// Active ownership of a single [`SelectionKind`] slot.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Eq, PartialEq, Hash)]
 pub enum SelectionOwner<L, P> {
     #[default]
     Empty,
@@ -299,7 +299,7 @@ pub enum ApplyPeerOutcome<L, P> {
 /// `wprsc`), keeping protocol invariants testable in pure Rust and allowing
 /// alternate host backends (such as data-control protocols) to plug directly
 /// into the same state machine.
-#[derive(Debug)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct SelectionCoordinator<L, P> {
     slots: [SelectionOwner<L, P>; 2],
     next_selection_id: u64,

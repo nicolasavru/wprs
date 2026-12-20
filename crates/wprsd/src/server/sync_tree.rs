@@ -15,7 +15,7 @@
 //! Server-side synchronized subsurface dirty/deferred-ancestor tracking for
 //! `wprsd`.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor;
@@ -30,23 +30,22 @@ use crate::server::FrameBackpressure;
 /// If the parent commit fails before reaching the wire, pass this back to
 /// [`SyncTreeTracker::restore_dirty`] so the already-applied synchronized
 /// children remain marked until a subsequent parent commit flushes them.
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Default, Clone, Eq, PartialEq, Hash)]
 #[must_use = "check whether dirty sync children were drained and restore on commit error"]
-pub(crate) struct DrainedDirtySync(Vec<WlSurfaceId>);
+pub struct DrainedDirtySync(Vec<WlSurfaceId>);
 
 impl DrainedDirtySync {
     #[inline]
-    pub(crate) const fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self(Vec::new())
     }
 
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    #[cfg(test)]
-    pub(crate) fn into_vec(self) -> Vec<WlSurfaceId> {
+    pub fn into_vec(self) -> Vec<WlSurfaceId> {
         self.0
     }
 }
@@ -54,19 +53,18 @@ impl DrainedDirtySync {
 /// Tracks dirty synchronized subsurfaces and deferred desynchronized ancestors
 /// for the active `wprsc` session.
 ///
-/// Owned by [`crate::server::ClientSession`] so disconnect/reconnect resets
-/// both sets atomically, and pruned on surface destruction via
-/// [`Self::remove_surface`].
-#[derive(Debug, Default)]
-pub(crate) struct SyncTreeTracker {
+/// Owned by `ClientSession` so disconnect/reconnect resets both sets
+/// atomically, and pruned on surface destruction via [`Self::remove_surface`].
+#[derive(Debug, Default, Clone, Eq, PartialEq, Hash)]
+pub struct SyncTreeTracker {
     /// Synchronized subsurfaces that sent a `Commit` to `wprsc` since their
     /// desynchronized ancestor last committed, so a bufferless parent commit
     /// still forwards `Commit(parent)` to flush them on `wprsc`.
-    dirty_sync: HashSet<WlSurfaceId>,
+    dirty_sync: BTreeSet<WlSurfaceId>,
     /// Desynchronized ancestors that committed while one or more of their
     /// effectively-synchronized descendants were deferred under backpressure,
     /// so a bufferless parent `Commit` is emitted once those descendants flush.
-    deferred_ancestors: HashSet<WlSurfaceId>,
+    deferred_ancestors: BTreeSet<WlSurfaceId>,
 }
 
 impl SyncTreeTracker {
@@ -91,7 +89,7 @@ impl SyncTreeTracker {
         }
     }
 
-    pub(crate) fn drain_dirty_descendants_in<N>(
+    pub fn drain_dirty_descendants_in<N>(
         &mut self,
         surface: &N,
         children: &impl Fn(&N) -> Vec<N>,
@@ -106,7 +104,7 @@ impl SyncTreeTracker {
         DrainedDirtySync(taken)
     }
 
-    pub(crate) fn has_deferred_sync_descendant_in<N>(
+    pub fn has_deferred_sync_descendant_in<N>(
         surface: &N,
         children: &impl Fn(&N) -> Vec<N>,
         is_sync: &impl Fn(&N) -> bool,
@@ -125,47 +123,45 @@ impl SyncTreeTracker {
         false
     }
 
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn is_dirty_sync(&self, surface_id: WlSurfaceId) -> bool {
+    pub fn is_dirty_sync(&self, surface_id: WlSurfaceId) -> bool {
         self.dirty_sync.contains(&surface_id)
     }
 
     #[inline]
-    pub(crate) fn mark_dirty_sync(&mut self, surface_id: WlSurfaceId) {
+    pub fn mark_dirty_sync(&mut self, surface_id: WlSurfaceId) {
         self.dirty_sync.insert(surface_id);
     }
 
     #[inline]
-    pub(crate) fn clear_dirty_sync(&mut self, surface_id: WlSurfaceId) {
+    pub fn clear_dirty_sync(&mut self, surface_id: WlSurfaceId) {
         self.dirty_sync.remove(&surface_id);
     }
 
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn is_deferred_ancestor(&self, surface_id: WlSurfaceId) -> bool {
+    pub fn is_deferred_ancestor(&self, surface_id: WlSurfaceId) -> bool {
         self.deferred_ancestors.contains(&surface_id)
     }
 
     #[inline]
-    pub(crate) fn mark_deferred_ancestor(&mut self, surface_id: WlSurfaceId) {
+    pub fn mark_deferred_ancestor(&mut self, surface_id: WlSurfaceId) {
         self.deferred_ancestors.insert(surface_id);
     }
 
     #[inline]
-    pub(crate) fn clear_deferred_ancestor(&mut self, surface_id: WlSurfaceId) {
+    pub fn clear_deferred_ancestor(&mut self, surface_id: WlSurfaceId) {
         self.deferred_ancestors.remove(&surface_id);
     }
 
     /// Removes `surface_id` from both dirty-sync and deferred-ancestor sets.
-    pub(crate) fn remove_surface(&mut self, surface_id: WlSurfaceId) {
+    pub fn remove_surface(&mut self, surface_id: WlSurfaceId) {
         self.dirty_sync.remove(&surface_id);
         self.deferred_ancestors.remove(&surface_id);
     }
 
     /// Restores previously drained dirty-sync marks after a failed parent
     /// commit.
-    pub(crate) fn restore_dirty(&mut self, drained: DrainedDirtySync) {
+    pub fn restore_dirty(&mut self, drained: DrainedDirtySync) {
         self.dirty_sync.extend(drained.0);
     }
 
@@ -200,7 +196,7 @@ impl SyncTreeTracker {
 
     /// Updates dirty-sync and deferred-ancestor tracking after a commit
     /// completes without error.
-    pub(crate) fn record_commit_outcome(
+    pub fn record_commit_outcome(
         &mut self,
         surface_id: WlSurfaceId,
         sync: bool,
@@ -251,8 +247,7 @@ impl SyncTreeTracker {
         }
     }
 
-    #[cfg(feature = "dmabuf")]
-    fn nearest_desync_ancestor_in<N>(
+    pub fn nearest_desync_ancestor_in<N>(
         mut ancestor: Option<N>,
         parent_of: &impl Fn(&N) -> Option<N>,
         is_sync: &impl Fn(&N) -> bool,

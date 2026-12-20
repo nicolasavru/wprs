@@ -472,7 +472,7 @@ impl CompositorHandler for WprsServerState {
             // focused pointer client.
             self.cancel_active_pointer_gesture_for_surface(surface_id);
         }
-        self.on_seat_surface_destroyed(surface);
+        self.on_seat_surface_destroyed(surface, destroyed_surface_id);
         if let Some(surface_id) = destroyed_surface_id {
             self.active_subsurfaces.remove(&surface_id);
             self.on_activation_surface_destroyed(surface_id);

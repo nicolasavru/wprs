@@ -642,7 +642,7 @@ impl OwdTracker {
 /// One completed frame round-trip measurement recorded once both
 /// `EncodeJobDone` (wire bytes) and `FrameAck` (client acknowledgement) arrive
 /// for a `frame_seq`.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct FrameDeliverySample {
     pub sent_at: Instant,
     pub ack_at: Instant,

@@ -23,7 +23,7 @@
 //! reports host feedback, propagating host VRR (`refresh == 0`), and deriving
 //! MSC (`seq`) from elapsed refresh cycles rather than per-commit counts.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::mem;
 #[cfg(not(all(target_os = "linux", not(miri))))]
@@ -44,7 +44,7 @@ pub(crate) const PRESENTATION_CLOCK_ID: u32 = libc::CLOCK_MONOTONIC as u32;
 
 /// Default refresh period in nanoseconds (60 Hz) when no host output is
 /// connected or an output reports a non-positive refresh rate.
-pub(crate) const DEFAULT_REFRESH_NS: u32 = 16_666_667;
+pub const DEFAULT_REFRESH_NS: u32 = 16_666_667;
 
 /// Maximum default `wl_surface.frame` lead time before each virtual vblank when
 /// `LinkEstimator` has not yet observed a pipeline delivery sample.
@@ -52,7 +52,7 @@ const MAX_DEFAULT_LEAD_TIME: Duration = Duration::from_millis(4);
 
 /// Maximum phase correction (`±0.25 ms`) applied per frame when slewing an
 /// output's virtual vblank grid toward host `wp_presentation` scanout phase.
-pub(crate) const MAX_PLL_SLEW_NS: i64 = 250_000;
+pub const MAX_PLL_SLEW_NS: i64 = 250_000;
 
 /// Converts an output refresh rate in millihertz (`mHz`) into the frame period
 /// in nanoseconds, rounded to the nearest nanosecond.
@@ -60,7 +60,7 @@ pub(crate) const MAX_PLL_SLEW_NS: i64 = 250_000;
 /// Falls back to [`DEFAULT_REFRESH_NS`] (60 Hz) when the rate is absent or
 /// non-positive (`<= 0`).
 #[inline]
-pub(crate) const fn refresh_ns_from_mhz(refresh_mhz: Option<i32>) -> u32 {
+pub const fn refresh_ns_from_mhz(refresh_mhz: Option<i32>) -> u32 {
     const NS_PER_KHZ_CYCLE: u64 = 1_000_000_000_000;
     match refresh_mhz {
         Some(mhz) if mhz > 0 => {
@@ -82,7 +82,7 @@ pub(crate) const fn refresh_ns_from_mhz(refresh_mhz: Option<i32>) -> u32 {
 /// timestamp (`tv_nsec < 1_000_000_000` and total nanoseconds fit in `u64`),
 /// returning total nanoseconds or `None` when out of range.
 #[inline]
-pub(crate) const fn validate_presentation_timestamp(tv_sec: u64, tv_nsec: u32) -> Option<u64> {
+pub const fn validate_presentation_timestamp(tv_sec: u64, tv_nsec: u32) -> Option<u64> {
     if tv_nsec > MAX_VALID_TV_NSEC {
         return None;
     }
@@ -121,13 +121,13 @@ pub(crate) fn monotonic_now_ns() -> u64 {
 /// Converts a `CLOCK_MONOTONIC` nanosecond timestamp into the wrapping `u32`
 /// millisecond domain used by `wl_surface.frame` callbacks.
 #[inline]
-pub(crate) const fn monotonic_ms(now_ns: u64) -> u32 {
+pub const fn monotonic_ms(now_ns: u64) -> u32 {
     (now_ns / 1_000_000) as u32
 }
 
 /// Refresh semantics carried by a [`PresentationDelivery`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum PresentationRefresh {
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub enum PresentationRefresh {
     /// Fixed refresh interval in nanoseconds (`> 0`).
     Fixed(u32),
     /// Variable refresh rate (VRR) / unknown refresh (`0` on the wire).
@@ -136,7 +136,7 @@ pub(crate) enum PresentationRefresh {
 
 impl PresentationRefresh {
     #[inline]
-    pub(crate) const fn to_smithay(self) -> Refresh {
+    pub const fn to_smithay(self) -> Refresh {
         match self {
             Self::Fixed(ns) => Refresh::Fixed(Duration::from_nanos(ns as u64)),
             Self::Unknown => Refresh::Unknown,
@@ -146,24 +146,24 @@ impl PresentationRefresh {
 
 /// Computed `wp_presentation_feedback.presented` metadata for one surface
 /// commit batch.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct PresentationDelivery {
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct PresentationDelivery {
     /// Selected host output ID for `sync_output`, or `None` when no host
     /// outputs are available.
-    pub(crate) output_id: Option<u32>,
+    pub output_id: Option<u32>,
     /// Presentation timestamp in remote `CLOCK_MONOTONIC` nanoseconds.
-    pub(crate) timestamp_ns: u64,
+    pub timestamp_ns: u64,
     /// Predicted refresh interval (`Fixed` or `Unknown` under host VRR).
-    pub(crate) refresh: PresentationRefresh,
+    pub refresh: PresentationRefresh,
     /// Monotonic per-output hardware-refresh-cycle sequence counter (MSC,
     /// starts at 1).
-    pub(crate) seq: u64,
+    pub seq: u64,
     /// `wp_presentation_feedback.kind` bitmask (`0` for server-paced
     /// presentation).
-    pub(crate) flags: u32,
+    pub flags: u32,
 }
 
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Hash)]
 struct OutputClockState {
     epoch_ns: u64,
     has_epoch: bool,
@@ -257,12 +257,12 @@ fn next_vblank_ns(epoch_ns: u64, now_ns: u64, period_ns: u64) -> u64 {
 
 /// Unified per-output phase-locked virtual vblank clock and `wp_presentation`
 /// timing state machine.
-#[derive(Debug)]
-pub(crate) struct PresentationPacer {
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub struct PresentationPacer {
     anchor_instant: Instant,
     anchor_ns: u64,
-    outputs: HashMap<Option<u32>, OutputClockState>,
-    surface_preferred_output: HashMap<WlSurfaceId, u32>,
+    outputs: BTreeMap<Option<u32>, OutputClockState>,
+    surface_preferred_output: BTreeMap<WlSurfaceId, u32>,
     last_frame_callback_ns: u64,
     global_last_presented_ns: u64,
 }
@@ -275,7 +275,7 @@ impl Default for PresentationPacer {
 
 impl PresentationPacer {
     #[inline]
-    pub(crate) fn new(epoch: Instant) -> Self {
+    pub fn new(epoch: Instant) -> Self {
         let now_instant = Instant::now();
         let now_ns = monotonic_now_ns();
         let delta_ns = u64::try_from(now_instant.saturating_duration_since(epoch).as_nanos())
@@ -285,12 +285,12 @@ impl PresentationPacer {
     }
 
     #[inline]
-    pub(crate) fn new_with_clock(anchor_instant: Instant, anchor_ns: u64) -> Self {
+    pub fn new_with_clock(anchor_instant: Instant, anchor_ns: u64) -> Self {
         Self {
             anchor_instant,
             anchor_ns,
-            outputs: HashMap::new(),
-            surface_preferred_output: HashMap::new(),
+            outputs: BTreeMap::new(),
+            surface_preferred_output: BTreeMap::new(),
             last_frame_callback_ns: 0,
             global_last_presented_ns: 0,
         }
@@ -413,7 +413,7 @@ impl PresentationPacer {
     /// association while still active (per `presentation-time.xml`), then the
     /// highest-refresh live output on which the surface is mapped, and finally
     /// the highest-refresh available output before falling back to `None`.
-    pub(crate) fn select_output(
+    pub fn select_output(
         surface_output_ids: &[u32],
         preferred_prev: Option<u32>,
         available: &[(u32, Option<i32>)],
@@ -469,7 +469,7 @@ impl PresentationPacer {
     ///
     /// Returns `false` and ignores the sample if `feedback.tv_nsec` is out of
     /// range (`>= 1_000_000_000`).
-    pub(crate) fn observe_host_presentation(
+    pub fn observe_host_presentation(
         &mut self,
         feedback: OutputPresentationFeedback,
         estimated_host_vblank_ns: u64,
@@ -502,7 +502,7 @@ impl PresentationPacer {
 
     /// Records the `CLOCK_MONOTONIC` timestamp of a fired `wl_surface.frame`
     /// callback so subsequent `presented` timestamps never precede it.
-    pub(crate) fn record_frame_callback(&mut self, now_ns: u64) {
+    pub fn record_frame_callback(&mut self, now_ns: u64) {
         self.last_frame_callback_ns = self.last_frame_callback_ns.max(now_ns);
     }
 
@@ -510,7 +510,7 @@ impl PresentationPacer {
     /// deriving `seq` from elapsed hardware refresh cycles on the selected
     /// output and draining up to `±0.25 ms` of any pending host PLL phase
     /// error.
-    pub(crate) fn present(
+    pub fn present(
         &mut self,
         surface_id: WlSurfaceId,
         surface_output_ids: &[u32],
@@ -589,27 +589,27 @@ impl PresentationPacer {
 
     /// Clears per-output sequence and VRR state and surface associations when
     /// a host output is destroyed.
-    pub(crate) fn on_output_removed(&mut self, output_id: u32) {
+    pub fn on_output_removed(&mut self, output_id: u32) {
         self.outputs.remove(&Some(output_id));
         self.surface_preferred_output
             .retain(|_, &mut id| id != output_id);
     }
 
     /// Clears a destroyed surface's output association.
-    pub(crate) fn on_surface_destroyed(&mut self, surface_id: WlSurfaceId) {
+    pub fn on_surface_destroyed(&mut self, surface_id: WlSurfaceId) {
         self.surface_preferred_output.remove(&surface_id);
     }
 }
 
 /// Presentation feedback held while a surface commit is deferred under
 /// backpressure, paused, or awaiting DMA-BUF GLES readback.
-#[derive(Debug)]
-pub(crate) struct DeferredPresentation<F> {
-    pub(crate) ready_at: Instant,
-    pub(crate) feedback: F,
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub struct DeferredPresentation<F> {
+    pub ready_at: Instant,
+    pub feedback: F,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 struct ScheduledPresentation<F> {
     token: u64,
     feedback: Option<F>,
@@ -621,8 +621,8 @@ struct ScheduledPresentation<F> {
 /// Generic over `F` so the full supersede, async-encode attach, timer fire,
 /// unmap, destroy, and disconnect lifecycle is pure Rust and verified under
 /// Miri.
-#[derive(Debug)]
-pub(crate) struct SurfacePresentationSlot<F> {
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub struct SurfacePresentationSlot<F> {
     deferred: Option<DeferredPresentation<F>>,
     scheduled: VecDeque<ScheduledPresentation<F>>,
 }
@@ -638,14 +638,14 @@ impl<F> Default for SurfacePresentationSlot<F> {
 
 impl<F> SurfacePresentationSlot<F> {
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.deferred.is_none() && self.scheduled.is_empty()
     }
 
     /// Replaces the surface's deferred feedback with `feedback` (or clears it
     /// when `None`), returning any superseded earlier feedback so its caller
     /// or RAII destructor discards it.
-    pub(crate) fn replace_deferred(&mut self, feedback: Option<F>, ready_at: Instant) -> Option<F> {
+    pub fn replace_deferred(&mut self, feedback: Option<F>, ready_at: Instant) -> Option<F> {
         let next = feedback.map(|feedback| DeferredPresentation { ready_at, feedback });
         mem::replace(&mut self.deferred, next).map(|prev| prev.feedback)
     }
@@ -654,7 +654,7 @@ impl<F> SurfacePresentationSlot<F> {
     /// surface: replaces (and returns) any prior deferred feedback only when
     /// the new commit carries feedback, preserving an earlier deferred buffer
     /// commit's feedback when the bufferless commit carries none.
-    pub(crate) fn update_deferred_bufferless(
+    pub fn update_deferred_bufferless(
         &mut self,
         feedback: Option<F>,
         ready_at: Instant,
@@ -667,7 +667,7 @@ impl<F> SurfacePresentationSlot<F> {
     }
 
     /// Takes the surface's deferred feedback when the deferred commit flushes.
-    pub(crate) fn take_deferred(&mut self) -> Option<DeferredPresentation<F>> {
+    pub fn take_deferred(&mut self) -> Option<DeferredPresentation<F>> {
         self.deferred.take()
     }
 
@@ -675,7 +675,7 @@ impl<F> SurfacePresentationSlot<F> {
     ///
     /// `feedback` is `Some(f)` for synchronous transmissions and `None` while
     /// an off-thread Phase-B encode is still running.
-    pub(crate) fn reserve_scheduled(&mut self, token: u64, feedback: Option<F>) {
+    pub fn reserve_scheduled(&mut self, token: u64, feedback: Option<F>) {
         self.scheduled
             .push_back(ScheduledPresentation { token, feedback });
     }
@@ -683,7 +683,7 @@ impl<F> SurfacePresentationSlot<F> {
     /// Attaches completed Phase-B encode feedback into an already-armed timer
     /// slot, returning `Err(feedback)` if the timer already fired or the slot
     /// was cleared.
-    pub(crate) fn attach_to_scheduled(&mut self, token: u64, feedback: F) -> Result<(), F> {
+    pub fn attach_to_scheduled(&mut self, token: u64, feedback: F) -> Result<(), F> {
         let Some(entry) = self.scheduled.iter_mut().find(|entry| entry.token == token) else {
             return Err(feedback);
         };
@@ -696,7 +696,7 @@ impl<F> SurfacePresentationSlot<F> {
     }
 
     /// Removes and returns the scheduled slot for `token` when its timer fires.
-    pub(crate) fn take_scheduled(&mut self, token: u64) -> Option<Option<F>> {
+    pub fn take_scheduled(&mut self, token: u64) -> Option<Option<F>> {
         let pos = self
             .scheduled
             .iter()
@@ -704,8 +704,23 @@ impl<F> SurfacePresentationSlot<F> {
         self.scheduled.remove(pos).map(|entry| entry.feedback)
     }
 
+    /// Drains and returns all deferred and populated scheduled feedbacks so
+    /// callers can explicitly discard them.
+    pub fn drain_all(&mut self) -> Vec<F> {
+        let mut out = Vec::new();
+        if let Some(def) = self.deferred.take() {
+            out.push(def.feedback);
+        }
+        for entry in self.scheduled.drain(..) {
+            if let Some(fb) = entry.feedback {
+                out.push(fb);
+            }
+        }
+        out
+    }
+
     /// Drops all deferred and scheduled feedbacks for this surface.
-    pub(crate) fn clear_all(&mut self) {
+    pub fn clear_all(&mut self) {
         self.deferred = None;
         self.scheduled.clear();
     }

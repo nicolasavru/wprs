@@ -146,15 +146,15 @@ impl PendingTextInputState {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct TextInputEntry<R> {
-    pub(crate) id: TextInputId,
-    pub(crate) client: ClientId,
-    pub(crate) resource: R,
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct TextInputEntry<R> {
+    pub id: TextInputId,
+    pub client: ClientId,
+    pub resource: R,
     protocol: TextInputProtocolVersion,
-    pub(crate) commit_serial: u32,
-    pub(crate) entered_surface: Option<ClientSurface>,
-    pub(crate) enabled: bool,
+    pub commit_serial: u32,
+    pub entered_surface: Option<ClientSurface>,
+    pub enabled: bool,
     committed_cursor_rectangle: Option<Rectangle<i32>>,
     pending: PendingTextInputState,
     /// Stashed `Enable` commit (or v1 `activate`) that arrived while
@@ -172,31 +172,31 @@ pub(crate) struct TextInputEntry<R> {
 /// `zwp_text_input_v3.enter` transition, plus any pre-enter `Enable` commit
 /// stashed after `wl_keyboard.enter` that is now eligible to forward.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct TextInputEnterTransition<R> {
-    pub(crate) leaves: Vec<(R, ClientSurface)>,
-    pub(crate) enters: Vec<R>,
-    pub(crate) deferred_enable: Option<TextInputRequest>,
+pub struct TextInputEnterTransition<R> {
+    pub leaves: Vec<(R, ClientSurface)>,
+    pub enters: Vec<R>,
+    pub deferred_enable: Option<TextInputRequest>,
 }
 
 /// Outcome of a `zwp_text_input_v1.activate(seat, surface)` request.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct V1ActivateOutcome {
-    pub(crate) send_enter: bool,
-    pub(crate) request: Option<TextInputRequest>,
+pub struct V1ActivateOutcome {
+    pub send_enter: bool,
+    pub request: Option<TextInputRequest>,
 }
 
 /// Outcome of a `zwp_text_input_v1.deactivate(seat)` request.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct V1DeactivateOutcome {
-    pub(crate) send_leave: bool,
-    pub(crate) request: Option<TextInputRequest>,
+pub struct V1DeactivateOutcome {
+    pub send_leave: bool,
+    pub request: Option<TextInputRequest>,
 }
 
 /// Cleanup actions returned when a focused remote `wl_surface` is destroyed.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct SurfaceDestroyedTextInput<R> {
-    pub(crate) leaves: Vec<R>,
-    pub(crate) deactivated_id: Option<TextInputId>,
+pub struct SurfaceDestroyedTextInput<R> {
+    pub leaves: Vec<R>,
+    pub deactivated_id: Option<TextInputId>,
 }
 
 /// Pure-Rust registry enforcing `zwp_text_input_v3` v1 invariants on `wprsd`:
@@ -204,8 +204,8 @@ pub(crate) struct SurfaceDestroyedTextInput<R> {
 /// state reset and incremental updates, single-active-text-input-per-seat
 /// enforcement, multi-client/multi-object `enter`/`leave` routing, and
 /// immediate teardown deactivation.
-#[derive(Debug)]
-pub(crate) struct TextInputRegistry<R> {
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct TextInputRegistry<R> {
     next_id: u64,
     focused_surface: Option<ClientSurface>,
     active_text_input: Option<TextInputId>,
@@ -213,7 +213,7 @@ pub(crate) struct TextInputRegistry<R> {
 }
 
 impl<R> TextInputRegistry<R> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             next_id: 1,
             focused_surface: None,
@@ -222,18 +222,19 @@ impl<R> TextInputRegistry<R> {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.by_id.len()
     }
 
-    pub(crate) fn focused_surface(&self) -> Option<ClientSurface> {
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    pub fn focused_surface(&self) -> Option<ClientSurface> {
         self.focused_surface
     }
 
-    pub(crate) fn active_cursor_rectangle_for(
-        &self,
-        surface_id: WlSurfaceId,
-    ) -> Option<Rectangle<i32>> {
+    pub fn active_cursor_rectangle_for(&self, surface_id: WlSurfaceId) -> Option<Rectangle<i32>> {
         let active_id = self.active_text_input?;
         let entry = self.by_id.get(&active_id)?;
         (entry.enabled
@@ -244,14 +245,22 @@ impl<R> TextInputRegistry<R> {
         .flatten()
     }
 
-    #[cfg(test)]
-    pub(crate) fn active_text_input(&self) -> Option<TextInputId> {
+    pub fn active_text_input(&self) -> Option<TextInputId> {
         self.active_text_input
     }
 
-    #[cfg(test)]
-    pub(crate) fn commit_serial(&self, id: TextInputId) -> Option<u32> {
+    pub fn commit_serial(&self, id: TextInputId) -> Option<u32> {
         self.by_id.get(&id).map(|entry| entry.commit_serial)
+    }
+
+    pub fn entry_states_sorted(&self) -> Vec<(TextInputId, Option<ClientSurface>, bool)> {
+        let mut out: Vec<_> = self
+            .by_id
+            .values()
+            .map(|e| (e.id, e.entered_surface, e.enabled))
+            .collect();
+        out.sort_unstable_by_key(|(id, _, _)| *id);
+        out
     }
 
     fn allocate_id(&mut self) -> TextInputId {
@@ -320,8 +329,7 @@ impl<R> TextInputRegistry<R> {
         assert!(prev.is_none(), "Duplicate TextInputId {id:?}");
     }
 
-    #[cfg(test)]
-    pub(crate) fn create(
+    pub fn create(
         &mut self,
         client: ClientId,
         resource: R,
@@ -332,8 +340,7 @@ impl<R> TextInputRegistry<R> {
         (id, entered)
     }
 
-    #[cfg(test)]
-    pub(crate) fn create_v1(&mut self, client: ClientId, resource: R) -> TextInputId {
+    pub fn create_v1(&mut self, client: ClientId, resource: R) -> TextInputId {
         let id = self.allocate_id();
         self.insert_allocated_v1(id, client, resource);
         id
@@ -342,7 +349,7 @@ impl<R> TextInputRegistry<R> {
     /// Per spec, `enable` resets all pending fields associated with previous
     /// `enable`, `disable`, `set_surrounding_text`, `set_text_change_cause`,
     /// `set_content_type`, and `set_cursor_rectangle` requests.
-    pub(crate) fn enable(&mut self, id: TextInputId) {
+    pub fn enable(&mut self, id: TextInputId) {
         if let Some(entry) = self.by_id.get_mut(&id) {
             entry.pending = PendingTextInputState {
                 activation: Some(PendingActivation::Enable),
@@ -352,7 +359,7 @@ impl<R> TextInputRegistry<R> {
     }
 
     /// Stages a double-buffered `disable` request and clears pending state.
-    pub(crate) fn disable(&mut self, id: TextInputId) {
+    pub fn disable(&mut self, id: TextInputId) {
         if let Some(entry) = self.by_id.get_mut(&id) {
             entry.pending = PendingTextInputState {
                 activation: Some(PendingActivation::Disable),
@@ -423,7 +430,7 @@ impl<R> TextInputRegistry<R> {
     /// `Enable` commit (and any subsequent pre-enter `Update` fields) so
     /// [`Self::on_host_enter`] replays it immediately without dropping IME
     /// activation for GTK4/Qt6 clients.
-    pub(crate) fn commit_with_kbd_focus(
+    pub fn commit_with_kbd_focus(
         &mut self,
         id: TextInputId,
         can_forward: bool,
@@ -526,12 +533,7 @@ impl<R> TextInputRegistry<R> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn commit(
-        &mut self,
-        id: TextInputId,
-        can_forward: bool,
-    ) -> Option<TextInputRequest> {
+    pub fn commit(&mut self, id: TextInputId, can_forward: bool) -> Option<TextInputRequest> {
         self.commit_with_kbd_focus(id, can_forward, None)
     }
 
@@ -715,7 +717,7 @@ impl<R> TextInputRegistry<R> {
 
     /// Removes `id` (idempotently), returning `true` when it was the active
     /// enabled text input and `wprsc` must disable the host IME.
-    pub(crate) fn destroy(&mut self, id: TextInputId) -> bool {
+    pub fn destroy(&mut self, id: TextInputId) -> bool {
         let removed = self.by_id.remove(&id);
         let was_active = self.active_text_input == Some(id);
         if was_active {
@@ -763,7 +765,7 @@ impl<R> TextInputRegistry<R> {
     /// text inputs strictly before entering eligible text inputs owned by
     /// `surface.client` (all v3 objects, plus any v1 object whose client
     /// previously requested `activate` on `surface`).
-    pub(crate) fn on_host_enter(
+    pub fn on_host_enter(
         &mut self,
         surface: ClientSurface,
         session_locked: bool,
@@ -847,7 +849,7 @@ impl<R> TextInputRegistry<R> {
 
     /// Clears text-input focus if `surface` matches the currently focused
     /// surface, returning all resources that must receive `leave(surface)`.
-    pub(crate) fn on_host_leave(&mut self, surface: ClientSurface) -> Vec<(R, ClientSurface)>
+    pub fn on_host_leave(&mut self, surface: ClientSurface) -> Vec<(R, ClientSurface)>
     where
         R: Clone,
     {
@@ -870,7 +872,7 @@ impl<R> TextInputRegistry<R> {
 
     /// Clears all text-input focus (called on `wprsc` disconnect and
     /// `SessionLocked(true)`).
-    pub(crate) fn clear_focus(&mut self) -> Vec<(R, ClientSurface)>
+    pub fn clear_focus(&mut self) -> Vec<(R, ClientSurface)>
     where
         R: Clone,
     {
@@ -884,10 +886,7 @@ impl<R> TextInputRegistry<R> {
 
     /// Clears focus and returns any affected resources and active text-input ID
     /// when a focused `wl_surface` is destroyed.
-    pub(crate) fn on_surface_destroyed(
-        &mut self,
-        surface_id: WlSurfaceId,
-    ) -> SurfaceDestroyedTextInput<R>
+    pub fn on_surface_destroyed(&mut self, surface_id: WlSurfaceId) -> SurfaceDestroyedTextInput<R>
     where
         R: Clone,
     {
@@ -934,7 +933,7 @@ impl<R> TextInputRegistry<R> {
     /// Resolves the live, focused, enabled resource for an incoming host
     /// `TextInputEvent::Done`, updating v1 preedit tracking and returning
     /// `(resource, prev_v1_had_preedit)`.
-    pub(crate) fn on_host_done_with_v1_state(
+    pub fn on_host_done_with_v1_state(
         &mut self,
         done: &TextInputDone,
         session_locked: bool,

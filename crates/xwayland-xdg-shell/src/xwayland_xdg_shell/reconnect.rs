@@ -304,11 +304,11 @@ pub fn order_surfaces_for_rematerialization<Id>(mut nodes: Vec<RematerializeNode
 /// Descriptor of a tracked outer surface used to compute deterministic
 /// deepest-children-first teardown order across both disconnect and drop.
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct TeardownSurfaceNode<Id> {
-    pub(crate) surface_id: Id,
-    pub(crate) parent_id: Option<Id>,
-    pub(crate) is_popup: bool,
-    pub(crate) sort_key: u32,
+pub struct TeardownSurfaceNode<Id> {
+    pub surface_id: Id,
+    pub parent_id: Option<Id>,
+    pub is_popup: bool,
+    pub sort_key: u32,
 }
 
 /// Orders surfaces for outer Wayland teardown strictly deepest-children-first:
@@ -318,7 +318,7 @@ pub(crate) struct TeardownSurfaceNode<Id> {
 /// Prevents destroying a parent `xdg_popup` or `xdg_toplevel` before a nested
 /// child `xdg_popup` (`xdg_wm_base::Error::DefunctSurfaces` /
 /// `NotTheTopmostPopup`).
-pub(crate) fn order_surfaces_for_teardown<Id: Clone + Eq + Hash>(
+pub fn order_surfaces_for_teardown<Id: Clone + Eq + Hash>(
     nodes: Vec<TeardownSurfaceNode<Id>>,
 ) -> Vec<Id> {
     let parent_by_id: HashMap<&Id, Option<&Id>> = nodes
