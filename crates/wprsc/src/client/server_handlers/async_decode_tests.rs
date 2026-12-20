@@ -14,19 +14,24 @@
 
 //! Asynchronous decode pipeline responsiveness, ordering, and teardown tests.
 
+use std::env;
+use std::fs;
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::process;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use nix::fcntl::OFlag;
-use nix::unistd;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
@@ -292,11 +297,21 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         .get_as_string(xkbcommon::xkb::KEYMAP_FORMAT_TEXT_V1)
         .into_bytes();
     keymap_bytes.push(0);
-    let keymap_fd =
-        nix::sys::memfd::memfd_create(c"wprs-test-keymap", nix::sys::memfd::MFdFlags::MFD_CLOEXEC)
-            .unwrap();
-    let mut keymap_file = File::from(keymap_fd);
+    static NEXT_KEYMAP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let keymap_path = env::temp_dir().join(format!(
+        "wprs-async-decode-keymap-{}-{}",
+        process::id(),
+        NEXT_KEYMAP_SEQ.fetch_add(1, Ordering::Relaxed),
+    ));
+    let mut keymap_file: File = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&keymap_path)
+        .unwrap();
+    let _ = fs::remove_file(&keymap_path);
     keymap_file.write_all(&keymap_bytes).unwrap();
+    keymap_file.seek(SeekFrom::Start(0)).unwrap();
     host_kbd.keymap(
         server_keyboard::KeymapFormat::XkbV1,
         keymap_file.as_fd(),
@@ -327,7 +342,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         );
     }
     let host_source = host.last_source.clone().unwrap();
-    let (clip_r, clip_w) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (clip_r, clip_w) = wprs_protocol::pipe_pump::create_cloexec_pipe().unwrap();
     host_source.send("text/plain".to_string(), clip_w.as_fd());
     drop(clip_w);
     let mut transfer_id = None;

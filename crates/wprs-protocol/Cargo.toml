@@ -48,8 +48,10 @@ socket2.workspace = true
 tokio = { workspace = true, optional = true }
 tracing-subscriber.workspace = true
 url.workspace = true
-vsock.workspace = true
 wayland-client = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+vsock.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tracing = { workspace = true, features = ["release_max_level_off"] }

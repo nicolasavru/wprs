@@ -417,6 +417,9 @@ fn test_bind_user_socket_mode_and_error_preserves_dir_exec() {
     }
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
     let base = env::temp_dir();
     let pid = process::id();
     let dir = loop {
@@ -482,10 +485,11 @@ fn test_retry_eintr_retries_interrupted_and_propagates_other_errors() {
 fn unique_test_socket_path(tag: &str) -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    env::temp_dir().join(format!(
-        "wprs-owned-sock-{tag}-{}-{seq}.sock",
-        process::id(),
-    ))
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = env::temp_dir();
+    base.join(format!("wprs-own-{tag}-{}-{seq}.sock", process::id()))
 }
 
 #[test]
@@ -582,8 +586,12 @@ fn test_bind_user_socket_refuses_live_socket_symlinks_and_non_sockets_and_replac
     }
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
-    let dir = TempDir(env::temp_dir().join(format!(
-        "wprs-bind-guard-{}-{}",
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = env::temp_dir();
+    let dir = TempDir(base.join(format!(
+        "wprs-bg-{}-{}",
         process::id(),
         NEXT_DIR.fetch_add(1, Ordering::Relaxed),
     )));
@@ -660,8 +668,12 @@ fn test_bind_user_socket_concurrent_threads_preserve_dir_permissions_without_uma
     }
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
-    let root = TempDir(env::temp_dir().join(format!(
-        "wprs-bind-mt-{}-{}",
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = env::temp_dir();
+    let root = TempDir(base.join(format!(
+        "wprs-bm-{}-{}",
         process::id(),
         NEXT_DIR.fetch_add(1, Ordering::Relaxed),
     )));

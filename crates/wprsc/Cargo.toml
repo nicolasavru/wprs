@@ -22,7 +22,6 @@ bytemuck.workspace = true
 calloop.workspace = true
 crossbeam-channel.workspace = true
 enum-as-inner.workspace = true
-futures-core = { workspace = true, optional = true }
 nix.workspace = true
 optional_struct.workspace = true
 rav1d = { workspace = true, optional = true }
@@ -37,17 +36,17 @@ wayland-protocols-experimental = { workspace = true, features = ["client"] }
 wayland-scanner.workspace = true
 wprs-protocol = { path = "../wprs-protocol", features = ["wayland-client"] }
 yuv = { workspace = true, optional = true }
-zbus = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { workspace = true, optional = true }
+futures-core = { workspace = true, optional = true }
+zbus = { workspace = true, optional = true }
 
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
 
 [dev-dependencies]
 speshka = { path = "../speshka", default-features = false, features = ["encode", "decode", "jpeg"] }
-vsock.workspace = true
 wayland-protocols = { workspace = true, features = ["server", "staging", "unstable"] }
 wayland-protocols-wlr = { workspace = true, features = ["server"] }
 wayland-server.workspace = true

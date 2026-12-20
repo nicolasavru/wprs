@@ -23,23 +23,23 @@
 //! gracefully and reconnect with bounded exponential backoff without failing
 //! `wprsc`.
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use std::sync::Arc;
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use std::sync::Condvar;
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use std::sync::Mutex;
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use std::thread;
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use std::thread::JoinHandle;
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 use std::time::Duration;
 
 use calloop::channel;
 use calloop::channel::Channel;
 use wprs_protocol::prelude::*;
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 use wprs_protocol::time::BootTime;
 
 /// Host session lifecycle event delivered from [`SessionLockMonitor`] to
@@ -57,7 +57,7 @@ pub enum SessionMonitorEvent {
 /// Combines host lock and suspend signals from `systemd-logind` and desktop
 /// `ScreenSaver` services using OR semantics and deduplicates effective
 /// transitions.
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 #[derive(Debug, Default)]
 pub(crate) struct SessionLockState {
     logind_locked: bool,
@@ -66,7 +66,7 @@ pub(crate) struct SessionLockState {
     effective_locked: bool,
 }
 
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 impl SessionLockState {
     fn sync(&mut self) -> Option<bool> {
         let next = self.logind_locked || self.screensaver_locked || self.sleeping;
@@ -101,7 +101,7 @@ impl SessionLockState {
 
 /// Bounded exponential backoff for reconnecting D-Bus monitor threads after
 /// bus disconnects or transient unavailability.
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct DbusReconnectBackoff {
     initial: Duration,
@@ -110,14 +110,14 @@ pub(crate) struct DbusReconnectBackoff {
     current_delay: Duration,
 }
 
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 const DBUS_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 const DBUS_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 const DBUS_RECONNECT_STABILITY_WINDOW: Duration = Duration::from_secs(5);
 
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 impl Default for DbusReconnectBackoff {
     fn default() -> Self {
         Self::new(
@@ -128,7 +128,7 @@ impl Default for DbusReconnectBackoff {
     }
 }
 
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 impl DbusReconnectBackoff {
     pub(crate) fn new(initial: Duration, max: Duration, stability_window: Duration) -> Self {
         assert!(!initial.is_zero(), "D-Bus backoff initial must be non-zero");
@@ -161,7 +161,7 @@ impl DbusReconnectBackoff {
     }
 }
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 mod dbus_impl {
     use std::collections::HashMap;
     use std::collections::VecDeque;
@@ -935,25 +935,25 @@ mod dbus_impl {
     }
 }
 
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::DBUS_PROPERTIES_IFACE;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::FDO_SCREENSAVER_IFACE;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::GNOME_SCREENSAVER_IFACE;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::LOGIND_MANAGER_IFACE;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::LOGIND_PATH;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::LOGIND_SESSION_IFACE;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::LogindSignal;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::parse_logind_properties_changed;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::parse_logind_signal;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::parse_screensaver_signal;
 
 /// Background D-Bus session lock and sleep/resume monitor wired into `wprsc`'s
@@ -961,15 +961,15 @@ use dbus_impl::parse_screensaver_signal;
 ///
 /// Dropping the monitor wakes both background listener threads to cancel and
 /// drop any active D-Bus connections, then joins them cleanly without hanging.
-/// When built without the `dbus` feature, this monitor is a zero-overhead
-/// no-op.
-#[cfg(feature = "dbus")]
+/// When built without the `dbus` feature or on non-Linux hosts, this monitor
+/// is a zero-overhead no-op.
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 pub struct SessionLockMonitor {
     shared: Arc<(Mutex<dbus_impl::SharedLockMonitor>, Condvar)>,
     threads: Vec<JoinHandle<()>>,
 }
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 impl SessionLockMonitor {
     /// Starts the system-bus (`logind`) and session-bus (`ScreenSaver`)
     /// listeners and returns the monitor handle paired with a `calloop` channel
@@ -1018,7 +1018,7 @@ impl SessionLockMonitor {
     }
 }
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 impl Drop for SessionLockMonitor {
     fn drop(&mut self) {
         let (system_waker, session_waker) = {
@@ -1038,22 +1038,22 @@ impl Drop for SessionLockMonitor {
     }
 }
 
-/// No-op session lock monitor used when built without the `dbus` feature.
-#[cfg(not(feature = "dbus"))]
+/// No-op session lock monitor used when D-Bus monitoring is unavailable.
+#[cfg(not(all(feature = "dbus", target_os = "linux")))]
 pub struct SessionLockMonitor;
 
-#[cfg(not(feature = "dbus"))]
+#[cfg(not(all(feature = "dbus", target_os = "linux")))]
 impl SessionLockMonitor {
     /// Returns a no-op monitor handle and closed `calloop` channel because
-    /// D-Bus monitoring is disabled at compile time.
+    /// D-Bus monitoring is disabled at compile time or unsupported on this OS.
     pub fn start() -> (Self, Channel<SessionMonitorEvent>) {
-        debug!("D-Bus session lock monitor disabled (`dbus` feature not enabled).");
+        debug!("D-Bus session lock monitor unavailable on this target or build.");
         let (_tx, rx) = channel::channel();
         (Self, rx)
     }
 }
 
-#[cfg(not(feature = "dbus"))]
+#[cfg(not(all(feature = "dbus", target_os = "linux")))]
 impl Drop for SessionLockMonitor {
     fn drop(&mut self) {}
 }

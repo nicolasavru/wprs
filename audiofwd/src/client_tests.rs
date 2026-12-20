@@ -18,9 +18,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-use nix::sys::eventfd::EfdFlags;
-use nix::sys::eventfd::EventFd;
-
 use super::*;
 use crate::codec::pcm_i16_to_s16le_bytes;
 use crate::codec::s16le_bytes_to_pcm_i16;
@@ -29,6 +26,7 @@ use crate::protocol::read_frame;
 use crate::protocol::read_header;
 use crate::protocol::write_frame;
 use crate::protocol::write_header;
+use crate::systemd::WakeupFd;
 
 #[derive(Default)]
 struct RecordingDecoder {
@@ -352,9 +350,7 @@ fn client_mic_unplug_recovers_after_cooldown_and_drops_capture_on_shutdown() {
     server_stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    let shutdown = Arc::new(
-        EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC).unwrap(),
-    );
+    let shutdown = Arc::new(WakeupFd::new().unwrap());
     let mic_factory = Arc::new(MockMicInputFactory::new());
     let cli_mic = Arc::clone(&mic_factory);
     let cli_shut = Arc::clone(&shutdown);
@@ -440,7 +436,7 @@ fn client_mic_unplug_recovers_after_cooldown_and_drops_capture_on_shutdown() {
         }
     ));
 
-    shutdown.write(1).unwrap();
+    shutdown.wake();
     assert_eq!(cli_handle.join().unwrap(), SessionOutcome::Shutdown);
     assert_eq!(mic_factory.active_count.load(Ordering::SeqCst), 0);
 }

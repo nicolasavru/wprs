@@ -365,9 +365,14 @@ fn unique_temp_dir(tag: &str) -> PathBuf {
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let pid = process::id();
+    // Keep Unix socket paths below macOS's 103-byte `sun_path` limit when `$TMPDIR` is long.
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = env::temp_dir();
     loop {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("wprs-systemd-test-{pid}-{id}-{tag}"));
+        let dir = base.join(format!("wprs-sd-{pid}-{id}-{tag}"));
         match std::fs::create_dir(&dir) {
             Ok(()) => {
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
@@ -431,39 +436,46 @@ fn test_systemd_notifier_filesystem_and_abstract_sockets() {
     assert!(!notifier.notify_watchdog());
 
     // 2. Linux abstract namespace `@...` NOTIFY_SOCKET.
-    let abstract_name = format!(
-        "wprs-test-notify-{}-{}",
-        process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let abstract_addr = SocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap();
-    let abstract_receiver = UnixDatagram::bind_addr(&abstract_addr).unwrap();
-    abstract_receiver
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let abstract_name = format!(
+            "wprs-test-notify-{}-{}",
+            process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let abstract_addr = SocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap();
+        let abstract_receiver = UnixDatagram::bind_addr(&abstract_addr).unwrap();
+        abstract_receiver
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
 
-    let abstract_env_val = OsString::from(format!("@{abstract_name}"));
-    let abstract_notifier = SystemdNotifier::try_new(&abstract_env_val, None).unwrap();
-    assert!(abstract_notifier.is_enabled());
-    assert_eq!(abstract_notifier.watchdog_interval(), None);
+        let abstract_env_val = OsString::from(format!("@{abstract_name}"));
+        let abstract_notifier = SystemdNotifier::try_new(&abstract_env_val, None).unwrap();
+        assert!(abstract_notifier.is_enabled());
+        assert_eq!(abstract_notifier.watchdog_interval(), None);
 
-    assert!(abstract_notifier.notify_ready(STATUS_DETACHED));
-    assert_eq!(
-        recv_datagram_str(&abstract_receiver),
-        "READY=1\nSTATUS=Listening (detached)"
-    );
-    assert!(abstract_notifier.notify_status(STATUS_ATTACHED));
-    assert_eq!(
-        recv_datagram_str(&abstract_receiver),
-        "STATUS=Client attached"
-    );
-    assert!(abstract_notifier.notify_watchdog());
-    assert_eq!(recv_datagram_str(&abstract_receiver), "WATCHDOG=1");
-    assert!(abstract_notifier.notify_stopping());
-    assert_eq!(recv_datagram_str(&abstract_receiver), "STOPPING=1");
+        assert!(abstract_notifier.notify_ready(STATUS_DETACHED));
+        assert_eq!(
+            recv_datagram_str(&abstract_receiver),
+            "READY=1\nSTATUS=Listening (detached)"
+        );
+        assert!(abstract_notifier.notify_status(STATUS_ATTACHED));
+        assert_eq!(
+            recv_datagram_str(&abstract_receiver),
+            "STATUS=Client attached"
+        );
+        assert!(abstract_notifier.notify_watchdog());
+        assert_eq!(recv_datagram_str(&abstract_receiver), "WATCHDOG=1");
+        assert!(abstract_notifier.notify_stopping());
+        assert_eq!(recv_datagram_str(&abstract_receiver), "STOPPING=1");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        assert!(SystemdNotifier::try_new(OsStr::new("@wprs-unsupported"), None).is_err());
+    }
 
     // 3. Invalid NOTIFY_SOCKET values fail strict `try_new` and disable `from_env`.
     for bad in ["", "@", "relative/notify.sock"] {

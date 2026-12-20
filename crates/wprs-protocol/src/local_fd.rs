@@ -34,10 +34,9 @@ use std::io::Read;
 use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::mem;
-#[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
-use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::FromRawFd;
@@ -139,6 +138,7 @@ pub const LOCAL_SHM_PROBE_NONCE_LEN: usize = 16;
 
 /// Maximum binary header length across all `SOCK_SEQPACKET` descriptor
 /// side-channel datagram kinds.
+#[cfg(target_os = "linux")]
 const FD_CHANNEL_MAX_HEADER_LEN: usize = FD_MSG_LOCAL_DMABUF_BUFFER_HEADER_LEN;
 
 /// Shared handle to the per-session non-blocking `SOCK_SEQPACKET` `SCM_RIGHTS`
@@ -158,7 +158,6 @@ impl LocalFdChannel {
         Self { fd: Arc::new(fd) }
     }
 
-    #[cfg(target_os = "linux")]
     #[inline]
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()

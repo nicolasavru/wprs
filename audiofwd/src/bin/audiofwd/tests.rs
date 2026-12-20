@@ -109,6 +109,8 @@ fn cli_args_parse_defaults_and_overrides() {
     assert_eq!(pw.backend, AudioBackend::PipeWire);
     let pulse = Args::try_parse_from(["audiofwd", "--backend", "pulse"]).unwrap();
     assert_eq!(pulse.backend, AudioBackend::Pulse);
+    let coreaudio = Args::try_parse_from(["audiofwd", "--backend", "coreaudio"]).unwrap();
+    assert_eq!(coreaudio.backend, AudioBackend::CoreAudio);
     assert!(Args::try_parse_from(["audiofwd", "--backend", "alsa"]).is_err());
 
     #[cfg(feature = "quic")]

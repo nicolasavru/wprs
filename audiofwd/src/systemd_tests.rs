@@ -23,7 +23,11 @@ use super::*;
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn temp_dir(label: &str) -> PathBuf {
-    let dir = env::temp_dir().join(format!(
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = env::temp_dir();
+    let dir = base.join(format!(
         "af-sys-{label}-{}-{}",
         process::id(),
         TEST_SEQ.fetch_add(1, Ordering::Relaxed),
@@ -175,19 +179,22 @@ fn adopt_listening_unix_fd_accepts_listener_and_rejects_stream() {
     // SAFETY: `listener` transferred exclusive ownership of `raw_fd` via
     // `into_raw_fd`, and no other thread touches `raw_fd`.
     let adopted = unsafe { adopt_listening_unix_fd(raw_fd) }.unwrap();
-    let _client = UnixStream::connect(&sock_path).unwrap();
-    let (_accepted, _) = adopted.accept().unwrap();
+    let client = UnixStream::connect(&sock_path).unwrap();
+    let (accepted, _) = adopted.accept().unwrap();
+    let (pair_a, _pair_b) = UnixStream::pair().unwrap();
 
-    // A connected (non-listening) stream must be rejected without closing it.
-    let (a, _b) = UnixStream::pair().unwrap();
-    let raw_stream_fd = a.into_raw_fd();
-    // SAFETY: `a` transferred exclusive ownership of `raw_stream_fd`, and
-    // rejection leaves ownership with us so we drop it cleanly below.
-    let res = unsafe { adopt_listening_unix_fd(raw_stream_fd) };
-    assert!(res.is_err());
-    // SAFETY: `adopt_listening_unix_fd` failed before calling `from_raw_fd`,
-    // so `raw_stream_fd` is still open and exclusively owned here.
-    drop(unsafe { OwnedFd::from_raw_fd(raw_stream_fd) });
+    // Connected client/accepted streams and unnamed socketpairs must all be
+    // rejected without closing the caller's descriptor.
+    for stream in [client, accepted, pair_a] {
+        let raw_stream_fd = stream.into_raw_fd();
+        // SAFETY: `stream` transferred exclusive ownership of `raw_stream_fd`,
+        // and rejection leaves ownership with us so we drop it cleanly below.
+        let res = unsafe { adopt_listening_unix_fd(raw_stream_fd) };
+        assert!(res.is_err());
+        // SAFETY: `adopt_listening_unix_fd` failed before calling `from_raw_fd`,
+        // so `raw_stream_fd` is still open and exclusively owned here.
+        drop(unsafe { OwnedFd::from_raw_fd(raw_stream_fd) });
+    }
 
     fs::remove_dir_all(&dir).unwrap();
 }

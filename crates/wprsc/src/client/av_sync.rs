@@ -33,13 +33,13 @@
 //!   delay up to `150 ms` when fresh audio telemetry reports late audio
 //!   (`> +45 ms`, targeting `+20 ms` residual skew).
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use std::ffi::c_void;
 use std::mem::offset_of;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use std::num::NonZeroUsize;
 use std::path::Path;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicI64;
@@ -51,29 +51,29 @@ use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Result;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use nix::fcntl::OFlag;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use nix::sys::mman::MapFlags;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use nix::sys::mman::ProtFlags;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use nix::sys::stat::Mode;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use nix::sys::stat::SFlag;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use wprs_protocol::fname;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use wprs_protocol::prelude::Location;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use wprs_protocol::prelude::LocationContextExt;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use wprs_protocol::prelude::bail;
-#[cfg(not(all(target_os = "linux", not(miri))))]
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
 use wprs_protocol::prelude::debug;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use wprs_protocol::prelude::loc;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use wprs_protocol::prelude::warn;
 use wprs_protocol::serialization::wayland::ContentType;
 
@@ -320,7 +320,7 @@ impl AvSyncShmBlock {
     /// Reads the current raw `audio_seq` counter so a newly attached `wprsc`
     /// ignores stale telemetry left behind by a prior `audiofwd` instance until
     /// `audio_seq` advances.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
     fn current_audio_seq(&self) -> Option<u64> {
         let seq = self.audio_seq.load(Ordering::Acquire);
         (seq != 0).then_some(seq)
@@ -510,7 +510,7 @@ impl AvSyncController {
 
 /// Memory-mapped `0o600` 64-byte seqlock shared-memory file backing
 /// [`AvSyncShmBlock`] opened read-write by `wprsc`.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 #[derive(Debug)]
 pub(crate) struct AvSyncShm {
     // Safety invariant: `ptr` was returned by a successful `mmap` with length
@@ -525,16 +525,16 @@ pub(crate) struct AvSyncShm {
 // SAFETY: `AvSyncShm` uniquely owns its `MAP_SHARED` mapping (`ptr` invariant),
 // transferring ownership across threads does not alias any `&mut`, and every
 // field of `AvSyncShmBlock` is a lock-free atomic integer (`Send + Sync`).
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 unsafe impl Send for AvSyncShm {}
 
 // SAFETY: All methods taking `&AvSyncShm` access the mapped `AvSyncShmBlock`
 // strictly through atomic operations on its `Atomic*` fields, which are `Sync`
 // and safe for concurrent cross-thread and cross-process access.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 unsafe impl Sync for AvSyncShm {}
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 impl AvSyncShm {
     /// Opens or creates a `0o600` 64-byte [`AvSyncShm`] mapping at `path`.
     pub(crate) fn open_or_create(path: &Path) -> Result<Self> {
@@ -660,20 +660,20 @@ impl AvSyncShm {
     }
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 impl Drop for AvSyncShm {
     fn drop(&mut self) {
+        // SAFETY:
+        // Operation: `nix::sys::mman::munmap(self.ptr, AV_SYNC_SHM_BYTES)`.
+        // Obligations: `self.ptr` and `AV_SYNC_SHM_BYTES` must match an active
+        // mapping owned by this type, and no live references into the mapping
+        // may remain after `munmap`.
+        // Evidence: By `AvSyncShm::ptr`'s safety invariant, `self.ptr` came
+        // from `mmap` with length `AV_SYNC_SHM_BYTES` (`64`), `Drop` runs at
+        // most once with exclusive `&mut self` (so no `&AvSyncShmBlock` borrow
+        // from `block(&self)` can still be alive), and no other owner holds a
+        // handle to this mapping.
         let unmap_res =
-            // SAFETY:
-            // Operation: `nix::sys::mman::munmap(self.ptr, AV_SYNC_SHM_BYTES)`.
-            // Obligations: `self.ptr` and `AV_SYNC_SHM_BYTES` must match an active
-            // mapping owned by this type, and no live references into the mapping
-            // may remain after `munmap`.
-            // Evidence: By `AvSyncShm::ptr`'s safety invariant, `self.ptr` came
-            // from `mmap` with length `AV_SYNC_SHM_BYTES` (`64`), `Drop` runs at
-            // most once with exclusive `&mut self` (so no `&AvSyncShmBlock` borrow
-            // from `block(&self)` can still be alive), and no other owner holds a
-            // handle to this mapping.
             unsafe { nix::sys::mman::munmap(self.ptr.cast::<c_void>(), AV_SYNC_SHM_BYTES) };
         if let Err(err) = unmap_res {
             warn!(%err, "Failed to unmap AV sync shared memory.");
@@ -684,19 +684,20 @@ impl Drop for AvSyncShm {
 /// Optional `wprsc` A/V lip-sync handle owned by `WprsClientState`.
 #[derive(Debug, Default)]
 pub(crate) struct ClientAvSync {
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
     shm: Option<AvSyncShm>,
     controller: AvSyncController,
 }
 
 impl ClientAvSync {
     /// Opens the optional `AvSyncShm` file at `path` (when supplied on Linux
-    /// outside Miri) or returns a disabled no-op handle when `path` is `None`.
+    /// or macOS outside Miri) or returns a disabled no-op handle when `path` is
+    /// `None`.
     pub(crate) fn open(path: Option<&Path>) -> Result<Self> {
         let Some(path) = path else {
             return Ok(Self::default());
         };
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
         {
             let shm = AvSyncShm::open_or_create(path)?;
             let initial_audio_seq = shm.current_audio_seq();
@@ -705,11 +706,11 @@ impl ClientAvSync {
                 controller: AvSyncController::new(initial_audio_seq),
             })
         }
-        #[cfg(not(all(target_os = "linux", not(miri))))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
         {
             debug!(
                 path = %path.display(),
-                "Shared-memory AV lip-sync is only enabled on Linux; ignoring --av-sync-shm.",
+                "Shared-memory AV lip-sync is only enabled on Linux and macOS; ignoring --av-sync-shm.",
             );
             Ok(Self::default())
         }
@@ -717,11 +718,11 @@ impl ClientAvSync {
 
     /// Returns `true` when an `AvSyncShm` mapping is active.
     pub(crate) fn is_enabled(&self) -> bool {
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
         {
             self.shm.is_some()
         }
-        #[cfg(not(all(target_os = "linux", not(miri))))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
         {
             false
         }
@@ -740,7 +741,7 @@ impl ClientAvSync {
         jitter_margin_ms: u64,
         now: Instant,
     ) -> u64 {
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
         {
             let Some(shm) = &self.shm else {
                 return 0;
@@ -749,7 +750,7 @@ impl ClientAvSync {
             self.controller
                 .recommended_video_delay_ms(content_type, jitter_margin_ms, audio, now)
         }
-        #[cfg(not(all(target_os = "linux", not(miri))))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
         {
             let _ = (content_type, jitter_margin_ms, now);
             0
@@ -766,7 +767,7 @@ impl ClientAvSync {
         scheduled_delay_us: u64,
         now: Instant,
     ) {
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
         {
             let Some(shm) = &self.shm else {
                 return;
@@ -781,7 +782,7 @@ impl ClientAvSync {
                 shm.write_video_snapshot(snapshot);
             }
         }
-        #[cfg(not(all(target_os = "linux", not(miri))))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
         {
             let _ = (
                 content_type,

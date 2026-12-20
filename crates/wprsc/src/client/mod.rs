@@ -59,7 +59,10 @@ use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::WEnum;
+use smithay_client_toolkit::reexports::client::backend::Backend;
+use smithay_client_toolkit::reexports::client::backend::ObjectData;
 use smithay_client_toolkit::reexports::client::backend::ObjectId as SctkObjectId;
+use smithay_client_toolkit::reexports::client::backend::protocol::Message as WaylandBackendMessage;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
@@ -68,6 +71,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
@@ -130,6 +134,7 @@ use crate::client_utils::subtract_rects_bounded;
 use crate::client_utils::tile_rects_in_bounds_and_disjoint;
 use crate::local_dmabuf::DmabufV3SyncData;
 use crate::local_dmabuf::HostDmabufDefaultFeedback;
+#[cfg(target_os = "linux")]
 use crate::local_dmabuf::HostDmabufParamsFactory;
 use crate::local_dmabuf::HostDmabufSurfaceFeedback;
 use crate::local_dmabuf::HostSyncobjManager;
@@ -374,6 +379,7 @@ pub use secctx::connect_via_security_context;
 pub use secctx::validate_app_id;
 pub use session_lock::SessionLockMonitor;
 pub use session_lock::SessionMonitorEvent;
+use shm_pool::PortableRawPool;
 use shm_pool::ShmBuffer;
 use shm_pool::ShmSlotPool;
 use smithay_handlers::FractionalScaleData;
@@ -781,6 +787,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) subcompositor: WlSubcompositor,
     pub(crate) shm_state: Shm,
     pub(crate) dmabuf_default_feedback: Option<HostDmabufDefaultFeedback>,
+    #[cfg(target_os = "linux")]
     pub(crate) dmabuf_params_factory: Option<HostDmabufParamsFactory>,
     pub(crate) dmabuf_state: DmabufState,
     pub(crate) syncobj_manager: Option<HostSyncobjManager>,
@@ -830,6 +837,7 @@ impl WaylandGlobals {
             XdgShell::bind(globals, qh).context(loc!(), "xdg shell is not available")?;
         let xdg_dialog_manager = HostXdgWmDialog::bind(globals, &xdg_shell_state, qh);
         let dmabuf_state = DmabufState::new(globals, qh);
+        #[cfg(target_os = "linux")]
         let dmabuf_params_factory = HostDmabufParamsFactory::bind(globals, qh);
         let dmabuf_default_feedback = if dmabuf_state.version() >= Some(4) {
             dmabuf_state
@@ -854,6 +862,7 @@ impl WaylandGlobals {
                 .context(loc!(), "wl_subcompositor is not available")?,
             shm_state: Shm::bind(globals, qh).context(loc!(), "wl_shm is not available")?,
             dmabuf_default_feedback,
+            #[cfg(target_os = "linux")]
             dmabuf_params_factory,
             dmabuf_state,
             syncobj_manager,
@@ -1006,6 +1015,188 @@ impl FractionalScaleTracker {
     }
 }
 
+/// Width and height in pixels of the built-in SHM fallback cursor glyphs used
+/// when a host compositor provides neither `wp_cursor_shape_v1` nor xcursor
+/// themes.
+pub(crate) const FALLBACK_CURSOR_SIZE: usize = 16;
+
+const FALLBACK_CURSOR_STRIDE: usize = FALLBACK_CURSOR_SIZE * 4;
+const FALLBACK_CURSOR_BYTES: usize = FALLBACK_CURSOR_SIZE * FALLBACK_CURSOR_STRIDE;
+
+/// Built-in fallback cursor glyph used by [`HostPointerCursor::Plain`] so
+/// `wp_cursor_shape_v1` requests from apps that bound the protocol while
+/// detached (or before reattaching onto a host lacking `wp_cursor_shape_v1`)
+/// still restore a visible cursor after `hide()`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum FallbackCursorKind {
+    Arrow,
+    IBeam,
+}
+
+pub(crate) const fn fallback_cursor_kind_for_shape(shape: CursorShape) -> FallbackCursorKind {
+    match shape {
+        CursorShape::Text | CursorShape::VerticalText => FallbackCursorKind::IBeam,
+        _ => FallbackCursorKind::Arrow,
+    }
+}
+
+pub(crate) const fn fallback_cursor_hotspot(kind: FallbackCursorKind) -> Point<i32> {
+    match kind {
+        FallbackCursorKind::Arrow => Point { x: 0, y: 0 },
+        FallbackCursorKind::IBeam => Point { x: 7, y: 8 },
+    }
+}
+
+/// Renders a 16x16 little-endian `ARGB8888` (`[B, G, R, A]`) high-contrast
+/// white-with-black-outline cursor bitmap for [`PlainFallbackCursor`].
+pub(crate) fn render_fallback_cursor_argb8888(
+    kind: FallbackCursorKind,
+) -> [u8; FALLBACK_CURSOR_BYTES] {
+    const ARROW_ROWS: [&[u8; FALLBACK_CURSOR_SIZE]; FALLBACK_CURSOR_SIZE] = [
+        b"#...............",
+        b"##..............",
+        b"#@#.............",
+        b"#@@#............",
+        b"#@@@#...........",
+        b"#@@@@#..........",
+        b"#@@@@@#.........",
+        b"#@@@@@@#........",
+        b"#@@@@@@@#.......",
+        b"#@@@@@@@@#......",
+        b"#@@@@#####......",
+        b"#@@#@#..........",
+        b"#@#.#@#.........",
+        b"##..#@#.........",
+        b".....#@#........",
+        b".....###........",
+    ];
+    const IBEAM_ROWS: [&[u8; FALLBACK_CURSOR_SIZE]; FALLBACK_CURSOR_SIZE] = [
+        b"....#######.....",
+        b"....#@@@@@#.....",
+        b"....###@###.....",
+        b"......#@#.......",
+        b"......#@#.......",
+        b"......#@#.......",
+        b"......#@#.......",
+        b"......#@#.......",
+        b"......#@#.......",
+        b"......#@#.......",
+        b"......#@#.......",
+        b"......#@#.......",
+        b"......#@#.......",
+        b"....###@###.....",
+        b"....#@@@@@#.....",
+        b"....#######.....",
+    ];
+    let rows = match kind {
+        FallbackCursorKind::Arrow => &ARROW_ROWS,
+        FallbackCursorKind::IBeam => &IBEAM_ROWS,
+    };
+    let mut out = [0u8; FALLBACK_CURSOR_BYTES];
+    for (y, row) in rows.iter().enumerate() {
+        for (x, &cell) in row.iter().enumerate() {
+            let px: [u8; 4] = match cell {
+                b'#' => [0x00, 0x00, 0x00, 0xFF],
+                b'@' => [0xFF, 0xFF, 0xFF, 0xFF],
+                _ => [0x00, 0x00, 0x00, 0x00],
+            };
+            let off = y * FALLBACK_CURSOR_STRIDE + x * 4;
+            out[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+struct FallbackCursorBufferData;
+
+impl ObjectData for FallbackCursorBufferData {
+    fn event(
+        self: Arc<Self>,
+        _backend: &Backend,
+        _msg: WaylandBackendMessage<SctkObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData>> {
+        None
+    }
+
+    fn destroyed(&self, _object_id: SctkObjectId) {}
+}
+
+/// Minimal host `wl_surface` + two-glyph `wl_shm` cursor used by
+/// [`HostPointerCursor::Plain`] so `set_shape()` restores a visible cursor even
+/// after `hide()` on compositors lacking `wp_cursor_shape_v1` and xcursor
+/// themes.
+#[derive(Debug)]
+pub(crate) struct PlainFallbackCursor {
+    // Destroy buffers and surface strictly before `_pool` drops.
+    arrow_buffer: WlBuffer,
+    ibeam_buffer: WlBuffer,
+    surface: WlSurface,
+    _pool: PortableRawPool,
+}
+
+impl PlainFallbackCursor {
+    pub(crate) fn new(
+        surface: WlSurface,
+        shm: &impl ProvidesBoundGlobal<wl_shm::WlShm, 1>,
+    ) -> Result<Self> {
+        let mut pool = PortableRawPool::new(FALLBACK_CURSOR_BYTES * 2, shm)
+            .context(loc!(), "Failed to create fallback cursor wl_shm pool.")?;
+        let arrow = render_fallback_cursor_argb8888(FallbackCursorKind::Arrow);
+        let ibeam = render_fallback_cursor_argb8888(FallbackCursorKind::IBeam);
+        let mmap = pool.mmap();
+        mmap[..FALLBACK_CURSOR_BYTES].copy_from_slice(&arrow);
+        mmap[FALLBACK_CURSOR_BYTES..FALLBACK_CURSOR_BYTES * 2].copy_from_slice(&ibeam);
+
+        let size_i32 = FALLBACK_CURSOR_SIZE as i32;
+        let stride_i32 = FALLBACK_CURSOR_STRIDE as i32;
+        let arrow_buffer = pool.create_buffer_raw(
+            0,
+            size_i32,
+            size_i32,
+            stride_i32,
+            wl_shm::Format::Argb8888,
+            Arc::new(FallbackCursorBufferData),
+        );
+        let ibeam_buffer = pool.create_buffer_raw(
+            FALLBACK_CURSOR_BYTES as i32,
+            size_i32,
+            size_i32,
+            stride_i32,
+            wl_shm::Format::Argb8888,
+            Arc::new(FallbackCursorBufferData),
+        );
+        Ok(Self {
+            arrow_buffer,
+            ibeam_buffer,
+            surface,
+            _pool: pool,
+        })
+    }
+
+    fn apply(&self, pointer: &WlPointer, serial: u32, shape: CursorShape) {
+        let kind = fallback_cursor_kind_for_shape(shape);
+        let buffer = match kind {
+            FallbackCursorKind::Arrow => &self.arrow_buffer,
+            FallbackCursorKind::IBeam => &self.ibeam_buffer,
+        };
+        let hotspot = fallback_cursor_hotspot(kind);
+        let size_i32 = FALLBACK_CURSOR_SIZE as i32;
+        self.surface.attach(Some(buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, size_i32, size_i32);
+        self.surface.commit();
+        pointer.set_cursor(serial, Some(&self.surface), hotspot.x, hotspot.y);
+    }
+}
+
+impl Drop for PlainFallbackCursor {
+    fn drop(&mut self) {
+        self.arrow_buffer.destroy();
+        self.ibeam_buffer.destroy();
+        self.surface.destroy();
+    }
+}
+
 #[derive(Debug)]
 enum HostPointerCursor {
     Shape {
@@ -1013,19 +1204,36 @@ enum HostPointerCursor {
         shape_device: WpCursorShapeDeviceV1,
     },
     Themed(ThemedPointer),
+    Plain {
+        fallback_cursor: Option<PlainFallbackCursor>,
+        pointer: WlPointer,
+    },
 }
 
 impl Drop for HostPointerCursor {
     fn drop(&mut self) {
-        if let Self::Shape {
-            pointer,
-            shape_device,
-        } = self
-        {
-            shape_device.destroy();
-            if pointer.version() >= 3 {
-                pointer.release();
-            }
+        match self {
+            Self::Shape {
+                pointer,
+                shape_device,
+            } => {
+                shape_device.destroy();
+                if pointer.version() >= 3 {
+                    pointer.release();
+                }
+            },
+            Self::Themed(_) => {},
+            Self::Plain {
+                fallback_cursor,
+                pointer,
+            } => {
+                // Drop fallback buffers/surface/pool strictly before releasing
+                // `wl_pointer`.
+                drop(fallback_cursor.take());
+                if pointer.version() >= 3 {
+                    pointer.release();
+                }
+            },
         }
     }
 }
@@ -1092,9 +1300,31 @@ impl HostPointer {
         }
     }
 
+    pub(crate) fn with_plain(
+        pointer: WlPointer,
+        fallback_cursor: Option<PlainFallbackCursor>,
+        gestures: Option<HostPointerGestures>,
+        relative_pointer: Option<HostRelativePointer>,
+    ) -> Self {
+        Self {
+            gestures,
+            relative_pointer,
+            constraints: HashMap::new(),
+            deferred_destroy_constraints: HashMap::new(),
+            pending_constraint_events: Vec::new(),
+            relative_motion_state: RelativePointerFrameState::default(),
+            cursor: HostPointerCursor::Plain {
+                fallback_cursor,
+                pointer,
+            },
+        }
+    }
+
     pub(crate) fn pointer(&self) -> &WlPointer {
         match &self.cursor {
-            HostPointerCursor::Shape { pointer, .. } => pointer,
+            HostPointerCursor::Shape { pointer, .. } | HostPointerCursor::Plain { pointer, .. } => {
+                pointer
+            },
             HostPointerCursor::Themed(themed) => themed.pointer(),
         }
     }
@@ -1102,7 +1332,7 @@ impl HostPointer {
     pub(crate) fn themed_cursor_surface(&self) -> Option<&WlSurface> {
         match &self.cursor {
             HostPointerCursor::Themed(themed) => Some(themed.surface()),
-            HostPointerCursor::Shape { .. } => None,
+            HostPointerCursor::Shape { .. } | HostPointerCursor::Plain { .. } => None,
         }
     }
 
@@ -1402,6 +1632,20 @@ impl HostPointer {
                     Ok(())
                 },
                 Err(err) => Err(err).location(loc!()),
+            },
+            HostPointerCursor::Plain {
+                fallback_cursor,
+                pointer,
+            } => {
+                if let Some(fallback) = fallback_cursor.as_ref() {
+                    fallback.apply(pointer, serial, shape);
+                } else {
+                    debug!(
+                        ?shape,
+                        "Host lacks wp_cursor_shape_v1, xcursor theming, and fallback cursor; leaving cursor unchanged."
+                    );
+                }
+                Ok(())
             },
         }
     }

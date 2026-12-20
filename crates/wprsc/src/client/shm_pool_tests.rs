@@ -1209,3 +1209,136 @@ fn test_memfd_raw_pool_mremap_growth_seal_grow_rollback_and_seccomp_fallback() {
     env.sync();
     drop((fb_buf, fallback_pool));
 }
+
+#[test]
+fn test_macos_apfs_punch_hole_range_and_errno_classification() {
+    // Empty or inverted ranges produce None.
+    assert_eq!(macos_punch_hole_block_range(4096, 4096, 4096), None);
+    assert_eq!(macos_punch_hole_block_range(8192, 4096, 4096), None);
+    // Unaligned range smaller than one block produces None.
+    assert_eq!(macos_punch_hole_block_range(64, 4096, 4096), None);
+    assert_eq!(macos_punch_hole_block_range(64, 16384, 16384), None);
+
+    // 4 KiB page size aligns inward to 4 KiB blocks.
+    assert_eq!(
+        macos_punch_hole_block_range(64, 12_288 + 128, 4096),
+        Some((4096, 12_288)),
+    );
+    // 16 KiB Apple Silicon page size aligns strictly inward to 16 KiB pages
+    // (which are also 4 KiB APFS block-aligned).
+    assert_eq!(
+        macos_punch_hole_block_range(4096, 49_152 + 4096, 16_384),
+        Some((16_384, 49_152)),
+    );
+    // Sub-4 KiB synthetic page size still enforces the 4 KiB APFS minimum.
+    assert_eq!(
+        macos_punch_hole_block_range(1024, 10_240, 2048),
+        Some((4096, 8192)),
+    );
+
+    // Preallocate errno classification: unsupported filesystems fall back,
+    // genuine space exhaustion surfaces as fatal to avoid SIGBUS.
+    for fallback_errno in [
+        nix::libc::ENOTSUP,
+        nix::libc::EOPNOTSUPP,
+        nix::libc::EINVAL,
+        nix::libc::ENOSYS,
+    ] {
+        assert_eq!(
+            classify_macos_preallocate_errno(fallback_errno),
+            MacOsPreallocateOutcome::UnsupportedFallback,
+        );
+    }
+    for fatal_errno in [
+        nix::libc::ENOSPC,
+        nix::libc::EDQUOT,
+        nix::libc::EFBIG,
+        nix::libc::EIO,
+    ] {
+        assert_eq!(
+            classify_macos_preallocate_errno(fatal_errno),
+            MacOsPreallocateOutcome::Fatal,
+        );
+    }
+
+    // Punch-hole errno classification: unsupported filesystems switch to idle
+    // pool rollover; transient/hole errors skip only the affected hole.
+    for fallback_errno in [
+        nix::libc::ENOTSUP,
+        nix::libc::EOPNOTSUPP,
+        nix::libc::EINVAL,
+        nix::libc::ENOSYS,
+        nix::libc::EPERM,
+    ] {
+        assert_eq!(
+            classify_macos_punch_hole_errno(fallback_errno),
+            MacOsPunchHoleOutcome::UnsupportedFallback,
+        );
+    }
+    for skip_errno in [nix::libc::EIO, nix::libc::EBUSY, nix::libc::EAGAIN] {
+        assert_eq!(
+            classify_macos_punch_hole_errno(skip_errno),
+            MacOsPunchHoleOutcome::SkipHole,
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_file_backed_mmap_unlinked_creation_and_repeated_resize() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = env::temp_dir().join(format!(
+        "wprsc-file-mmap-test-{}-{}",
+        process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    state_dir::ensure_private_dir_0700(&dir).unwrap();
+
+    // Invalid lengths (0 and > MAX_POOL_LEN) fail loudly.
+    assert!(FileBackedMmap::new_in(&dir, 0).is_err());
+    assert!(FileBackedMmap::new_in(&dir, MAX_POOL_LEN + 1).is_err());
+
+    let mut backing = FileBackedMmap::new_in(&dir, 4096).unwrap();
+    assert_eq!(backing.len(), 4096);
+    // Backing file was immediately unlinked so zero files linger in `dir`.
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    // Descriptor mode is user-private 0o600.
+    let meta = backing.file.metadata().unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+    // Write pattern, shrink-resize is a no-op, and multiple growths preserve
+    // all prior bytes (unlike macOS `shm_open` where a second `ftruncate` fails
+    // with `EINVAL`).
+    backing.as_mut_slice()[..16].copy_from_slice(b"wprs-macos-shm!!");
+    backing.resize(1024).unwrap();
+    assert_eq!(backing.len(), 4096);
+
+    backing.resize(16 * 1024).unwrap();
+    assert_eq!(backing.len(), 16 * 1024);
+    assert_eq!(&backing.as_mut_slice()[..16], b"wprs-macos-shm!!");
+    backing.as_mut_slice()[12 * 1024..12 * 1024 + 4].copy_from_slice(&[1, 2, 3, 4]);
+
+    backing.resize(64 * 1024).unwrap();
+    assert_eq!(backing.len(), 64 * 1024);
+    assert_eq!(&backing.as_mut_slice()[..16], b"wprs-macos-shm!!");
+    assert_eq!(
+        &backing.as_mut_slice()[12 * 1024..12 * 1024 + 4],
+        &[1, 2, 3, 4]
+    );
+    assert!(backing.resize(MAX_POOL_LEN + 1).is_err());
+    assert_eq!(backing.len(), 64 * 1024);
+
+    drop(backing);
+    let _ = fs::remove_dir_all(&dir);
+
+    // Default constructor uses `default_runtime_dir()` (falling back to temp dir)
+    // and maps a private unlinked backing file cleanly.
+    let mut default_backing = FileBackedMmap::new(4096).unwrap();
+    assert_eq!(default_backing.len(), 4096);
+    default_backing.as_mut_slice()[0] = 0x5A;
+    assert_eq!(default_backing.as_mut_slice()[0], 0x5A);
+}

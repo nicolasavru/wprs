@@ -15,16 +15,20 @@
 //! Client-side disconnect RAII teardown, host state replay on reconnect, and
 //! stale decode-generation isolation wire tests.
 
+use std::env;
+use std::fs;
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::os::fd::AsFd;
+use std::process;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use nix::sys::memfd::MFdFlags;
-use nix::sys::memfd::memfd_create;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_protocols::ext::background_effect::v1::server::ext_background_effect_manager_v1 as server_be_mgr;
@@ -740,12 +744,28 @@ fn test_wprsc_on_transport_reconnected_replays_host_state_and_respects_session_l
         xkb::KEYMAP_COMPILE_NO_FLAGS,
     )
     .expect("compile us keymap");
+    fn create_unlinked_keymap_file(bytes: &[u8]) -> File {
+        static NEXT_KEYMAP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let path = env::temp_dir().join(format!(
+            "wprs-reconnect-keymap-{}-{}",
+            process::id(),
+            NEXT_KEYMAP_SEQ.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let _ = fs::remove_file(&path);
+        file.write_all(bytes).unwrap();
+        file.write_all(&[0]).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file
+    }
+
     let keymap_str = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
-    let keymap_fd = memfd_create(c"test-keymap", MFdFlags::MFD_CLOEXEC).unwrap();
-    let mut keymap_file = File::from(keymap_fd);
-    keymap_file.write_all(keymap_str.as_bytes()).unwrap();
-    keymap_file.write_all(&[0]).unwrap();
-    keymap_file.seek(SeekFrom::Start(0)).unwrap();
+    let keymap_file = create_unlinked_keymap_file(keymap_str.as_bytes());
     let keymap_len = (keymap_str.len() + 1) as u32;
     let kb = h.host.keyboard.as_ref().expect("host keyboard bound");
     kb.keymap(KeymapFormat::XkbV1, keymap_file.as_fd(), keymap_len);
@@ -2047,8 +2067,19 @@ fn test_r1_r3_r4_poll_withheld_skips_detached_and_unlock_replays_host_focus_and_
     )
     .expect("compile us keymap");
     let keymap_str = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
-    let keymap_fd = memfd_create(c"r3-test-keymap", MFdFlags::MFD_CLOEXEC).unwrap();
-    let mut keymap_file = File::from(keymap_fd);
+    static NEXT_R3_KEYMAP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let keymap_path = env::temp_dir().join(format!(
+        "wprs-r3-keymap-{}-{}",
+        process::id(),
+        NEXT_R3_KEYMAP_SEQ.fetch_add(1, Ordering::Relaxed),
+    ));
+    let mut keymap_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&keymap_path)
+        .unwrap();
+    let _ = fs::remove_file(&keymap_path);
     keymap_file.write_all(keymap_str.as_bytes()).unwrap();
     keymap_file.write_all(&[0]).unwrap();
     keymap_file.seek(SeekFrom::Start(0)).unwrap();

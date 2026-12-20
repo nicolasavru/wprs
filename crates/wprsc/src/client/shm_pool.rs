@@ -16,19 +16,34 @@
 //! slices (`(&[u8], &mut [u8])`) to disjoint buffers in the same pool for
 //! zero-bounce swapchain copies, backed by a Linux `memfd`/`mremap` pool (with
 //! `fallocate` preallocation, `MADV_HUGEPAGE`, and chunked idle hole punching)
-//! or SCTK's `RawPool` on non-Linux targets.
+//! or an unlinked regular-file `mmap` pool on non-Linux Unix targets (with
+//! macOS APFS `F_PREALLOCATE` preallocation and chunked `F_PUNCHHOLE` idle
+//! reclamation).
 
+#[cfg(any(not(target_os = "linux"), test))]
+use std::env;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::ffi::c_void;
 use std::fmt;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::fs;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::fs::File;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::fs::OpenOptions;
 use std::io;
-#[cfg(target_os = "linux")]
 use std::num::NonZeroUsize;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsFd;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::io::BorrowedFd;
 use std::os::unix::io::OwnedFd;
-#[cfg(target_os = "linux")]
+#[cfg(any(not(target_os = "linux"), test))]
+use std::path::Path;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::process;
 use std::ptr::NonNull;
-#[cfg(target_os = "linux")]
 use std::slice;
 use std::sync::Arc;
 #[cfg(not(loom))]
@@ -38,6 +53,8 @@ use std::sync::PoisonError;
 use std::sync::Weak;
 #[cfg(not(loom))]
 use std::sync::atomic::AtomicU8;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -46,7 +63,7 @@ use std::time::Instant;
 use loom::sync::Mutex;
 #[cfg(loom)]
 use loom::sync::atomic::AtomicU8;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use nix::errno::Errno;
 #[cfg(target_os = "linux")]
 use nix::fcntl::FallocateFlags;
@@ -58,19 +75,23 @@ use nix::fcntl::SealFlag;
 use nix::fcntl::fallocate;
 #[cfg(target_os = "linux")]
 use nix::fcntl::fcntl;
-#[cfg(target_os = "linux")]
 use nix::sys::mman;
 #[cfg(target_os = "linux")]
 use nix::sys::mman::MRemapFlags;
-#[cfg(target_os = "linux")]
 use nix::sys::mman::MapFlags;
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+use nix::sys::mman::MsFlags;
 use nix::sys::mman::ProtFlags;
+#[cfg(target_os = "macos")]
+use nix::sys::uio;
 use nix::unistd;
 use nix::unistd::SysconfVar;
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
+#[cfg(not(target_os = "linux"))]
+use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "linux"))]
+use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::WEnum;
 use smithay_client_toolkit::reexports::client::backend::Backend;
 use smithay_client_toolkit::reexports::client::backend::ObjectData;
@@ -79,18 +100,18 @@ use smithay_client_toolkit::reexports::client::backend::protocol::Message;
 use smithay_client_toolkit::reexports::client::backend::protocol::same_interface;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
-#[cfg(target_os = "linux")]
 use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface;
 use smithay_client_toolkit::registry::SimpleGlobal;
 use smithay_client_toolkit::shm::CreatePoolError;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::shm::raw::RawPool;
 use tracing::debug;
-#[cfg(target_os = "linux")]
 use tracing::warn;
 #[cfg(target_os = "linux")]
 use wprs_protocol::local_fd;
+#[cfg(any(not(target_os = "linux"), test))]
+use wprs_protocol::state_dir;
 
 /// Byte alignment for every allocated slot inside the `wl_shm_pool`, ensuring
 /// 64-byte cache-line and SIMD streaming-store alignment.
@@ -213,6 +234,80 @@ pub(crate) fn page_aligned_interior(
     (start < end).then_some((start, end))
 }
 
+/// Minimum APFS allocation block alignment (4 KiB) required for macOS
+/// `F_PUNCHHOLE` ranges.
+#[cfg(any(target_os = "macos", test))]
+const APFS_MIN_BLOCK_BYTES: usize = 4096;
+
+/// Returns the strictly interior range inside `[chunk_start..chunk_end)`
+/// aligned to `page_size.max(4096)` so macOS `msync(..., MS_INVALIDATE)` and
+/// `fcntl(F_PUNCHHOLE)` never touch partial OS pages or partial APFS blocks.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_punch_hole_block_range(
+    chunk_start: usize,
+    chunk_end: usize,
+    page_size: usize,
+) -> Option<(usize, usize)> {
+    if chunk_end <= chunk_start {
+        return None;
+    }
+    let align = page_size.max(APFS_MIN_BLOCK_BYTES);
+    page_aligned_interior(chunk_start, chunk_end - chunk_start, align)
+}
+
+/// Disposition for a non-zero `fcntl(F_PREALLOCATE)` errno on macOS.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum MacOsPreallocateOutcome {
+    /// Backing filesystem does not support `F_PREALLOCATE` (e.g. non-APFS);
+    /// fall back to `ftruncate`.
+    UnsupportedFallback,
+    /// Genuine allocation failure (e.g. `ENOSPC`, `EDQUOT`, `EFBIG`) that must
+    /// surface immediately instead of triggering `SIGBUS` on later writes.
+    Fatal,
+}
+
+/// Classifies a macOS `F_PREALLOCATE` errno into fallback vs fatal error.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_macos_preallocate_errno(errno: i32) -> MacOsPreallocateOutcome {
+    if errno == nix::libc::ENOTSUP
+        || errno == nix::libc::EOPNOTSUPP
+        || errno == nix::libc::EINVAL
+        || errno == nix::libc::ENOSYS
+    {
+        MacOsPreallocateOutcome::UnsupportedFallback
+    } else {
+        MacOsPreallocateOutcome::Fatal
+    }
+}
+
+/// Disposition for a non-zero `fcntl(F_PUNCHHOLE)` errno on macOS.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum MacOsPunchHoleOutcome {
+    /// Backing filesystem does not support `F_PUNCHHOLE`; disable hole
+    /// punching on this pool and fall back to idle pool rollover.
+    UnsupportedFallback,
+    /// Transient or hole-specific failure; skip this hole without disabling
+    /// hole punching permanently.
+    SkipHole,
+}
+
+/// Classifies a macOS `F_PUNCHHOLE` errno into permanent fallback vs skip.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_macos_punch_hole_errno(errno: i32) -> MacOsPunchHoleOutcome {
+    if errno == nix::libc::ENOTSUP
+        || errno == nix::libc::EOPNOTSUPP
+        || errno == nix::libc::EINVAL
+        || errno == nix::libc::ENOSYS
+        || errno == nix::libc::EPERM
+    {
+        MacOsPunchHoleOutcome::UnsupportedFallback
+    } else {
+        MacOsPunchHoleOutcome::SkipHole
+    }
+}
+
 fn clip_reclaimed(
     reclaimed: Option<(usize, usize)>,
     offset: usize,
@@ -261,7 +356,7 @@ impl FreelistEntry {
         self.len >= MIN_RECLAIM_HOLE_BYTES && self.has_unreclaimed_interior(page_size)
     }
 
-    #[cfg(any(target_os = "linux", test, kani))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test, kani))]
     fn next_unreclaimed_chunk(
         &self,
         page_size: usize,
@@ -351,7 +446,11 @@ impl FreeList {
 
     #[cfg(test)]
     fn new(initial_len: usize) -> Self {
-        Self::new_with_page_size(initial_len, 4096, cfg!(target_os = "linux"))
+        Self::new_with_page_size(
+            initial_len,
+            4096,
+            cfg!(any(target_os = "linux", target_os = "macos")),
+        )
     }
 
     fn align_slot_len(len: usize) -> Option<usize> {
@@ -398,7 +497,7 @@ impl FreeList {
         rv
     }
 
-    #[cfg(any(not(target_os = "linux"), test))]
+    #[cfg(test)]
     fn alloc_from_existing(&mut self, size: usize) -> Option<usize> {
         let (idx, _, _) = self.plan_alloc_from_existing(size)?;
         Some(self.commit_alloc_from_existing(idx, size))
@@ -554,7 +653,7 @@ impl FreeList {
         deadline
     }
 
-    #[cfg(any(target_os = "linux", test, kani))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test, kani))]
     fn plan_reclaim_chunk(
         &self,
         now: Instant,
@@ -581,7 +680,7 @@ impl FreeList {
         None
     }
 
-    #[cfg(any(target_os = "linux", test, kani))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test, kani))]
     fn record_reclaimed(&mut self, chunk_start: usize, chunk_end: usize) {
         let idx = self
             .entries
@@ -608,7 +707,7 @@ impl FreeList {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     fn clear_entry_reclaim_timer(&mut self, chunk_start: usize) {
         let idx = self
             .entries
@@ -646,7 +745,7 @@ fn check_disjoint_ranges(
 /// Safe `split_at_mut` projection returning simultaneous read-only `src` and
 /// mutable `dst` slices into `mmap` when `[src_off..src_off+src_len)` and
 /// `[dst_off..dst_off+dst_len)` are in-bounds and non-overlapping.
-#[cfg(any(not(target_os = "linux"), test, kani))]
+#[cfg(any(test, kani))]
 fn disjoint_subranges(
     mmap: &mut [u8],
     src_off: usize,
@@ -844,11 +943,9 @@ impl Drop for ShmBuffer {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct ShmPoolData;
 
-#[cfg(target_os = "linux")]
 impl ObjectData for ShmPoolData {
     fn event(
         self: Arc<Self>,
@@ -1221,11 +1318,624 @@ impl Drop for MemfdRawPool {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn preallocate_macos_eof(file: &File, delta_bytes: usize) -> io::Result<()> {
+    if delta_bytes == 0 {
+        return Ok(());
+    }
+    let length = nix::libc::off_t::try_from(delta_bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("macOS F_PREALLOCATE length {delta_bytes} exceeds off_t::MAX."),
+        )
+    })?;
+    let try_prealloc = |flags: nix::libc::c_uint| -> io::Result<()> {
+        let mut store = nix::libc::fstore_t {
+            fst_flags: flags,
+            fst_posmode: nix::libc::F_PEOFPOSMODE,
+            fst_offset: 0,
+            fst_length: length,
+            fst_bytesalloc: 0,
+        };
+        loop {
+            // SAFETY:
+            // Operation: `libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &raw mut store)`.
+            // Required contract (`fcntl(2)`): `file.as_raw_fd()` is an open
+            // writable regular file descriptor, and `&raw mut store` points to
+            // a valid, aligned, initialized `libc::fstore_t` live for the
+            // duration of the syscall.
+            // Evidence: `file` is borrowed as `&File` and `store` is a stack
+            // local exclusively owned here.
+            let rc = unsafe {
+                nix::libc::fcntl(file.as_raw_fd(), nix::libc::F_PREALLOCATE, &raw mut store)
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    };
+
+    let contig_err = match try_prealloc(nix::libc::F_ALLOCATECONTIG | nix::libc::F_ALLOCATEALL) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    match try_prealloc(nix::libc::F_ALLOCATEALL) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let raw = err
+                .raw_os_error()
+                .or_else(|| contig_err.raw_os_error())
+                .unwrap_or(0);
+            match classify_macos_preallocate_errno(raw) {
+                MacOsPreallocateOutcome::UnsupportedFallback => {
+                    debug!(
+                        errno = raw,
+                        "macOS F_PREALLOCATE unsupported on backing filesystem; continuing with ftruncate.",
+                    );
+                    Ok(())
+                },
+                MacOsPreallocateOutcome::Fatal => Err(err),
+            }
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn repopulate_macos_hole_range(fd: BorrowedFd<'_>, start: usize, len: usize) -> io::Result<()> {
+    static ZERO_CHUNK: [u8; 64 * 1024] = [0u8; 64 * 1024];
+    let mut written = 0usize;
+    while written < len {
+        let offset = nix::libc::off_t::try_from(start + written).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "macOS hole repopulation offset {} exceeds off_t::MAX.",
+                    start + written
+                ),
+            )
+        })?;
+        let chunk_len = (len - written).min(ZERO_CHUNK.len());
+        match uio::pwrite(fd, &ZERO_CHUNK[..chunk_len], offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "Unexpected zero-byte pwrite while repopulating punched SHM hole.",
+                ));
+            },
+            Ok(n) => written += n,
+            Err(Errno::EINTR) => continue,
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+    Ok(())
+}
+
+/// Unlinked regular-file `mmap` backing used on non-Linux Unix targets (such as
+/// macOS / Wawona) where `smithay-client-toolkit`'s `RawPool` fails on
+/// `shm_open` (`ENAMETOOLONG` past macOS's 31-byte `PSHMNAMLEN`) and rejects
+/// repeated `ftruncate` growth on POSIX shm descriptors with `EINVAL`.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) struct FileBackedMmap {
+    // Safety invariant: `file` is an open, immediately unlinked `0o600` regular
+    // file whose length is at least `len` bytes.
+    file: File,
+    // Safety invariant: `ptr` is the page-aligned base address of a live
+    // `MAP_SHARED` `PROT_READ | PROT_WRITE` `mmap(2)` mapping of
+    // `file[0..len]` (`0 < len <= MAX_POOL_LEN`), uniquely owned by this
+    // `FileBackedMmap` until replaced in `resize` or unmapped in `Drop`.
+    ptr: NonNull<c_void>,
+    // Safety invariant: `0 < len <= MAX_POOL_LEN <= isize::MAX as usize`,
+    // matching the exact byte length of the active mapping at `ptr` and `<=`
+    // the backing file's size.
+    len: usize,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl fmt::Debug for FileBackedMmap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileBackedMmap")
+            .field("fd", &self.file.as_raw_fd())
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+// SAFETY:
+// Operation: `impl Send for FileBackedMmap`.
+// Contract: All owned fields and resources may safely transfer across threads.
+// Evidence: `self.file` (`std::fs::File`) is `Send`, and the process-wide
+// `MAP_SHARED` mapping `[self.ptr, self.ptr + self.len)` is exclusively owned
+// by this `FileBackedMmap` instance with no thread-local affinity.
+#[cfg(any(not(target_os = "linux"), test))]
+unsafe impl Send for FileBackedMmap {}
+
+// SAFETY:
+// Operation: `impl Sync for FileBackedMmap`.
+// Contract: Concurrent `&FileBackedMmap` access must not introduce data races.
+// Evidence: `&self` methods expose only `len()` and `as_fd()` (and `slice_ref`
+// is `unsafe` with a caller-enforced no-writer contract); mutable slice access
+// and remapping require `&mut self`, and `std::fs::File` is `Sync`.
+#[cfg(any(not(target_os = "linux"), test))]
+unsafe impl Sync for FileBackedMmap {}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl FileBackedMmap {
+    fn create_unlinked_file_in(base_dir: &Path) -> io::Result<File> {
+        static NEXT_SHM_SEQ: AtomicU64 = AtomicU64::new(1);
+        let pid = process::id();
+        loop {
+            let seq = NEXT_SHM_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = base_dir.join(format!(".wprsc-shm-{pid}-{seq}"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => {
+                    // Unlink immediately while holding the open descriptor so
+                    // no backing files linger on disk even after `SIGKILL`.
+                    if let Err(err) = fs::remove_file(&path)
+                        && err.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(err);
+                    }
+                    return Ok(file);
+                },
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn create_default_unlinked_file() -> io::Result<File> {
+        let runtime_dir = state_dir::default_runtime_dir();
+        let temp_dir = env::temp_dir();
+        if runtime_dir != temp_dir
+            && state_dir::ensure_private_dir_0700(&runtime_dir).is_ok()
+            && let Ok(file) = Self::create_unlinked_file_in(&runtime_dir)
+        {
+            return Ok(file);
+        }
+        Self::create_unlinked_file_in(&temp_dir)
+    }
+
+    fn extend_and_preallocate(file: &File, old_len: usize, new_len: usize) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        preallocate_macos_eof(file, new_len.saturating_sub(old_len))?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = old_len;
+        file.set_len(new_len as u64)
+    }
+
+    /// Maps `file[0..len]` read-write with `MAP_SHARED`.
+    ///
+    /// Callers (`new`, `new_in`, `resize`) must extend `file` to at least `len`
+    /// bytes via `extend_and_preallocate` (`file.set_len`, plus best-effort
+    /// `F_PREALLOCATE` on macOS) before invoking this helper so the mapped
+    /// range is backed and zero-initialized without `SIGBUS`.
+    fn map_file(file: &File, len: usize) -> io::Result<NonNull<c_void>> {
+        if len == 0 || len > MAX_POOL_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid wl_shm pool length {len}: expected 1..={MAX_POOL_LEN}."),
+            ));
+        }
+        let nz_len = NonZeroUsize::new(len).expect("len validated non-zero");
+        // SAFETY:
+        // Operation: `mman::mmap(None, nz_len, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0)`.
+        // Required contract (`mmap(2)`):
+        // - `addr` is `None`, so the kernel chooses an unused page-aligned
+        //   address range and never overwrites existing process mappings.
+        // - `file` is a valid open read-write regular file already extended to
+        //   `>= len` bytes by `extend_and_preallocate` immediately prior to
+        //   this private helper call (`0 < len <= MAX_POOL_LEN <= isize::MAX`).
+        // - `offset` is `0` (page-aligned).
+        // Postcondition: On `Ok(ptr)`, `[ptr..ptr + len)` is a live
+        // `MAP_SHARED` mapping uniquely owned by the caller until unmapped.
+        unsafe {
+            mman::mmap(
+                None,
+                nz_len,
+                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
+                MapFlags::MAP_SHARED,
+                file,
+                0,
+            )
+            .map_err(io::Error::from)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_in(base_dir: &Path, len: usize) -> io::Result<Self> {
+        if len == 0 || len > MAX_POOL_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid wl_shm pool length {len}: expected 1..={MAX_POOL_LEN}."),
+            ));
+        }
+        let file = Self::create_unlinked_file_in(base_dir)?;
+        Self::extend_and_preallocate(&file, 0, len)?;
+        let ptr = Self::map_file(&file, len)?;
+        Ok(Self { file, ptr, len })
+    }
+
+    pub(crate) fn new(len: usize) -> io::Result<Self> {
+        if len == 0 || len > MAX_POOL_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid wl_shm pool length {len}: expected 1..={MAX_POOL_LEN}."),
+            ));
+        }
+        let file = Self::create_default_unlinked_file()?;
+        Self::extend_and_preallocate(&file, 0, len)?;
+        let ptr = Self::map_file(&file, len)?;
+        Ok(Self { file, ptr, len })
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn resize(&mut self, new_len: usize) -> io::Result<()> {
+        if new_len <= self.len {
+            return Ok(());
+        }
+        if new_len > MAX_POOL_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid wl_shm pool resize {new_len}: exceeds {MAX_POOL_LEN}."),
+            ));
+        }
+        Self::extend_and_preallocate(&self.file, self.len, new_len)?;
+        let new_ptr = Self::map_file(&self.file, new_len)?;
+        let old_ptr = self.ptr;
+        let old_len = self.len;
+        self.ptr = new_ptr;
+        self.len = new_len;
+        // SAFETY:
+        // Operation: `mman::munmap(old_ptr, old_len)`.
+        // Required contract (`munmap(2)`): `(old_ptr, old_len)` came from a
+        // prior `Self::map_file` call, has not been unmapped yet, and `&mut
+        // self` guarantees no live slice borrows into the old mapping remain.
+        let unmap_res = unsafe { mman::munmap(old_ptr, old_len) };
+        if let Err(err) = unmap_res {
+            warn!("Failed to unmap superseded FileBackedMmap region: {err}");
+        }
+        Ok(())
+    }
+
+    /// Returns a mutable slice over the full backing mapping for fresh,
+    /// single-owner pools before any `wl_buffer` is committed to a compositor.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY:
+        // Operation: `slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>(), self.len)`.
+        // Required contract:
+        // - `self.ptr` is non-null, page-aligned, and valid for reads and
+        //   writes across `self.len` contiguous initialized bytes (`u8`
+        //   alignment is 1, `self.len <= MAX_POOL_LEN <= isize::MAX`).
+        // - All bytes are zero-initialized by `ftruncate` or written through
+        //   prior `&mut [u8]` access.
+        // - `&mut self` prevents concurrent Rust borrows. Cross-process
+        //   `MAP_SHARED` trust boundary: the Wayland compositor is trusted by
+        //   the `wl_shm` protocol to map client pools read-only and never
+        //   mutate client SHM pages; callers using `as_mut_slice` only populate
+        //   newly created single-use pools before attaching any `wl_buffer`
+        //   (shared multi-slot pools use the narrow `slice_mut`/`disjoint_slices`
+        //   accessors on released slots only).
+        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>(), self.len) }
+    }
+
+    /// Returns a mutable byte slice strictly covering `[offset..offset + len)`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure no host compositor `wl_buffer` is concurrently
+    /// reading or writing `[offset..offset + len)` (i.e. the owning `ShmBuffer`
+    /// is released / inactive).
+    #[cfg(not(target_os = "linux"))]
+    unsafe fn slice_mut(&mut self, offset: usize, len: usize) -> Option<&mut [u8]> {
+        let end = offset.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY:
+        // Operation: `slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>().add(offset), len)`.
+        // Required contract: Range lies within a single live initialized
+        // mapping (`<= isize::MAX`) with no concurrent Rust or external
+        // readers/writers.
+        // Evidence: `offset + len <= self.len <= isize::MAX` verified above,
+        // `&mut self` excludes Rust borrows, and the `# Safety` contract
+        // excludes host compositor reads/writes on this released slot.
+        Some(unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>().add(offset), len) })
+    }
+
+    /// Returns simultaneous read-only `src` and mutable `dst` slices strictly
+    /// covering two disjoint in-bounds slots.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure no host compositor `wl_buffer` is concurrently
+    /// reading or writing `[dst_off..dst_off + dst_len)`, and that no writer is
+    /// mutating `[src_off..src_off + src_len)` (the compositor may hold `src`
+    /// read-only under the `wl_shm` protocol trust boundary).
+    #[cfg(not(target_os = "linux"))]
+    unsafe fn disjoint_slices(
+        &mut self,
+        src_off: usize,
+        src_len: usize,
+        dst_off: usize,
+        dst_len: usize,
+    ) -> Option<(&[u8], &mut [u8])> {
+        check_disjoint_ranges(self.len, src_off, src_len, dst_off, dst_len)?;
+        let base = self.ptr.as_ptr().cast::<u8>();
+        // SAFETY:
+        // Operation: `slice::from_raw_parts(base.add(src_off), src_len)` and
+        // `slice::from_raw_parts_mut(base.add(dst_off), dst_len)`.
+        // Required contract: Both ranges lie within a single live initialized
+        // mapping (`<= isize::MAX`), do not overlap, `src` has no concurrent
+        // writers, and `dst` has no concurrent readers or writers.
+        // Evidence: `check_disjoint_ranges` proved both ranges are in-bounds
+        // and disjoint, `&mut self` excludes other Rust borrows, and `# Safety`
+        // guarantees `dst` is released while `src` is read-only.
+        unsafe {
+            let src = slice::from_raw_parts(base.add(src_off), src_len);
+            let dst = slice::from_raw_parts_mut(base.add(dst_off), dst_len);
+            Some((src, dst))
+        }
+    }
+
+    /// Returns a read-only byte slice strictly covering `[offset..offset + len)`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure no writer is concurrently mutating
+    /// `[offset..offset + len)` during the borrow.
+    #[cfg(not(target_os = "linux"))]
+    unsafe fn slice_ref(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        let end = offset.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY:
+        // Operation: `slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>().add(offset), len)`.
+        // Required contract: Range lies within a single live initialized
+        // mapping (`<= isize::MAX`) with no concurrent writers.
+        // Evidence: `offset + len <= self.len <= isize::MAX` verified above,
+        // `&self` excludes Rust writers, and `# Safety` excludes external
+        // writers.
+        Some(unsafe { slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>().add(offset), len) })
+    }
+
+    /// Invalidates cached mapped pages over `[start..start + len)` before
+    /// punching an APFS hole on macOS.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn invalidate_mapped_range(&mut self, start: usize, len: usize) -> io::Result<()> {
+        let page_size = os_page_size();
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "msync range overflow."))?;
+        if len == 0
+            || end > self.len
+            || !start.is_multiple_of(page_size)
+            || !len.is_multiple_of(page_size)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Invalid msync range [{start}..{end}) for len={} page_size={page_size}.",
+                    self.len
+                ),
+            ));
+        }
+        // SAFETY:
+        // Operation: `mman::msync(addr, len, MsFlags::MS_INVALIDATE)`.
+        // Required contract (`msync(2)`): `addr` is page-aligned and
+        // `[addr..addr + len)` lies entirely inside the active `mmap(2)` region
+        // with no live Rust borrows.
+        // Evidence: `self.ptr` is page-aligned from `mmap`, `start` and `len`
+        // are checked multiples of `os_page_size()` with `start + len <=
+        // self.len`, and `&mut self` guarantees no live slice borrows exist.
+        unsafe {
+            let addr = NonNull::new_unchecked(self.ptr.as_ptr().cast::<u8>().add(start).cast());
+            mman::msync(addr, len, MsFlags::MS_INVALIDATE).map_err(io::Error::from)
+        }
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl AsFd for FileBackedMmap {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl Drop for FileBackedMmap {
+    fn drop(&mut self) {
+        // SAFETY:
+        // Operation: `mman::munmap(self.ptr, self.len)`.
+        // Required contract (`munmap(2)`): `(self.ptr, self.len)` came from
+        // `Self::map_file`, has not been unmapped before, and `&mut self` in
+        // `Drop` guarantees no live references into the mapping remain.
+        let unmap_res = unsafe { mman::munmap(self.ptr, self.len) };
+        if let Err(err) = unmap_res {
+            warn!("Failed to unmap FileBackedMmap on drop: {err}");
+        }
+    }
+}
+
+/// Platform-appropriate raw `wl_shm_pool` backing: SCTK's [`RawPool`] on Linux
+/// (`memfd_create`) and an unlinked regular-file `mmap` pool on non-Linux Unix
+/// targets (avoiding macOS `shm_open` name-length and `ftruncate` `EINVAL`
+/// limits).
+#[cfg(target_os = "linux")]
+pub(crate) type PortableRawPool = RawPool;
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub(crate) struct PortableRawPool {
+    pool: wl_shm_pool::WlShmPool,
+    backing: FileBackedMmap,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl PortableRawPool {
+    pub(crate) fn new(
+        len: usize,
+        shm: &impl ProvidesBoundGlobal<wl_shm::WlShm, 1>,
+    ) -> Result<Self, CreatePoolError> {
+        let shm = shm.bound_global()?;
+        let backing = FileBackedMmap::new(len)?;
+        let size = i32::try_from(len).expect("FileBackedMmap::new bounds len to MAX_POOL_LEN");
+        let pool = shm
+            .send_constructor(
+                wl_shm::Request::CreatePool {
+                    fd: backing.as_fd(),
+                    size,
+                },
+                Arc::new(ShmPoolData),
+            )
+            .unwrap_or_else(|_| Proxy::inert(shm.backend().clone()));
+        Ok(Self { pool, backing })
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub(crate) const fn len(&self) -> usize {
+        self.backing.len()
+    }
+
+    pub(crate) fn resize(&mut self, size: usize) -> io::Result<()> {
+        if size <= self.backing.len() {
+            return Ok(());
+        }
+        self.backing.resize(size)?;
+        let size_i32 =
+            i32::try_from(size).expect("FileBackedMmap::resize bounds size to MAX_POOL_LEN");
+        self.pool.resize(size_i32);
+        Ok(())
+    }
+
+    pub(crate) fn mmap(&mut self) -> &mut [u8] {
+        self.backing.as_mut_slice()
+    }
+
+    /// Delegates to [`FileBackedMmap::slice_mut`].
+    ///
+    /// # Safety
+    ///
+    /// Caller must satisfy [`FileBackedMmap::slice_mut`]'s no-concurrent-compositor
+    /// access precondition for `[offset..offset + len)`.
+    unsafe fn slice_mut(&mut self, offset: usize, len: usize) -> Option<&mut [u8]> {
+        // SAFETY: Forwarded from caller's `# Safety` contract.
+        unsafe { self.backing.slice_mut(offset, len) }
+    }
+
+    /// Delegates to [`FileBackedMmap::disjoint_slices`].
+    ///
+    /// # Safety
+    ///
+    /// Caller must satisfy [`FileBackedMmap::disjoint_slices`]'s preconditions.
+    unsafe fn disjoint_slices(
+        &mut self,
+        src_off: usize,
+        src_len: usize,
+        dst_off: usize,
+        dst_len: usize,
+    ) -> Option<(&[u8], &mut [u8])> {
+        // SAFETY: Forwarded from caller's `# Safety` contract.
+        unsafe {
+            self.backing
+                .disjoint_slices(src_off, src_len, dst_off, dst_len)
+        }
+    }
+
+    /// Delegates to [`FileBackedMmap::slice_ref`].
+    ///
+    /// # Safety
+    ///
+    /// Caller must satisfy [`FileBackedMmap::slice_ref`]'s no-concurrent-writer
+    /// precondition.
+    unsafe fn slice_ref(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        // SAFETY: Forwarded from caller's `# Safety` contract.
+        unsafe { self.backing.slice_ref(offset, len) }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn invalidate_mapped_range(&mut self, start: usize, len: usize) -> io::Result<()> {
+        self.backing.invalidate_mapped_range(start, len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_buffer<D, U>(
+        &mut self,
+        offset: i32,
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: wl_shm::Format,
+        udata: U,
+        qh: &QueueHandle<D>,
+    ) -> wl_buffer::WlBuffer
+    where
+        D: Dispatch<wl_buffer::WlBuffer, U> + 'static,
+        U: Send + Sync + 'static,
+    {
+        self.pool
+            .create_buffer(offset, width, height, stride, format, qh, udata)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_buffer_raw(
+        &mut self,
+        offset: i32,
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: wl_shm::Format,
+        data: Arc<dyn ObjectData + 'static>,
+    ) -> wl_buffer::WlBuffer {
+        self.pool
+            .send_constructor(
+                wl_shm_pool::Request::CreateBuffer {
+                    offset,
+                    width,
+                    height,
+                    stride,
+                    format: WEnum::Value(format),
+                },
+                data,
+            )
+            .unwrap_or_else(|_| Proxy::inert(self.pool.backend().clone()))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl AsFd for PortableRawPool {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.backing.as_fd()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for PortableRawPool {
+    fn drop(&mut self) {
+        self.pool.destroy();
+    }
+}
+
 #[cfg(target_os = "linux")]
 type PoolBackend = MemfdRawPool;
 
 #[cfg(not(target_os = "linux"))]
-type PoolBackend = RawPool;
+type PoolBackend = PortableRawPool;
 
 /// Shared-memory pool with a coalescing 64-byte aligned slot allocator, safe
 /// disjoint `(&[u8], &mut [u8])` slice access, and idle backing-page
@@ -1261,7 +1971,15 @@ impl ShmSlotPool {
                 // clean `ENOSPC` error instead of `SIGBUS`.
                 local_fd::preallocate_fd_range(self.inner.as_fd(), ov_start, ov_end - ov_start)?;
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            if let Some((ov_start, ov_end)) = reclaimed_overlap {
+                // APFS `F_PREALLOCATE` allocates at EOF rather than inside
+                // interior holes; zero-fill reopened punched ranges via
+                // `pwrite` so low-disk exhaustion surfaces as `ENOSPC` instead
+                // of `SIGBUS` on pixel stores.
+                repopulate_macos_hole_range(self.inner.as_fd(), ov_start, ov_end - ov_start)?;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let _ = reclaimed_overlap;
             return Ok(free.commit_alloc_from_existing(idx, aligned_size));
         }
@@ -1288,6 +2006,52 @@ impl ShmSlotPool {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn punch_hole_range(&mut self, chunk_start: usize, chunk_end: usize) -> io::Result<()> {
+        let Some((start, end)) =
+            macos_punch_hole_block_range(chunk_start, chunk_end, os_page_size())
+        else {
+            return Ok(());
+        };
+        let len = end - start;
+        self.inner.invalidate_mapped_range(start, len)?;
+        let fp_offset = nix::libc::off_t::try_from(start)
+            .expect("chunk_start within MAX_POOL_LEN fits in off_t");
+        let fp_length =
+            nix::libc::off_t::try_from(len).expect("chunk_len within MAX_POOL_LEN fits in off_t");
+        let mut hole = nix::libc::fpunchhole_t {
+            fp_flags: 0,
+            reserved: 0,
+            fp_offset,
+            fp_length,
+        };
+        loop {
+            // SAFETY:
+            // Operation: `libc::fcntl(self.inner.as_fd().as_raw_fd(), libc::F_PUNCHHOLE, &raw mut hole)`.
+            // Required contract (`fcntl(2)`): `as_raw_fd()` is an open writable
+            // regular file descriptor, and `&raw mut hole` points to a valid,
+            // aligned, initialized `libc::fpunchhole_t` live for the syscall.
+            // Evidence: `self.inner` holds the live `FileBackedMmap` fd, `hole`
+            // is a stack local, and `[start..end)` is a strictly interior free
+            // hole invalidated above with no live `ShmBuffer` references.
+            let rc = unsafe {
+                nix::libc::fcntl(
+                    self.inner.as_fd().as_raw_fd(),
+                    nix::libc::F_PUNCHHOLE,
+                    &raw mut hole,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
     pub fn new(
         len: usize,
         shm: &impl ProvidesBoundGlobal<wl_shm::WlShm, 1>,
@@ -1302,7 +2066,7 @@ impl ShmSlotPool {
         let free_list = Arc::new(Mutex::new(FreeList::new_with_page_size(
             inner.len(),
             os_page_size(),
-            cfg!(target_os = "linux"),
+            cfg!(any(target_os = "linux", target_os = "macos")),
         )));
         Self {
             inner,
@@ -1454,6 +2218,65 @@ impl ShmSlotPool {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            let (punch_supported, planned) = {
+                let free = self
+                    .free_list
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let planned = free
+                    .punch_hole_supported
+                    .then(|| {
+                        free.plan_reclaim_chunk(now, self.reclaim_grace_period, RECLAIM_CHUNK_BYTES)
+                    })
+                    .flatten();
+                (free.punch_hole_supported, planned)
+            };
+            if let Some((chunk_start, chunk_end)) = planned {
+                match self.punch_hole_range(chunk_start, chunk_end) {
+                    Ok(()) => {
+                        let mut free = self
+                            .free_list
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        free.record_reclaimed(chunk_start, chunk_end);
+                        return true;
+                    },
+                    Err(err) => {
+                        let raw = err.raw_os_error().unwrap_or(0);
+                        match classify_macos_punch_hole_errno(raw) {
+                            MacOsPunchHoleOutcome::UnsupportedFallback => {
+                                debug!(
+                                    "wl_shm_pool fcntl(F_PUNCHHOLE) unsupported ({err}); falling back to empty-pool rollover",
+                                );
+                                let mut free = self
+                                    .free_list
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                free.punch_hole_supported = false;
+                            },
+                            MacOsPunchHoleOutcome::SkipHole => {
+                                debug!(
+                                    chunk_start,
+                                    chunk_end,
+                                    "wl_shm_pool fcntl(F_PUNCHHOLE) failed ({err}); skipping hole",
+                                );
+                                let mut free = self
+                                    .free_list
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                free.clear_entry_reclaim_timer(chunk_start);
+                                return false;
+                            },
+                        }
+                    },
+                }
+            } else if punch_supported {
+                return false;
+            }
+        }
+
         match self.try_rollover_if_idle(now) {
             Ok(rolled) => rolled,
             Err(err) => {
@@ -1521,18 +2344,10 @@ impl ShmSlotPool {
         if !self.is_released(buf) {
             return None;
         }
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: `self.is_released(buf)` verified above guarantees `buf`
-            // belongs to this pool and is currently inactive (not held by the
-            // host compositor), and `FreeList` guarantees slots are disjoint.
-            unsafe { self.inner.slice_mut(buf.data.offset, buf.byte_len()) }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let end = buf.data.offset.checked_add(buf.byte_len())?;
-            self.inner.mmap().get_mut(buf.data.offset..end)
-        }
+        // SAFETY: `self.is_released(buf)` verified above guarantees `buf`
+        // belongs to this pool and is currently inactive (not held by the
+        // host compositor), and `FreeList` guarantees slots are disjoint.
+        unsafe { self.inner.slice_mut(buf.data.offset, buf.byte_len()) }
     }
 
     /// Returns simultaneous read-only `src` and mutable `dst` pixel slices into
@@ -1552,25 +2367,12 @@ impl ShmSlotPool {
         {
             return None;
         }
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: Both buffers belong to this pool with distinct `Arc`
-            // ownership (disjoint `FreeList` slots), `dst.is_released()` was
-            // verified above (not held by the compositor), and the compositor
-            // only ever reads `src` (never writes to `wl_shm` buffers).
-            unsafe {
-                self.inner.disjoint_slices(
-                    src.data.offset,
-                    src.byte_len(),
-                    dst.data.offset,
-                    dst.byte_len(),
-                )
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            disjoint_subranges(
-                self.inner.mmap(),
+        // SAFETY: Both buffers belong to this pool with distinct `Arc`
+        // ownership (disjoint `FreeList` slots), `dst.is_released()` was
+        // verified above (not held by the compositor), and the compositor
+        // only ever reads `src` (never writes to `wl_shm` buffers).
+        unsafe {
+            self.inner.disjoint_slices(
                 src.data.offset,
                 src.byte_len(),
                 dst.data.offset,
@@ -1585,18 +2387,10 @@ impl ShmSlotPool {
         if !self.owns_buffer(buf) {
             return None;
         }
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: `buf` belongs to this pool, `&mut self` guarantees no
-            // concurrent Rust writers, and Wayland compositors never mutate
-            // client `wl_shm` buffers.
-            unsafe { self.inner.slice_ref(buf.data.offset, buf.byte_len()) }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let end = buf.data.offset.checked_add(buf.byte_len())?;
-            self.inner.mmap().get(buf.data.offset..end)
-        }
+        // SAFETY: `buf` belongs to this pool, `&mut self` guarantees no
+        // concurrent Rust writers, and Wayland compositors never mutate
+        // client `wl_shm` buffers.
+        unsafe { self.inner.slice_ref(buf.data.offset, buf.byte_len()) }
     }
 }
 

@@ -978,7 +978,7 @@ mod threaded_pool {
                             let mut m = 0u64;
                             let mut rem = cur;
                             for _ in 0..to_wake {
-                                let lsb = rem & rem.wrapping_neg();
+                                let lsb = rem.isolate_lowest_one();
                                 m |= lsb;
                                 rem ^= lsb;
                             }

@@ -6035,7 +6035,6 @@ dependencies = [
  "smithay-client-toolkit",
  "speshka",
  "tracing",
- "vsock",
  "wayland-protocols",
  "wayland-protocols-experimental",
  "wayland-protocols-wlr",

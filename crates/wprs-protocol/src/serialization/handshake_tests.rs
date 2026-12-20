@@ -678,6 +678,55 @@ fn test_deadline_reader_enforces_cumulative_timeout() {
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     assert_eq!(expired.inner.pos, 0);
     assert!(expired.inner.timeouts.borrow().is_empty());
+
+    // 3. When `set_read_timeout` fails with `InvalidInput` mid-handshake (as
+    //    Darwin/XNU `AF_UNIX` sockets can return after the peer writes a
+    //    rejection frame and closes), macOS still drains the queued rejection
+    //    bytes cleanly while other platforms propagate the error.
+    struct ClosingSocketMock {
+        bytes: Vec<u8>,
+        pos: usize,
+        calls: usize,
+    }
+    impl ReadTimeout for ClosingSocketMock {
+        fn set_read_timeout(&mut self, _dur: Option<Duration>) -> io::Result<()> {
+            self.calls += 1;
+            if self.calls >= 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "peer closed AF_UNIX socket",
+                ));
+            }
+            Ok(())
+        }
+    }
+    impl Read for ClosingSocketMock {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rem = &self.bytes[self.pos..];
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    let mut reject_wire = Vec::new();
+    ServerHandshake::already_connected("v-server")
+        .write_to(&mut reject_wire)
+        .unwrap();
+    let closing = ClosingSocketMock {
+        bytes: reject_wire,
+        pos: 0,
+        calls: 0,
+    };
+    let mut closing_reader = DeadlineReader::new(closing, Instant::now() + Duration::from_secs(5));
+    let res = ServerHandshake::read_from(&mut closing_reader);
+    if cfg!(target_os = "macos") {
+        let reply = res.expect("macOS must drain buffered rejection bytes after peer-close EINVAL");
+        assert_eq!(reply.status, HandshakeStatus::AlreadyConnected);
+        assert_eq!(reply.server_version, "v-server");
+    } else {
+        assert!(res.is_err());
+    }
 }
 
 #[test]

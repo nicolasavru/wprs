@@ -4,7 +4,9 @@ import argparse
 from collections.abc import Sequence
 from concurrent import futures
 import contextlib
+import ctypes
 import dataclasses
+import errno
 import getpass
 import hashlib
 import importlib.machinery
@@ -60,7 +62,10 @@ class _WprsTestCase(unittest.TestCase):
     super().setUp()
     wprs.clear_caches()
     self.addCleanup(wprs.clear_caches)
-    self.runtime_dir = self.enter_context(tempfile.TemporaryDirectory())
+    runtime_base = '/tmp' if sys.platform == 'darwin' else None
+    self.runtime_dir = self.enter_context(
+        tempfile.TemporaryDirectory(dir=runtime_base, prefix='w')
+    )
     self.state_dir = self.enter_context(tempfile.TemporaryDirectory())
     self.config_dir = self.enter_context(tempfile.TemporaryDirectory())
     self.enter_context(
@@ -98,7 +103,11 @@ class SshArgsAndHashingTest(_WprsTestCase):
         ],
     )
 
-    other_dir = self.enter_context(tempfile.TemporaryDirectory())
+    other_dir = self.enter_context(
+        tempfile.TemporaryDirectory(
+            dir='/tmp' if sys.platform == 'darwin' else None, prefix='w'
+        )
+    )
     self.enter_context(
         mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': other_dir})
     )
@@ -16823,8 +16832,9 @@ class DesktopCommandTest(_WprsTestCase):
         ),
         'sway': '#!/bin/sh\nexit 0\n',
     })
+    py_bin_dir = os.path.dirname(sys.executable)
     test_env = {
-        'PATH': f'{fake_bin}:/usr/bin:/bin',
+        'PATH': f'{fake_bin}:{py_bin_dir}:/usr/bin:/bin',
         'XDG_RUNTIME_DIR': sim_dir,
         'DISPLAY': ':0',
     }
@@ -16836,12 +16846,30 @@ class DesktopCommandTest(_WprsTestCase):
           raw = f.read().strip()
 
         if raw.isdigit():
+          pid = int(raw)
           try:
-            os.killpg(int(raw), signal.SIGKILL)
+            os.killpg(pid, signal.SIGKILL)
           except OSError:
-            pass
+            try:
+              os.kill(pid, signal.SIGKILL)
+            except OSError:
+              pass
 
     self.addCleanup(cleanup_detached)
+
+    def wait_for_nonempty_file(path: str, timeout_s: float = 5.0) -> str:
+      deadline = time.monotonic() + timeout_s
+      while time.monotonic() < deadline:
+        if os.path.isfile(path):
+          with open(path, 'r', encoding='utf-8') as f:
+            content = f.read()
+
+          if content:
+            return content
+
+        time.sleep(0.02)
+
+      self.fail(f'Timed out waiting for detached launcher output at {path!r}.')
 
     start_cmd = wprs._build_remote_desktop_start_cmd(
         'sway',
@@ -16864,8 +16892,7 @@ class DesktopCommandTest(_WprsTestCase):
       first_pid = int(f.read().strip())
 
     self.assertTrue(wprs.is_pid_alive(first_pid))
-    with open(capture_file, 'r', encoding='utf-8') as f:
-      launched = f.read()
+    launched = wait_for_nonempty_file(capture_file)
 
     self.assertIn('ARGV=-- sway\n', launched)
     self.assertIn('DISPLAY=UNSET\n', launched)
@@ -16930,7 +16957,7 @@ class DesktopCommandTest(_WprsTestCase):
         'weston': '#!/bin/sh\nexit 0\n',
     })
     gpu_env = {
-        'PATH': f'{gpu_bin}:/usr/bin:/bin',
+        'PATH': f'{gpu_bin}:{py_bin_dir}:/usr/bin:/bin',
         'XDG_RUNTIME_DIR': gpu_dir,
         'WLR_RENDERER': 'pixman',
         'LIBGL_ALWAYS_SOFTWARE': '1',
@@ -16952,8 +16979,7 @@ class DesktopCommandTest(_WprsTestCase):
         capture_output=True,
         text=True,
     )
-    with open(gpu_capture, 'r', encoding='utf-8') as f:
-      gpu_launched = f.read()
+    gpu_launched = wait_for_nonempty_file(gpu_capture)
 
     self.assertIn(
         'ARGV=-- weston --backend=wayland --output-count=3\n', gpu_launched
@@ -16971,6 +16997,7 @@ class DesktopCommandTest(_WprsTestCase):
     self.assertFalse(os.path.exists(gpu_pid_path))
 
     # Immediate crash in detached mode fails loudly and cleans up pidfile.
+    crash_dir = self.enter_context(tempfile.TemporaryDirectory())
     crash_bin = self._make_fake_bin({
         'wprs': '#!/bin/sh\nexit 2\n',
         'systemctl': '#!/bin/sh\necho offline\nexit 1\n',
@@ -16979,7 +17006,10 @@ class DesktopCommandTest(_WprsTestCase):
     })
     p_crash = subprocess.run(
         start_cmd,
-        env={'PATH': f'{crash_bin}:/usr/bin:/bin', 'XDG_RUNTIME_DIR': sim_dir},
+        env={
+            'PATH': f'{crash_bin}:{py_bin_dir}:/usr/bin:/bin',
+            'XDG_RUNTIME_DIR': crash_dir,
+        },
         capture_output=True,
         text=True,
     )
@@ -18421,8 +18451,9 @@ class DesktopCommandTest(_WprsTestCase):
     ctrl_sock = os.path.join(self.runtime_dir, 'ctrl.sock')
 
     # (1) Dead wprsc exits early -> never launches desktop.
+    false_bin = shutil.which('false') or '/usr/bin/false'
     dead_args = self.parse_args([
-        '--wprsc-path=/bin/false',
+        f'--wprsc-path={false_bin}',
         'portable-session',
         '--attach',
         f'--control-socket={ctrl_sock}',
@@ -19155,6 +19186,307 @@ class ShadowCommandTest(_WprsTestCase):
             capture_output=True,
             text=True,
         )
+
+
+class MacOsWawonaLauncherTest(_WprsTestCase):
+  """Tests macOS (darwin) runtime-dir, sun_path, and detached supervision."""
+
+  def test_macos_socket_dir_fallback_private_dir_and_symlink_rejection(
+      self,
+  ) -> None:
+    tmp_root = self.enter_context(tempfile.TemporaryDirectory())
+    uid = os.getuid()
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {'XDG_RUNTIME_DIR': '', 'TMPDIR': tmp_root},
+            clear=False,
+        )
+    )
+
+    expected_dir = os.path.join(tmp_root, f'wprs-{uid}')
+    self.assertEqual(wprs.socket_dir(), expected_dir)
+    self.assertTrue(os.path.isdir(expected_dir))
+    self.assertEqual(stat.S_IMODE(os.lstat(expected_dir).st_mode), 0o700)
+
+    # Explicit XDG_RUNTIME_DIR still takes precedence on macOS.
+    explicit_xdg = os.path.join(tmp_root, 'custom-xdg')
+    os.mkdir(explicit_xdg, 0o700)
+    self.enter_context(
+        mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': explicit_xdg})
+    )
+    self.assertEqual(wprs.socket_dir(), explicit_xdg)
+
+    # Reject a pre-existing symlink at the fallback directory path.
+    os.rmdir(expected_dir)
+    target_dir = os.path.join(tmp_root, 'symlink-target')
+    os.mkdir(target_dir, 0o755)
+    os.symlink(target_dir, expected_dir)
+    self.enter_context(mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': ''}))
+    with self.assertRaises(OSError) as cm:
+      wprs.socket_dir()
+
+    self.assertIn(cm.exception.errno, (errno.ELOOP, errno.ENOTDIR))
+
+  def test_macos_long_tmpdir_truncates_hashed_sockets_and_ssh_control_path(
+      self,
+  ) -> None:
+    long_tmpdir = '/var/folders/ab/cdefghijklmnopqrstuvwxyz123456/T'
+    dest_hash = 'a1b2c3d4e5f60718' * 4
+    uid = os.getuid()
+
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    self.enter_context(mock.patch.object(wprs, '_UNIX_SUN_PATH_MAX', 103))
+    self.enter_context(
+        mock.patch.object(wprs, '_ensure_private_dir', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {'XDG_RUNTIME_DIR': '', 'TMPDIR': long_tmpdir},
+            clear=False,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+
+    args = self.parse_args(['myhost', 'attach'])
+    wprs_sock = wprs.get_wprs_socket_path(args)
+    ctrl_sock = wprs.get_wprs_control_socket_path(args)
+    audio_sock = wprs.get_audiofwd_socket_path(args)
+    fido_sock = wprs.get_fidofwd_socket_path(args)
+    shell_sock = wprs.get_shellfwd_socket_path(args)
+    av_sync_shm = wprs._av_sync_shm_path_for_hash(dest_hash)
+
+    expected_base = os.path.join(long_tmpdir, f'wprs-{uid}')
+    self.assertEqual(
+        wprs_sock, os.path.join(expected_base, f'wprs_{dest_hash[:16]}.sock')
+    )
+    self.assertEqual(
+        ctrl_sock,
+        os.path.join(expected_base, f'wprsc-ctrl_{dest_hash[:16]}.sock'),
+    )
+    for sock_path in (
+        wprs_sock,
+        ctrl_sock,
+        audio_sock,
+        fido_sock,
+        shell_sock,
+        av_sync_shm,
+    ):
+      self.assertLessEqual(len(os.fsencode(sock_path)), 103)
+
+    # OpenSSH `%C` expands by 57 bytes, so long macOS TMPDIR falls back to /tmp.
+    control_dir = wprs._ssh_control_socket_dir()
+    self.assertEqual(control_dir, os.path.join('/tmp', f'wprs-ssh-{uid}'))
+    control_path = wprs._ssh_control_path()
+    self.assertEqual(control_path, os.path.join(control_dir, 'wprs-%C'))
+    self.assertIn(f'ControlPath={control_path}', wprs.ssh_common_args())
+    expanded_control_len = (
+        len(os.fsencode(control_path.removesuffix('%C'))) + 57
+    )
+    self.assertLessEqual(expanded_control_len, 103)
+
+  def test_macos_detached_wprsc_and_audiofwd_supervision_info_and_detach(
+      self,
+  ) -> None:
+    dest_hash = 'macos_wawona_session_hash'
+    fake_bin = self.enter_context(tempfile.TemporaryDirectory())
+    fake_audiofwd = os.path.join(fake_bin, 'audiofwd')
+    with open(fake_audiofwd, 'w', encoding='utf-8') as f:
+      f.write('#!/bin/sh\nexit 0\n')
+
+    os.chmod(fake_audiofwd, 0o755)
+
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    self.enter_context(mock.patch.object(wprs, '_UNIX_SUN_PATH_MAX', 103))
+    self.enter_context(
+        mock.patch.object(shutil, 'which', autospec=True, return_value=None)
+    )
+    self.assertFalse(wprs.has_systemd_user())
+
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'remote_socket_dir',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'query_capabilities',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['ssh'], returncode=0),
+        )
+    )
+    wprsc_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    wprsc_proc.pid = 8421
+    audiofwd_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    audiofwd_proc.pid = 8422
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'Popen',
+            autospec=True,
+            side_effect=[wprsc_proc, audiofwd_proc],
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, '_read_proc_starttime', autospec=True, return_value='Mon Dec 21 00:00:00 2026'
+        )
+    )
+
+    # Default attach on macOS forwards both wprs.sock and audiofwd.sock and
+    # supervises detached wprsc + CoreAudio audiofwd with shared --av-sync-shm.
+    args = self.parse_args([
+        f'--audiofwd-path={fake_audiofwd}',
+        'myhost',
+        'attach',
+    ])
+    self.assertTrue(args.audio_forwarding)
+    wprs.attach(args)
+
+    self.assertEqual(len(mock_run.mock_calls), 2)
+    check_cmd = mock_run.mock_calls[0].args[0]
+    self.assertIn('-O', check_cmd)
+    self.assertIn('check', check_cmd)
+    forward_cmd = mock_run.mock_calls[1].args[0]
+    self.assertIn('-O', forward_cmd)
+    self.assertIn('forward', forward_cmd)
+    self.assertTrue(any('audiofwd' in tok for tok in forward_cmd))
+    self.assertEqual(len(mock_popen.mock_calls), 2)
+    wprsc_cmd = mock_popen.mock_calls[0].args[0]
+    audiofwd_cmd = mock_popen.mock_calls[1].args[0]
+    self.assertEqual(wprsc_cmd[0], 'wprsc')
+    self.assertEqual(audiofwd_cmd[0], fake_audiofwd)
+    self.assertTrue(any(tok.startswith('--av-sync-shm=') for tok in wprsc_cmd))
+    self.assertTrue(
+        any(tok.startswith('--av-sync-shm=') for tok in audiofwd_cmd)
+    )
+
+    session_entry = wprs.find_session_by_hash(dest_hash)
+    assert session_entry is not None
+    _, record = session_entry
+    self.assertEqual(record.supervisor, 'detached')
+    self.assertEqual(record.pid, 8421)
+    self.assertEqual(record.audiofwd_pid, 8422)
+
+    # `wprs info` reports the active detached session without touching /proc.
+    self.enter_context(
+        mock.patch.object(wprs, 'is_pid_alive', autospec=True, return_value=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            return_value={'path': '/opt/homebrew/bin/wprsc', 'error': None},
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_resolve_local_wprsd_binary_path',
+            autospec=True,
+            return_value=None,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_check_ssh_control_master_silent',
+            autospec=True,
+            return_value=True,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_remote_doctor',
+            autospec=True,
+            return_value={'reachable': False, 'error': 'skipped'},
+        )
+    )
+    snap, _ = wprs.collect_info_snapshot(self.parse_args(['info', 'myhost']))
+    self.assertEqual(snap['local']['session']['supervisor'], 'detached')
+    self.assertTrue(snap['local']['session']['alive'])
+    self.assertEqual(snap['local']['session']['pid'], 8421)
+
+    # `wprs detach` stops both detached audiofwd and wprsc and cleans record.
+    mock_stop_pid = self.enter_context(
+        mock.patch.object(wprs, 'stop_detached_pid', autospec=True)
+    )
+    wprs.detach(self.parse_args(['myhost', 'detach']))
+    stopped_pids = [call.args[0] for call in mock_stop_pid.mock_calls]
+    self.assertIn(8421, stopped_pids)
+    self.assertIn(8422, stopped_pids)
+    self.assertIsNone(wprs.find_session_by_hash(dest_hash))
+
+  def test_macos_read_proc_starttime_uses_proc_pidinfo_without_subprocess(
+      self,
+  ) -> None:
+    self.assertEqual(ctypes.sizeof(wprs._DarwinProcBsdInfo), 136)
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+    def fake_proc_pidinfo(
+        pid: int, flavor: int, arg: int, buf_ptr: Any, size: int
+    ) -> int:
+      self.assertEqual(flavor, wprs._DARWIN_PROC_PIDTBSDINFO)
+      self.assertEqual(arg, 0)
+      self.assertEqual(size, 136)
+      if pid != 4242:
+        return 0
+
+      info = ctypes.cast(
+          buf_ptr, ctypes.POINTER(wprs._DarwinProcBsdInfo)
+      ).contents
+      info.pbi_start_tvsec = 1700000000
+      info.pbi_start_tvusec = 4200
+      return size
+
+    self.enter_context(
+        mock.patch.object(wprs, '_darwin_proc_pidinfo_fn', fake_proc_pidinfo)
+    )
+    self.assertEqual(wprs._read_proc_starttime(4242), '1700000000.004200')
+    self.assertIsNone(wprs._read_proc_starttime(9999))
+    self.assertEqual(mock_run.mock_calls, [])
 
 
 if __name__ == '__main__':

@@ -153,7 +153,18 @@ impl<R: Read + ReadTimeout> Read for DeadlineReader<R> {
                 "Handshake exceeded cumulative read deadline.",
             ));
         };
-        self.inner.set_read_timeout(Some(remaining))?;
+        if let Err(err) = self.inner.set_read_timeout(Some(remaining)) {
+            // On Darwin/XNU, `setsockopt(SO_RCVTIMEO)` can return `EINVAL` once
+            // the peer closes an `AF_UNIX` socket even while unread rejection
+            // bytes (such as `ServerHandshake::already_connected`) remain
+            // queued in the receive buffer. `remaining` is strictly positive
+            // and bounded by the handshake timeout, and callers arm
+            // `SO_RCVTIMEO` on the live socket beforehand, so continuing to
+            // drain buffered bytes or EOF directly is safe and bounded.
+            if !(cfg!(target_os = "macos") && err.kind() == io::ErrorKind::InvalidInput) {
+                return Err(err);
+            }
+        }
         self.inner.read(buf)
     }
 }

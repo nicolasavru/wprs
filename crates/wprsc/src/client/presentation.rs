@@ -59,6 +59,11 @@ pub(crate) const PRESENTATION_PROBE_INTERVAL: Duration = Duration::from_millis(2
 const MAX_IN_FLIGHT_PROBES: u32 = 4;
 
 /// POSIX `CLOCK_MONOTONIC` clock identifier reported by `wp_presentation.clock_id`.
+#[cfg(target_os = "macos")]
+pub(crate) const CLOCK_MONOTONIC_ID: u32 = libc::CLOCK_MONOTONIC;
+
+/// POSIX `CLOCK_MONOTONIC` clock identifier reported by `wp_presentation.clock_id`.
+#[cfg(not(target_os = "macos"))]
 pub(crate) const CLOCK_MONOTONIC_ID: u32 = libc::CLOCK_MONOTONIC as u32;
 
 /// Reads `CLOCK_MONOTONIC` in nanoseconds via safe `nix::time::clock_gettime`.

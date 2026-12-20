@@ -2940,7 +2940,7 @@ fn strip_rans_forward_med_and_ctx_neon(
     let bit_weights = unsafe { vld1_u8([1u8, 2, 4, 8, 16, 32, 64, 128].as_ptr()) };
     let mut esc_lens = [0usize; 3];
 
-    for c in 0..3 {
+    for (c, esc_len) in esc_lens.iter_mut().enumerate() {
         let signed = c > 0;
         let mut epos = 0usize;
         let ch_ptr = sc.planes[c].as_ptr();
@@ -2995,7 +2995,7 @@ fn strip_rans_forward_med_and_ctx_neon(
                 }
             }
         }
-        esc_lens[c] = epos;
+        *esc_len = epos;
     }
 
     for c in 0..3 {

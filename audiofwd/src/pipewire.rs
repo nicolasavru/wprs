@@ -43,8 +43,6 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use clap::ValueEnum;
-use nix::sys::eventfd::EfdFlags;
-use nix::sys::eventfd::EventFd;
 use tracing::debug;
 use tracing::info;
 use tracing::warn;
@@ -58,6 +56,12 @@ use crate::codec::OpusAudioEncoder;
 use crate::codec::OpusAudioEncoderFactory;
 use crate::codec::pcm_i16_to_s16le_bytes;
 use crate::codec::s16le_bytes_to_pcm_i16;
+#[cfg(target_os = "macos")]
+use crate::coreaudio::CoreAudioCapture;
+#[cfg(target_os = "macos")]
+use crate::coreaudio::CoreAudioMicInputFactory;
+#[cfg(target_os = "macos")]
+use crate::coreaudio::CoreAudioPlayback;
 use crate::pipewire_abi::PW_DIRECTION_INPUT;
 use crate::pipewire_abi::PW_DIRECTION_OUTPUT;
 use crate::pipewire_abi::PW_ID_ANY;
@@ -102,6 +106,7 @@ use crate::server::MicOutputFactory;
 use crate::server::PulseCliMicOutputFactory;
 use crate::spa_pod::SPA_CHUNK_FLAG_CORRUPTED;
 use crate::spa_pod::build_audio_enum_format_param;
+use crate::systemd::WakeupFd;
 
 #[cfg(test)]
 #[path = "pipewire_tests.rs"]
@@ -119,11 +124,11 @@ pub const MAX_CAPTURE_RING_FRAMES: usize = 4;
 const PW_ID_CORE: u32 = 0;
 const CONNECT_SYNC_TIMEOUT_SECS: c_int = 2;
 
-/// Requested audio backend mode (`--backend auto|pipewire|pulse`).
+/// Requested audio backend mode (`--backend auto|pipewire|pulse|coreaudio`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default, ValueEnum)]
 pub enum AudioBackend {
-    /// Try PipeWire when `libpipewire-0.3.so.0` loads and connects; fall back
-    /// cleanly to PulseAudio CLI (`parec`/`pacat`) otherwise.
+    /// Automatically select the native platform backend: CoreAudio on macOS,
+    /// or PipeWire (falling back to PulseAudio CLI) on Linux.
     #[default]
     Auto,
     /// Require the in-process PipeWire backend and fail loudly if unavailable.
@@ -131,6 +136,9 @@ pub enum AudioBackend {
     PipeWire,
     /// Use the PulseAudio CLI (`parec`/`pacat`) backend directly.
     Pulse,
+    /// Require the native macOS CoreAudio backend (`AudioToolbox` `AudioQueue`).
+    #[value(name = "coreaudio")]
+    CoreAudio,
 }
 
 impl fmt::Display for AudioBackend {
@@ -139,6 +147,7 @@ impl fmt::Display for AudioBackend {
             Self::Auto => f.write_str("auto"),
             Self::PipeWire => f.write_str("pipewire"),
             Self::Pulse => f.write_str("pulse"),
+            Self::CoreAudio => f.write_str("coreaudio"),
         }
     }
 }
@@ -151,8 +160,9 @@ impl FromStr for AudioBackend {
             "auto" => Ok(Self::Auto),
             "pipewire" => Ok(Self::PipeWire),
             "pulse" => Ok(Self::Pulse),
+            "coreaudio" => Ok(Self::CoreAudio),
             other => Err(format!(
-                "Invalid audio backend {other:?}: expected 'auto', 'pipewire', or 'pulse'.",
+                "Invalid audio backend {other:?}: expected 'auto', 'pipewire', 'pulse', or 'coreaudio'.",
             )),
         }
     }
@@ -163,14 +173,27 @@ impl FromStr for AudioBackend {
 pub enum ResolvedBackend {
     PipeWire,
     Pulse,
+    CoreAudio,
 }
 
-/// Pure testable backend selector delegating PipeWire probing to `probe`.
-pub fn resolve_backend_with<F>(mode: AudioBackend, probe: F) -> Result<ResolvedBackend>
+/// Pure testable backend selector parameterized by target OS (`is_macos`) and
+/// PipeWire prober `probe`.
+pub fn resolve_backend_for_os<F>(
+    mode: AudioBackend,
+    is_macos: bool,
+    probe: F,
+) -> Result<ResolvedBackend>
 where
     F: FnOnce() -> Result<String>,
 {
     match mode {
+        AudioBackend::CoreAudio => {
+            if !is_macos {
+                bail!("CoreAudio backend (--backend coreaudio) is only supported on macOS.");
+            }
+            info!("Using native macOS CoreAudio backend.");
+            Ok(ResolvedBackend::CoreAudio)
+        },
         AudioBackend::Pulse => Ok(ResolvedBackend::Pulse),
         AudioBackend::PipeWire => {
             let version = probe().context(
@@ -181,6 +204,10 @@ where
                 "Using in-process PipeWire audio backend.",
             );
             Ok(ResolvedBackend::PipeWire)
+        },
+        AudioBackend::Auto if is_macos => {
+            info!("Using native macOS CoreAudio backend.");
+            Ok(ResolvedBackend::CoreAudio)
         },
         AudioBackend::Auto => match probe() {
             Ok(version) => {
@@ -201,10 +228,17 @@ where
     }
 }
 
-/// Resolves `--backend auto|pipewire|pulse` by probing live PipeWire
-/// connectivity when needed.
+/// Pure testable Linux backend selector delegating PipeWire probing to `probe`.
+pub fn resolve_backend_with<F>(mode: AudioBackend, probe: F) -> Result<ResolvedBackend>
+where
+    F: FnOnce() -> Result<String>,
+{
+    resolve_backend_for_os(mode, false, probe)
+}
+
+/// Resolves `--backend auto|pipewire|pulse|coreaudio` for the current platform.
 pub fn resolve_backend(mode: AudioBackend) -> Result<ResolvedBackend> {
-    resolve_backend_with(mode, probe_pipewire)
+    resolve_backend_for_os(mode, cfg!(target_os = "macos"), probe_pipewire)
 }
 
 /// Bounded circular `i16` PCM ring buffer that preserves channel alignment and
@@ -579,7 +613,7 @@ struct CoreCallbackState {
     sync_done: bool,
     core_error: Option<String>,
     stream_status: Option<Arc<Mutex<StreamErrorState>>>,
-    wake_fd: Option<Arc<EventFd>>,
+    wake_fd: Option<Arc<WakeupFd>>,
 }
 
 /// # Safety
@@ -639,7 +673,7 @@ unsafe extern "C" fn on_core_error(
                 }
             }
             if let Some(wake) = &st.wake_fd {
-                let _ = wake.write(1);
+                wake.wake();
             }
         }
         if st.pending_sync.is_some() {
@@ -706,7 +740,7 @@ impl<S> PipeWireStreamSession<S> {
         lib: Arc<PipeWireLib>,
         loop_name: &str,
         stream_status: Option<Arc<Mutex<StreamErrorState>>>,
-        wake_fd: Option<Arc<EventFd>>,
+        wake_fd: Option<Arc<WakeupFd>>,
     ) -> Result<Self> {
         let loop_name_c = CString::new(loop_name)
             .with_context(|| format!("Invalid PipeWire thread-loop name {loop_name:?}."))?;
@@ -985,7 +1019,7 @@ pub fn probe_pipewire() -> Result<String> {
 struct CaptureShared {
     ring: PcmRingBuffer,
     frame_samples: usize,
-    wake_fd: Arc<EventFd>,
+    wake_fd: Arc<WakeupFd>,
 }
 
 struct CaptureCallbackState {
@@ -1039,7 +1073,7 @@ unsafe extern "C" fn on_capture_state_changed(
             });
             drop(status);
             let shared = st.shared.lock().expect("capture ring mutex poisoned");
-            let _ = shared.wake_fd.write(1);
+            shared.wake_fd.wake();
         },
         PW_STREAM_STATE_UNCONNECTED if st.started.load(Ordering::Acquire) => {
             debug!("PipeWire capture stream disconnected.");
@@ -1047,7 +1081,7 @@ unsafe extern "C" fn on_capture_state_changed(
             status.closed = true;
             drop(status);
             let shared = st.shared.lock().expect("capture ring mutex poisoned");
-            let _ = shared.wake_fd.write(1);
+            shared.wake_fd.wake();
         },
         _ => {},
     }
@@ -1079,7 +1113,7 @@ unsafe extern "C" fn on_capture_process(data: *mut c_void) {
             let ingested =
                 unsafe { ingest_capture_pw_buffer(buf, st.layout, &mut shared.ring, &mut scratch) };
             if ingested > 0 && shared.ring.len() >= shared.frame_samples {
-                let _ = shared.wake_fd.write(1);
+                shared.wake_fd.wake();
             }
         }
         // SAFETY: `st.stream` and `buf` remain live under lock; requeue once.
@@ -1111,7 +1145,7 @@ static CAPTURE_STREAM_EVENTS: PwStreamEvents = PwStreamEvents {
 pub struct PipeWireCapture {
     layout: ChannelLayout,
     frame_samples: usize,
-    wake_fd: Arc<EventFd>,
+    wake_fd: Arc<WakeupFd>,
     shared: Arc<Mutex<CaptureShared>>,
     status: Arc<Mutex<StreamErrorState>>,
     _session: PipeWireStreamSession<CaptureCallbackState>,
@@ -1135,10 +1169,8 @@ impl PipeWireCapture {
         stream_name: &str,
     ) -> Result<Self> {
         let lib = PipeWireLib::load()?;
-        let wake_fd = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .context("Failed to create eventfd for PipeWire capture wakeups.")?,
-        );
+        let wake_fd =
+            Arc::new(WakeupFd::new().context("Failed to create wakeup fd for PipeWire capture.")?);
         let frame_samples = layout.frame_samples(frame_duration);
         let ring = PcmRingBuffer::new(
             frame_samples * MAX_CAPTURE_RING_FRAMES,
@@ -1246,7 +1278,7 @@ impl AudioCapture for PipeWireCapture {
             if shared.ring.len() < self.frame_samples {
                 let status = self.status.lock().expect("capture status mutex poisoned");
                 if !status.closed {
-                    let _ = shared.wake_fd.read();
+                    shared.wake_fd.drain();
                 }
             }
             return Ok(CaptureRead::Frame);
@@ -1254,14 +1286,14 @@ impl AudioCapture for PipeWireCapture {
 
         let mut status = self.status.lock().expect("capture status mutex poisoned");
         if let Some(err_msg) = status.error.take() {
-            let _ = shared.wake_fd.read();
+            shared.wake_fd.drain();
             return Err(io::Error::other(err_msg));
         }
         if status.closed {
-            let _ = shared.wake_fd.read();
+            shared.wake_fd.drain();
             return Ok(CaptureRead::Eof);
         }
-        let _ = shared.wake_fd.read();
+        shared.wake_fd.drain();
         Ok(CaptureRead::WouldBlock)
     }
 }
@@ -1776,12 +1808,14 @@ impl MicInputFactory for PipeWireMicInputFactory {
     }
 }
 
-/// Static-dispatch [`AudioCapture`] wrapper unifying PipeWire and PulseAudio
-/// CLI backends without heap-allocated trait objects.
+/// Static-dispatch [`AudioCapture`] wrapper unifying PipeWire, PulseAudio CLI,
+/// and macOS CoreAudio backends without heap-allocated trait objects.
 #[derive(Debug)]
 pub enum AudioCaptureStream {
     PipeWire(PipeWireCapture),
     Pulse(PulseCliCapture),
+    #[cfg(target_os = "macos")]
+    CoreAudio(CoreAudioCapture),
 }
 
 impl AudioCapture for AudioCaptureStream {
@@ -1789,6 +1823,8 @@ impl AudioCapture for AudioCaptureStream {
         match self {
             Self::PipeWire(c) => c.layout(),
             Self::Pulse(c) => c.layout(),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(c) => c.layout(),
         }
     }
 
@@ -1796,6 +1832,8 @@ impl AudioCapture for AudioCaptureStream {
         match self {
             Self::PipeWire(c) => c.poll_fd(),
             Self::Pulse(c) => c.poll_fd(),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(c) => c.poll_fd(),
         }
     }
 
@@ -1803,6 +1841,8 @@ impl AudioCapture for AudioCaptureStream {
         match self {
             Self::PipeWire(c) => c.try_read_frame(out),
             Self::Pulse(c) => c.try_read_frame(out),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(c) => c.try_read_frame(out),
         }
     }
 }
@@ -1829,12 +1869,14 @@ impl AudioCaptureFactory for SelectedCaptureFactory {
     }
 }
 
-/// Static-dispatch [`AudioPlayback`] wrapper unifying PipeWire and PulseAudio
-/// CLI playback sinks.
+/// Static-dispatch [`AudioPlayback`] wrapper unifying PipeWire, PulseAudio CLI,
+/// and macOS CoreAudio playback sinks.
 #[derive(Debug)]
 pub enum AudioPlaybackSink {
     PipeWire(PipeWirePlayback),
     Pulse(PulseCliPlayback),
+    #[cfg(target_os = "macos")]
+    CoreAudio(CoreAudioPlayback),
 }
 
 impl AudioPlayback for AudioPlaybackSink {
@@ -1842,6 +1884,8 @@ impl AudioPlayback for AudioPlaybackSink {
         match self {
             Self::PipeWire(p) => p.layout(),
             Self::Pulse(p) => p.layout(),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(p) => p.layout(),
         }
     }
 
@@ -1849,6 +1893,8 @@ impl AudioPlayback for AudioPlaybackSink {
         match self {
             Self::PipeWire(p) => p.configure_frame_duration(frame_duration),
             Self::Pulse(p) => p.configure_frame_duration(frame_duration),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(p) => p.configure_frame_duration(frame_duration),
         }
     }
 
@@ -1856,6 +1902,8 @@ impl AudioPlayback for AudioPlaybackSink {
         match self {
             Self::PipeWire(p) => p.write_frame(pcm),
             Self::Pulse(p) => p.write_frame(pcm),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(p) => p.write_frame(pcm),
         }
     }
 
@@ -1863,6 +1911,8 @@ impl AudioPlayback for AudioPlaybackSink {
         match self {
             Self::PipeWire(p) => p.pause_idle(),
             Self::Pulse(p) => p.pause_idle(),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(p) => p.pause_idle(),
         }
     }
 
@@ -1870,6 +1920,17 @@ impl AudioPlayback for AudioPlaybackSink {
         match self {
             Self::PipeWire(p) => p.is_active(),
             Self::Pulse(p) => p.is_active(),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(p) => p.is_active(),
+        }
+    }
+
+    fn estimated_output_latency_us(&self) -> Option<u32> {
+        match self {
+            Self::PipeWire(p) => p.estimated_output_latency_us(),
+            Self::Pulse(p) => p.estimated_output_latency_us(),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(p) => p.estimated_output_latency_us(),
         }
     }
 }
@@ -1900,11 +1961,14 @@ impl MicOutputFactory for SelectedMicOutputFactory {
     }
 }
 
-/// Static-dispatch [`MicInputFactory`] selecting PipeWire or PulseAudio CLI.
+/// Static-dispatch [`MicInputFactory`] selecting PipeWire, PulseAudio CLI, or
+/// macOS CoreAudio.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum SelectedMicInputFactory {
     PipeWire(PipeWireMicInputFactory),
     Pulse(PulseCliMicInputFactory),
+    #[cfg(target_os = "macos")]
+    CoreAudio(CoreAudioMicInputFactory),
 }
 
 impl MicInputFactory for SelectedMicInputFactory {
@@ -1919,6 +1983,10 @@ impl MicInputFactory for SelectedMicInputFactory {
             Self::Pulse(f) => f
                 .open_capture(frame_duration)
                 .map(AudioCaptureStream::Pulse),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(f) => f
+                .open_capture(frame_duration)
+                .map(AudioCaptureStream::CoreAudio),
         }
     }
 
@@ -1931,6 +1999,8 @@ impl MicInputFactory for SelectedMicInputFactory {
         match self {
             Self::PipeWire(f) => f.create_encoder(bitrate_kbps, dtx_enabled, frame_duration),
             Self::Pulse(f) => f.create_encoder(bitrate_kbps, dtx_enabled, frame_duration),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(f) => f.create_encoder(bitrate_kbps, dtx_enabled, frame_duration),
         }
     }
 }

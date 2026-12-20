@@ -86,6 +86,20 @@ fn backend_selection_respects_auto_pipewire_and_pulse_modes() {
     assert_eq!(res, ResolvedBackend::Pulse);
     assert!(!probed, "--backend pulse must not probe PipeWire");
 
+    assert!(resolve_backend_with(AudioBackend::CoreAudio, || Ok("1.2.0".to_string())).is_err());
+    assert_eq!(
+        resolve_backend_for_os(AudioBackend::Auto, true, || Err(anyhow!("unused"))).unwrap(),
+        ResolvedBackend::CoreAudio,
+    );
+    assert_eq!(
+        resolve_backend_for_os(AudioBackend::CoreAudio, true, || Err(anyhow!("unused"))).unwrap(),
+        ResolvedBackend::CoreAudio,
+    );
+    assert_eq!(
+        "coreaudio".parse::<AudioBackend>().unwrap(),
+        AudioBackend::CoreAudio,
+    );
+
     assert_eq!("auto".parse::<AudioBackend>().unwrap(), AudioBackend::Auto);
     assert_eq!(
         "pipewire".parse::<AudioBackend>().unwrap(),
@@ -265,9 +279,7 @@ fn synthetic_playback_pw_buffer_fill_honors_requested_and_zero_fills_underrun() 
 #[test]
 #[cfg_attr(miri, ignore)]
 fn capture_eventfd_wakes_poll_when_full_frame_arrives() {
-    let wake_fd = Arc::new(
-        EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC).unwrap(),
-    );
+    let wake_fd = Arc::new(WakeupFd::new().unwrap());
     let mut ring = PcmRingBuffer::new(16, 2);
     let frame_samples = 4usize;
 
@@ -278,7 +290,7 @@ fn capture_eventfd_wakes_poll_when_full_frame_arrives() {
     // Partial frame (< 4 samples) does not wake.
     ring.push_drop_oldest(&[1, 2]);
     if ring.len() >= frame_samples {
-        let _ = wake_fd.write(1);
+        wake_fd.wake();
     }
     let mut fds = [PollFd::new(wake_fd.as_fd(), PollFlags::POLLIN)];
     assert_eq!(nix::poll::poll(&mut fds, PollTimeout::ZERO).unwrap(), 0);
@@ -286,14 +298,14 @@ fn capture_eventfd_wakes_poll_when_full_frame_arrives() {
     // Completing frame wakes poll immediately.
     ring.push_drop_oldest(&[3, 4]);
     if ring.len() >= frame_samples {
-        let _ = wake_fd.write(1);
+        wake_fd.wake();
     }
     let mut fds = [PollFd::new(wake_fd.as_fd(), PollFlags::POLLIN)];
     assert_eq!(nix::poll::poll(&mut fds, PollTimeout::ZERO).unwrap(), 1);
     let mut out = [0i16; 4];
     assert!(ring.pop_exact(&mut out));
     assert_eq!(out, [1, 2, 3, 4]);
-    let _ = wake_fd.read();
+    wake_fd.drain();
     let mut fds = [PollFd::new(wake_fd.as_fd(), PollFlags::POLLIN)];
     assert_eq!(nix::poll::poll(&mut fds, PollTimeout::ZERO).unwrap(), 0);
 }

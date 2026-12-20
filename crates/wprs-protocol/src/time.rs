@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Suspend-aware monotonic timestamps backed by Linux `CLOCK_BOOTTIME`.
+//! Suspend-aware monotonic timestamps backed by Linux `CLOCK_BOOTTIME` and
+//! macOS `CLOCK_MONOTONIC_RAW`.
 //!
-//! `std::time::Instant` uses `CLOCK_MONOTONIC` on Linux, which pauses while the
-//! machine is suspended (`S3`/`s2idle`). Heartbeat and stall timers use
-//! [`BootTime`] instead so laptop lid-close sleep advances elapsed time and is
-//! detected immediately on wake rather than waiting another full stall timeout.
+//! `std::time::Instant` uses `CLOCK_MONOTONIC` on Linux (and `CLOCK_UPTIME_RAW`
+//! on macOS), which pauses while the machine is suspended (`S3`/`s2idle`).
+//! Heartbeat and stall timers use [`BootTime`] instead so laptop lid-close
+//! sleep advances elapsed time and is detected immediately on wake rather than
+//! waiting another full stall timeout.
 
 use std::ops::Add;
 use std::ops::Sub;
@@ -25,20 +27,32 @@ use std::time::Duration;
 
 /// Monotonic timestamp that continues advancing across system suspend.
 ///
-/// Backed by `CLOCK_BOOTTIME` on Linux (outside Miri) and a process-local
-/// monotonic [`std::time::Instant`] epoch on non-Linux targets and under Miri.
+/// Backed by `CLOCK_BOOTTIME` on Linux and `CLOCK_MONOTONIC_RAW` (Darwin's
+/// `mach_continuous_time`-backed continuous monotonic clock) on macOS outside
+/// Miri, and a process-local monotonic [`std::time::Instant`] epoch on other
+/// targets and under Miri.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct BootTime(Duration);
 
 impl BootTime {
     /// Returns the current suspend-aware timestamp.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
     pub fn now() -> Self {
-        let ts = nix::time::clock_gettime(nix::time::ClockId::CLOCK_BOOTTIME)
-            .expect("clock_gettime(CLOCK_BOOTTIME) failed");
+        #[cfg(target_os = "linux")]
+        const CLOCK_ID: nix::time::ClockId = nix::time::ClockId::CLOCK_BOOTTIME;
+        #[cfg(target_os = "linux")]
+        const CLOCK_NAME: &str = "CLOCK_BOOTTIME";
+        #[cfg(target_os = "macos")]
+        const CLOCK_ID: nix::time::ClockId =
+            nix::time::ClockId::from_raw(nix::libc::CLOCK_MONOTONIC_RAW);
+        #[cfg(target_os = "macos")]
+        const CLOCK_NAME: &str = "CLOCK_MONOTONIC_RAW";
+
+        let ts = nix::time::clock_gettime(CLOCK_ID)
+            .unwrap_or_else(|err| panic!("clock_gettime({CLOCK_NAME}) failed: {err}"));
         assert!(
             ts.tv_sec() >= 0 && (0..1_000_000_000).contains(&ts.tv_nsec()),
-            "clock_gettime(CLOCK_BOOTTIME) returned out-of-range timespec: ({}, {})",
+            "clock_gettime({CLOCK_NAME}) returned out-of-range timespec: ({}, {})",
             ts.tv_sec(),
             ts.tv_nsec(),
         );
@@ -46,8 +60,8 @@ impl BootTime {
     }
 
     /// Returns the current monotonic timestamp using a process-local epoch on
-    /// non-Linux targets and under Miri.
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    /// unsupported targets and under Miri.
+    #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
     pub fn now() -> Self {
         use std::sync::OnceLock;
         use std::time::Instant;
@@ -124,7 +138,7 @@ impl Sub<Duration> for BootTime {
 /// Used for shared-host AV lip-sync (`VideoFrame::capture_ts_us` and
 /// `AvSyncShm`) so `wprsd`/`audiofwdd` and `wprsc`/`audiofwd` share the exact
 /// same kernel `CLOCK_MONOTONIC` epoch.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 pub fn monotonic_now_us() -> u64 {
     let ts = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
         .expect("clock_gettime(CLOCK_MONOTONIC) failed");
@@ -141,8 +155,8 @@ pub fn monotonic_now_us() -> u64 {
 }
 
 /// Returns a monotonic microsecond timestamp using a process-local epoch on
-/// non-Linux targets and under Miri.
-#[cfg(not(all(target_os = "linux", not(miri))))]
+/// unsupported targets and under Miri.
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
 pub fn monotonic_now_us() -> u64 {
     (BootTime::now().as_duration().as_micros() as u64).max(1)
 }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(not(target_os = "macos"))]
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -26,9 +27,6 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Instant;
 
-use nix::sys::eventfd::EfdFlags;
-use nix::sys::eventfd::EventFd;
-
 use super::*;
 use crate::codec::pcm_i16_to_s16le_bytes;
 use crate::codec::s16le_bytes_to_pcm_i16;
@@ -38,11 +36,16 @@ use crate::protocol::read_frame;
 use crate::protocol::read_header;
 use crate::protocol::write_frame;
 use crate::protocol::write_header;
+use crate::systemd::WakeupFd;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn temp_socket(label: &str) -> (PathBuf, PathBuf) {
-    let dir = env::temp_dir().join(format!(
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = env::temp_dir();
+    let dir = base.join(format!(
         "af-srv-{label}-{}-{}",
         process::id(),
         TEST_SEQ.fetch_add(1, Ordering::Relaxed),
@@ -418,9 +421,7 @@ fn capture_sender_converts_libopus_in_dtx_toc_packets_into_silence_markers() {
 fn server_lazy_capture_probe_safety_async_handshake_displacement_and_mic_negotiation() {
     let (dir, sock_path) = temp_socket("displace-mic");
     let listener = UnixListener::bind(&sock_path).unwrap();
-    let shutdown = Arc::new(
-        EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC).unwrap(),
-    );
+    let shutdown = Arc::new(WakeupFd::new().unwrap());
     let cap_factory = Arc::new(PipeCaptureFactory::new());
     let last_params = Arc::new(Mutex::new(None));
     let enc_factory = Arc::new(MockEncoderFactory {
@@ -608,7 +609,7 @@ fn server_lazy_capture_probe_safety_async_handshake_displacement_and_mic_negotia
     assert!(matches!(sh3, Frame::ServerHello { flags: 0, .. }));
     drop(c3);
 
-    shutdown.write(1).unwrap();
+    shutdown.wake();
     handle.join().unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }

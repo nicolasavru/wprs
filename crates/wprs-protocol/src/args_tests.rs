@@ -972,7 +972,7 @@ fn test_force_and_allow_force_disconnect_cli_parsing() {
             .run_inner(&["--socket", "vsock://host:5000"][..])
             .unwrap(),
         Some(TransportEndpoint::Vsock {
-            cid: vsock::VMADDR_CID_HOST,
+            cid: crate::transport::VSOCK_CID_HOST,
             port: 5000,
         })
     );
@@ -1026,7 +1026,7 @@ fn test_tcp_bbr_and_vsock_allowed_cids_cli_parsing() {
         cid_opts
             .run_inner(&["--vsock-allowed-cid", "host", "--vsock-allowed-cid", "7"][..])
             .unwrap(),
-        Some(vec![vsock::VMADDR_CID_HOST, 7])
+        Some(vec![crate::transport::VSOCK_CID_HOST, 7])
     );
     for bad in ["any", "4294967295", "not-a-cid", ""] {
         assert!(

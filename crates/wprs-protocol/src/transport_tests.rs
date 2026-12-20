@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(not(target_os = "macos"))]
 use std::env;
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -135,22 +136,17 @@ fn test_transport_endpoint_parse_display_roundtrip_and_helpers() {
 
     // Vsock numeric and named CIDs (`any`, `host`, `hypervisor`, `local`).
     for (input, expected_cid, expected_port, expected_display) in [
-        (
-            "vsock://any:5000",
-            vsock::VMADDR_CID_ANY,
-            5000,
-            "vsock://any:5000",
-        ),
-        ("VSOCK://ANY:0", vsock::VMADDR_CID_ANY, 0, "vsock://any:0"),
+        ("vsock://any:5000", VSOCK_CID_ANY, 5000, "vsock://any:5000"),
+        ("VSOCK://ANY:0", VSOCK_CID_ANY, 0, "vsock://any:0"),
         (
             "vsock://host:5001",
-            vsock::VMADDR_CID_HOST,
+            VSOCK_CID_HOST,
             5001,
             "vsock://host:5001",
         ),
         (
             "vsock://Host:5001",
-            vsock::VMADDR_CID_HOST,
+            VSOCK_CID_HOST,
             5001,
             "vsock://host:5001",
         ),
@@ -162,14 +158,14 @@ fn test_transport_endpoint_parse_display_roundtrip_and_helpers() {
         ),
         (
             "vsock://hypervisor:5003",
-            vsock::VMADDR_CID_HYPERVISOR,
+            VSOCK_CID_HYPERVISOR,
             5003,
             "vsock://0:5003",
         ),
         ("vsock://42:5004", 42, 5004, "vsock://42:5004"),
         (
             "vsock://4294967295:5005",
-            vsock::VMADDR_CID_ANY,
+            VSOCK_CID_ANY,
             5005,
             "vsock://any:5005",
         ),
@@ -563,7 +559,7 @@ fn test_transport_endpoint_ron_backwards_compatibility() {
         (
             r#"(socket: "vsock://any:5000")"#,
             TransportEndpoint::Vsock {
-                cid: vsock::VMADDR_CID_ANY,
+                cid: VSOCK_CID_ANY,
                 port: 5000,
             },
             r#""vsock://any:5000""#,
@@ -658,17 +654,11 @@ fn test_validate_tcp_addr_policy_and_client_validation() {
 
 #[test]
 fn test_vsock_allowed_cid_parsing_and_policy() {
-    assert_eq!(
-        parse_vsock_allowed_cid("host").unwrap(),
-        vsock::VMADDR_CID_HOST
-    );
-    assert_eq!(
-        parse_vsock_allowed_cid("HOST").unwrap(),
-        vsock::VMADDR_CID_HOST
-    );
+    assert_eq!(parse_vsock_allowed_cid("host").unwrap(), VSOCK_CID_HOST);
+    assert_eq!(parse_vsock_allowed_cid("HOST").unwrap(), VSOCK_CID_HOST);
     assert_eq!(
         parse_vsock_allowed_cid("hypervisor").unwrap(),
-        vsock::VMADDR_CID_HYPERVISOR
+        VSOCK_CID_HYPERVISOR
     );
     assert_eq!(parse_vsock_allowed_cid("local").unwrap(), VSOCK_CID_LOCAL);
     assert_eq!(parse_vsock_allowed_cid("3").unwrap(), 3);
@@ -690,16 +680,13 @@ fn test_vsock_allowed_cid_parsing_and_policy() {
         );
     }
 
-    assert!(!is_vsock_peer_cid_allowed(vsock::VMADDR_CID_HOST, &[]));
+    assert!(!is_vsock_peer_cid_allowed(VSOCK_CID_HOST, &[]));
     assert!(is_vsock_peer_cid_allowed(
-        vsock::VMADDR_CID_HOST,
-        &[vsock::VMADDR_CID_HOST, 3]
+        VSOCK_CID_HOST,
+        &[VSOCK_CID_HOST, 3]
     ));
-    assert!(!is_vsock_peer_cid_allowed(4, &[vsock::VMADDR_CID_HOST, 3]));
-    assert!(!is_vsock_peer_cid_allowed(
-        vsock::VMADDR_CID_ANY,
-        &[vsock::VMADDR_CID_ANY]
-    ));
+    assert!(!is_vsock_peer_cid_allowed(4, &[VSOCK_CID_HOST, 3]));
+    assert!(!is_vsock_peer_cid_allowed(VSOCK_CID_ANY, &[VSOCK_CID_ANY]));
 }
 
 #[test]
@@ -1053,7 +1040,12 @@ fn test_tcp_bbr_opt_in_sets_congestion_control_when_available() {
 fn test_unix_uri_bind_connect_roundtrip_and_cleanup() {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let root = env::temp_dir().join(format!("wprs-transport-unix-{}-{seq}", process::id()));
+    // Keep Unix socket paths below macOS's 103-byte `sun_path` limit when `$TMPDIR` is long.
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = env::temp_dir();
+    let root = base.join(format!("wprs-tx-u-{}-{seq}", process::id()));
     let sock_path = root.join("nested").join("wprs.sock");
     let endpoint = TransportEndpoint::from_str(&format!("unix://{}", sock_path.display())).unwrap();
 
@@ -1122,70 +1114,178 @@ fn test_vsock_client_validation_and_kernel_bind_probe() {
     assert!(TransportStream::connect(&zero_port_ep, TransportConnectOptions::default()).is_err());
 
     let bind_ep = TransportEndpoint::Vsock {
-        cid: vsock::VMADDR_CID_ANY,
+        cid: VSOCK_CID_ANY,
         port: u32::MAX, // VMADDR_PORT_ANY
     };
-    // Empty and wildcard peer-CID allowlists fail closed before calling bind(2).
-    assert!(
-        TransportListener::bind(&bind_ep, &TransportBindOptions::default()).is_err(),
-        "vsock listener bind must fail closed without vsock_allowed_cids."
-    );
-    assert!(
-        TransportListener::bind(
-            &bind_ep,
-            &TransportBindOptions {
-                allow_insecure_tcp: false,
-                tcp_bbr: false,
-                vsock_allowed_cids: vec![vsock::VMADDR_CID_ANY],
+    #[cfg(target_os = "linux")]
+    {
+        // Empty and wildcard peer-CID allowlists fail closed before calling bind(2).
+        assert!(
+            TransportListener::bind(&bind_ep, &TransportBindOptions::default()).is_err(),
+            "vsock listener bind must fail closed without vsock_allowed_cids."
+        );
+        assert!(
+            TransportListener::bind(
+                &bind_ep,
+                &TransportBindOptions {
+                    allow_insecure_tcp: false,
+                    tcp_bbr: false,
+                    vsock_allowed_cids: vec![VSOCK_CID_ANY],
+                },
+            )
+            .is_err(),
+            "vsock listener bind must reject wildcard VMADDR_CID_ANY in allowlist."
+        );
+
+        // Probe real `AF_VSOCK` listener bind; skip cleanly only when the host
+        // kernel lacks vsock support (`EAFNOSUPPORT` / `EPROTONOSUPPORT` / `ENODEV`).
+        let opts = TransportBindOptions {
+            allow_insecure_tcp: false,
+            tcp_bbr: false,
+            vsock_allowed_cids: vec![VSOCK_CID_HOST],
+        };
+        match TransportListener::bind(&bind_ep, &opts) {
+            Ok((listener, guard)) => {
+                assert!(guard.is_none());
+                assert!(!listener.supports_local_fd_passing());
+                let bound = listener.local_endpoint().unwrap();
+                assert!(matches!(bound, TransportEndpoint::Vsock { .. }));
+
+                #[cfg(all(target_os = "linux", not(miri)))]
+                {
+                    const SO_VM_SOCKETS_BUFFER_SIZE: nix::libc::c_int = 0;
+                    const SO_VM_SOCKETS_BUFFER_MAX_SIZE: nix::libc::c_int = 2;
+                    let max_sz =
+                        read_vsock_u64_sockopt(&listener, SO_VM_SOCKETS_BUFFER_MAX_SIZE).unwrap();
+                    let sz = read_vsock_u64_sockopt(&listener, SO_VM_SOCKETS_BUFFER_SIZE).unwrap();
+                    assert!(
+                        sz > 262_144,
+                        "Expected AF_VSOCK buffer size > 256 KiB after enlarge_vsock_buffer, got {sz} (max {max_sz})."
+                    );
+                    assert!(max_sz >= sz);
+                }
             },
-        )
-        .is_err(),
-        "vsock listener bind must reject wildcard VMADDR_CID_ANY in allowlist."
+            Err(err) => {
+                let unsupported = err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::raw_os_error)
+                        .is_some_and(|code| {
+                            code == nix::errno::Errno::EAFNOSUPPORT as i32
+                                || code == nix::errno::Errno::EPROTONOSUPPORT as i32
+                                || code == nix::errno::Errno::ENODEV as i32
+                        })
+                });
+                assert!(
+                    unsupported,
+                    "Unexpected non-AF_VSOCK error probing VsockListener::bind: {err:#}"
+                );
+            },
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let bind_err =
+            TransportListener::bind(&bind_ep, &TransportBindOptions::default()).unwrap_err();
+        assert!(format!("{bind_err:#}").contains("only supported on Linux"));
+        let conn_ep = TransportEndpoint::from_str("vsock://host:5000").unwrap();
+        let conn_err =
+            TransportStream::connect(&conn_ep, TransportConnectOptions::default()).unwrap_err();
+        assert!(format!("{conn_err:#}").contains("only supported on Linux"));
+    }
+}
+
+#[test]
+fn test_macos_socket_buf_limit_parsing_and_stepdown() {
+    // Missing or zero sysctl values fall back to conservative 1 MiB default.
+    assert_eq!(
+        compute_macos_socket_buf_limit(None),
+        MACOS_FALLBACK_SOCKET_BUF_BYTES
+    );
+    assert_eq!(
+        compute_macos_socket_buf_limit(Some(0)),
+        MACOS_FALLBACK_SOCKET_BUF_BYTES
+    );
+    assert_eq!(
+        compute_macos_socket_buf_limit(Some(1)),
+        MACOS_FALLBACK_SOCKET_BUF_BYTES
+    );
+    assert_eq!(compute_macos_socket_buf_limit(Some(3)), 2);
+
+    // 75% headroom cap stays below Darwin `sb_max_adj` and caps at MAX_SOCKET_BUF_BYTES.
+    assert_eq!(
+        compute_macos_socket_buf_limit(Some(8 * 1024 * 1024)),
+        MAX_SOCKET_BUF_BYTES
+    );
+    assert_eq!(
+        compute_macos_socket_buf_limit(Some(4 * 1024 * 1024)),
+        3 * 1024 * 1024
+    );
+    assert_eq!(
+        compute_macos_socket_buf_limit(Some(2 * 1024 * 1024)),
+        1536 * 1024
+    );
+    assert_eq!(compute_macos_socket_buf_limit(Some(128 * 1024)), 96 * 1024);
+    assert_eq!(
+        compute_macos_socket_buf_limit(Some(usize::MAX)),
+        MAX_SOCKET_BUF_BYTES
     );
 
-    // Probe real `AF_VSOCK` listener bind; skip cleanly only when the host
-    // kernel lacks vsock support (`EAFNOSUPPORT` / `EPROTONOSUPPORT` / `ENODEV`).
-    let opts = TransportBindOptions {
-        allow_insecure_tcp: false,
-        tcp_bbr: false,
-        vsock_allowed_cids: vec![vsock::VMADDR_CID_HOST],
-    };
-    match TransportListener::bind(&bind_ep, &opts) {
-        Ok((listener, guard)) => {
-            assert!(guard.is_none());
-            assert!(!listener.supports_local_fd_passing());
-            let bound = listener.local_endpoint().unwrap();
-            assert!(matches!(bound, TransportEndpoint::Vsock { .. }));
+    // `parse_macos_maxsockbuf_bytes` handles 32-bit `u_int` and 64-bit values cleanly.
+    let mut b4 = [0u8; 8];
+    b4[..4].copy_from_slice(&(8u32 * 1024 * 1024).to_ne_bytes());
+    assert_eq!(parse_macos_maxsockbuf_bytes(&b4, 4), Some(8 * 1024 * 1024));
+    let b8 = (16u64 * 1024 * 1024).to_ne_bytes();
+    assert_eq!(parse_macos_maxsockbuf_bytes(&b8, 8), Some(16 * 1024 * 1024));
+    assert_eq!(parse_macos_maxsockbuf_bytes(&[0u8; 8], 4), None);
+    assert_eq!(parse_macos_maxsockbuf_bytes(&[0u8; 8], 8), None);
+    assert_eq!(parse_macos_maxsockbuf_bytes(&b4, 2), None);
+    assert_eq!(parse_macos_maxsockbuf_bytes(&b8, 0), None);
 
-            #[cfg(all(target_os = "linux", not(miri)))]
-            {
-                const SO_VM_SOCKETS_BUFFER_SIZE: nix::libc::c_int = 0;
-                const SO_VM_SOCKETS_BUFFER_MAX_SIZE: nix::libc::c_int = 2;
-                let max_sz =
-                    read_vsock_u64_sockopt(&listener, SO_VM_SOCKETS_BUFFER_MAX_SIZE).unwrap();
-                let sz = read_vsock_u64_sockopt(&listener, SO_VM_SOCKETS_BUFFER_SIZE).unwrap();
-                assert!(
-                    sz > 262_144,
-                    "Expected AF_VSOCK buffer size > 256 KiB after enlarge_vsock_buffer, got {sz} (max {max_sz})."
-                );
-                assert!(max_sz >= sz);
-            }
-        },
-        Err(err) => {
-            let unsupported = err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<io::Error>()
-                    .and_then(io::Error::raw_os_error)
-                    .is_some_and(|code| {
-                        code == nix::errno::Errno::EAFNOSUPPORT as i32
-                            || code == nix::errno::Errno::EPROTONOSUPPORT as i32
-                            || code == nix::errno::Errno::ENODEV as i32
-                    })
-            });
-            assert!(
-                unsupported,
-                "Unexpected non-AF_VSOCK error probing VsockListener::bind: {err:#}"
-            );
-        },
-    }
+    // Descending step-down candidates reach DEFAULT_SOCKET_BUF_BYTES cleanly.
+    assert_eq!(
+        macos_socket_buf_candidates(MAX_SOCKET_BUF_BYTES),
+        vec![
+            4 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1024 * 1024,
+            512 * 1024,
+            256 * 1024,
+        ]
+    );
+    assert_eq!(
+        macos_socket_buf_candidates(3 * 1024 * 1024),
+        vec![
+            3 * 1024 * 1024,
+            1536 * 1024,
+            768 * 1024,
+            384 * 1024,
+            256 * 1024,
+        ]
+    );
+    assert_eq!(macos_socket_buf_candidates(96 * 1024), vec![96 * 1024]);
+
+    // Step-down retries on ENOBUFS/EINVAL and aborts immediately on unrelated errors.
+    let candidates = macos_socket_buf_candidates(4 * 1024 * 1024);
+    let mut tried = Vec::new();
+    let chosen = apply_socket_buf_stepdown(&candidates, |size| {
+        tried.push(size);
+        if size > 1024 * 1024 {
+            Err(io::Error::from_raw_os_error(libc::ENOBUFS))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(chosen, 1024 * 1024);
+    assert_eq!(tried, vec![4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024]);
+
+    let mut tried_non_size = Vec::new();
+    let err = apply_socket_buf_stepdown(&candidates, |size| {
+        tried_non_size.push(size);
+        Err(io::Error::from_raw_os_error(libc::EBADF))
+    })
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    assert_eq!(tried_non_size, vec![4 * 1024 * 1024]);
 }

@@ -49,10 +49,18 @@ Remote host                               Local workstation
 
 `audiofwd` is a self-contained Cargo workspace with zero `libpulse-dev`,
 `libpipewire-dev`, or `libopus-dev` build dependencies (`opus` builds bundled
-`libopus` via `cmake`; runtime audio prefers in-process `dlopen` of
+`libopus` via `cmake`; on Linux, runtime audio prefers in-process `dlopen` of
 `libpipewire-0.3.so.0` under `--backend auto` and falls back cleanly to
 `parec`/`pacat` from `pulseaudio-utils` / `pipewire-pulse`, while persistent
-virtual sink/mic creation uses `pactl`):
+virtual sink/mic creation uses `pactl`).
+
+On macOS (experimental, cross-compile checked for `aarch64-apple-darwin` and
+CI-tested on `macos-latest`, not yet tested on physical macOS hardware),
+`audiofwd` uses native CoreAudio (`AudioToolbox.framework` `AudioQueue` +
+`CoreAudio.framework` HAL output latency queries) by default (`--backend auto`
+or `--backend coreaudio`), supporting 48 kHz stereo `i16`/`f32` playback with
+live AV lip-sync latency reporting and opt-in 48 kHz mono `--mic` capture.
+`audiofwdd` remains Linux-only.
 
 ```sh
 cargo build --manifest-path audiofwd/Cargo.toml --release
@@ -183,14 +191,16 @@ and tears both down on `wprs detach` / `wprs detach --all`.
 
 - `--socket <PATH>`: forwarded `audiofwdd` socket path (default
   `$XDG_RUNTIME_DIR/audiofwd.sock`, env `AUDIOFWD_SOCKET`).
-- `--backend <auto|pipewire|pulse>`: audio playback/capture backend (default
-  `auto`, env `AUDIOFWD_BACKEND`).
+- `--backend <auto|pipewire|pulse|coreaudio>`: audio playback/capture backend
+  (default `auto`, env `AUDIOFWD_BACKEND`; selects CoreAudio on macOS, or
+  PipeWire with PulseAudio CLI fallback on Linux).
 - `--quic-connect <ENDPOINT_ID@HOST:PORT>` (`--features quic`): connect directly
   to `audiofwdd --quic-listen` over mutually authenticated `iroh` QUIC
   (`wprs/audio/1`, conflicts with `--socket`).
 - `--quic-key <PATH>` (`--features quic`): `0o600` Ed25519 client private key
   path (default `$XDG_STATE_HOME/audiofwd/quic-client.key`).
-- `--device <SINK>`: optional local PulseAudio/PipeWire playback sink name.
+- `--device <SINK>`: optional local playback sink name (PulseAudio/PipeWire
+  sink on Linux, CoreAudio device UID on macOS).
 - `--bitrate-kbps <16..=510>`: optional per-session bitrate override requested
   from `audiofwdd`.
 - `--dtx <BOOL>`: optional per-session DTX override (`true` or `false`).

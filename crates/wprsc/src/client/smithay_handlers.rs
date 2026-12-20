@@ -91,10 +91,13 @@ use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::clie
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1;
@@ -192,6 +195,7 @@ use crate::client::HostXdgToplevelSessionData;
 use crate::client::HostXdgWmDialog;
 use crate::client::IconShmBufferData;
 use crate::client::InitialOutputSyncData;
+use crate::client::PlainFallbackCursor;
 use crate::client::RemoteClient;
 use crate::client::Role;
 use crate::client::SinglePixelBufferData;
@@ -207,7 +211,9 @@ use crate::client::window_border::BorderSyncContext;
 use crate::client::xdg_shell::HostToplevelDecorationData;
 use crate::client::xdg_shell::should_retry_post_restore_fullscreen;
 use crate::local_dmabuf::DmabufV3SyncData;
+#[cfg(target_os = "linux")]
 use crate::local_dmabuf::HostDmabufParamsData;
+#[cfg(target_os = "linux")]
 use crate::local_dmabuf::HostDmabufParamsFactoryData;
 use crate::local_dmabuf::HostSyncobjManager;
 use crate::local_dmabuf::host_caps_from_dmabuf_feedback;
@@ -824,49 +830,89 @@ impl SeatHandler for WprsClientState {
             seat_obj.keyboard.replace(keyboard);
         } else if capability == Capability::Pointer && seat_obj.pointer.is_none() {
             debug!("set pointer capability");
-            let host_pointer =
-                if let Some(cursor_shape_manager) = self.globals.cursor_shape_manager.as_ref() {
-                    let pointer = self
-                        .globals
-                        .seat_state
-                        .get_pointer(qh, &seat)
-                        .expect("Failed to create pointer");
-                    let shape_device = cursor_shape_manager.get_shape_device(&pointer, qh);
-                    let gestures = self
-                        .globals
-                        .pointer_gestures_manager
-                        .as_ref()
-                        .map(|mgr| mgr.create_gestures(&pointer, qh));
-                    let relative_pointer = self
-                        .globals
-                        .relative_pointer_manager
-                        .as_ref()
-                        .map(|mgr| mgr.create_relative_pointer(&pointer, qh));
-                    HostPointer::with_shape(pointer, shape_device, gestures, relative_pointer)
-                } else {
-                    let themed_pointer = self
-                        .globals
-                        .seat_state
-                        .get_pointer_with_theme::<_, ()>(
-                            qh,
-                            &seat,
-                            self.globals.shm_state.wl_shm(),
-                            self.globals.compositor_state.create_surface(qh),
-                            ThemeSpec::default(),
-                        )
-                        .expect("Failed to create pointer");
-                    let gestures = self
-                        .globals
-                        .pointer_gestures_manager
-                        .as_ref()
-                        .map(|mgr| mgr.create_gestures(themed_pointer.pointer(), qh));
-                    let relative_pointer = self
-                        .globals
-                        .relative_pointer_manager
-                        .as_ref()
-                        .map(|mgr| mgr.create_relative_pointer(themed_pointer.pointer(), qh));
-                    HostPointer::with_themed(themed_pointer, gestures, relative_pointer)
+            let make_plain_pointer = |globals: &mut crate::client::WaylandGlobals,
+                                      qh: &QueueHandle<Self>| {
+                let pointer = globals
+                    .seat_state
+                    .get_pointer(qh, &seat)
+                    .expect("Failed to create pointer");
+                let fallback_cursor = match PlainFallbackCursor::new(
+                    globals.compositor_state.create_surface(qh),
+                    &globals.shm_state,
+                ) {
+                    Ok(cursor) => Some(cursor),
+                    Err(err) => {
+                        warn!(
+                            "Failed to initialize built-in SHM fallback cursor ({err}); cursor shape updates will remain no-ops."
+                        );
+                        None
+                    },
                 };
+                let gestures = globals
+                    .pointer_gestures_manager
+                    .as_ref()
+                    .map(|mgr| mgr.create_gestures(&pointer, qh));
+                let relative_pointer = globals
+                    .relative_pointer_manager
+                    .as_ref()
+                    .map(|mgr| mgr.create_relative_pointer(&pointer, qh));
+                HostPointer::with_plain(pointer, fallback_cursor, gestures, relative_pointer)
+            };
+            let host_pointer = if let Some(cursor_shape_manager) =
+                self.globals.cursor_shape_manager.as_ref()
+            {
+                let pointer = self
+                    .globals
+                    .seat_state
+                    .get_pointer(qh, &seat)
+                    .expect("Failed to create pointer");
+                let shape_device = cursor_shape_manager.get_shape_device(&pointer, qh);
+                let gestures = self
+                    .globals
+                    .pointer_gestures_manager
+                    .as_ref()
+                    .map(|mgr| mgr.create_gestures(&pointer, qh));
+                let relative_pointer = self
+                    .globals
+                    .relative_pointer_manager
+                    .as_ref()
+                    .map(|mgr| mgr.create_relative_pointer(&pointer, qh));
+                HostPointer::with_shape(pointer, shape_device, gestures, relative_pointer)
+            } else if cfg!(target_os = "macos") {
+                // Skip `wayland-cursor` on macOS: its `CursorTheme::grow()`
+                // calls a second `ftruncate` on a `shm_open` fd, which XNU
+                // rejects with `EINVAL` and panics. Attach a minimal built-in
+                // SHM fallback cursor so `set_shape()` restores a visible
+                // cursor even after `hide()`.
+                make_plain_pointer(&mut self.globals, qh)
+            } else {
+                match self.globals.seat_state.get_pointer_with_theme::<_, ()>(
+                    qh,
+                    &seat,
+                    self.globals.shm_state.wl_shm(),
+                    self.globals.compositor_state.create_surface(qh),
+                    ThemeSpec::default(),
+                ) {
+                    Ok(themed_pointer) => {
+                        let gestures = self
+                            .globals
+                            .pointer_gestures_manager
+                            .as_ref()
+                            .map(|mgr| mgr.create_gestures(themed_pointer.pointer(), qh));
+                        let relative_pointer =
+                            self.globals.relative_pointer_manager.as_ref().map(|mgr| {
+                                mgr.create_relative_pointer(themed_pointer.pointer(), qh)
+                            });
+                        HostPointer::with_themed(themed_pointer, gestures, relative_pointer)
+                    },
+                    Err(err) => {
+                        warn!(
+                            "Failed to initialize themed Wayland pointer ({err}); falling back to plain wl_pointer with built-in SHM fallback cursor."
+                        );
+                        make_plain_pointer(&mut self.globals, qh)
+                    },
+                }
+            };
             seat_obj.pointer.replace(host_pointer);
             self.materialize_all_pointer_constraints();
         } else if capability == Capability::Touch && seat_obj.touch.is_none() {
@@ -2121,6 +2167,7 @@ impl DmabufHandler for WprsClientState {
     fn released(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _buffer: &WlBuffer) {}
 }
 
+#[cfg(target_os = "linux")]
 impl Dispatch<ZwpLinuxDmabufV1, HostDmabufParamsFactoryData> for WprsClientState {
     fn event(
         _state: &mut Self,
@@ -2134,6 +2181,7 @@ impl Dispatch<ZwpLinuxDmabufV1, HostDmabufParamsFactoryData> for WprsClientState
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Dispatch<ZwpLinuxBufferParamsV1, HostDmabufParamsData> for WprsClientState {
     fn event(
         state: &mut Self,

@@ -726,3 +726,52 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Run wprs launcher unit tests
         run: python3 -m unittest discover -s tests -p '*_test.py' -v
+
+  macos:
+    name: macOS client (speshka, wprs-protocol, audiofwd, wprs launcher)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: Install Homebrew dependencies
+        run: brew install cmake pkg-config libxkbcommon
+      - name: Build macOS client crates
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix libxkbcommon)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          cargo build --locked -p speshka -p wprs-protocol
+          cargo build --locked -p wprs-protocol --features quic
+          cargo build --manifest-path audiofwd/Cargo.toml --locked
+          cargo build --manifest-path audiofwd/Cargo.toml --locked --features quic
+          # TODO(nicolasavru): re-enable wprsc once upstream smithay-client-toolkit Apple pipe fix lands
+          # cargo build --locked -p wprsc --no-default-features
+          # cargo build --locked -p wprsc --no-default-features --features av1,rav1d-asm,quic
+          # cargo build --locked -p wprsc
+      - name: Test macOS client crates
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix libxkbcommon)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          cargo test --locked -p speshka
+          cargo test --locked -p wprs-protocol
+          cargo test --locked -p wprs-protocol --features quic
+          cargo test --manifest-path audiofwd/Cargo.toml --locked
+          cargo test --manifest-path audiofwd/Cargo.toml --locked --features quic
+          # TODO(nicolasavru): re-enable wprsc once upstream smithay-client-toolkit Apple pipe fix lands
+          # cargo test --locked -p wprsc --no-default-features
+          # cargo test --locked -p wprsc
+      - name: Clippy macOS client crates
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix libxkbcommon)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          cargo clippy --locked -p speshka -p wprs-protocol --all-targets -- -D warnings
+          cargo clippy --locked -p wprs-protocol --features quic --all-targets -- -D warnings
+          cargo clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path audiofwd/Cargo.toml --locked --features quic --all-targets -- -D warnings
+          # TODO(nicolasavru): re-enable wprsc once upstream smithay-client-toolkit Apple pipe fix lands
+          # cargo clippy --locked -p wprsc --no-default-features --all-targets -- -D warnings
+          # cargo clippy --locked -p wprsc --no-default-features --features av1,rav1d-asm,quic --all-targets -- -D warnings
+          # cargo clippy --locked -p wprsc --all-targets -- -D warnings
+      - name: Run wprs launcher unit tests (macOS)
+        run: python3 -m unittest discover -s tests -p '*_test.py' -v
