@@ -24,6 +24,8 @@ pub(crate) mod context;
 pub mod gpu_hash;
 pub(crate) mod pipeline;
 pub mod tile_cache_mirror;
+pub(crate) mod video_encode;
+pub(crate) mod video_encode_av1_abi;
 pub mod wc_read;
 
 pub use abi::VulkanDirtyFrame;
@@ -34,6 +36,8 @@ pub use gpu_hash::GpuTileHash;
 pub use gpu_hash::GpuTileHashKey;
 pub(crate) use pipeline::VulkanComputeEngine;
 pub use pipeline::VulkanFrameOutcome;
+pub(crate) use pipeline::VulkanVideoEncodeRequest;
+pub(crate) use pipeline::VulkanVideoProcessOutcome;
 pub use tile_cache_mirror::HostQuadMirror;
 pub use tile_cache_mirror::MirrorQuadKey;
 pub use tile_cache_mirror::VramCacheDelta;

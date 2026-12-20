@@ -2150,3 +2150,69 @@ fn video_only_config_handshake_and_validation() {
     assert_eq!(vo_hs.supported_video_codecs, vec![VideoCodec::Av1]);
     assert!(vo_hs.video_only);
 }
+
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn rejects_unnegotiated_h264_and_h265_video_frames() {
+    let mut client = WebClient::new(WebClientConfig {
+        av1_supported: true,
+        ..Default::default()
+    })
+    .unwrap();
+    complete_handshake(&mut client, true);
+
+    let mut caps_wire = Vec::new();
+    write_server_request(
+        &Request::Capabilities(Capabilities {
+            xwayland: false,
+            supported_video_codecs: vec![VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264],
+            ..Default::default()
+        }),
+        &mut caps_wire,
+    );
+    client.feed_bytes(&caps_wire).unwrap();
+    let actions = drain_actions(&mut client);
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ClientAction::CapabilitiesUpdated {
+            av1_enabled: true,
+            ..
+        }
+    )));
+
+    let meta = BufferMetadata {
+        width: 128,
+        height: 128,
+        stride: 128 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    for (seq, codec) in [(1u64, VideoCodec::H264), (2u64, VideoCodec::H265)] {
+        let mut wire = Vec::new();
+        let vf = VideoFrame {
+            frame_seq: seq,
+            client: ClientId(1),
+            surface: WlSurfaceId(50),
+            metadata: meta,
+            codec,
+            color_space: VideoColorSpace::Bt709Limited,
+            dst_x: 0,
+            dst_y: 0,
+            dst_width: 128,
+            dst_height: 128,
+            encoded_width: 128,
+            encoded_height: 128,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x40],
+        };
+        MessageType::VideoFrame.framed_write(&mut wire).unwrap();
+        vf.framed_write(&mut wire).unwrap();
+        let err = client
+            .feed_bytes(&wire)
+            .expect_err("unnegotiated codec frame must fail cleanly");
+        assert!(
+            err.to_string().contains("unnegotiated"),
+            "unexpected error for {codec:?}: {err}"
+        );
+    }
+}

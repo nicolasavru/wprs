@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Headless `ash` Vulkan 1.2+ compute instance/device initialization for
-//! hardware DRM render nodes (and Mesa Lavapipe with Khronos validation +
-//! synchronization validation in tests).
+//! Headless `ash` Vulkan 1.2+ compute and optional Vulkan Video hardware encode
+//! instance/device initialization for hardware DRM render nodes (and Mesa
+//! Lavapipe with Khronos validation + synchronization validation in tests).
 
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::ffi::CString;
+use std::ffi::c_void;
 use std::marker::PhantomData;
-#[cfg(all(test, not(miri)))]
-use std::os::raw::c_void;
+use std::ptr;
 #[cfg(all(test, not(miri)))]
 use std::ptr::NonNull;
 #[cfg(all(test, not(miri)))]
@@ -37,8 +37,36 @@ use nix::sys::stat;
 use static_assertions::assert_impl_all;
 use static_assertions::assert_not_impl_any;
 use wprs_protocol::prelude::*;
+use wprs_protocol::serialization::VideoCodec;
 
 use crate::server::vulkan::abi::matches_drm_device;
+use crate::server::vulkan::video_encode_av1_abi::FORMAT_FEATURE_2_VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::IMAGE_USAGE_VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_ENCODE_CAPABILITY_QUANTIZATION_DELTA_MAP_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_BASED_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_COLUMN_BASED_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_ROW_BASED_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_ENCODE_INTRA_REFRESH_MODE_NONE_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_ENCODE_INTRA_REFRESH_MODE_PER_PICTURE_PARTITION_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME;
+use crate::server::vulkan::video_encode_av1_abi::VK_KHR_VIDEO_ENCODE_INTRA_REFRESH_EXTENSION_NAME;
+use crate::server::vulkan::video_encode_av1_abi::VK_KHR_VIDEO_ENCODE_QUANTIZATION_MAP_EXTENSION_NAME;
+use crate::server::vulkan::video_encode_av1_abi::VK_STD_VULKAN_VIDEO_CODEC_AV1_ENCODE_API_VERSION_1_0_0;
+use crate::server::vulkan::video_encode_av1_abi::VK_STD_VULKAN_VIDEO_CODEC_AV1_ENCODE_EXTENSION_NAME;
+use crate::server::vulkan::video_encode_av1_abi::VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VkPhysicalDeviceVideoEncodeAV1FeaturesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkPhysicalDeviceVideoEncodeIntraRefreshFeaturesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkPhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1CapabilitiesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1ProfileInfoKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1QualityLevelPropertiesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1QuantizationMapCapabilitiesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeH264QuantizationMapCapabilitiesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeH265QuantizationMapCapabilitiesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeIntraRefreshCapabilitiesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeQuantizationMapCapabilitiesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoFormatQuantizationMapPropertiesKHR;
+use crate::video::tracker::HwVideoEncodeLimits;
 
 /// PCI vendor ID for Intel GPUs (used to work around `drm/xe#4452` external
 /// DMA-BUF compute-only queue regressions by selecting the universal
@@ -52,6 +80,216 @@ const REQUIRED_HARDWARE_EXTENSIONS: &[&CStr] = &[
     ash::khr::external_semaphore_fd::NAME,
     ash::ext::physical_device_drm::NAME,
 ];
+
+/// Minimum coded width and height (`128 px`) clamped onto hardware H.264
+/// limits to avoid NVENC/VCN small-surface macroblock rejection (`W7`).
+pub(crate) const H264_HW_MIN_CODED_DIM: u32 = 128;
+
+/// Probed `VK_KHR_video_encode_quantization_map` delta-QP map capabilities for
+/// a single codec.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) struct QuantizationDeltaMapCaps {
+    pub(crate) texel_size: vk::Extent2D,
+    pub(crate) max_extent: vk::Extent2D,
+    pub(crate) min_delta: i32,
+    pub(crate) max_delta: i32,
+}
+
+impl std::fmt::Debug for QuantizationDeltaMapCaps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuantizationDeltaMapCaps")
+            .field(
+                "texel_size",
+                &(self.texel_size.width, self.texel_size.height),
+            )
+            .field(
+                "max_extent",
+                &(self.max_extent.width, self.max_extent.height),
+            )
+            .field("min_delta", &self.min_delta)
+            .field("max_delta", &self.max_delta)
+            .finish()
+    }
+}
+
+/// Probed `VK_KHR_video_encode_intra_refresh` capabilities for a single codec.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct IntraRefreshCaps {
+    pub(crate) mode: vk::Flags,
+    pub(crate) max_cycle_duration: u32,
+    pub(crate) max_active_reference_pictures: u32,
+}
+
+/// Probed hardware Vulkan Video encode capabilities for a single codec.
+#[derive(Clone)]
+pub(crate) struct VideoEncodeCodecCaps {
+    pub(crate) codec: VideoCodec,
+    pub(crate) tuning_mode: vk::VideoEncodeTuningModeKHR,
+    pub(crate) min_coded_extent: vk::Extent2D,
+    pub(crate) max_coded_extent: vk::Extent2D,
+    pub(crate) picture_access_granularity: vk::Extent2D,
+    pub(crate) min_bitstream_buffer_offset_alignment: vk::DeviceSize,
+    pub(crate) min_bitstream_buffer_size_alignment: vk::DeviceSize,
+    pub(crate) max_dpb_slots: u32,
+    pub(crate) max_active_reference_pictures: u32,
+    pub(crate) rate_control_modes: vk::VideoEncodeRateControlModeFlagsKHR,
+    pub(crate) max_quality_levels: u32,
+    pub(crate) selected_quality_level: u32,
+    pub(crate) preferred_constant_qp: Option<i32>,
+    pub(crate) preferred_constant_qindex: Option<u32>,
+    pub(crate) nv12_supports_storage: bool,
+    pub(crate) std_header_version: vk::ExtensionProperties,
+    pub(crate) av1_max_level: vk::native::StdVideoAV1Level,
+    pub(crate) av1_max_tiles: vk::Extent2D,
+    pub(crate) av1_min_tile_size: vk::Extent2D,
+    pub(crate) av1_max_tile_size: vk::Extent2D,
+    pub(crate) av1_min_qindex: u32,
+    pub(crate) av1_max_qindex: u32,
+    pub(crate) av1_requires_gop_remaining_frames: bool,
+    pub(crate) h264_profile_idc: vk::native::StdVideoH264ProfileIdc,
+    pub(crate) h264_max_level: vk::native::StdVideoH264LevelIdc,
+    pub(crate) h264_min_qp: i32,
+    pub(crate) h264_max_qp: i32,
+    pub(crate) h264_requires_gop_remaining_frames: bool,
+    pub(crate) h264_std_syntax_flags: vk::VideoEncodeH264StdFlagsKHR,
+    pub(crate) h265_max_level: vk::native::StdVideoH265LevelIdc,
+    pub(crate) h265_min_qp: i32,
+    pub(crate) h265_max_qp: i32,
+    pub(crate) h265_max_tiles: vk::Extent2D,
+    pub(crate) h265_requires_gop_remaining_frames: bool,
+    pub(crate) h265_std_syntax_flags: vk::VideoEncodeH265StdFlagsKHR,
+    pub(crate) intra_refresh: Option<IntraRefreshCaps>,
+    pub(crate) quantization_delta_map: Option<QuantizationDeltaMapCaps>,
+}
+
+impl std::fmt::Debug for VideoEncodeCodecCaps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoEncodeCodecCaps")
+            .field("codec", &self.codec)
+            .field("tuning_mode", &self.tuning_mode.as_raw())
+            .field(
+                "min_coded_extent",
+                &(self.min_coded_extent.width, self.min_coded_extent.height),
+            )
+            .field(
+                "max_coded_extent",
+                &(self.max_coded_extent.width, self.max_coded_extent.height),
+            )
+            .field(
+                "picture_access_granularity",
+                &(
+                    self.picture_access_granularity.width,
+                    self.picture_access_granularity.height,
+                ),
+            )
+            .field("max_dpb_slots", &self.max_dpb_slots)
+            .field(
+                "max_active_reference_pictures",
+                &self.max_active_reference_pictures,
+            )
+            .field("rate_control_modes", &self.rate_control_modes.as_raw())
+            .field("max_quality_levels", &self.max_quality_levels)
+            .field("selected_quality_level", &self.selected_quality_level)
+            .field("nv12_supports_storage", &self.nv12_supports_storage)
+            .field("intra_refresh", &self.intra_refresh)
+            .field("quantization_delta_map", &self.quantization_delta_map)
+            .finish()
+    }
+}
+
+impl VideoEncodeCodecCaps {
+    /// Converts these GPU codec capabilities into [`HwVideoEncodeLimits`] for
+    /// [`crate::video::tracker::VideoModeTracker`], clamping H.264 minimum
+    /// coded dimensions to `>= 128 px` to avoid small-surface HW rejections.
+    #[inline]
+    pub(crate) fn tracker_limits(&self) -> HwVideoEncodeLimits {
+        let (min_w, min_h) = if self.codec == VideoCodec::H264 {
+            (
+                self.min_coded_extent.width.max(H264_HW_MIN_CODED_DIM),
+                self.min_coded_extent.height.max(H264_HW_MIN_CODED_DIM),
+            )
+        } else {
+            (self.min_coded_extent.width, self.min_coded_extent.height)
+        };
+        HwVideoEncodeLimits {
+            min_coded_width: min_w,
+            min_coded_height: min_h,
+            max_coded_width: self.max_coded_extent.width,
+            max_coded_height: self.max_coded_extent.height,
+        }
+    }
+}
+
+/// Optional Vulkan Video hardware encode state attached to the shared
+/// [`VulkanComputeContext`] `VkDevice`.
+pub(crate) struct VideoEncodeContext {
+    pub(crate) video_queue_family: u32,
+    pub(crate) video_queue: vk::Queue,
+    pub(crate) video_queue_ext: ash::khr::video_queue::Device,
+    pub(crate) video_encode_ext: ash::khr::video_encode_queue::Device,
+    pub(crate) codecs: Vec<VideoEncodeCodecCaps>,
+    pub(crate) advertised_codecs: Vec<VideoCodec>,
+    pub(crate) high_priority_video_queue: bool,
+}
+
+impl VideoEncodeContext {
+    #[inline]
+    pub(crate) fn caps_for(&self, codec: VideoCodec) -> Option<&VideoEncodeCodecCaps> {
+        self.codecs.iter().find(|caps| caps.codec == codec)
+    }
+}
+
+struct ProbedVideoEncode {
+    video_queue_family: u32,
+    enable_sync2: bool,
+    enable_av1_feature: bool,
+    enable_intra_refresh_feature: bool,
+    enable_quantization_map_feature: bool,
+    request_video_high_priority: bool,
+    extra_extensions: Vec<&'static CStr>,
+    codecs: Vec<VideoEncodeCodecCaps>,
+}
+
+/// Selects a valid Vulkan Video encode quality level in
+/// `0..max_quality_levels`: `0` for lowest-latency speed mode, or the midpoint
+/// `(max_quality_levels - 1) / 2` when balanced quality is requested.
+#[inline]
+pub(crate) const fn select_quality_level(max_quality_levels: u32, balanced: bool) -> u32 {
+    if max_quality_levels <= 1 || !balanced {
+        0
+    } else {
+        (max_quality_levels - 1) / 2
+    }
+}
+
+/// Picks the best supported `VK_KHR_video_encode_intra_refresh` mode bit.
+#[inline]
+pub(crate) const fn select_intra_refresh_mode(supported_modes: vk::Flags) -> vk::Flags {
+    if (supported_modes & VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_ROW_BASED_BIT_KHR) != 0 {
+        VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_ROW_BASED_BIT_KHR
+    } else if (supported_modes & VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_COLUMN_BASED_BIT_KHR) != 0 {
+        VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_COLUMN_BASED_BIT_KHR
+    } else if (supported_modes & VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_BASED_BIT_KHR) != 0 {
+        VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_BASED_BIT_KHR
+    } else if (supported_modes & VIDEO_ENCODE_INTRA_REFRESH_MODE_PER_PICTURE_PARTITION_BIT_KHR) != 0
+    {
+        VIDEO_ENCODE_INTRA_REFRESH_MODE_PER_PICTURE_PARTITION_BIT_KHR
+    } else {
+        VIDEO_ENCODE_INTRA_REFRESH_MODE_NONE_KHR
+    }
+}
+
+/// Validates whether a quantization-map texel block size is compatible with
+/// `bgra_to_nv12.comp`'s single-workgroup (`32x32` luma) shared-memory reducer.
+#[inline]
+pub(crate) const fn is_supported_qp_texel_size(texel: vk::Extent2D) -> bool {
+    texel.width >= 8
+        && texel.width <= 32
+        && texel.width.is_power_of_two()
+        && texel.height >= 8
+        && texel.height <= 32
+        && texel.height.is_power_of_two()
+}
 
 fn cstr_from_vk_name(raw: &[libc::c_char]) -> String {
     let nul_pos = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
@@ -127,6 +365,24 @@ fn find_compute_queue_family(
     select_compute_queue_family(&families, vendor_id)
 }
 
+fn find_video_encode_queue_family(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> Option<u32> {
+    // SAFETY: `physical_device` was enumerated from `instance`.
+    let families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+    for (idx, family) in families.iter().enumerate() {
+        if family.queue_count > 0
+            && family
+                .queue_flags
+                .contains(vk::QueueFlags::VIDEO_ENCODE_KHR)
+        {
+            return Some(idx as u32);
+        }
+    }
+    None
+}
+
 fn query_queue_family_supports_high_priority(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -169,6 +425,702 @@ fn enumerate_device_extensions(
         }
     }
     Ok(set)
+}
+
+fn query_nv12_format_support(
+    video_queue_inst: &ash::khr::video_queue::Instance,
+    physical_device: vk::PhysicalDevice,
+    profile_info: &vk::VideoProfileInfoKHR<'_>,
+) -> Option<bool> {
+    let query_usage =
+        |usage: vk::ImageUsageFlags| -> Option<Vec<vk::VideoFormatPropertiesKHR<'static>>> {
+            let profiles = [*profile_info];
+            let mut profile_list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
+            let format_info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
+                .image_usage(usage)
+                .push_next(&mut profile_list);
+
+            let mut count = 0u32;
+            // SAFETY:
+            // Operation: `vkGetPhysicalDeviceVideoFormatPropertiesKHR` count query.
+            // Contract: `physical_device` belongs to the instance used to load
+            // `video_queue_inst`, `format_info` and its `pNext` `profile_list` stay
+            // live for the call, and `p_format_properties` is NULL for count query.
+            // Evidence: all stack structs remain live across this synchronous call.
+            let res = unsafe {
+                (video_queue_inst
+                    .fp()
+                    .get_physical_device_video_format_properties_khr)(
+                    physical_device,
+                    &format_info,
+                    &mut count,
+                    ptr::null_mut(),
+                )
+            };
+            if res != vk::Result::SUCCESS || count == 0 {
+                return None;
+            }
+            let mut props = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
+            // SAFETY: `props` has `count` initialized `VkVideoFormatPropertiesKHR`
+            // elements (`sType` set by `Default`, `pNext = NULL`).
+            let res = unsafe {
+                (video_queue_inst
+                    .fp()
+                    .get_physical_device_video_format_properties_khr)(
+                    physical_device,
+                    &format_info,
+                    &mut count,
+                    props.as_mut_ptr(),
+                )
+            };
+            if res != vk::Result::SUCCESS {
+                return None;
+            }
+            props.truncate(count as usize);
+            Some(props)
+        };
+
+    let src_formats = query_usage(vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR)?;
+    let dpb_formats = query_usage(vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR)?;
+
+    let src_nv12 = src_formats
+        .iter()
+        .find(|fmt| fmt.format == vk::Format::G8_B8R8_2PLANE_420_UNORM)?;
+    dpb_formats
+        .iter()
+        .find(|fmt| fmt.format == vk::Format::G8_B8R8_2PLANE_420_UNORM)?;
+
+    let direct_storage = src_nv12
+        .image_usage_flags
+        .contains(vk::ImageUsageFlags::STORAGE)
+        && src_nv12
+            .image_create_flags
+            .contains(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
+    let can_transfer_dst = src_nv12
+        .image_usage_flags
+        .contains(vk::ImageUsageFlags::TRANSFER_DST);
+    if !direct_storage && !can_transfer_dst {
+        return None;
+    }
+    Some(direct_storage)
+}
+
+fn query_quantization_delta_map_texel_size(
+    instance: &ash::Instance,
+    video_queue_inst: &ash::khr::video_queue::Instance,
+    physical_device: vk::PhysicalDevice,
+    profile_info: &vk::VideoProfileInfoKHR<'_>,
+) -> Option<vk::Extent2D> {
+    let profiles = [*profile_info];
+    let mut profile_list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
+    let format_info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
+        .image_usage(IMAGE_USAGE_VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR)
+        .push_next(&mut profile_list);
+
+    let mut count = 0u32;
+    // SAFETY: `physical_device` belongs to `video_queue_inst`'s live instance,
+    // `format_info` and `profile_list` stay live across the call.
+    let res = unsafe {
+        (video_queue_inst
+            .fp()
+            .get_physical_device_video_format_properties_khr)(
+            physical_device,
+            &format_info,
+            &mut count,
+            ptr::null_mut(),
+        )
+    };
+    if res != vk::Result::SUCCESS || count == 0 {
+        return None;
+    }
+
+    let mut qm_props = vec![VkVideoFormatQuantizationMapPropertiesKHR::default(); count as usize];
+    let mut props = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
+    for (base, qm) in props.iter_mut().zip(qm_props.iter_mut()) {
+        base.p_next = (&raw mut *qm).cast::<c_void>();
+    }
+
+    // SAFETY: `props` and `qm_props` have matching length `count`, initialized
+    // `sType` values, and mutable `p_next` pointers valid for the call.
+    let res = unsafe {
+        (video_queue_inst
+            .fp()
+            .get_physical_device_video_format_properties_khr)(
+            physical_device,
+            &format_info,
+            &mut count,
+            props.as_mut_ptr(),
+        )
+    };
+    if res != vk::Result::SUCCESS {
+        return None;
+    }
+    let valid = (count as usize).min(props.len());
+    // Also verify `R8_SINT` supports optimal `STORAGE_IMAGE` + delta-map usage
+    // via `vkGetPhysicalDeviceFormatProperties2` so `bgra_to_nv12.comp` can
+    // write the delta-QP image directly without extra copies.
+    let mut fmt_props3 = vk::FormatProperties3::default();
+    let mut fmt_props2 = vk::FormatProperties2::default().push_next(&mut fmt_props3);
+    // SAFETY: `physical_device` is a valid Vulkan 1.2+ handle from `instance`.
+    unsafe {
+        instance.get_physical_device_format_properties2(
+            physical_device,
+            vk::Format::R8_SINT,
+            &mut fmt_props2,
+        );
+    }
+    let optimal_storage = fmt_props2
+        .format_properties
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+    let optimal_qmap = fmt_props3.optimal_tiling_features.as_raw() == 0
+        || (fmt_props3.optimal_tiling_features.as_raw()
+            & FORMAT_FEATURE_2_VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR.as_raw())
+            != 0;
+    if !optimal_storage || !optimal_qmap {
+        return None;
+    }
+
+    let mut best: Option<vk::Extent2D> = None;
+    for idx in 0..valid {
+        let fmt = &props[idx];
+        let texel = qm_props[idx].quantizationMapTexelSize;
+        if fmt.format != vk::Format::R8_SINT
+            || !fmt.image_usage_flags.contains(vk::ImageUsageFlags::STORAGE)
+            || !is_supported_qp_texel_size(texel)
+        {
+            continue;
+        }
+        // Prefer 16x16 texel granularity for sharp text/UI isolation.
+        if texel.width == 16 && texel.height == 16 {
+            return Some(texel);
+        }
+        if best.is_none() {
+            best = Some(texel);
+        }
+    }
+    best
+}
+
+fn query_quality_level_defaults(
+    video_encode_inst: &ash::khr::video_encode_queue::Instance,
+    physical_device: vk::PhysicalDevice,
+    profile_info: &vk::VideoProfileInfoKHR<'_>,
+    codec: VideoCodec,
+    quality_level: u32,
+) -> (Option<i32>, Option<u32>) {
+    let ql_info = vk::PhysicalDeviceVideoEncodeQualityLevelInfoKHR::default()
+        .video_profile(profile_info)
+        .quality_level(quality_level);
+    let mut av1_ql = VkVideoEncodeAV1QualityLevelPropertiesKHR::default();
+    let mut h264_ql = vk::VideoEncodeH264QualityLevelPropertiesKHR::default();
+    let mut h265_ql = vk::VideoEncodeH265QualityLevelPropertiesKHR::default();
+    let mut ql_props = vk::VideoEncodeQualityLevelPropertiesKHR::default();
+    match codec {
+        VideoCodec::Av1 => {
+            ql_props.p_next = (&raw mut av1_ql).cast::<c_void>();
+        },
+        VideoCodec::H264 => {
+            ql_props.p_next = (&raw mut h264_ql).cast::<c_void>();
+        },
+        VideoCodec::H265 => {
+            ql_props.p_next = (&raw mut h265_ql).cast::<c_void>();
+        },
+    }
+
+    // SAFETY: `physical_device` belongs to `video_encode_inst`'s live instance
+    // and `ql_info`, `profile_info`, `ql_props`, and the chained codec struct
+    // all stay live with mutable provenance across this synchronous call.
+    let res = unsafe {
+        (video_encode_inst
+            .fp()
+            .get_physical_device_video_encode_quality_level_properties_khr)(
+            physical_device,
+            &ql_info,
+            &mut ql_props,
+        )
+    };
+    if res != vk::Result::SUCCESS {
+        return (None, None);
+    }
+    match codec {
+        VideoCodec::Av1 => {
+            let q = av1_ql.preferredConstantQIndex.predictiveQIndex;
+            (None, (q > 0).then_some(q))
+        },
+        VideoCodec::H264 => {
+            let qp = h264_ql.preferred_constant_qp.qp_p;
+            ((qp > 0).then_some(qp), None)
+        },
+        VideoCodec::H265 => {
+            let qp = h265_ql.preferred_constant_qp.qp_p;
+            ((qp > 0).then_some(qp), None)
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_single_codec_caps_with_profile(
+    instance: &ash::Instance,
+    video_queue_inst: &ash::khr::video_queue::Instance,
+    video_encode_inst: &ash::khr::video_encode_queue::Instance,
+    physical_device: vk::PhysicalDevice,
+    codec: VideoCodec,
+    tuning_mode: vk::VideoEncodeTuningModeKHR,
+    h264_profile_idc: vk::native::StdVideoH264ProfileIdc,
+    has_intra_refresh: bool,
+    has_quantization_map: bool,
+) -> Option<VideoEncodeCodecCaps> {
+    let mut usage_info = vk::VideoEncodeUsageInfoKHR::default()
+        .video_usage_hints(
+            vk::VideoEncodeUsageFlagsKHR::STREAMING | vk::VideoEncodeUsageFlagsKHR::CONFERENCING,
+        )
+        .video_content_hints(vk::VideoEncodeContentFlagsKHR::RENDERED)
+        .tuning_mode(tuning_mode);
+
+    let mut av1_profile = VkVideoEncodeAV1ProfileInfoKHR {
+        stdProfile: vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN,
+        pNext: (&raw mut usage_info).cast::<c_void>().cast_const(),
+        ..VkVideoEncodeAV1ProfileInfoKHR::default()
+    };
+    let mut h264_profile =
+        vk::VideoEncodeH264ProfileInfoKHR::default().std_profile_idc(h264_profile_idc);
+    h264_profile.p_next = (&raw mut usage_info).cast::<c_void>().cast_const();
+    let mut h265_profile = vk::VideoEncodeH265ProfileInfoKHR::default()
+        .std_profile_idc(vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN);
+    h265_profile.p_next = (&raw mut usage_info).cast::<c_void>().cast_const();
+
+    let mut profile_info = vk::VideoProfileInfoKHR::default()
+        .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+        .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
+        .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8);
+
+    match codec {
+        VideoCodec::Av1 => {
+            profile_info.video_codec_operation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+            profile_info.p_next = (&raw mut av1_profile).cast::<c_void>().cast_const();
+        },
+        VideoCodec::H264 => {
+            profile_info.video_codec_operation = vk::VideoCodecOperationFlagsKHR::ENCODE_H264;
+            profile_info.p_next = (&raw mut h264_profile).cast::<c_void>().cast_const();
+        },
+        VideoCodec::H265 => {
+            profile_info.video_codec_operation = vk::VideoCodecOperationFlagsKHR::ENCODE_H265;
+            profile_info.p_next = (&raw mut h265_profile).cast::<c_void>().cast_const();
+        },
+    }
+
+    let mut av1_caps = VkVideoEncodeAV1CapabilitiesKHR::default();
+    let mut h264_caps = vk::VideoEncodeH264CapabilitiesKHR::default();
+    let mut h265_caps = vk::VideoEncodeH265CapabilitiesKHR::default();
+    let mut intra_refresh_caps = VkVideoEncodeIntraRefreshCapabilitiesKHR::default();
+    let mut qmap_caps = VkVideoEncodeQuantizationMapCapabilitiesKHR::default();
+    let mut qmap_av1_caps = VkVideoEncodeAV1QuantizationMapCapabilitiesKHR::default();
+    let mut qmap_h264_caps = VkVideoEncodeH264QuantizationMapCapabilitiesKHR::default();
+    let mut qmap_h265_caps = VkVideoEncodeH265QuantizationMapCapabilitiesKHR::default();
+    let mut encode_caps = vk::VideoEncodeCapabilitiesKHR::default();
+
+    let mut tail: *mut c_void = ptr::null_mut();
+    if has_quantization_map {
+        match codec {
+            VideoCodec::Av1 => {
+                qmap_av1_caps.pNext = tail;
+                tail = (&raw mut qmap_av1_caps).cast::<c_void>();
+            },
+            VideoCodec::H264 => {
+                qmap_h264_caps.pNext = tail;
+                tail = (&raw mut qmap_h264_caps).cast::<c_void>();
+            },
+            VideoCodec::H265 => {
+                qmap_h265_caps.pNext = tail;
+                tail = (&raw mut qmap_h265_caps).cast::<c_void>();
+            },
+        }
+        qmap_caps.pNext = tail;
+        tail = (&raw mut qmap_caps).cast::<c_void>();
+    }
+    if has_intra_refresh {
+        intra_refresh_caps.pNext = tail;
+        tail = (&raw mut intra_refresh_caps).cast::<c_void>();
+    }
+    match codec {
+        VideoCodec::Av1 => {
+            av1_caps.pNext = tail;
+            tail = (&raw mut av1_caps).cast::<c_void>();
+        },
+        VideoCodec::H264 => {
+            h264_caps.p_next = tail;
+            tail = (&raw mut h264_caps).cast::<c_void>();
+        },
+        VideoCodec::H265 => {
+            h265_caps.p_next = tail;
+            tail = (&raw mut h265_caps).cast::<c_void>();
+        },
+    }
+    encode_caps.p_next = tail;
+    let mut base_caps = vk::VideoCapabilitiesKHR {
+        p_next: (&raw mut encode_caps).cast::<c_void>(),
+        ..vk::VideoCapabilitiesKHR::default()
+    };
+
+    // SAFETY:
+    // Operation: `vkGetPhysicalDeviceVideoCapabilitiesKHR`.
+    // Contract: `physical_device` belongs to `video_queue_inst`'s live instance,
+    // and every struct in the `profile_info` and `base_caps` `pNext` chains is
+    // properly initialized with matching `sType` and mutable output provenance.
+    // Evidence: all chained structs live on this stack frame across the call.
+    let res = unsafe {
+        (video_queue_inst
+            .fp()
+            .get_physical_device_video_capabilities_khr)(
+            physical_device,
+            &profile_info,
+            &mut base_caps,
+        )
+    };
+    if res != vk::Result::SUCCESS {
+        return None;
+    }
+
+    // Require at least 2 DPB slots and 1 active reference for IPPP ring encoding,
+    // plus valid non-empty coded extent limits.
+    if base_caps.max_dpb_slots < 2
+        || base_caps.max_active_reference_pictures < 1
+        || base_caps.max_coded_extent.width == 0
+        || base_caps.max_coded_extent.height == 0
+        || base_caps.min_coded_extent.width > base_caps.max_coded_extent.width
+        || base_caps.min_coded_extent.height > base_caps.max_coded_extent.height
+    {
+        return None;
+    }
+
+    let nv12_supports_storage =
+        query_nv12_format_support(video_queue_inst, physical_device, &profile_info)?;
+
+    let mut gran_w = base_caps.picture_access_granularity.width.max(2);
+    let mut gran_h = base_caps.picture_access_granularity.height.max(2);
+    if codec == VideoCodec::Av1 {
+        let std_name_ok = base_caps
+            .std_header_version
+            .extension_name_as_c_str()
+            .is_ok_and(|name| name == VK_STD_VULKAN_VIDEO_CODEC_AV1_ENCODE_EXTENSION_NAME);
+        if !std_name_ok
+            || base_caps.std_header_version.spec_version
+                < VK_STD_VULKAN_VIDEO_CODEC_AV1_ENCODE_API_VERSION_1_0_0
+        {
+            debug!(
+                spec_version = base_caps.std_header_version.spec_version,
+                "Skipping Vulkan Video AV1 encode due to incompatible std header version."
+            );
+            return None;
+        }
+        gran_w = gran_w.max(av1_caps.codedPictureAlignment.width.max(2));
+        gran_h = gran_h.max(av1_caps.codedPictureAlignment.height.max(2));
+    }
+
+    let max_quality_levels = encode_caps.max_quality_levels.max(1);
+    let selected_quality_level = select_quality_level(max_quality_levels, false);
+    let (preferred_constant_qp, preferred_constant_qindex) = query_quality_level_defaults(
+        video_encode_inst,
+        physical_device,
+        &profile_info,
+        codec,
+        selected_quality_level,
+    );
+
+    let intra_refresh = if has_intra_refresh {
+        let mode = select_intra_refresh_mode(intra_refresh_caps.intraRefreshModes);
+        (mode != VIDEO_ENCODE_INTRA_REFRESH_MODE_NONE_KHR
+            && intra_refresh_caps.maxIntraRefreshCycleDuration >= 2)
+            .then_some(IntraRefreshCaps {
+                mode,
+                max_cycle_duration: intra_refresh_caps.maxIntraRefreshCycleDuration,
+                max_active_reference_pictures: intra_refresh_caps
+                    .maxIntraRefreshActiveReferencePictures,
+            })
+    } else {
+        None
+    };
+
+    let quantization_delta_map = if has_quantization_map
+        && (encode_caps.flags.as_raw()
+            & VIDEO_ENCODE_CAPABILITY_QUANTIZATION_DELTA_MAP_BIT_KHR.as_raw())
+            != 0
+        && qmap_caps.maxQuantizationMapExtent.width > 0
+        && qmap_caps.maxQuantizationMapExtent.height > 0
+    {
+        let (min_delta, max_delta) = match codec {
+            VideoCodec::Av1 => (qmap_av1_caps.minQIndexDelta, qmap_av1_caps.maxQIndexDelta),
+            VideoCodec::H264 => (qmap_h264_caps.minQpDelta, qmap_h264_caps.maxQpDelta),
+            VideoCodec::H265 => (qmap_h265_caps.minQpDelta, qmap_h265_caps.maxQpDelta),
+        };
+        if min_delta < 0 && min_delta <= max_delta {
+            query_quantization_delta_map_texel_size(
+                instance,
+                video_queue_inst,
+                physical_device,
+                &profile_info,
+            )
+            .map(|texel_size| QuantizationDeltaMapCaps {
+                texel_size,
+                max_extent: qmap_caps.maxQuantizationMapExtent,
+                min_delta,
+                max_delta,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some(VideoEncodeCodecCaps {
+        codec,
+        tuning_mode,
+        min_coded_extent: base_caps.min_coded_extent,
+        max_coded_extent: base_caps.max_coded_extent,
+        picture_access_granularity: vk::Extent2D {
+            width: gran_w,
+            height: gran_h,
+        },
+        min_bitstream_buffer_offset_alignment: base_caps
+            .min_bitstream_buffer_offset_alignment
+            .max(1),
+        min_bitstream_buffer_size_alignment: base_caps.min_bitstream_buffer_size_alignment.max(1),
+        max_dpb_slots: base_caps.max_dpb_slots,
+        max_active_reference_pictures: base_caps.max_active_reference_pictures,
+        rate_control_modes: encode_caps.rate_control_modes,
+        max_quality_levels,
+        selected_quality_level,
+        preferred_constant_qp,
+        preferred_constant_qindex,
+        nv12_supports_storage,
+        std_header_version: base_caps.std_header_version,
+        av1_max_level: av1_caps.maxLevel,
+        av1_max_tiles: av1_caps.maxTiles,
+        av1_min_tile_size: av1_caps.minTileSize,
+        av1_max_tile_size: av1_caps.maxTileSize,
+        av1_min_qindex: av1_caps.minQIndex,
+        av1_max_qindex: av1_caps.maxQIndex,
+        av1_requires_gop_remaining_frames: av1_caps.requiresGopRemainingFrames == vk::TRUE,
+        h264_profile_idc,
+        h264_max_level: h264_caps.max_level_idc,
+        h264_min_qp: h264_caps.min_qp,
+        h264_max_qp: h264_caps.max_qp,
+        h264_requires_gop_remaining_frames: h264_caps.requires_gop_remaining_frames == vk::TRUE,
+        h264_std_syntax_flags: h264_caps.std_syntax_flags,
+        h265_max_level: h265_caps.max_level_idc,
+        h265_min_qp: h265_caps.min_qp,
+        h265_max_qp: h265_caps.max_qp,
+        h265_max_tiles: h265_caps.max_tiles,
+        h265_requires_gop_remaining_frames: h265_caps.requires_gop_remaining_frames == vk::TRUE,
+        h265_std_syntax_flags: h265_caps.std_syntax_flags,
+        intra_refresh,
+        quantization_delta_map,
+    })
+}
+
+fn probe_single_codec_caps(
+    instance: &ash::Instance,
+    video_queue_inst: &ash::khr::video_queue::Instance,
+    video_encode_inst: &ash::khr::video_encode_queue::Instance,
+    physical_device: vk::PhysicalDevice,
+    codec: VideoCodec,
+    has_intra_refresh: bool,
+    has_quantization_map: bool,
+) -> Option<VideoEncodeCodecCaps> {
+    // Prefer ULTRA_LOW_LATENCY over LOW_LATENCY, and H.264 HIGH over MAIN.
+    let tuning_candidates = [
+        vk::VideoEncodeTuningModeKHR::ULTRA_LOW_LATENCY,
+        vk::VideoEncodeTuningModeKHR::LOW_LATENCY,
+    ];
+    let h264_profiles: &[vk::native::StdVideoH264ProfileIdc] = if codec == VideoCodec::H264 {
+        &[
+            vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH,
+            vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN,
+        ]
+    } else {
+        &[vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN]
+    };
+
+    for &h264_profile_idc in h264_profiles {
+        for &tuning_mode in &tuning_candidates {
+            if let Some(caps) = probe_single_codec_caps_with_profile(
+                instance,
+                video_queue_inst,
+                video_encode_inst,
+                physical_device,
+                codec,
+                tuning_mode,
+                h264_profile_idc,
+                has_intra_refresh,
+                has_quantization_map,
+            ) {
+                return Some(caps);
+            }
+        }
+    }
+    debug!(
+        ?codec,
+        "Vulkan Video codec capabilities probe failed for all tuning/profile candidates."
+    );
+    None
+}
+
+fn probe_video_encode_support(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    avail_exts: &HashSet<CString>,
+    has_khr_global_priority: bool,
+) -> Option<ProbedVideoEncode> {
+    let video_queue_family = find_video_encode_queue_family(instance, physical_device)?;
+    if !avail_exts.contains(ash::khr::video_queue::NAME)
+        || !avail_exts.contains(ash::khr::video_encode_queue::NAME)
+    {
+        return None;
+    }
+
+    let video_queue_inst = ash::khr::video_queue::Instance::new(entry, instance);
+    let video_encode_inst = ash::khr::video_encode_queue::Instance::new(entry, instance);
+    let mut extra_extensions: Vec<&'static CStr> = vec![
+        ash::khr::video_queue::NAME,
+        ash::khr::video_encode_queue::NAME,
+    ];
+
+    // Query `synchronization2` feature bit before enabling `VK_KHR_synchronization2` (`VK2`).
+    // On a Vulkan 1.2 instance, `VK_KHR_video_queue` depends on `VK_KHR_synchronization2`.
+    let enable_sync2 = if avail_exts.contains(ash::khr::synchronization2::NAME) {
+        let mut sync2_feats = vk::PhysicalDeviceSynchronization2Features::default();
+        let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut sync2_feats);
+        // SAFETY: `physical_device` is Vulkan 1.2+ and advertises `VK_KHR_synchronization2`.
+        unsafe { instance.get_physical_device_features2(physical_device, &mut feats2) };
+        sync2_feats.synchronization2 == vk::TRUE
+    } else {
+        false
+    };
+    if !enable_sync2 {
+        return None;
+    }
+    extra_extensions.push(ash::khr::synchronization2::NAME);
+
+    let has_intra_refresh = if avail_exts.contains(VK_KHR_VIDEO_ENCODE_INTRA_REFRESH_EXTENSION_NAME)
+    {
+        let mut ir_feats = VkPhysicalDeviceVideoEncodeIntraRefreshFeaturesKHR::default();
+        let mut feats2 = vk::PhysicalDeviceFeatures2 {
+            p_next: (&raw mut ir_feats).cast::<c_void>(),
+            ..vk::PhysicalDeviceFeatures2::default()
+        };
+        // SAFETY: `physical_device` advertises `VK_KHR_video_encode_intra_refresh`.
+        unsafe { instance.get_physical_device_features2(physical_device, &mut feats2) };
+        ir_feats.videoEncodeIntraRefresh == vk::TRUE
+    } else {
+        false
+    };
+
+    let has_quantization_map = if avail_exts
+        .contains(VK_KHR_VIDEO_ENCODE_QUANTIZATION_MAP_EXTENSION_NAME)
+        && avail_exts.contains(ash::khr::format_feature_flags2::NAME)
+    {
+        let mut qm_feats = VkPhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR::default();
+        let mut feats2 = vk::PhysicalDeviceFeatures2 {
+            p_next: (&raw mut qm_feats).cast::<c_void>(),
+            ..vk::PhysicalDeviceFeatures2::default()
+        };
+        // SAFETY: `physical_device` advertises `VK_KHR_video_encode_quantization_map`.
+        unsafe { instance.get_physical_device_features2(physical_device, &mut feats2) };
+        qm_feats.videoEncodeQuantizationMap == vk::TRUE
+    } else {
+        false
+    };
+
+    let mut codecs = Vec::new();
+    let mut enable_av1_feature = false;
+
+    // Probe codecs in priority order: AV1 > H.265 > H.264.
+    if avail_exts.contains(VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME) {
+        let mut av1_feats = VkPhysicalDeviceVideoEncodeAV1FeaturesKHR::default();
+        let mut feats2 = vk::PhysicalDeviceFeatures2 {
+            p_next: (&raw mut av1_feats).cast::<c_void>(),
+            ..vk::PhysicalDeviceFeatures2::default()
+        };
+        // SAFETY: `physical_device` advertises `VK_KHR_video_encode_av1` and
+        // `av1_feats` has valid `sType` and stays live across the query.
+        unsafe { instance.get_physical_device_features2(physical_device, &mut feats2) };
+        if av1_feats.videoEncodeAV1 == vk::TRUE
+            && let Some(caps) = probe_single_codec_caps(
+                instance,
+                &video_queue_inst,
+                &video_encode_inst,
+                physical_device,
+                VideoCodec::Av1,
+                has_intra_refresh,
+                has_quantization_map,
+            )
+        {
+            enable_av1_feature = true;
+            extra_extensions.push(VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME);
+            codecs.push(caps);
+        }
+    }
+    if avail_exts.contains(ash::khr::video_encode_h265::NAME)
+        && let Some(caps) = probe_single_codec_caps(
+            instance,
+            &video_queue_inst,
+            &video_encode_inst,
+            physical_device,
+            VideoCodec::H265,
+            has_intra_refresh,
+            has_quantization_map,
+        )
+    {
+        extra_extensions.push(ash::khr::video_encode_h265::NAME);
+        codecs.push(caps);
+    }
+    if avail_exts.contains(ash::khr::video_encode_h264::NAME)
+        && let Some(caps) = probe_single_codec_caps(
+            instance,
+            &video_queue_inst,
+            &video_encode_inst,
+            physical_device,
+            VideoCodec::H264,
+            has_intra_refresh,
+            has_quantization_map,
+        )
+    {
+        extra_extensions.push(ash::khr::video_encode_h264::NAME);
+        codecs.push(caps);
+    }
+
+    if codecs.is_empty() {
+        return None;
+    }
+
+    let enable_intra_refresh_feature =
+        has_intra_refresh && codecs.iter().any(|c| c.intra_refresh.is_some());
+    if enable_intra_refresh_feature {
+        extra_extensions.push(VK_KHR_VIDEO_ENCODE_INTRA_REFRESH_EXTENSION_NAME);
+    }
+    let enable_quantization_map_feature =
+        has_quantization_map && codecs.iter().any(|c| c.quantization_delta_map.is_some());
+    if enable_quantization_map_feature {
+        extra_extensions.push(ash::khr::format_feature_flags2::NAME);
+        extra_extensions.push(VK_KHR_VIDEO_ENCODE_QUANTIZATION_MAP_EXTENSION_NAME);
+    }
+
+    let request_video_high_priority = has_khr_global_priority
+        && query_queue_family_supports_high_priority(instance, physical_device, video_queue_family);
+
+    Some(ProbedVideoEncode {
+        video_queue_family,
+        enable_sync2,
+        enable_av1_feature,
+        enable_intra_refresh_feature,
+        enable_quantization_map_feature,
+        request_video_high_priority,
+        extra_extensions,
+        codecs,
+    })
 }
 
 /// Heap-allocated `Arc<Mutex<Vec<String>>>` passed as `pUserData` to
@@ -586,9 +1538,11 @@ pub(crate) struct VulkanComputeContext {
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub(crate) external_memory_fd: Option<ash::khr::external_memory_fd::Device>,
     pub(crate) external_semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    pub(crate) video_encode: Option<VideoEncodeContext>,
     pub(crate) external_queue_family: u32,
     pub(crate) device_name: String,
     pub(crate) supports_dmabuf_import: bool,
+    pub(crate) supports_sampler_ycbcr_conversion: bool,
     pub(crate) high_priority_queue: bool,
     #[cfg(all(test, not(miri)))]
     validation: TestValidationState,
@@ -611,62 +1565,135 @@ impl VulkanComputeContext {
         compute_queue_family: u32,
         enabled_extensions: &[&CStr],
         request_high_priority: bool,
+        probed_video: Option<ProbedVideoEncode>,
+        enable_sampler_ycbcr_conversion: bool,
         external_queue_family: u32,
         device_name: String,
         supports_dmabuf_import: bool,
     ) -> Result<Self> {
         let queue_priorities = [1.0f32];
-        let ext_ptrs: Vec<*const libc::c_char> =
+        let mut ext_ptrs: Vec<*const libc::c_char> =
             enabled_extensions.iter().map(|c| c.as_ptr()).collect();
+        if let Some(video) = &probed_video {
+            for ext in &video.extra_extensions {
+                ext_ptrs.push(ext.as_ptr());
+            }
+        }
+        let video_high_priority_requested = probed_video
+            .as_ref()
+            .is_some_and(|video| video.request_video_high_priority);
+        let any_high_priority_requested = request_high_priority || video_high_priority_requested;
 
-        let (device, high_priority_queue) = {
-            let try_create =
-                |use_high_priority: bool| -> std::result::Result<ash::Device, vk::Result> {
-                    let mut global_prio = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
-                        .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
-                    let mut queue_info = vk::DeviceQueueCreateInfo::default()
-                        .queue_family_index(compute_queue_family)
+        let (device, high_priority_queue, high_priority_video_queue) = {
+            let try_create = |use_compute_high_priority: bool,
+                              use_video_high_priority: bool|
+             -> std::result::Result<ash::Device, vk::Result> {
+                let mut compute_prio = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+                    .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
+                let mut video_prio = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+                    .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
+
+                let mut compute_queue_info = vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(compute_queue_family)
+                    .queue_priorities(&queue_priorities);
+                if use_compute_high_priority {
+                    compute_queue_info = compute_queue_info.push_next(&mut compute_prio);
+                }
+                let mut queue_infos = vec![compute_queue_info];
+
+                if let Some(video) = &probed_video
+                    && video.video_queue_family != compute_queue_family
+                {
+                    let mut video_queue_info = vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(video.video_queue_family)
                         .queue_priorities(&queue_priorities);
-                    if use_high_priority {
-                        queue_info = queue_info.push_next(&mut global_prio);
+                    if use_video_high_priority {
+                        video_queue_info = video_queue_info.push_next(&mut video_prio);
                     }
-                    let queue_infos = [queue_info];
-                    let mut vulkan12_features =
-                        vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-                    let device_info = vk::DeviceCreateInfo::default()
-                        .queue_create_infos(&queue_infos)
-                        .enabled_extension_names(&ext_ptrs)
-                        .push_next(&mut vulkan12_features);
+                    queue_infos.push(video_queue_info);
+                }
 
-                    // SAFETY:
-                    // Operation: `instance.create_device(physical_device, &device_info, None)`.
-                    // Contract: `physical_device` belongs to `instance`, every
-                    // extension in `enabled_extensions` is supported, and all
-                    // borrowed descriptors/`pNext` structs stay live across the call.
-                    // Evidence: caller verified Vulkan 1.2, `timeline_semaphore`,
-                    // `compute_queue_family`, every extension, and (when
-                    // `use_high_priority` is true) `VK_KHR_global_priority` `HIGH`.
-                    unsafe {
-                        instance_guard
-                            .instance()
-                            .create_device(physical_device, &device_info, None)
-                    }
+                let mut av1_features = VkPhysicalDeviceVideoEncodeAV1FeaturesKHR {
+                    videoEncodeAV1: vk::TRUE,
+                    ..VkPhysicalDeviceVideoEncodeAV1FeaturesKHR::default()
                 };
+                let mut intra_refresh_features =
+                    VkPhysicalDeviceVideoEncodeIntraRefreshFeaturesKHR {
+                        videoEncodeIntraRefresh: vk::TRUE,
+                        ..VkPhysicalDeviceVideoEncodeIntraRefreshFeaturesKHR::default()
+                    };
+                let mut qmap_features = VkPhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR {
+                    videoEncodeQuantizationMap: vk::TRUE,
+                    ..VkPhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR::default()
+                };
+                let mut sync2_features =
+                    vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+                let mut vulkan11_features =
+                    vk::PhysicalDeviceVulkan11Features::default().sampler_ycbcr_conversion(true);
+                let mut vulkan12_features =
+                    vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
 
-            if request_high_priority {
-                match try_create(true) {
-                    Ok(dev) => (dev, true),
+                let mut next_ptr: *mut c_void = ptr::null_mut();
+                if enable_sampler_ycbcr_conversion {
+                    vulkan11_features.p_next = next_ptr;
+                    next_ptr = (&raw mut vulkan11_features).cast::<c_void>();
+                }
+                if let Some(video) = &probed_video {
+                    if video.enable_av1_feature {
+                        av1_features.pNext = next_ptr;
+                        next_ptr = (&raw mut av1_features).cast::<c_void>();
+                    }
+                    if video.enable_intra_refresh_feature {
+                        intra_refresh_features.pNext = next_ptr;
+                        next_ptr = (&raw mut intra_refresh_features).cast::<c_void>();
+                    }
+                    if video.enable_quantization_map_feature {
+                        qmap_features.pNext = next_ptr;
+                        next_ptr = (&raw mut qmap_features).cast::<c_void>();
+                    }
+                    if video.enable_sync2 {
+                        sync2_features.p_next = next_ptr;
+                        next_ptr = (&raw mut sync2_features).cast::<c_void>();
+                    }
+                }
+                vulkan12_features.p_next = next_ptr;
+
+                // Link `device_info.p_next` directly rather than via `.push_next(&mut vulkan12_features)`,
+                // which would overwrite `vulkan12_features.p_next` (`next_ptr`) with NULL!
+                let mut device_info = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&queue_infos)
+                    .enabled_extension_names(&ext_ptrs);
+                device_info.p_next = (&raw mut vulkan12_features).cast::<c_void>().cast_const();
+
+                // SAFETY:
+                // Operation: `instance.create_device(physical_device, &device_info, None)`.
+                // Contract: `physical_device` belongs to `instance`, every
+                // extension and chained feature struct is supported, and all
+                // borrowed descriptors/`pNext` structs stay live across the call.
+                // Evidence: caller verified Vulkan 1.2, `timeline_semaphore`,
+                // queue families, every extension/feature, and `VK_KHR_global_priority`
+                // `HIGH` before invoking `create_device`.
+                unsafe {
+                    instance_guard
+                        .instance()
+                        .create_device(physical_device, &device_info, None)
+                }
+            };
+
+            if any_high_priority_requested {
+                match try_create(request_high_priority, video_high_priority_requested) {
+                    Ok(dev) => (dev, request_high_priority, video_high_priority_requested),
                     Err(vk::Result::ERROR_NOT_PERMITTED_KHR) => {
                         debug!(
                             device = %device_name,
                             "VK_KHR_global_priority HIGH returned VK_ERROR_NOT_PERMITTED_KHR; retrying with default MEDIUM priority."
                         );
-                        let dev = try_create(false).map_err(|err| {
+                        let dev = try_create(false, false).map_err(|err| {
                             anyhow!(
                                 "Failed to create Vulkan compute logical device on {device_name}: {err}"
                             )
                         })?;
-                        (dev, false)
+                        (dev, false, false)
                     },
                     Err(err) => {
                         return Err(anyhow!(
@@ -675,12 +1702,12 @@ impl VulkanComputeContext {
                     },
                 }
             } else {
-                let dev = try_create(false).map_err(|err| {
+                let dev = try_create(false, false).map_err(|err| {
                     anyhow!(
                         "Failed to create Vulkan compute logical device on {device_name}: {err}"
                     )
                 })?;
-                (dev, false)
+                (dev, false, false)
             }
         };
 
@@ -697,6 +1724,28 @@ impl VulkanComputeContext {
         // Contract: `compute_queue_family` must have been requested with count >= 1.
         // Evidence: `queue_infos` created 1 queue in `compute_queue_family`.
         let compute_queue = unsafe { device.get_device_queue(compute_queue_family, 0) };
+        let video_encode = probed_video.map(|video| {
+            // SAFETY: `video.video_queue_family` was requested in `queue_infos`
+            // (either distinct or shared with `compute_queue_family`) with count >= 1.
+            let video_queue = unsafe { device.get_device_queue(video.video_queue_family, 0) };
+            let video_queue_ext = ash::khr::video_queue::Device::new(&instance, &device);
+            let video_encode_ext = ash::khr::video_encode_queue::Device::new(&instance, &device);
+            let advertised_codecs = video.codecs.iter().map(|c| c.codec).collect();
+            let high_prio = if video.video_queue_family == compute_queue_family {
+                high_priority_queue
+            } else {
+                high_priority_video_queue
+            };
+            VideoEncodeContext {
+                video_queue_family: video.video_queue_family,
+                video_queue,
+                video_queue_ext,
+                video_encode_ext,
+                codecs: video.codecs,
+                advertised_codecs,
+                high_priority_video_queue: high_prio,
+            }
+        });
         // SAFETY: `physical_device` belongs to `instance`.
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
@@ -719,9 +1768,11 @@ impl VulkanComputeContext {
             memory_properties,
             external_memory_fd,
             external_semaphore_fd,
+            video_encode,
             external_queue_family,
             device_name,
             supports_dmabuf_import,
+            supports_sampler_ycbcr_conversion: enable_sampler_ycbcr_conversion,
             high_priority_queue,
             #[cfg(all(test, not(miri)))]
             validation,
@@ -850,13 +1901,17 @@ impl VulkanComputeContext {
                 continue;
             }
 
+            let mut vk11_feats = vk::PhysicalDeviceVulkan11Features::default();
             let mut vk12_feats = vk::PhysicalDeviceVulkan12Features::default();
-            let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut vk12_feats);
+            let mut feats2 = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut vk11_feats)
+                .push_next(&mut vk12_feats);
             // SAFETY: `phys` is Vulkan 1.2+.
             unsafe { instance.get_physical_device_features2(phys, &mut feats2) };
             if vk12_feats.timeline_semaphore != vk::TRUE {
                 continue;
             }
+            let enable_sampler_ycbcr_conversion = vk11_feats.sampler_ycbcr_conversion == vk::TRUE;
 
             let Some(queue_family) =
                 find_compute_queue_family(instance, phys, base_props.vendor_id)
@@ -868,12 +1923,21 @@ impl VulkanComputeContext {
             let has_khr_global_priority = avail_exts.contains(ash::khr::global_priority::NAME);
             let request_high_priority = has_khr_global_priority
                 && query_queue_family_supports_high_priority(instance, phys, queue_family);
+            let probed_video = probe_video_encode_support(
+                &entry,
+                instance,
+                phys,
+                &avail_exts,
+                has_khr_global_priority,
+            );
 
             selected = Some((
                 phys,
                 queue_family,
                 has_queue_family_foreign,
                 has_khr_global_priority && request_high_priority,
+                probed_video,
+                enable_sampler_ycbcr_conversion,
                 name,
             ));
             break;
@@ -884,6 +1948,8 @@ impl VulkanComputeContext {
             queue_family,
             has_queue_family_foreign,
             request_high_priority,
+            probed_video,
+            enable_sampler_ycbcr_conversion,
             device_name,
         )) = selected
         else {
@@ -899,7 +1965,11 @@ impl VulkanComputeContext {
         } else {
             vk::QUEUE_FAMILY_EXTERNAL
         };
-        if request_high_priority {
+        if request_high_priority
+            || probed_video
+                .as_ref()
+                .is_some_and(|video| video.request_video_high_priority)
+        {
             enabled_exts.push(ash::khr::global_priority::NAME);
         }
 
@@ -910,6 +1980,8 @@ impl VulkanComputeContext {
             queue_family,
             &enabled_exts,
             request_high_priority,
+            probed_video,
+            enable_sampler_ycbcr_conversion,
             external_queue_family,
             device_name,
             true,
@@ -944,24 +2016,29 @@ impl VulkanComputeContext {
             if base_props.device_type != vk::PhysicalDeviceType::CPU {
                 continue;
             }
+            let mut vk11_feats = vk::PhysicalDeviceVulkan11Features::default();
             let mut vk12_feats = vk::PhysicalDeviceVulkan12Features::default();
-            let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut vk12_feats);
+            let mut feats2 = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut vk11_feats)
+                .push_next(&mut vk12_feats);
             // SAFETY: `phys` is Vulkan 1.2+.
             unsafe { instance.get_physical_device_features2(phys, &mut feats2) };
             if vk12_feats.timeline_semaphore != vk::TRUE {
                 continue;
             }
+            let enable_sampler_ycbcr_conversion = vk11_feats.sampler_ycbcr_conversion == vk::TRUE;
             let Some(queue_family) =
                 find_compute_queue_family(instance, phys, base_props.vendor_id)
             else {
                 continue;
             };
             let name = cstr_from_vk_name(&base_props.device_name);
-            selected = Some((phys, queue_family, name));
+            selected = Some((phys, queue_family, enable_sampler_ycbcr_conversion, name));
             break;
         }
 
-        let Some((phys, queue_family, device_name)) = selected else {
+        let Some((phys, queue_family, enable_sampler_ycbcr_conversion, device_name)) = selected
+        else {
             bail!("No Vulkan 1.2+ CPU/software device (e.g., Mesa Lavapipe) available.");
         };
 
@@ -972,6 +2049,8 @@ impl VulkanComputeContext {
             queue_family,
             &[],
             false,
+            None,
+            enable_sampler_ycbcr_conversion,
             vk::QUEUE_FAMILY_IGNORED,
             device_name,
             false,
@@ -985,6 +2064,15 @@ impl VulkanComputeContext {
         let count = (self.memory_properties.memory_type_count as usize)
             .min(self.memory_properties.memory_types.len());
         &self.memory_properties.memory_types[..count]
+    }
+
+    /// Returns the list of Vulkan Video hardware encode codecs enabled on this
+    /// logical device (empty on compute-only GPUs or Lavapipe).
+    #[inline]
+    pub(crate) fn hw_video_encode_codecs(&self) -> &[VideoCodec] {
+        self.video_encode
+            .as_ref()
+            .map_or(&[], |v| v.advertised_codecs.as_slice())
     }
 
     #[cfg(all(test, not(miri)))]

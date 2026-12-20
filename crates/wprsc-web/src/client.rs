@@ -491,12 +491,6 @@ fn handshake_status_str(status: HandshakeStatus) -> &'static str {
     }
 }
 
-fn video_codec_str(codec: VideoCodec) -> &'static str {
-    match codec {
-        VideoCodec::Av1 => "av1",
-    }
-}
-
 fn video_color_space_str(cs: VideoColorSpace) -> &'static str {
     match cs {
         VideoColorSpace::Bt709Full => "bt709_full",
@@ -2699,6 +2693,12 @@ impl WebClient {
     }
 
     fn handle_video_frame(&mut self, frame: VideoFrame) -> Result<()> {
+        if frame.codec != VideoCodec::Av1 {
+            bail!(
+                "Received unnegotiated {:?} VideoFrame; wprsc-web only supports AV1 decoding.",
+                frame.codec
+            );
+        }
         let key = SurfaceKey::new(frame.client, frame.surface);
         let prev_size_changed = self.surfaces.get(key).is_some_and(|s| {
             s.metadata.is_some_and(|prev| {
@@ -2740,7 +2740,7 @@ impl WebClient {
             client_id: frame.client.0.to_string(),
             surface_id: frame.surface.0.to_string(),
             frame_seq: frame.frame_seq.to_string(),
-            codec: video_codec_str(frame.codec).to_string(),
+            codec: frame.codec.as_str().to_string(),
             color_space: video_color_space_str(frame.color_space).to_string(),
             content_type: content_type_str(content_type).to_string(),
             capture_ts_us: frame.capture_ts_us.to_string(),

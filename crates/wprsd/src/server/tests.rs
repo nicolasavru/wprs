@@ -86,7 +86,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
         CompressionMode::Lossless,
         4,
         60,
-        false,
+        Vec::new(),
         None,
         false,
         #[cfg(feature = "av1")]
@@ -150,7 +150,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
         CompressionMode::Lossless,
         4,
         60,
-        false,
+        Vec::new(),
         None,
         false,
         #[cfg(feature = "av1")]
@@ -170,7 +170,7 @@ fn test_client_session_is_surface_paused_combines_session_locked_and_surface_pau
         CompressionMode::Lossless,
         4,
         60,
-        false,
+        Vec::new(),
         None,
         false,
         #[cfg(feature = "av1")]
@@ -3498,7 +3498,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         CompressionMode::Lossless,
         4,
         60,
-        false,
+        Vec::new(),
         None,
         false,
         #[cfg(feature = "av1")]

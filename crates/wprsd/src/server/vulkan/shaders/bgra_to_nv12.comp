@@ -1,0 +1,365 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// BT.709 BGRA8 (VRAM r32ui shadow or direct-sampled DMA-BUF texture) -> NV12
+// (r8 Y + rg8 UV) compute shader with optional in-VRAM 2x box downscale,
+// coded-extent edge replication, zero-extra-read r8i text-edge delta-QP map
+// generation, and optional GPU linear-light sharp-YUV chroma refinement.
+//
+// Compile with:
+//   glslangValidator --target-env vulkan1.2 -V -o bgra_to_nv12.spv bgra_to_nv12.comp
+
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r32ui) uniform readonly uimage2D src_img;
+layout(set = 0, binding = 1, r8) uniform writeonly image2D dst_y;
+layout(set = 0, binding = 2, rg8) uniform writeonly image2D dst_uv;
+layout(set = 0, binding = 3, r8i) uniform writeonly iimage2D dst_delta_qp;
+layout(set = 0, binding = 4) uniform sampler2D src_tex;
+
+layout(push_constant) uniform BgraToNv12PushConstants {
+    uint src_x;
+    uint src_y;
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    uint coded_w;
+    uint coded_h;
+    uint flags;
+    uint src_img_h;
+    uint qp_texel_w;
+    uint qp_texel_h;
+    uint qp_map_w;
+    uint qp_map_h;
+    int text_delta_qp;
+} pc;
+
+const uint BGRA_TO_NV12_FLAG_FULL_RANGE = 1u << 0u;
+const uint BGRA_TO_NV12_FLAG_DOWNSCALE_2X = 1u << 1u;
+const uint BGRA_TO_NV12_FLAG_DIRECT_SAMPLED = 1u << 2u;
+const uint BGRA_TO_NV12_FLAG_Y_INVERT = 1u << 3u;
+const uint BGRA_TO_NV12_FLAG_DITHER_10BIT = 1u << 4u;
+const uint BGRA_TO_NV12_FLAG_WRITE_DELTA_QP = 1u << 5u;
+const uint BGRA_TO_NV12_FLAG_SHARP_YUV = 1u << 6u;
+
+shared uint s_sharp[256];
+shared uint s_c00[256];
+
+uint pack_rgb(uvec3 c) {
+    return (c.r & 0xFFu) | ((c.g & 0xFFu) << 8u) | ((c.b & 0xFFu) << 16u);
+}
+
+uvec3 unpack_rgb(uint p) {
+    return uvec3(p & 0xFFu, (p >> 8u) & 0xFFu, (p >> 16u) & 0xFFu);
+}
+
+uvec3 unpack_bgra_to_rgb(uint px) {
+    // Little-endian BGRA8 packed in r32ui: [B, G, R, A].
+    return uvec3((px >> 16u) & 0xFFu, (px >> 8u) & 0xFFu, px & 0xFFu);
+}
+
+uvec3 load_src_pixel(uint sx, uint sy) {
+    if ((pc.flags & BGRA_TO_NV12_FLAG_DIRECT_SAMPLED) == 0u) {
+        return unpack_bgra_to_rgb(imageLoad(src_img, ivec2(int(sx), int(sy))).r);
+    }
+    uint ty = ((pc.flags & BGRA_TO_NV12_FLAG_Y_INVERT) != 0u)
+        ? (pc.src_img_h - 1u - sy)
+        : sy;
+    vec4 c = texelFetch(src_tex, ivec2(int(sx), int(ty)), 0);
+    float bias = 0.5;
+    if ((pc.flags & BGRA_TO_NV12_FLAG_DITHER_10BIT) != 0u) {
+        bias = fract(52.9829189 * fract(0.06711056 * float(sx) + 0.00583715 * float(sy)));
+    }
+    uint r = uint(clamp(clamp(c.r, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    uint g = uint(clamp(clamp(c.g, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    uint b = uint(clamp(clamp(c.b, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    return uvec3(r, g, b);
+}
+
+uvec3 sample_rgb(uint dx, uint dy) {
+    // Replicate edge pixels when writing hardware coded-extent alignment padding.
+    uint lx = min(dx, pc.dst_w - 1u);
+    uint ly = min(dy, pc.dst_h - 1u);
+
+    if ((pc.flags & BGRA_TO_NV12_FLAG_DOWNSCALE_2X) == 0u) {
+        uint sx = pc.src_x + min(lx, pc.src_w - 1u);
+        uint sy = pc.src_y + min(ly, pc.src_h - 1u);
+        return load_src_pixel(sx, sy);
+    }
+
+    // Bit-exact 2x2 box average matching CPU `box_downscale_2x_bgra`.
+    uint sx0 = pc.src_x + min(lx * 2u, pc.src_w - 1u);
+    uint sx1 = pc.src_x + min(lx * 2u + 1u, pc.src_w - 1u);
+    uint sy0 = pc.src_y + min(ly * 2u, pc.src_h - 1u);
+    uint sy1 = pc.src_y + min(ly * 2u + 1u, pc.src_h - 1u);
+
+    uvec3 p00 = load_src_pixel(sx0, sy0);
+    uvec3 p01 = load_src_pixel(sx1, sy0);
+    uvec3 p10 = load_src_pixel(sx0, sy1);
+    uvec3 p11 = load_src_pixel(sx1, sy1);
+    return (p00 + p01 + p10 + p11 + uvec3(2u)) >> 2u;
+}
+
+float rgb_to_y_quant(vec3 f, bool full_range) {
+    if (full_range) {
+        float y = 0.2126 * f.r + 0.7152 * f.g + 0.0722 * f.b;
+        return clamp(floor(y + 0.5), 0.0, 255.0) / 255.0;
+    }
+    float y = 0.182585882 * f.r + 0.614230588 * f.g + 0.062007059 * f.b + 16.0;
+    return clamp(floor(y + 0.5), 16.0, 235.0) / 255.0;
+}
+
+vec2 rgb_to_uv_quant(vec3 f, bool full_range) {
+    if (full_range) {
+        float u = -0.114572106 * f.r - 0.385427894 * f.g + 0.5 * f.b + 128.0;
+        float v = 0.5 * f.r - 0.454152908 * f.g - 0.045847092 * f.b + 128.0;
+        return vec2(
+            clamp(floor(u + 0.5), 0.0, 255.0) / 255.0,
+            clamp(floor(v + 0.5), 0.0, 255.0) / 255.0
+        );
+    }
+    float u = -0.100643732 * f.r - 0.338571954 * f.g + 0.439215686 * f.b + 128.0;
+    float v = 0.439215686 * f.r - 0.398942162 * f.g - 0.040273524 * f.b + 128.0;
+    return vec2(
+        clamp(floor(u + 0.5), 16.0, 240.0) / 255.0,
+        clamp(floor(v + 0.5), 16.0, 240.0) / 255.0
+    );
+}
+
+// sRGB <-> linear helpers for GPU SharpYUV chroma/luma refinement.
+float srgb_to_lin_scalar(float c) {
+    return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+vec3 srgb_to_lin(vec3 c) {
+    return vec3(srgb_to_lin_scalar(c.r), srgb_to_lin_scalar(c.g), srgb_to_lin_scalar(c.b));
+}
+
+float lin_to_srgb_scalar(float l) {
+    float c = clamp(l, 0.0, 1.0);
+    return (c <= 0.0031308) ? (c * 12.92) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+vec3 lin_to_srgb(vec3 l) {
+    return vec3(lin_to_srgb_scalar(l.r), lin_to_srgb_scalar(l.g), lin_to_srgb_scalar(l.b));
+}
+
+// Normalized BT.709 Y'CbCr (Y in [0,1], Cb/Cr in [-0.5, 0.5]) -> sRGB [0,1].
+vec3 bt709_yuv_to_rgb(float y, vec2 uv) {
+    float r = y + 1.5748 * uv.y;
+    float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+    float b = y + 1.8556 * uv.x;
+    return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+
+vec2 bt709_rgb_to_uv_norm(vec3 rgb) {
+    float u = -0.114572106 * rgb.r - 0.385427894 * rgb.g + 0.5 * rgb.b;
+    float v = 0.5 * rgb.r - 0.454152908 * rgb.g - 0.045847092 * rgb.b;
+    return vec2(u, v);
+}
+
+float quantize_norm_y(float y_norm, bool full_range) {
+    if (full_range) {
+        return clamp(floor(y_norm * 255.0 + 0.5), 0.0, 255.0) / 255.0;
+    }
+    return clamp(floor(y_norm * 219.0 + 16.5), 16.0, 235.0) / 255.0;
+}
+
+vec2 quantize_norm_uv(vec2 uv_norm, bool full_range) {
+    if (full_range) {
+        return vec2(
+            clamp(floor(uv_norm.x * 255.0 + 128.5), 0.0, 255.0) / 255.0,
+            clamp(floor(uv_norm.y * 255.0 + 128.5), 0.0, 255.0) / 255.0
+        );
+    }
+    return vec2(
+        clamp(floor(uv_norm.x * 224.0 + 128.5), 16.0, 240.0) / 255.0,
+        clamp(floor(uv_norm.y * 224.0 + 128.5), 16.0, 240.0) / 255.0
+    );
+}
+
+uint max_rgb_diff(uvec3 a, uvec3 b) {
+    uvec3 d = uvec3(abs(ivec3(a) - ivec3(b)));
+    return max(d.r, max(d.g, d.b));
+}
+
+void main() {
+    uint cx = gl_GlobalInvocationID.x;
+    uint cy = gl_GlobalInvocationID.y;
+    uint x0 = cx * 2u;
+    uint y0 = cy * 2u;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+
+    bool in_bounds = (x0 < pc.coded_w && y0 < pc.coded_h);
+    bool full_range = (pc.flags & BGRA_TO_NV12_FLAG_FULL_RANGE) != 0u;
+    bool write_delta_qp = (pc.flags & BGRA_TO_NV12_FLAG_WRITE_DELTA_QP) != 0u;
+    bool sharp_yuv = (pc.flags & BGRA_TO_NV12_FLAG_SHARP_YUV) != 0u;
+
+    uvec3 c00 = uvec3(0u);
+    uvec3 c01 = uvec3(0u);
+    uvec3 c10 = uvec3(0u);
+    uvec3 c11 = uvec3(0u);
+    uint local_max_diff = 0u;
+
+    if (in_bounds) {
+        uint x1 = x0 + 1u;
+        uint y1 = y0 + 1u;
+
+        c00 = sample_rgb(x0, y0);
+        c01 = sample_rgb(x1, y0);
+        c10 = sample_rgb(x0, y1);
+        c11 = sample_rgb(x1, y1);
+
+        local_max_diff = max(
+            max(max_rgb_diff(c00, c01), max_rgb_diff(c00, c10)),
+            max(max_rgb_diff(c01, c11), max_rgb_diff(c10, c11))
+        );
+
+        float y00;
+        float y01;
+        float y10;
+        float y11;
+        vec2 uv_q;
+
+        if (sharp_yuv && local_max_diff >= 12u) {
+            // Linear-light chroma average + 2-iteration per-2x2-block SharpYUV
+            // luma/chroma refinement to suppress colored-text bleed.
+            vec3 s0 = vec3(c00) / 255.0;
+            vec3 s1 = vec3(c01) / 255.0;
+            vec3 s2 = vec3(c10) / 255.0;
+            vec3 s3 = vec3(c11) / 255.0;
+            vec3 l0 = srgb_to_lin(s0);
+            vec3 l1 = srgb_to_lin(s1);
+            vec3 l2 = srgb_to_lin(s2);
+            vec3 l3 = srgb_to_lin(s3);
+            vec3 avg_lin = 0.25 * (l0 + l1 + l2 + l3);
+            vec3 target_avg_srgb = lin_to_srgb(avg_lin);
+
+            const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
+            float w0 = lin_to_srgb_scalar(dot(l0, luma_w));
+            float w1 = lin_to_srgb_scalar(dot(l1, luma_w));
+            float w2 = lin_to_srgb_scalar(dot(l2, luma_w));
+            float w3 = lin_to_srgb_scalar(dot(l3, luma_w));
+
+            float yn0 = dot(s0, luma_w);
+            float yn1 = dot(s1, luma_w);
+            float yn2 = dot(s2, luma_w);
+            float yn3 = dot(s3, luma_w);
+            vec2 uv = clamp(bt709_rgb_to_uv_norm(target_avg_srgb), -0.5, 0.5);
+
+            for (int iter = 0; iter < 2; ++iter) {
+                vec3 r0 = bt709_yuv_to_rgb(yn0, uv);
+                vec3 r1 = bt709_yuv_to_rgb(yn1, uv);
+                vec3 r2 = bt709_yuv_to_rgb(yn2, uv);
+                vec3 r3 = bt709_yuv_to_rgb(yn3, uv);
+                vec3 rl0 = srgb_to_lin(r0);
+                vec3 rl1 = srgb_to_lin(r1);
+                vec3 rl2 = srgb_to_lin(r2);
+                vec3 rl3 = srgb_to_lin(r3);
+
+                // Adjust each luma sample so reconstructed linear luminance
+                // matches the original pixel's linear luminance under shared UV.
+                yn0 = clamp(yn0 + 0.5 * (w0 - lin_to_srgb_scalar(dot(rl0, luma_w))), 0.0, 1.0);
+                yn1 = clamp(yn1 + 0.5 * (w1 - lin_to_srgb_scalar(dot(rl1, luma_w))), 0.0, 1.0);
+                yn2 = clamp(yn2 + 0.5 * (w2 - lin_to_srgb_scalar(dot(rl2, luma_w))), 0.0, 1.0);
+                yn3 = clamp(yn3 + 0.5 * (w3 - lin_to_srgb_scalar(dot(rl3, luma_w))), 0.0, 1.0);
+
+                vec3 rec_avg_lin = 0.25 * (
+                    srgb_to_lin(bt709_yuv_to_rgb(yn0, uv))
+                    + srgb_to_lin(bt709_yuv_to_rgb(yn1, uv))
+                    + srgb_to_lin(bt709_yuv_to_rgb(yn2, uv))
+                    + srgb_to_lin(bt709_yuv_to_rgb(yn3, uv))
+                );
+                vec3 err_srgb = target_avg_srgb - lin_to_srgb(rec_avg_lin);
+                uv = clamp(uv + 0.5 * bt709_rgb_to_uv_norm(err_srgb), -0.5, 0.5);
+            }
+
+            y00 = quantize_norm_y(yn0, full_range);
+            y01 = quantize_norm_y(yn1, full_range);
+            y10 = quantize_norm_y(yn2, full_range);
+            y11 = quantize_norm_y(yn3, full_range);
+            uv_q = quantize_norm_uv(uv, full_range);
+        } else {
+            y00 = rgb_to_y_quant(vec3(c00), full_range);
+            y01 = rgb_to_y_quant(vec3(c01), full_range);
+            y10 = rgb_to_y_quant(vec3(c10), full_range);
+            y11 = rgb_to_y_quant(vec3(c11), full_range);
+
+            // 2x2 box-averaged chroma matching `yuv::bgra_to_yuv420`.
+            uvec3 cuv = (c00 + c01 + c10 + c11 + uvec3(2u)) >> 2u;
+            uv_q = rgb_to_uv_quant(vec3(cuv), full_range);
+        }
+
+        imageStore(dst_y, ivec2(int(x0), int(y0)), vec4(y00, 0.0, 0.0, 1.0));
+        if (x1 < pc.coded_w) {
+            imageStore(dst_y, ivec2(int(x1), int(y0)), vec4(y01, 0.0, 0.0, 1.0));
+        }
+        if (y1 < pc.coded_h) {
+            imageStore(dst_y, ivec2(int(x0), int(y1)), vec4(y10, 0.0, 0.0, 1.0));
+        }
+        if (x1 < pc.coded_w && y1 < pc.coded_h) {
+            imageStore(dst_y, ivec2(int(x1), int(y1)), vec4(y11, 0.0, 0.0, 1.0));
+        }
+        imageStore(dst_uv, ivec2(int(cx), int(cy)), vec4(uv_q.x, uv_q.y, 0.0, 1.0));
+    }
+
+    // Zero-extra-VRAM-read text-edge delta-QP map (`VK_KHR_video_encode_quantization_map`).
+    // Dynamically uniform branch guarantees every invocation hits `barrier()`.
+    if (write_delta_qp) {
+        s_c00[tid] = in_bounds ? pack_rgb(c00) : 0u;
+        barrier();
+
+        uint edge_diff = local_max_diff;
+        if (in_bounds && x0 < pc.dst_w && y0 < pc.dst_h) {
+            if (lx + 1u < 16u && (x0 + 2u) < pc.dst_w) {
+                edge_diff = max(edge_diff, max_rgb_diff(c01, unpack_rgb(s_c00[tid + 1u])));
+            }
+            if (ly + 1u < 16u && (y0 + 2u) < pc.dst_h) {
+                edge_diff = max(edge_diff, max_rgb_diff(c10, unpack_rgb(s_c00[tid + 16u])));
+            }
+        }
+        // Only count real visible pixels (never coded-alignment padding).
+        s_sharp[tid] = (in_bounds && x0 < pc.dst_w && y0 < pc.dst_h && edge_diff >= 40u) ? 1u : 0u;
+        barrier();
+
+        // Each workgroup covers 32x32 luma pixels = 16x16 chroma threads.
+        // Driver `quantizationMapTexelSize` is validated on the host to be
+        // 8, 16, or 32 luma pixels per axis (4, 8, or 16 chroma threads).
+        uint tx_threads = clamp(pc.qp_texel_w >> 1u, 4u, 16u);
+        uint ty_threads = clamp(pc.qp_texel_h >> 1u, 4u, 16u);
+        if ((lx % tx_threads) == 0u && (ly % ty_threads) == 0u) {
+            uint qx = x0 / pc.qp_texel_w;
+            uint qy = y0 / pc.qp_texel_h;
+            if (qx < pc.qp_map_w && qy < pc.qp_map_h) {
+                uint sharp_blocks = 0u;
+                for (uint oy = 0u; oy < ty_threads; ++oy) {
+                    uint row_base = (ly + oy) * 16u + lx;
+                    for (uint ox = 0u; ox < tx_threads; ++ox) {
+                        sharp_blocks += s_sharp[row_base + ox];
+                    }
+                }
+                // Threshold scales with block size: >=1 sharp 2x2 edge for 8x8,
+                // >=2 for 16x16, >=4 for 32x32. Smooth gradients stay 0.
+                uint min_edges = max((tx_threads * ty_threads) >> 5u, 1u);
+                int delta = (sharp_blocks >= min_edges) ? pc.text_delta_qp : 0;
+                imageStore(dst_delta_qp, ivec2(int(qx), int(qy)), ivec4(delta, 0, 0, 0));
+            }
+        }
+    }
+}

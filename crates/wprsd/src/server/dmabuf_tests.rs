@@ -1374,6 +1374,12 @@ fn test_dmabuf_readback_done_encodes_releases_buffer_and_handles_unmap() {
                     InFlightDmabufReadback {
                         surface_id,
                         _release: Some(pending.release),
+                        #[cfg(feature = "vulkan")]
+                        weak_dmabuf: None,
+                        #[cfg(feature = "vulkan")]
+                        nv12_color: None,
+                        #[cfg(feature = "vulkan")]
+                        idle_video_refresh_finish: false,
                     },
                 );
                 let pixels_frame1: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(3)).collect();
@@ -3482,6 +3488,8 @@ fn test_r16_chained_pending_dmabuf_prefers_local_passthrough() {
             metadata: meta,
             acquire_point: None,
             release: HeldBufferRelease::new(wl_buf, None),
+            #[cfg(feature = "vulkan")]
+            nv12_color: None,
         });
         tracked.dmabuf.generation
     });

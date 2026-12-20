@@ -10161,6 +10161,7 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
                 now: stale_ts,
             },
             link,
+            None,
         ));
         assert!(matches!(
             tracker.evaluate_active_snapshot(
@@ -10174,6 +10175,7 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
                 },
                 link,
                 stale_ts,
+                None,
             ),
             ActiveVideoDecision::Encode { .. }
         ));
@@ -13125,6 +13127,7 @@ fn test_video_only_client_suppresses_idle_video_lossless_refresh() {
                 },
                 LinkSnapshot::default(),
                 stale_ts,
+                None,
             ),
             ActiveVideoDecision::Encode { .. }
         ));

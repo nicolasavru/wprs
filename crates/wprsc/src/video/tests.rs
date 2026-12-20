@@ -22,6 +22,8 @@ use crate::video::blend_3_1_u32;
 use crate::video::rav1d_dec::Av1Decoder;
 #[cfg(feature = "av1")]
 use crate::video::rav1d_dec::choose_rav1d_threads;
+#[cfg(feature = "av1")]
+use crate::video::rav1d_dec::validate_av1_coded_dimensions;
 use crate::video::supported_video_codecs;
 
 /// Expected decoded BGRA pixel for [`TEST_AV1_64X64_SOLID_GREEN_OBU`].
@@ -182,4 +184,47 @@ fn test_rav1d_thread_selection() {
     assert_eq!(choose_rav1d_threads(2560, 1440, 16), 8);
     assert_eq!(choose_rav1d_threads(3840, 2160, 6), 6);
     assert_eq!(choose_rav1d_threads(3840, 2160, 0), 1);
+}
+
+#[cfg(feature = "av1")]
+#[test]
+fn test_rav1d_accepts_coded_alignment_padding_within_64px() {
+    validate_av1_coded_dimensions(1920, 1088, 1920, 1080).unwrap();
+    validate_av1_coded_dimensions(1984, 1144, 1920, 1080).unwrap();
+    assert!(validate_av1_coded_dimensions(1918, 1080, 1920, 1080).is_err());
+    assert!(validate_av1_coded_dimensions(1920, 1078, 1920, 1080).is_err());
+    assert!(validate_av1_coded_dimensions(1985, 1080, 1920, 1080).is_err());
+    assert!(validate_av1_coded_dimensions(1920, 1145, 1920, 1080).is_err());
+    assert!(validate_av1_coded_dimensions(64, 64, 0, 64).is_err());
+
+    if cfg!(miri) {
+        return;
+    }
+    // Live zero-copy decode of a 64x64 coded AV1 frame into a 50x54 visible
+    // destination (14x10 padding <= 64px) without copying or cropping buffers.
+    let vis_w = 50u32;
+    let vis_h = 54u32;
+    let stride = (vis_w as usize) * 4;
+    let mut dst = vec![0u8; (vis_h as usize) * stride];
+    let mut dec = Av1Decoder::new(1).unwrap();
+    dec.decode_to_bgra(
+        TEST_AV1_64X64_SOLID_GREEN_OBU.to_vec(),
+        vis_w,
+        vis_h,
+        VideoColorSpace::Bt709Full,
+        &mut dst,
+        stride,
+        vis_w,
+        vis_h,
+    )
+    .unwrap();
+    for px in dst.as_chunks::<4>().0 {
+        assert!(
+            px[0].abs_diff(TEST_AV1_64X64_SOLID_GREEN_BGRA[0]) <= 2
+                && px[1].abs_diff(TEST_AV1_64X64_SOLID_GREEN_BGRA[1]) <= 2
+                && px[2].abs_diff(TEST_AV1_64X64_SOLID_GREEN_BGRA[2]) <= 2
+                && px[3] == 0xFF,
+            "unexpected padded decoded pixel: {px:?}"
+        );
+    }
 }

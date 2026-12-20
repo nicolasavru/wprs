@@ -124,7 +124,7 @@ use crate::server::smithay_handlers::committed_subsurface_location;
 use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::touch::ServerTouchState;
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", feature = "vulkan"))]
 use crate::video::tracker::PendingVideoRefresh;
 use speshka::filtering;
 use wprs_protocol::args;
@@ -2414,6 +2414,10 @@ impl WprsServerState {
             session
                 .dmabuf_surface_feedback_overrides
                 .insert(surface_fb.surface_id, feedback.clone());
+            #[cfg(feature = "vulkan")]
+            session
+                .nv12_feedback_surfaces
+                .remove(&surface_fb.surface_id);
             if let Some(local_dmabuf) = session.local_dmabuf.as_mut() {
                 local_dmabuf.set_surface_formats(surface_fb.surface_id, planned_formats);
             }
@@ -2507,8 +2511,25 @@ impl WprsServerState {
         // `release_point` signals right away before restoring hardware
         // feedback / disabling session-scoped dmabuf & syncobj globals.
         let had_local_dmabuf = session.local_dmabuf.take().is_some();
+        #[cfg(feature = "vulkan")]
+        let had_nv12_feedback = !session.nv12_feedback_surfaces.is_empty();
+        #[cfg(not(feature = "vulkan"))]
+        let had_nv12_feedback = false;
+        #[cfg(feature = "vulkan")]
+        if let Some(backend) = self.dmabuf_backend.as_ref() {
+            for (&id, surface_state) in &session.surfaces {
+                if surface_state.video_tracker.is_active()
+                    || surface_state
+                        .video_tracker
+                        .pending_video_refresh()
+                        .is_some()
+                {
+                    backend.notify_video_session_dropped(id);
+                }
+            }
+        }
         self.teardown_local_dmabuf_session_globals();
-        if had_local_dmabuf {
+        if had_local_dmabuf || had_nv12_feedback {
             let _ = self.dh.flush_clients();
         }
         #[cfg(feature = "av1")]
@@ -2797,11 +2818,39 @@ impl WprsServerState {
                             },
                             Err((release, acquire_point)) => {
                                 #[cfg(feature = "dmabuf")]
-                                if self.dmabuf_backend.is_some() {
+                                if let Some(backend) = self.dmabuf_backend.as_ref() {
+                                    #[cfg(feature = "vulkan")]
+                                    let vulkan_active = backend.vulkan_active();
+                                    #[cfg(not(feature = "vulkan"))]
+                                    let _ = backend;
+                                    #[cfg(feature = "vulkan")]
+                                    let video_request = if vulkan_active {
+                                        self.plan_dmabuf_hw_video_request(
+                                            surface_id,
+                                            &tracked.state,
+                                            pending.metadata,
+                                            tracked,
+                                            pending.nv12_color,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    #[cfg(feature = "vulkan")]
+                                    if video_request.is_some() {
+                                        self.sync_surface_nv12_dmabuf_feedback(surface_id, true);
+                                    }
                                     let has_matching_backing =
                                         tracked.dmabuf.has_matching_backing(pending.metadata);
                                     let has_gles_backing =
                                         tracked.dmabuf.has_matching_cpu_backing(pending.metadata);
+                                    #[cfg(feature = "vulkan")]
+                                    let force_full = if video_request.is_some() {
+                                        false
+                                    } else {
+                                        !has_matching_backing
+                                    };
+                                    #[cfg(not(feature = "vulkan"))]
+                                    let force_full = !has_matching_backing;
                                     let readback_damage =
                                         tracked.dmabuf.readback_damage.take_rects();
                                     let read_rect = plan_dmabuf_read_rect(
@@ -2817,9 +2866,15 @@ impl WprsServerState {
                                         acquire_point,
                                         pending.metadata,
                                         read_rect,
-                                        !has_matching_backing,
+                                        force_full,
                                         readback_damage,
                                         Some(release),
+                                        #[cfg(feature = "vulkan")]
+                                        pending.nv12_color,
+                                        #[cfg(feature = "vulkan")]
+                                        video_request,
+                                        #[cfg(feature = "vulkan")]
+                                        false,
                                     )?;
                                     tracked.dmabuf.readback_in_flight = Some(job_id);
                                     tracked.dmabuf.had_gpu_readback = true;
@@ -2915,6 +2970,39 @@ impl WprsServerState {
                                         } else {
                                             None
                                         }
+                                    } else if tracked.committed_wl_buffer.is_none()
+                                        && let Some((weak_dmabuf, direct_meta, nv12_color)) =
+                                            tracked.dmabuf.last_direct_video_dmabuf.clone()
+                                    {
+                                        if self.dmabuf_backend.is_some()
+                                            && let Some(dmabuf) = weak_dmabuf.upgrade()
+                                        {
+                                            let read_rect = DmabufReadRect::full(
+                                                direct_meta.width,
+                                                direct_meta.height,
+                                            );
+                                            let job_id = self.dispatch_dmabuf_readback(
+                                                surface_id,
+                                                tracked.dmabuf.generation,
+                                                dmabuf,
+                                                None,
+                                                direct_meta,
+                                                read_rect,
+                                                true,
+                                                None,
+                                                None,
+                                                nv12_color,
+                                                None,
+                                                false,
+                                            )?;
+                                            tracked.dmabuf.readback_in_flight = Some(job_id);
+                                            tracked.dmabuf.had_gpu_readback = true;
+                                            tracked.pending_damage.mark_full();
+                                            tracked.pending_buffer_delta = pending_buffer_delta;
+                                            tracked.dirty = true;
+                                            return Ok(DeferredFlushOutcome::ReadbackInFlight);
+                                        }
+                                        None
                                     } else {
                                         None
                                     }
@@ -3462,6 +3550,7 @@ impl WprsServerState {
             optimize_coding && !dither_synced_from_buf,
             surface_state_to_send.content_type,
             None,
+            false,
         );
 
         surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
@@ -3496,7 +3585,7 @@ impl WprsServerState {
         }
     }
 
-    #[cfg(feature = "av1")]
+    #[cfg(any(feature = "av1", feature = "vulkan"))]
     fn run_idle_video_lossless_refresh(&mut self, surface_id: WlSurfaceId) {
         if !self.is_connected()
             || !self.can_start_encode_for(SurfacePriorityClass::Background)
@@ -3525,18 +3614,20 @@ impl WprsServerState {
             if !surface_state.video_tracker.is_active() && pending_refresh.is_none() {
                 return;
             }
-            let Some(synced) = surface_state.synced_buffer.as_ref() else {
-                return;
-            };
-            (synced.metadata, pending_refresh)
+            (
+                surface_state.synced_buffer.as_ref().map(|s| s.metadata),
+                pending_refresh,
+            )
         };
 
         let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
             self.session_mut().clear_surface_video_state(surface_id);
+            self.drop_dmabuf_video_session(surface_id);
             return;
         };
         if !surface.is_alive() {
             self.session_mut().clear_surface_video_state(surface_id);
+            self.drop_dmabuf_video_session(surface_id);
             return;
         }
 
@@ -3547,7 +3638,9 @@ impl WprsServerState {
         let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
 
         enum RefreshSurfaceCheck {
-            Ready(SurfaceState),
+            ReadyCpu(SurfaceState),
+            #[cfg(feature = "vulkan")]
+            DispatchedGpuReadback,
             ClearStale,
             DeferToPendingCommit,
         }
@@ -3556,14 +3649,88 @@ impl WprsServerState {
             let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                 return RefreshSurfaceCheck::ClearStale;
             };
-            let tracked = locked_state.0.lock().unwrap();
-            if !tracked.has_committed
-                || tracked.state.buffer != Some(BufferAssignment::New(synced_meta))
-            {
+            #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
+            let mut tracked = locked_state.0.lock().unwrap();
+            if !tracked.has_committed {
                 return RefreshSurfaceCheck::ClearStale;
             }
-            if tracked.dirty {
+            if tracked.dirty || tracked.dmabuf.pending_dmabuf.is_some() {
                 return RefreshSurfaceCheck::DeferToPendingCommit;
+            }
+
+            #[cfg(feature = "vulkan")]
+            if let Some(region) = pending_refresh {
+                if let Some(vk_meta) = tracked.dmabuf.vulkan_shadow_meta
+                    && tracked.state.buffer == Some(BufferAssignment::New(vk_meta))
+                    && (tracked.dmabuf.vulkan_shadow_desynced || synced_meta != Some(vk_meta))
+                {
+                    if self.dmabuf_backend.is_some() {
+                        match self.dispatch_vulkan_shadow_region_readback(
+                            surface_id,
+                            tracked.dmabuf.generation,
+                            vk_meta,
+                            region,
+                        ) {
+                            Ok(job_id) => {
+                                tracked.dmabuf.readback_in_flight = Some(job_id);
+                                return RefreshSurfaceCheck::DispatchedGpuReadback;
+                            },
+                            Err(err) => {
+                                warn!(
+                                    ?err,
+                                    surface = surface_id.0,
+                                    "Failed dispatching Vulkan VRAM shadow region readback for idle lossless refresh."
+                                );
+                            },
+                        }
+                    }
+                    return RefreshSurfaceCheck::ClearStale;
+                }
+                if let Some((weak_dmabuf, direct_meta, nv12_color)) =
+                    tracked.dmabuf.last_direct_video_dmabuf.clone()
+                    && tracked.state.buffer == Some(BufferAssignment::New(direct_meta))
+                {
+                    if self.dmabuf_backend.is_some()
+                        && let Some(dmabuf) = weak_dmabuf.upgrade()
+                    {
+                        let read_rect = DmabufReadRect::full(direct_meta.width, direct_meta.height);
+                        match self.dispatch_dmabuf_readback(
+                            surface_id,
+                            tracked.dmabuf.generation,
+                            dmabuf,
+                            None,
+                            direct_meta,
+                            read_rect,
+                            true,
+                            None,
+                            None,
+                            nv12_color,
+                            None,
+                            true,
+                        ) {
+                            Ok(job_id) => {
+                                tracked.dmabuf.readback_in_flight = Some(job_id);
+                                tracked.dmabuf.had_gpu_readback = true;
+                                return RefreshSurfaceCheck::DispatchedGpuReadback;
+                            },
+                            Err(err) => {
+                                warn!(
+                                    ?err,
+                                    surface = surface_id.0,
+                                    "Failed dispatching direct-video dmabuf readback for idle lossless refresh."
+                                );
+                            },
+                        }
+                    }
+                    return RefreshSurfaceCheck::ClearStale;
+                }
+            }
+
+            let Some(synced_meta) = synced_meta else {
+                return RefreshSurfaceCheck::ClearStale;
+            };
+            if tracked.state.buffer != Some(BufferAssignment::New(synced_meta)) {
+                return RefreshSurfaceCheck::ClearStale;
             }
             let mut surface_state = tracked.state.clone_without_buffer();
             sync_subsurface_role(
@@ -3579,21 +3746,25 @@ impl WprsServerState {
                 popup_state.grab_serial = None;
             }
             surface_state.z_ordered_children = surface_order;
-            RefreshSurfaceCheck::Ready(surface_state)
+            RefreshSurfaceCheck::ReadyCpu(surface_state)
         });
 
         let mut surface_state_to_send = match check {
-            RefreshSurfaceCheck::Ready(surface_state) => surface_state,
+            RefreshSurfaceCheck::ReadyCpu(surface_state) => surface_state,
+            #[cfg(feature = "vulkan")]
+            RefreshSurfaceCheck::DispatchedGpuReadback => return,
             RefreshSurfaceCheck::ClearStale => {
                 self.session_mut().clear_surface_video_state(surface_id);
+                self.drop_dmabuf_video_session(surface_id);
                 return;
             },
             RefreshSurfaceCheck::DeferToPendingCommit => return,
         };
 
-        // Exit AV1 mode and tear down the per-surface encoder immediately to
+        // Exit video mode and tear down the per-surface encoder immediately to
         // reclaim its memory/threads before sending the native-res lossless refresh.
         self.session_mut().clear_surface_video_state(surface_id);
+        self.drop_dmabuf_video_session(surface_id);
         let Some(pending_refresh) = pending_refresh else {
             return;
         };
@@ -3663,6 +3834,7 @@ impl WprsServerState {
             false,
             surface_state_to_send.content_type,
             None,
+            false,
         );
 
         surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
@@ -3696,7 +3868,7 @@ impl WprsServerState {
     pub(crate) fn maybe_schedule_or_run_idle_refresh(&mut self, now: Instant) {
         #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
         enum IdleRefreshKind {
-            #[cfg(feature = "av1")]
+            #[cfg(any(feature = "av1", feature = "vulkan"))]
             VideoLossless,
             HybridSharp,
         }
@@ -3729,8 +3901,7 @@ impl WprsServerState {
                         {
                             return None;
                         }
-                        let synced = surface_state.synced_buffer.as_ref()?;
-                        #[cfg(feature = "av1")]
+                        #[cfg(any(feature = "av1", feature = "vulkan"))]
                         let video_due = (!session.client_video_only)
                             .then(|| {
                                 surface_state
@@ -3739,14 +3910,16 @@ impl WprsServerState {
                                     .map(|due_at| (due_at, IdleRefreshKind::VideoLossless, id))
                             })
                             .flatten();
-                        #[cfg(not(feature = "av1"))]
+                        #[cfg(not(any(feature = "av1", feature = "vulkan")))]
                         let video_due: Option<(
                             Instant,
                             IdleRefreshKind,
                             WlSurfaceId,
                         )> = None;
                         let hybrid_due = hybrid_delay.and_then(|delay| {
-                            synced
+                            surface_state
+                                .synced_buffer
+                                .as_ref()?
                                 .degraded_quads
                                 .earliest_due_at(session.connected_at, now, delay)
                                 .map(|due_at| (due_at, IdleRefreshKind::HybridSharp, id))
@@ -3771,7 +3944,7 @@ impl WprsServerState {
             if self.can_start_encode_for(SurfacePriorityClass::Background) {
                 self.idle_refresh_timer_deadline = None;
                 match kind {
-                    #[cfg(feature = "av1")]
+                    #[cfg(any(feature = "av1", feature = "vulkan"))]
                     IdleRefreshKind::VideoLossless => {
                         self.run_idle_video_lossless_refresh(surface_id);
                     },
@@ -4031,10 +4204,10 @@ impl WprsServerState {
                     if let Some(sample) = sample {
                         session.link_estimator.record_delivery(sample);
                     }
-                    #[cfg(not(feature = "av1"))]
+                    #[cfg(not(any(feature = "av1", feature = "vulkan")))]
                     let _ = touches_video_region;
                     if let Some(surface_state) = session.surfaces.get_mut(&surface_id) {
-                        #[cfg(feature = "av1")]
+                        #[cfg(any(feature = "av1", feature = "vulkan"))]
                         if touches_video_region {
                             surface_state.video_tracker.note_frame_acked(now);
                         }
@@ -4155,11 +4328,17 @@ impl WprsServerState {
                             let has_vulkan_shadow = tracked.dmabuf.vulkan_shadow_meta.is_some();
                             #[cfg(not(feature = "vulkan"))]
                             let has_vulkan_shadow = false;
+                            #[cfg(feature = "vulkan")]
+                            let has_direct_video_dmabuf =
+                                tracked.dmabuf.last_direct_video_dmabuf.is_some();
+                            #[cfg(not(feature = "vulkan"))]
+                            let has_direct_video_dmabuf = false;
                             if tracked.committed_wl_buffer.is_none()
                                 && (tracked.dmabuf.pending_dmabuf.is_some()
                                     || tracked.dmabuf.readback_in_flight.is_some()
                                     || tracked.dmabuf.cpu_backing.is_some()
                                     || has_vulkan_shadow
+                                    || has_direct_video_dmabuf
                                     || tracked.dmabuf.last_local_dmabuf.is_some())
                             {
                                 if tracked.dmabuf.readback_in_flight.is_some() {
@@ -4221,6 +4400,12 @@ impl WprsServerState {
                                                     !has_matching_backing,
                                                     readback_damage,
                                                     Some(release),
+                                                    #[cfg(feature = "vulkan")]
+                                                    pending.nv12_color,
+                                                    #[cfg(feature = "vulkan")]
+                                                    None,
+                                                    #[cfg(feature = "vulkan")]
+                                                    false,
                                                 ) {
                                                     Ok(job_id) => {
                                                         tracked.dmabuf.readback_in_flight =
@@ -4343,6 +4528,65 @@ impl WprsServerState {
                                             surface_state_to_send.buffer = None;
                                         }
                                     }
+                                } else if has_direct_video_dmabuf {
+                                    #[cfg(feature = "vulkan")]
+                                    {
+                                        if !self.can_start_encode_for(class) {
+                                            tracked.pending_damage.mark_full();
+                                            tracked.dirty = true;
+                                            self.session_mut().frame_backpressure.defer(surface_id);
+                                            self.notify_backpressure_defer(Instant::now());
+                                            self.session_mut()
+                                                .record_initial_sync_deferred(surface_id);
+                                            return;
+                                        }
+                                        let Some((weak_dmabuf, direct_meta, nv12_color)) =
+                                            tracked.dmabuf.last_direct_video_dmabuf.clone()
+                                        else {
+                                            unreachable!("checked has_direct_video_dmabuf above");
+                                        };
+                                        if self.dmabuf_backend.is_some()
+                                            && let Some(dmabuf) = weak_dmabuf.upgrade()
+                                        {
+                                            let read_rect = DmabufReadRect::full(
+                                                direct_meta.width,
+                                                direct_meta.height,
+                                            );
+                                            match self.dispatch_dmabuf_readback(
+                                                surface_id,
+                                                tracked.dmabuf.generation,
+                                                dmabuf,
+                                                None,
+                                                direct_meta,
+                                                read_rect,
+                                                true,
+                                                None,
+                                                None,
+                                                nv12_color,
+                                                None,
+                                                false,
+                                            ) {
+                                                Ok(job_id) => {
+                                                    tracked.dmabuf.readback_in_flight =
+                                                        Some(job_id);
+                                                    tracked.dmabuf.had_gpu_readback = true;
+                                                    tracked.pending_damage.mark_full();
+                                                    tracked.dirty = true;
+                                                    self.session_mut()
+                                                        .record_initial_sync_deferred(surface_id);
+                                                    return;
+                                                },
+                                                Err(err) => {
+                                                    warn!(
+                                                        "skipping unreadable direct-video dmabuf during surface sync: {err:?}"
+                                                    );
+                                                    surface_state_to_send.buffer = None;
+                                                },
+                                            }
+                                        } else {
+                                            surface_state_to_send.buffer = None;
+                                        }
+                                    }
                                 } else if let Some((weak_dmabuf, meta, acquire_point)) =
                                     tracked.dmabuf.last_local_dmabuf.clone()
                                 {
@@ -4367,6 +4611,12 @@ impl WprsServerState {
                                             true,
                                             None,
                                             None,
+                                            #[cfg(feature = "vulkan")]
+                                            None,
+                                            #[cfg(feature = "vulkan")]
+                                            None,
+                                            #[cfg(feature = "vulkan")]
+                                            false,
                                         ) {
                                             Ok(job_id) => {
                                                 tracked.dmabuf.readback_in_flight = Some(job_id);
@@ -4669,14 +4919,12 @@ impl WprsServerState {
             self.wait_for_in_flight_encode();
         }
         self.reset_dnd_state();
-        let server_codecs = crate::video::supported_video_codecs();
-        let negotiated_video_codecs: Vec<VideoCodec> = attach_info
-            .supported_video_codecs
-            .iter()
-            .copied()
-            .filter(|codec| server_codecs.contains(codec))
-            .collect();
-        let peer_supports_av1 = negotiated_video_codecs.contains(&VideoCodec::Av1);
+        let hw_video_codecs = self.hw_video_encode_codecs();
+        let server_codecs = crate::video::server_video_codecs(&hw_video_codecs);
+        let negotiated_video_codecs: Vec<VideoCodec> = crate::video::negotiate_video_codecs(
+            &server_codecs,
+            &attach_info.supported_video_codecs,
+        );
         let local_shm_active = attach_info.local_fd_channel.is_some();
         self.compression_mode = CompressionMode::Lossless;
         self.session = Some(ClientSession::new(
@@ -4686,7 +4934,7 @@ impl WprsServerState {
             self.compression_mode,
             self.worker_count,
             self.resolve_base_framerate_hz(),
-            peer_supports_av1,
+            negotiated_video_codecs.clone(),
             attach_info.local_fd_channel,
             attach_info.video_only,
             #[cfg(feature = "av1")]
@@ -5435,6 +5683,7 @@ impl WprsServerState {
                     let mut discarded_presentation = false;
                     for id in subtree_ids {
                         self.session_mut().drop_surface_video_encoder(id);
+                        self.drop_dmabuf_video_session(id);
                         if let Some(in_flight) = &mut self.encode_in_flight
                             && in_flight.surface_id == id
                         {
@@ -5710,7 +5959,9 @@ impl WprsServerState {
             }
             self.reset_input_state(pressed_keys, pressed_buttons, active_pointer_gesture, touch);
             self.on_tablet_session_locked();
-            self.session_mut().drop_all_video_encoders();
+            for id in self.session_mut().drop_all_video_encoders() {
+                self.drop_dmabuf_video_session(id);
+            }
             if let Some(in_flight) = &mut self.encode_in_flight {
                 in_flight.mark_discard_video_encoder();
             }

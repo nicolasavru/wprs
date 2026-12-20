@@ -103,6 +103,8 @@ impl SubSurfaceId {
 #[repr(u8)]
 pub enum VideoCodec {
     Av1 = 1,
+    H264 = 2,
+    H265 = 3,
 }
 
 /// Color matrix and quantization range carried by [`crate::serialization::framing::VideoFrame`].
