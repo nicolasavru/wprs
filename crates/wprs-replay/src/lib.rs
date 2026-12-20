@@ -478,6 +478,12 @@ impl WireTraceReplayer {
                                 return Err(err).location(loc!());
                             }
                         },
+                        VideoCodec::H264 | VideoCodec::H265 => {
+                            bail!(
+                                "Wire trace contains {:?} VideoFrame records, which are not supported by wprs-replay.",
+                                frame.codec
+                            );
+                        },
                     }
                     self.decode_elapsed += start.elapsed();
 

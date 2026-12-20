@@ -24,7 +24,9 @@ use rav1d::rust_api::PlanarImageComponent;
 use rav1d::rust_api::Settings;
 use wprs_protocol::prelude::*;
 use wprs_protocol::serialization::VideoColorSpace;
+use wprs_protocol::serialization::framing::MAX_VIDEO_ENCODED_HEIGHT;
 use wprs_protocol::serialization::framing::MAX_VIDEO_ENCODED_PIXELS;
+use wprs_protocol::serialization::framing::MAX_VIDEO_ENCODED_WIDTH;
 use yuv::YuvPlanarImage;
 use yuv::YuvRange;
 use yuv::YuvStandardMatrix;
@@ -54,6 +56,42 @@ pub const fn choose_rav1d_threads(width: u32, height: u32, max_workers: usize) -
     };
     let clamped = if max_workers < cap { max_workers } else { cap };
     if clamped < 1 { 1 } else { clamped as u32 }
+}
+
+/// Maximum per-axis coded-extent alignment padding (`64 px`, covering 64x64
+/// AV1 superblock alignment) accepted above wire `encoded_{width,height}`
+/// dimensions so hardware Vulkan Video AV1 bitstreams padded to driver coded
+/// alignment decode zero-copy without extra cropping copies.
+const MAX_AV1_CODED_PADDING_PX: u32 = 64;
+
+/// Validates decoded AV1 coded dimensions against wire `encoded_{width,height}`
+/// dimensions, allowing `0..=64 px` of alignment padding on each axis within
+/// protocol frame bounds.
+pub(crate) fn validate_av1_coded_dimensions(
+    pic_w: u32,
+    pic_h: u32,
+    expected_encoded_w: u32,
+    expected_encoded_h: u32,
+) -> Result<()> {
+    let max_w = expected_encoded_w
+        .saturating_add(MAX_AV1_CODED_PADDING_PX)
+        .min(MAX_VIDEO_ENCODED_WIDTH);
+    let max_h = expected_encoded_h
+        .saturating_add(MAX_AV1_CODED_PADDING_PX)
+        .min(MAX_VIDEO_ENCODED_HEIGHT);
+    if expected_encoded_w == 0
+        || expected_encoded_h == 0
+        || pic_w < expected_encoded_w
+        || pic_h < expected_encoded_h
+        || pic_w > max_w
+        || pic_h > max_h
+        || u64::from(pic_w) * u64::from(pic_h) > MAX_VIDEO_ENCODED_PIXELS
+    {
+        bail!(
+            "Decoded AV1 dimensions {pic_w}x{pic_h} are incompatible with header {expected_encoded_w}x{expected_encoded_h} (allowed padding <= {MAX_AV1_CODED_PADDING_PX}px)."
+        );
+    }
+    Ok(())
 }
 
 /// Stateful per-surface low-latency AV1 decoder (`max_frame_delay = 1`).
@@ -177,15 +215,13 @@ impl Av1Decoder {
             bail!("Empty AV1 frame payload.");
         }
         let pic = self.decode_picture(payload).location(loc!())?;
-        if pic.width() != expected_encoded_w || pic.height() != expected_encoded_h {
-            bail!(
-                "Decoded AV1 dimensions {}x{} do not match header {}x{}.",
-                pic.width(),
-                pic.height(),
-                expected_encoded_w,
-                expected_encoded_h
-            );
-        }
+        validate_av1_coded_dimensions(
+            pic.width(),
+            pic.height(),
+            expected_encoded_w,
+            expected_encoded_h,
+        )
+        .location(loc!())?;
         if pic.bit_depth() != 8 || pic.pixel_layout() != PixelLayout::I420 {
             bail!(
                 "Unsupported AV1 picture format: bit_depth={}, layout={:?} (expected 8-bit I420).",

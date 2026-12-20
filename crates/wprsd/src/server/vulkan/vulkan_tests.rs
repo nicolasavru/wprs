@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
+use std::ffi::c_void;
 use std::mem;
+use std::mem::offset_of;
 
 use ash::vk;
 use smithay::backend::allocator::Format;
@@ -21,6 +24,8 @@ use smithay::backend::allocator::Modifier;
 use smithay::backend::allocator::format::FormatSet;
 use speshka::format::CopyRect;
 use speshka::format::TileRect;
+use wprs_protocol::serialization::VideoCodec;
+use wprs_protocol::serialization::VideoColorSpace;
 use wprs_protocol::serialization::geometry::Rectangle;
 use wprs_protocol::serialization::wayland::BufferFormat;
 use wprs_protocol::serialization::wayland::BufferMetadata;
@@ -30,6 +35,14 @@ use wprs_protocol::serialization::wayland::WlSurfaceId;
 use crate::server::dmabuf::DmabufCpuBacking;
 use crate::server::dmabuf::DmabufReadRect;
 use crate::server::dmabuf::filter_vulkan_dmabuf_formats;
+#[cfg(not(miri))]
+use crate::server::smithay_handlers::color_representation::Nv12ColorRepresentation;
+#[cfg(not(miri))]
+use crate::server::smithay_handlers::color_representation::SurfaceChromaLocation;
+#[cfg(not(miri))]
+use crate::server::smithay_handlers::color_representation::SurfaceColorCoefficients;
+#[cfg(not(miri))]
+use crate::server::smithay_handlers::color_representation::SurfaceColorRange;
 use crate::server::vulkan::HostQuadMirror;
 use crate::server::vulkan::MirrorQuadKey;
 use crate::server::vulkan::VramCacheSlot;
@@ -43,6 +56,14 @@ use crate::server::vulkan::VulkanDirtyPatch;
 #[cfg(not(miri))]
 use crate::server::vulkan::VulkanFrameOutcome;
 use crate::server::vulkan::VulkanMotionSummary;
+use crate::server::vulkan::abi::BGRA_TO_NV12_FLAG_DIRECT_SAMPLED;
+use crate::server::vulkan::abi::BGRA_TO_NV12_FLAG_DITHER_10BIT;
+use crate::server::vulkan::abi::BGRA_TO_NV12_FLAG_DOWNSCALE_2X;
+use crate::server::vulkan::abi::BGRA_TO_NV12_FLAG_FULL_RANGE;
+use crate::server::vulkan::abi::BGRA_TO_NV12_FLAG_SHARP_YUV;
+use crate::server::vulkan::abi::BGRA_TO_NV12_FLAG_WRITE_DELTA_QP;
+use crate::server::vulkan::abi::BGRA_TO_NV12_FLAG_Y_INVERT;
+use crate::server::vulkan::abi::BgraToNv12PushConstants;
 use crate::server::vulkan::abi::CoarseMePushConstants;
 use crate::server::vulkan::abi::CopyRectShiftPushConstants;
 use crate::server::vulkan::abi::DIFF_FLAG_CACHE_MIRROR_ENABLED;
@@ -64,16 +85,22 @@ use crate::server::vulkan::abi::META_FLAG_IS_SOLID;
 use crate::server::vulkan::abi::MeControlBuffer;
 use crate::server::vulkan::abi::MeRefinePushConstants;
 use crate::server::vulkan::abi::MotionResultGpu;
+use crate::server::vulkan::abi::NV12_TO_BGRA_FLAG_BT601;
+use crate::server::vulkan::abi::NV12_TO_BGRA_FLAG_FULL_RANGE;
+use crate::server::vulkan::abi::NV12_TO_BGRA_FLAG_Y_INVERT;
+use crate::server::vulkan::abi::Nv12ToBgraPushConstants;
 use crate::server::vulkan::abi::PackPushConstants;
 use crate::server::vulkan::abi::ProbeVoteGpu;
-#[cfg(not(miri))]
 use crate::server::vulkan::abi::QUAD_H;
-#[cfg(not(miri))]
 use crate::server::vulkan::abi::QUAD_W;
 use crate::server::vulkan::abi::STAGING_ENTRY_ALIGN;
 use crate::server::vulkan::abi::align_staging_bytes;
 #[cfg(not(miri))]
+use crate::server::vulkan::abi::apply_vulkan_frame_in_place;
+#[cfg(not(miri))]
 use crate::server::vulkan::abi::apply_vulkan_frame_with_cache_in_place;
+#[cfg(not(miri))]
+use crate::server::vulkan::abi::build_pixels_from_vulkan_patches;
 use crate::server::vulkan::abi::clamp_damage_rects_for_gpu;
 #[cfg(not(miri))]
 use crate::server::vulkan::abi::extract_quad_pixels_from_buffer;
@@ -89,8 +116,14 @@ use crate::server::vulkan::abi::scan_quad_cpu_reference;
 use crate::server::vulkan::abi::splice_rect_pixels_into_buffer;
 use crate::server::vulkan::abi::validate_dirty_quad_meta;
 use crate::server::vulkan::abi::validate_motion_result;
+use crate::server::vulkan::context::H264_HW_MIN_CODED_DIM;
 use crate::server::vulkan::context::INTEL_VENDOR_ID;
+use crate::server::vulkan::context::QuantizationDeltaMapCaps;
+use crate::server::vulkan::context::VideoEncodeCodecCaps;
+use crate::server::vulkan::context::is_supported_qp_texel_size;
 use crate::server::vulkan::context::select_compute_queue_family;
+use crate::server::vulkan::context::select_intra_refresh_mode;
+use crate::server::vulkan::context::select_quality_level;
 use crate::server::vulkan::context::should_skip_driver;
 use crate::server::vulkan::context::supports_high_global_priority;
 use crate::server::vulkan::gpu_hash::GPU_HASH_DOMAIN_BIT;
@@ -99,6 +132,8 @@ use crate::server::vulkan::gpu_hash::GpuTileHashKey;
 use crate::server::vulkan::gpu_hash::hash_quad_chaskey12_cpu;
 use crate::server::vulkan::gpu_hash::hash_quad_slice_chaskey12_cpu;
 use crate::server::vulkan::pipeline::VkFourccInfo;
+use crate::server::vulkan::pipeline::build_shadow_readback_metas;
+use crate::server::vulkan::pipeline::partition_video_dirty_quads;
 use crate::server::vulkan::pipeline::validate_dmabuf_extent;
 use crate::server::vulkan::pipeline::validate_dmabuf_plane_count;
 use crate::server::vulkan::pipeline::vk_format_for_fourcc;
@@ -108,11 +143,63 @@ use crate::server::vulkan::tile_cache_mirror::MAX_VRAM_CACHE_DELTAS_PER_FRAME;
 use crate::server::vulkan::tile_cache_mirror::VRAM_CACHE_BUFFER_BYTES;
 use crate::server::vulkan::tile_cache_mirror::VRAM_CACHE_SLOT_BYTES;
 use crate::server::vulkan::tile_cache_mirror::VRAM_CACHE_SLOTS;
+use crate::server::vulkan::video_encode::Av1SequenceHeaderBundle;
+use crate::server::vulkan::video_encode::DpbRingState;
+use crate::server::vulkan::video_encode::H264_MAX_FRAME_NUM;
+use crate::server::vulkan::video_encode::H264ParamsBundle;
+use crate::server::vulkan::video_encode::H265ParamsBundle;
+use crate::server::vulkan::video_encode::RateControlPlan;
+use crate::server::vulkan::video_encode::VideoEncoderSessionKey;
+use crate::server::vulkan::video_encode::VideoProfileChain;
+use crate::server::vulkan::video_encode::align_coded_extent;
+use crate::server::vulkan::video_encode::assemble_encoded_frame;
+use crate::server::vulkan::video_encode::build_av1_ref_arrays;
+use crate::server::vulkan::video_encode::build_h265_short_term_ref_pic_set;
+use crate::server::vulkan::video_encode::choose_av1_tile_cols;
+use crate::server::vulkan::video_encode::choose_h265_tile_cols;
+use crate::server::vulkan::video_encode::choose_text_delta_qp;
+use crate::server::vulkan::video_encode::clamp_av1_constant_qindex;
+use crate::server::vulkan::video_encode::clamp_constant_qp;
+use crate::server::vulkan::video_encode::create_encode_feedback_query_pool_with_fp;
+use crate::server::vulkan::video_encode::create_video_session_parameters_with_fp;
+use crate::server::vulkan::video_encode::has_leading_sequence_header;
+use crate::server::vulkan::video_encode::read_encode_feedback_query_with_fp;
+use crate::server::vulkan::video_encode::strip_filler_units;
+use crate::server::vulkan::video_encode_av1_abi::STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR;
+use crate::server::vulkan::video_encode_av1_abi::STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR;
+use crate::server::vulkan::video_encode_av1_abi::STRUCTURE_TYPE_VIDEO_ENCODE_QUANTIZATION_MAP_SESSION_PARAMETERS_CREATE_INFO_KHR;
+use crate::server::vulkan::video_encode_av1_abi::StdVideoEncodeAV1DecoderModelInfo;
+use crate::server::vulkan::video_encode_av1_abi::StdVideoEncodeAV1ExtensionHeader;
+use crate::server::vulkan::video_encode_av1_abi::StdVideoEncodeAV1OperatingPointInfo;
+use crate::server::vulkan::video_encode_av1_abi::StdVideoEncodeAV1OperatingPointInfoFlags;
+use crate::server::vulkan::video_encode_av1_abi::StdVideoEncodeAV1PictureInfo;
+use crate::server::vulkan::video_encode_av1_abi::StdVideoEncodeAV1PictureInfoFlags;
+use crate::server::vulkan::video_encode_av1_abi::StdVideoEncodeAV1ReferenceInfo;
+use crate::server::vulkan::video_encode_av1_abi::StdVideoEncodeAV1ReferenceInfoFlags;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_BASED_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_COLUMN_BASED_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_ROW_BASED_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_ENCODE_INTRA_REFRESH_MODE_NONE_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VIDEO_SESSION_PARAMETERS_CREATE_QUANTIZATION_MAP_COMPATIBLE_BIT_KHR;
+use crate::server::vulkan::video_encode_av1_abi::VkPhysicalDeviceVideoEncodeAV1FeaturesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1CapabilitiesKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1DpbSlotInfoKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1FrameSizeKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1PictureInfoKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1ProfileInfoKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1QIndexKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1RateControlInfoKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1RateControlLayerInfoKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1SessionCreateInfoKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeAV1SessionParametersCreateInfoKHR;
+use crate::server::vulkan::video_encode_av1_abi::VkVideoEncodeQuantizationMapSessionParametersCreateInfoKHR;
 use crate::server::vulkan::wc_read::StagingMemoryChoice;
 use crate::server::vulkan::wc_read::copy_from_wc_staging;
 use crate::server::vulkan::wc_read::copy_from_wc_staging_scalar;
 use crate::server::vulkan::wc_read::read_staging_bytes;
 use crate::server::vulkan::wc_read::select_staging_memory_type;
+use crate::video::tracker::PendingVideoRefresh;
+use crate::video::tracker::VideoRect;
 
 fn make_metadata(width: u32, height: u32, format: BufferFormat) -> BufferMetadata {
     BufferMetadata {
@@ -527,6 +614,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::B8G8R8A8_UNORM,
             has_alpha: true,
             is_10bit: false,
+            is_nv12: false,
         })
     );
     assert_eq!(
@@ -535,6 +623,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::B8G8R8A8_UNORM,
             has_alpha: false,
             is_10bit: false,
+            is_nv12: false,
         })
     );
     assert_eq!(
@@ -543,6 +632,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::R8G8B8A8_UNORM,
             has_alpha: true,
             is_10bit: false,
+            is_nv12: false,
         })
     );
     assert_eq!(
@@ -551,6 +641,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::R8G8B8A8_UNORM,
             has_alpha: false,
             is_10bit: false,
+            is_nv12: false,
         })
     );
     assert_eq!(
@@ -559,6 +650,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::A2R10G10B10_UNORM_PACK32,
             has_alpha: true,
             is_10bit: true,
+            is_nv12: false,
         })
     );
     assert_eq!(
@@ -567,6 +659,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::A2R10G10B10_UNORM_PACK32,
             has_alpha: false,
             is_10bit: true,
+            is_nv12: false,
         })
     );
     assert_eq!(
@@ -575,6 +668,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::A2B10G10R10_UNORM_PACK32,
             has_alpha: true,
             is_10bit: true,
+            is_nv12: false,
         })
     );
     assert_eq!(
@@ -583,15 +677,24 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::A2B10G10R10_UNORM_PACK32,
             has_alpha: false,
             is_10bit: true,
+            is_nv12: false,
+        })
+    );
+    assert_eq!(
+        vk_format_for_fourcc(Fourcc::Nv12),
+        Some(VkFourccInfo {
+            vk_format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            has_alpha: false,
+            is_10bit: false,
+            is_nv12: true,
         })
     );
 
-    // FP16, P010, NV12, R8, RG88 are explicitly excluded (`CM1`).
+    // FP16, P010, R8, RG88 remain explicitly excluded (`CM1`).
     for excluded in [
         Fourcc::Abgr16161616f,
         Fourcc::Xbgr16161616f,
         Fourcc::P010,
-        Fourcc::Nv12,
         Fourcc::R8,
         Fourcc::Rg88,
     ] {
@@ -3768,5 +3871,1935 @@ fn test_lavapipe_vram_tile_cache_tab_switch_90pct_readback_cut_and_eviction_reco
         0,
         "VRAM cache reset + key rotation must yield 0 stale cache hits"
     );
+    engine.context().assert_no_validation_errors();
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan Video hardware encode: Miri-safe ABI, state-machine, and stub-fp tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_vk_khr_video_encode_av1_abi_sizes_and_offsets() {
+    assert_eq!(mem::size_of::<BgraToNv12PushConstants>(), 60);
+    assert_eq!(BGRA_TO_NV12_FLAG_FULL_RANGE, 1 << 0);
+    assert_eq!(BGRA_TO_NV12_FLAG_DOWNSCALE_2X, 1 << 1);
+    assert_eq!(BGRA_TO_NV12_FLAG_DIRECT_SAMPLED, 1 << 2);
+    assert_eq!(BGRA_TO_NV12_FLAG_Y_INVERT, 1 << 3);
+    assert_eq!(BGRA_TO_NV12_FLAG_DITHER_10BIT, 1 << 4);
+    assert_eq!(BGRA_TO_NV12_FLAG_WRITE_DELTA_QP, 1 << 5);
+    assert_eq!(BGRA_TO_NV12_FLAG_SHARP_YUV, 1 << 6);
+
+    assert_eq!(mem::size_of::<Nv12ToBgraPushConstants>(), 16);
+    assert_eq!(NV12_TO_BGRA_FLAG_FULL_RANGE, 1 << 0);
+    assert_eq!(NV12_TO_BGRA_FLAG_BT601, 1 << 1);
+    assert_eq!(NV12_TO_BGRA_FLAG_Y_INVERT, 1 << 2);
+
+    assert_eq!(mem::size_of::<StdVideoEncodeAV1DecoderModelInfo>(), 8);
+    assert_eq!(mem::align_of::<StdVideoEncodeAV1DecoderModelInfo>(), 4);
+    assert_eq!(mem::size_of::<StdVideoEncodeAV1ExtensionHeader>(), 2);
+    assert_eq!(mem::align_of::<StdVideoEncodeAV1ExtensionHeader>(), 1);
+    assert_eq!(
+        mem::size_of::<StdVideoEncodeAV1OperatingPointInfoFlags>(),
+        4
+    );
+    assert_eq!(
+        StdVideoEncodeAV1OperatingPointInfoFlags::LOW_DELAY_MODE_FLAG,
+        0x2
+    );
+    assert_eq!(mem::size_of::<StdVideoEncodeAV1OperatingPointInfo>(), 20);
+    assert_eq!(mem::align_of::<StdVideoEncodeAV1OperatingPointInfo>(), 4);
+    assert_eq!(offset_of!(StdVideoEncodeAV1OperatingPointInfo, flags), 0);
+    assert_eq!(
+        offset_of!(StdVideoEncodeAV1OperatingPointInfo, operating_point_idc),
+        4
+    );
+    assert_eq!(
+        offset_of!(StdVideoEncodeAV1OperatingPointInfo, seq_level_idx),
+        6
+    );
+    assert_eq!(offset_of!(StdVideoEncodeAV1OperatingPointInfo, seq_tier), 7);
+    assert_eq!(
+        offset_of!(StdVideoEncodeAV1OperatingPointInfo, decoder_buffer_delay),
+        8
+    );
+    assert_eq!(
+        offset_of!(StdVideoEncodeAV1OperatingPointInfo, encoder_buffer_delay),
+        12
+    );
+    assert_eq!(
+        offset_of!(
+            StdVideoEncodeAV1OperatingPointInfo,
+            initial_display_delay_minus_1
+        ),
+        16
+    );
+
+    assert_eq!(mem::size_of::<StdVideoEncodeAV1PictureInfoFlags>(), 4);
+    assert_eq!(StdVideoEncodeAV1PictureInfoFlags::ERROR_RESILIENT_MODE, 0x1);
+    assert_eq!(
+        StdVideoEncodeAV1PictureInfoFlags::ALLOW_SCREEN_CONTENT_TOOLS,
+        1 << 4
+    );
+    assert_eq!(StdVideoEncodeAV1PictureInfoFlags::FORCE_INTEGER_MV, 1 << 6);
+    assert_eq!(StdVideoEncodeAV1PictureInfoFlags::ALLOW_INTRABC, 1 << 9);
+    assert_eq!(StdVideoEncodeAV1PictureInfoFlags::DELTA_Q_PRESENT, 1 << 18);
+    assert_eq!(StdVideoEncodeAV1PictureInfoFlags::SHOW_FRAME, 0x0800_0000);
+    assert_eq!(mem::size_of::<StdVideoEncodeAV1ReferenceInfoFlags>(), 4);
+    assert_eq!(mem::size_of::<VkVideoEncodeAV1QIndexKHR>(), 12);
+    assert_eq!(mem::align_of::<VkVideoEncodeAV1QIndexKHR>(), 4);
+    assert_eq!(mem::size_of::<VkVideoEncodeAV1FrameSizeKHR>(), 12);
+    assert_eq!(mem::align_of::<VkVideoEncodeAV1FrameSizeKHR>(), 4);
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(mem::size_of::<StdVideoEncodeAV1PictureInfo>(), 152);
+        assert_eq!(mem::align_of::<StdVideoEncodeAV1PictureInfo>(), 8);
+        assert_eq!(offset_of!(StdVideoEncodeAV1PictureInfo, pTileInfo), 80);
+        assert_eq!(offset_of!(StdVideoEncodeAV1PictureInfo, pLoopFilter), 104);
+        assert_eq!(offset_of!(StdVideoEncodeAV1PictureInfo, pGlobalMotion), 128);
+        assert_eq!(mem::size_of::<StdVideoEncodeAV1ReferenceInfo>(), 24);
+        assert_eq!(
+            mem::size_of::<VkPhysicalDeviceVideoEncodeAV1FeaturesKHR>(),
+            24
+        );
+        assert_eq!(mem::size_of::<VkVideoEncodeAV1CapabilitiesKHR>(), 128);
+        assert_eq!(mem::size_of::<VkVideoEncodeAV1SessionCreateInfoKHR>(), 24);
+        assert_eq!(
+            mem::size_of::<VkVideoEncodeAV1SessionParametersCreateInfoKHR>(),
+            48
+        );
+        assert_eq!(mem::size_of::<VkVideoEncodeAV1PictureInfoKHR>(), 80);
+        assert_eq!(mem::size_of::<VkVideoEncodeAV1DpbSlotInfoKHR>(), 24);
+        assert_eq!(mem::size_of::<VkVideoEncodeAV1ProfileInfoKHR>(), 24);
+        assert_eq!(mem::size_of::<VkVideoEncodeAV1RateControlInfoKHR>(), 40);
+        assert_eq!(
+            mem::size_of::<VkVideoEncodeAV1RateControlLayerInfoKHR>(),
+            64
+        );
+    }
+}
+
+fn make_test_codec_caps(
+    codec: VideoCodec,
+    min_w: u32,
+    min_h: u32,
+    max_w: u32,
+    max_h: u32,
+    gran_w: u32,
+    gran_h: u32,
+) -> VideoEncodeCodecCaps {
+    VideoEncodeCodecCaps {
+        codec,
+        tuning_mode: vk::VideoEncodeTuningModeKHR::ULTRA_LOW_LATENCY,
+        min_coded_extent: vk::Extent2D {
+            width: min_w,
+            height: min_h,
+        },
+        max_coded_extent: vk::Extent2D {
+            width: max_w,
+            height: max_h,
+        },
+        picture_access_granularity: vk::Extent2D {
+            width: gran_w,
+            height: gran_h,
+        },
+        min_bitstream_buffer_offset_alignment: 256,
+        min_bitstream_buffer_size_alignment: 4096,
+        max_dpb_slots: 8,
+        max_active_reference_pictures: 4,
+        rate_control_modes: vk::VideoEncodeRateControlModeFlagsKHR::CBR
+            | vk::VideoEncodeRateControlModeFlagsKHR::VBR,
+        max_quality_levels: 5,
+        selected_quality_level: 0,
+        preferred_constant_qp: Some(24),
+        preferred_constant_qindex: Some(112),
+        nv12_supports_storage: true,
+        std_header_version: vk::ExtensionProperties::default(),
+        av1_max_level: vk::native::StdVideoAV1Level_STD_VIDEO_AV1_LEVEL_5_1,
+        av1_max_tiles: vk::Extent2D {
+            width: 8,
+            height: 8,
+        },
+        av1_min_tile_size: vk::Extent2D {
+            width: 256,
+            height: 256,
+        },
+        av1_max_tile_size: vk::Extent2D {
+            width: 4096,
+            height: 2304,
+        },
+        av1_min_qindex: 20,
+        av1_max_qindex: 235,
+        av1_requires_gop_remaining_frames: false,
+        h264_profile_idc: vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH,
+        h264_max_level: vk::native::StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_5_1,
+        h264_min_qp: 10,
+        h264_max_qp: 48,
+        h264_requires_gop_remaining_frames: false,
+        h264_std_syntax_flags: vk::VideoEncodeH264StdFlagsKHR::TRANSFORM_8X8_MODE_FLAG_SET,
+        h265_max_level: vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_1,
+        h265_min_qp: 10,
+        h265_max_qp: 48,
+        h265_max_tiles: vk::Extent2D {
+            width: 4,
+            height: 4,
+        },
+        h265_requires_gop_remaining_frames: false,
+        h265_std_syntax_flags: vk::VideoEncodeH265StdFlagsKHR::TRANSFORM_SKIP_ENABLED_FLAG_SET,
+        intra_refresh: None,
+        quantization_delta_map: None,
+    }
+}
+
+#[test]
+fn test_video_encode_align_coded_extent_granularity_and_w7_h264_floor() {
+    let caps_64 = make_test_codec_caps(VideoCodec::Av1, 64, 64, 4096, 4096, 64, 64);
+    assert_eq!(align_coded_extent(130, 70, &caps_64).unwrap(), (192, 128));
+    assert_eq!(
+        align_coded_extent(1920, 1080, &caps_64).unwrap(),
+        (1920, 1088)
+    );
+    assert_eq!(
+        align_coded_extent(3840, 2160, &caps_64).unwrap(),
+        (3840, 2176)
+    );
+    assert!(align_coded_extent(0, 128, &caps_64).is_err());
+    assert!(align_coded_extent(4097, 128, &caps_64).is_err());
+
+    // `W7`: H.264 hardware tracker limits clamp `min_coded_{width,height}` to
+    // `>= 128` even when a driver advertises `16x16` or `64x64`, while AV1 and
+    // H.265 preserve their driver-reported minimum coded dimensions.
+    let caps_h264 = make_test_codec_caps(VideoCodec::H264, 64, 64, 3840, 2160, 16, 16);
+    let h264_limits = caps_h264.tracker_limits();
+    assert_eq!(h264_limits.min_coded_width, H264_HW_MIN_CODED_DIM);
+    assert_eq!(h264_limits.min_coded_height, H264_HW_MIN_CODED_DIM);
+    assert_eq!(caps_64.tracker_limits().min_coded_width, 64);
+    assert_eq!(caps_64.tracker_limits().min_coded_height, 64);
+
+    assert_eq!(
+        align_coded_extent(1920, 1080, &caps_h264).unwrap(),
+        (1920, 1088)
+    );
+    assert_eq!(
+        align_coded_extent(3840, 2160, &caps_h264).unwrap(),
+        (3840, 2160)
+    );
+    assert!(align_coded_extent(3840, 2162, &caps_h264).is_err());
+}
+
+#[test]
+fn test_dpb_ring_state_infinite_gop_counter_wrap_intra_refresh_and_reset() {
+    // Infinite GOP (`Item 4` + `V2`): no forced 240-frame IDR, clean H.264
+    // `frame_num` wrap (`255 -> 0`) with monotonic `poc` (`510 -> 512`), AV1
+    // `order_hint` wrap (`255 -> 0`), and periodic cyclic intra-refresh waves.
+    let mut dpb = DpbRingState::new(Some(4));
+
+    let f0 = dpb.plan_frame(false);
+    assert!(f0.is_idr);
+    assert!(f0.needs_session_reset);
+    assert_eq!(f0.setup_slot, 0);
+    assert_eq!(f0.ref_slot, None);
+    assert_eq!(f0.intra_refresh, None);
+    dpb.commit_frame(f0);
+
+    // Advance 305 inter frames (crossing both old 240-frame cliff AND 256 wrap
+    // AND triggering the 300-frame cyclic intra-refresh wave).
+    let mut saw_frame_240 = false;
+    let mut saw_wrap_256 = false;
+    let mut ir_indices = Vec::new();
+    for step in 1..=305u32 {
+        let p = dpb.plan_frame(false);
+        assert!(
+            !p.is_idr,
+            "infinite GOP must not inject forced IDR at frame {step}"
+        );
+        assert_eq!(p.frame_num, step % H264_MAX_FRAME_NUM);
+        assert_eq!(p.poc, (step as i32) * 2);
+        assert_eq!(p.order_hint, (step & 0xFF) as u8);
+        let rps = build_h265_short_term_ref_pic_set(p);
+        assert_eq!(rps.num_negative_pics, 1);
+        assert_eq!(rps.delta_poc_s0_minus1[0], 1);
+        if step == 240 {
+            saw_frame_240 = true;
+        }
+        if step == 256 {
+            saw_wrap_256 = true;
+            assert_eq!(p.frame_num, 0);
+            assert_eq!(p.prev_frame_num, 255);
+            assert_eq!(p.poc, 512);
+            assert_eq!(p.prev_poc, 510);
+            assert_eq!(p.order_hint, 0);
+            assert_eq!(p.prev_order_hint, 255);
+        }
+        if let Some(ir) = p.intra_refresh {
+            assert_eq!(ir.cycle_duration, 4);
+            assert_eq!(ir.dirty_reference_regions, 4 - ir.index);
+            ir_indices.push(ir.index);
+        }
+        dpb.commit_frame(p);
+    }
+    assert!(saw_frame_240);
+    assert!(saw_wrap_256);
+    assert_eq!(ir_indices, vec![0, 1, 2, 3]);
+
+    // Check AV1 reference arrays track per-slot order hints cleanly.
+    let f_next = dpb.plan_frame(false);
+    let (ref_oh, ref_idx) = build_av1_ref_arrays(f_next);
+    assert_eq!(ref_idx, [f_next.ref_slot.unwrap() as i8; 7]);
+    assert_eq!(ref_oh[f_next.ref_slot.unwrap()], f_next.prev_order_hint);
+
+    // Explicit `force_keyframe` emits IDR with incremented `idr_pic_id` and no reset.
+    let f_pli = dpb.plan_frame(true);
+    assert!(f_pli.is_idr);
+    assert!(!f_pli.needs_session_reset);
+    assert_eq!(f_pli.idr_pic_id, 1);
+    dpb.commit_frame(f_pli);
+
+    // Explicit `reset()` forces both IDR and `needs_session_reset`.
+    dpb.reset();
+    let f_reset = dpb.plan_frame(false);
+    assert!(f_reset.is_idr);
+    assert!(f_reset.needs_session_reset);
+    assert_eq!(f_reset.idr_pic_id, 2);
+}
+
+#[test]
+fn test_rate_control_quality_tiles_qmap_and_intra_refresh_helpers() {
+    // `SM4`: prefers VBR with tight 2-frame VBV (`33..=120 ms`) over CBR (`100 ms`)
+    // over DISABLED (`0 ms` VBV per `V6`).
+    let vbr = RateControlPlan::compute(
+        vk::VideoEncodeRateControlModeFlagsKHR::CBR | vk::VideoEncodeRateControlModeFlagsKHR::VBR,
+        8_000,
+        60,
+    );
+    assert_eq!(
+        vbr.mode.as_raw(),
+        vk::VideoEncodeRateControlModeFlagsKHR::VBR.as_raw()
+    );
+    assert_eq!(vbr.average_bitrate_bps, 8_000_000);
+    assert_eq!(vbr.max_bitrate_bps, 10_000_000);
+    assert_eq!(vbr.virtual_buffer_size_ms, 33);
+    assert_eq!(vbr.initial_virtual_buffer_size_ms, 16);
+
+    let cbr = RateControlPlan::compute(vk::VideoEncodeRateControlModeFlagsKHR::CBR, 8_000, 60);
+    assert_eq!(
+        cbr.mode.as_raw(),
+        vk::VideoEncodeRateControlModeFlagsKHR::CBR.as_raw()
+    );
+    assert_eq!(cbr.average_bitrate_bps, 8_000_000);
+    assert_eq!(cbr.max_bitrate_bps, 8_000_000);
+    assert_eq!(cbr.virtual_buffer_size_ms, 100);
+
+    let dis = RateControlPlan::compute(vk::VideoEncodeRateControlModeFlagsKHR::empty(), 0, 0);
+    assert_eq!(
+        dis.mode.as_raw(),
+        vk::VideoEncodeRateControlModeFlagsKHR::DISABLED.as_raw()
+    );
+    assert_eq!(dis.virtual_buffer_size_ms, 0);
+    assert_eq!(dis.initial_virtual_buffer_size_ms, 0);
+    assert_eq!(dis.frame_rate_numerator, 1);
+
+    let slight = RateControlPlan::compute(vk::VideoEncodeRateControlModeFlagsKHR::VBR, 8_200, 60);
+    assert!(!slight.should_reconfigure(Some(&vbr)));
+    let larger = RateControlPlan::compute(vk::VideoEncodeRateControlModeFlagsKHR::VBR, 8_500, 60);
+    assert!(larger.should_reconfigure(Some(&vbr)));
+
+    // Quality level, QP clamp, tile columns, intra-refresh, and delta-QP helpers.
+    assert_eq!(select_quality_level(1, false), 0);
+    assert_eq!(select_quality_level(5, false), 0);
+    assert_eq!(select_quality_level(5, true), 2);
+
+    let caps_av1 = make_test_codec_caps(VideoCodec::Av1, 64, 64, 4096, 4096, 64, 64);
+    assert_eq!(clamp_av1_constant_qindex(&caps_av1), 112);
+    assert_eq!(clamp_constant_qp(Some(60), 10, 48), 48);
+    assert_eq!(clamp_constant_qp(Some(2), 10, 48), 10);
+    assert_eq!(choose_av1_tile_cols(640, 480, &caps_av1), 1);
+    assert_eq!(choose_av1_tile_cols(1920, 1088, &caps_av1), 2);
+    assert_eq!(choose_av1_tile_cols(3840, 2176, &caps_av1), 4);
+    assert_eq!(choose_h265_tile_cols(640, 4), 1);
+    assert_eq!(choose_h265_tile_cols(1920, 4), 2);
+    assert_eq!(choose_h265_tile_cols(3840, 4), 4);
+    assert_eq!(choose_h265_tile_cols(3840, 2), 2);
+
+    assert_eq!(
+        select_intra_refresh_mode(
+            VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_BASED_BIT_KHR
+                | VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_ROW_BASED_BIT_KHR
+        ),
+        VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_ROW_BASED_BIT_KHR
+    );
+    assert_eq!(
+        select_intra_refresh_mode(VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_COLUMN_BASED_BIT_KHR),
+        VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_COLUMN_BASED_BIT_KHR
+    );
+    assert_eq!(
+        select_intra_refresh_mode(VIDEO_ENCODE_INTRA_REFRESH_MODE_NONE_KHR),
+        VIDEO_ENCODE_INTRA_REFRESH_MODE_NONE_KHR
+    );
+
+    assert!(is_supported_qp_texel_size(vk::Extent2D {
+        width: 16,
+        height: 16
+    }));
+    assert!(is_supported_qp_texel_size(vk::Extent2D {
+        width: 8,
+        height: 32
+    }));
+    assert!(!is_supported_qp_texel_size(vk::Extent2D {
+        width: 64,
+        height: 64
+    }));
+    assert!(!is_supported_qp_texel_size(vk::Extent2D {
+        width: 12,
+        height: 12
+    }));
+    let qmap = QuantizationDeltaMapCaps {
+        texel_size: vk::Extent2D {
+            width: 16,
+            height: 16,
+        },
+        max_extent: vk::Extent2D {
+            width: 512,
+            height: 512,
+        },
+        min_delta: -12,
+        max_delta: 12,
+    };
+    assert_eq!(choose_text_delta_qp(VideoCodec::Av1, qmap), -12);
+    assert_eq!(choose_text_delta_qp(VideoCodec::H264, qmap), -6);
+}
+
+#[test]
+fn test_bitstream_sequence_header_filler_stripping_and_idr_assembly() {
+    // AV1: OBU_SEQUENCE_HEADER (type 1 = 0x0A), OBU_TD (0x12 0x00), OBU_PADDING (type 15 = 0x7A).
+    let av1_seq_hdr = [0x0Au8, 0x02, 0xAA, 0xBB];
+    let av1_td_seq = [0x12u8, 0x00, 0x0A, 0x01, 0xCC, 0x32, 0x01, 0xDD];
+    let av1_frame_only = [0x32u8, 0x02, 0x11, 0x22];
+    let av1_with_padding = [0x32u8, 0x02, 0x11, 0x22, 0x7A, 0x03, 0x00, 0x00, 0x00];
+    assert!(has_leading_sequence_header(VideoCodec::Av1, &av1_seq_hdr));
+    assert!(has_leading_sequence_header(VideoCodec::Av1, &av1_td_seq));
+    assert!(!has_leading_sequence_header(
+        VideoCodec::Av1,
+        &av1_frame_only
+    ));
+    assert!(matches!(
+        strip_filler_units(VideoCodec::Av1, &av1_frame_only),
+        Cow::Borrowed(_)
+    ));
+    assert_eq!(
+        strip_filler_units(VideoCodec::Av1, &av1_with_padding).as_ref(),
+        &av1_frame_only
+    );
+
+    let mut expected_av1 = av1_seq_hdr.to_vec();
+    expected_av1.extend_from_slice(&av1_frame_only);
+    assert_eq!(
+        assemble_encoded_frame(VideoCodec::Av1, true, &av1_seq_hdr, &av1_with_padding).unwrap(),
+        expected_av1
+    );
+    assert_eq!(
+        assemble_encoded_frame(VideoCodec::Av1, true, &av1_seq_hdr, &av1_td_seq).unwrap(),
+        av1_td_seq.to_vec()
+    );
+    assert_eq!(
+        assemble_encoded_frame(VideoCodec::Av1, false, &av1_seq_hdr, &av1_frame_only).unwrap(),
+        av1_frame_only.to_vec()
+    );
+
+    // H.264: Annex-B SPS (NAL 7 = 0x67), IDR (NAL 5 = 0x65), Filler (NAL 12 = 0x0C).
+    let h264_sps_pps = [
+        0x00u8, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x00, 0x00, 0x01, 0x68, 0xEE,
+    ];
+    let h264_idr = [0x00u8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84];
+    let h264_idr_with_filler = [
+        0x00u8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x00, 0x00, 0x01, 0x0C, 0xFF, 0xFF, 0x80,
+    ];
+    assert!(has_leading_sequence_header(VideoCodec::H264, &h264_sps_pps));
+    assert!(!has_leading_sequence_header(VideoCodec::H264, &h264_idr));
+    assert!(matches!(
+        strip_filler_units(VideoCodec::H264, &h264_idr),
+        Cow::Borrowed(_)
+    ));
+    assert_eq!(
+        strip_filler_units(VideoCodec::H264, &h264_idr_with_filler).as_ref(),
+        &h264_idr
+    );
+    let assembled_264 =
+        assemble_encoded_frame(VideoCodec::H264, true, &h264_sps_pps, &h264_idr_with_filler)
+            .unwrap();
+    assert!(assembled_264.starts_with(&h264_sps_pps));
+    assert!(assembled_264.ends_with(&h264_idr));
+
+    // H.265: Annex-B VPS (NUT 32 -> 0x40), IDR (NUT 19 -> 0x26), FD_NUT (NUT 38 -> 0x4C).
+    let h265_vps = [0x00u8, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C];
+    let h265_idr = [0x00u8, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF];
+    let h265_idr_with_filler = [
+        0x00u8, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x00, 0x00, 0x01, 0x4C, 0x01, 0xFF, 0x80,
+    ];
+    assert!(has_leading_sequence_header(VideoCodec::H265, &h265_vps));
+    assert!(!has_leading_sequence_header(VideoCodec::H265, &h265_idr));
+    assert_eq!(
+        strip_filler_units(VideoCodec::H265, &h265_idr_with_filler).as_ref(),
+        &h265_idr
+    );
+    let assembled_265 =
+        assemble_encoded_frame(VideoCodec::H265, true, &h265_vps, &h265_idr_with_filler).unwrap();
+    assert!(assembled_265.starts_with(&h265_vps));
+    assert!(assembled_265.ends_with(&h265_idr));
+
+    assert!(assemble_encoded_frame(VideoCodec::Av1, true, &av1_seq_hdr, &[]).is_err());
+}
+
+#[test]
+fn test_codec_parameter_bundles_cm3_sm1_sm4_h264_high_h265_tiles() {
+    // `SM1` + `CM3`: AV1 sequence header uses coded dimensions `(1920, 1088)`
+    // and `TC_SRGB (13)` transfer characteristics.
+    let av1_full = Av1SequenceHeaderBundle::build(
+        1920,
+        1088,
+        VideoColorSpace::Bt709Full,
+        60,
+        vk::native::StdVideoAV1Level_STD_VIDEO_AV1_LEVEL_5_1,
+    );
+    assert_eq!(av1_full.color_config.flags.color_range(), 1);
+    assert_eq!(
+        av1_full.color_config.transfer_characteristics,
+        vk::native::StdVideoAV1TransferCharacteristics_STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_SRGB
+    );
+    assert_eq!(av1_full.max_frame_width_minus_1, 1919);
+    assert_eq!(av1_full.max_frame_height_minus_1, 1087);
+    let av1_seq = av1_full.sequence_header();
+    assert_eq!(av1_seq.max_frame_height_minus_1, 1087);
+
+    // `CM3` + `SM4` + `V4`: H.264 HIGH + `transform_8x8_mode_flag`, `TC_SRGB (13)`,
+    // `chroma_loc_info_present_flag = 1` (`Type1` center), `max_dec_frame_buffering = 1`.
+    let h264_lim = H264ParamsBundle::build(
+        1920,
+        1080,
+        1920,
+        1088,
+        VideoColorSpace::Bt709Limited,
+        60,
+        vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH,
+        vk::native::StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_5_1,
+        true,
+    );
+    assert_eq!(h264_lim.vui.flags.video_full_range_flag(), 0);
+    assert_eq!(h264_lim.vui.transfer_characteristics, 13);
+    assert_eq!(h264_lim.vui.flags.chroma_loc_info_present_flag(), 1);
+    assert_eq!(h264_lim.vui.chroma_sample_loc_type_top_field, 1);
+    assert_eq!(h264_lim.vui.chroma_sample_loc_type_bottom_field, 1);
+    assert_eq!(h264_lim.vui.max_dec_frame_buffering, 1);
+    assert_eq!(h264_lim.vui.max_num_reorder_frames, 0);
+    assert_eq!(h264_lim.pps.flags.transform_8x8_mode_flag(), 1);
+    assert_eq!(h264_lim.crop_right, 0);
+    assert_eq!(h264_lim.crop_bottom, 4);
+    assert_eq!(h264_lim.sps().flags.frame_cropping_flag(), 1);
+
+    // `CM3` + `Item 4`: H.265 `TC_SRGB (13)`, `chroma_loc = Type1`, uniform
+    // multi-column tiles, `transform_skip_enabled_flag`, and HEVC-correct
+    // `max_dec_pic_buffering_minus1[0] = 1`.
+    let h265_full = H265ParamsBundle::build(
+        1920,
+        1080,
+        1920,
+        1088,
+        VideoColorSpace::Bt709Full,
+        60,
+        vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_1,
+        4,
+        true,
+    );
+    assert_eq!(h265_full.vui.flags.video_full_range_flag(), 1);
+    assert_eq!(h265_full.vui.transfer_characteristics, 13);
+    assert_eq!(h265_full.vui.flags.chroma_loc_info_present_flag(), 1);
+    assert_eq!(h265_full.vui.chroma_sample_loc_type_top_field, 1);
+    assert_eq!(h265_full.vui.chroma_sample_loc_type_bottom_field, 1);
+    assert_eq!(h265_full.dpb_mgr.max_dec_pic_buffering_minus1[0], 1);
+    assert_eq!(h265_full.pps.flags.tiles_enabled_flag(), 1);
+    assert_eq!(h265_full.pps.flags.uniform_spacing_flag(), 1);
+    assert_eq!(h265_full.pps.num_tile_columns_minus1, 1);
+    assert_eq!(h265_full.pps.flags.transform_skip_enabled_flag(), 1);
+    assert_eq!(h265_full.conf_bottom, 4);
+    assert_eq!(h265_full.sps().flags.conformance_window_flag(), 1);
+}
+
+#[test]
+fn test_partition_video_dirty_quads_and_shadow_readback_metas() {
+    let make_meta =
+        |qx: u32, qy: u32, min_x: u32, min_y: u32, max_x: u32, max_y: u32, flags: u32| {
+            DirtyQuadMeta {
+                quad_x: qx,
+                quad_y: qy,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                staging_byte_offset: 0,
+                staging_byte_len: 0,
+                solid_px: 0xFF11_2233,
+                flags,
+                quad_w: QUAD_W,
+                quad_h: QUAD_H,
+                hash0: 0,
+                hash1: 0,
+                hash2: 0,
+                hash3: 0,
+            }
+        };
+
+    let dst_rect = VideoRect {
+        x: 128,
+        y: 128,
+        width: 256,
+        height: 128,
+    };
+    let inside_opaque = make_meta(1, 1, 0, 0, 15, 9, META_FLAG_ALL_OPAQUE);
+    let outside_solid = make_meta(0, 0, 0, 0, 3, 3, META_FLAG_ALL_OPAQUE | META_FLAG_IS_SOLID);
+    let outside_text = make_meta(3, 1, 4, 2, 13, 6, META_FLAG_ALL_OPAQUE);
+
+    let part = partition_video_dirty_quads(
+        &[inside_opaque, outside_solid, outside_text],
+        dst_rect,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(part.inside_dirty_pixels, 160);
+    assert!(!part.translucent_inside);
+    assert!(!part.straddles_boundary);
+    assert_eq!(part.outside_metas.len(), 2);
+    assert_eq!(part.outside_metas[0].staging_byte_offset, 0);
+    assert_eq!(part.outside_metas[0].staging_byte_len, 64);
+    assert_eq!(part.outside_metas[1].staging_byte_offset, 64);
+    assert_eq!(part.outside_metas[1].staging_byte_len, 200);
+    assert_eq!(part.outside_staging_bytes, 264);
+    assert!(
+        plan_dirty_quad_patches(&part.outside_metas, 512, 256, part.outside_staging_bytes).is_ok()
+    );
+
+    let inside_trans = make_meta(2, 1, 0, 0, 7, 7, 0);
+    let part_trans = partition_video_dirty_quads(&[inside_trans], dst_rect, false, true).unwrap();
+    assert!(part_trans.translucent_inside);
+
+    let unaligned_rect = VideoRect {
+        x: 64,
+        y: 64,
+        width: 256,
+        height: 128,
+    };
+    let part_straddle =
+        partition_video_dirty_quads(&[outside_solid], unaligned_rect, false, true).unwrap();
+    assert!(part_straddle.straddles_boundary);
+
+    let (metas, total_bytes) = build_shadow_readback_metas(
+        300,
+        200,
+        Some(PendingVideoRefresh::SubRect(VideoRect {
+            x: 128,
+            y: 128,
+            width: 172,
+            height: 72,
+        })),
+        &[outside_solid, inside_opaque],
+    )
+    .unwrap();
+    let coords: Vec<(u32, u32)> = metas.iter().map(|m| (m.quad_x, m.quad_y)).collect();
+    assert_eq!(coords, vec![(0, 0), (1, 1), (2, 1)]);
+    assert_eq!((metas[2].quad_w, metas[2].quad_h), (44, 72));
+    assert!(plan_dirty_quad_patches(&metas, 300, 200, total_bytes).is_ok());
+}
+
+/// Pure-Rust `19.3` stub-`fp` Miri tests exercising Vulkan encode `p_next`-chain
+/// provenance (`SB2`), feedback query buffer sizing (`SB1`), and AV1/H.264/H.265
+/// session parameter builders under Stacked Borrows + Tree Borrows.
+#[test]
+fn test_miri_vulkan_encode_pnext_chains_and_session_params_stub_fp() {
+    use ash::vk::Handle as _;
+
+    /// # Safety
+    /// Follows `vkCreateQueryPool` C ABI; reads `p_create_info` and walks its
+    /// `p_next` chain solely for the duration of the call, then writes a
+    /// synthetic non-null handle to `p_query_pool`.
+    unsafe extern "system" fn stub_create_query_pool(
+        _device: vk::Device,
+        p_create_info: *const vk::QueryPoolCreateInfo<'_>,
+        _p_allocator: *const vk::AllocationCallbacks<'_>,
+        p_query_pool: *mut vk::QueryPool,
+    ) -> vk::Result {
+        // SAFETY: caller (`create_encode_feedback_query_pool_with_fp`) passes
+        // live stack-allocated `QueryPoolCreateInfo` and writable `p_query_pool`.
+        unsafe {
+            let ci = &*p_create_info;
+            assert_eq!(
+                ci.s_type.as_raw(),
+                vk::StructureType::QUERY_POOL_CREATE_INFO.as_raw()
+            );
+            assert_eq!(
+                ci.query_type.as_raw(),
+                vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR.as_raw()
+            );
+            assert_eq!(ci.query_count, 1);
+
+            let mut cur = ci.p_next;
+            let mut saw_feedback = false;
+            let mut saw_profile = false;
+            let mut saw_codec_profile = false;
+            let mut saw_usage = false;
+            while !cur.is_null() {
+                let hdr = &*cur.cast::<vk::BaseInStructure<'_>>();
+                match hdr.s_type {
+                    vk::StructureType::QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR => {
+                        let fb = &*cur.cast::<vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR<'_>>();
+                        assert!(fb.encode_feedback_flags.contains(
+                            vk::VideoEncodeFeedbackFlagsKHR::BITSTREAM_BUFFER_OFFSET
+                                | vk::VideoEncodeFeedbackFlagsKHR::BITSTREAM_BYTES_WRITTEN
+                        ));
+                        saw_feedback = true;
+                    },
+                    vk::StructureType::VIDEO_PROFILE_INFO_KHR => {
+                        let vp = &*cur.cast::<vk::VideoProfileInfoKHR<'_>>();
+                        assert_eq!(
+                            vp.chroma_subsampling.as_raw(),
+                            vk::VideoChromaSubsamplingFlagsKHR::TYPE_420.as_raw()
+                        );
+                        saw_profile = true;
+                    },
+                    st if st == STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR => {
+                        let av1p = &*cur.cast::<VkVideoEncodeAV1ProfileInfoKHR>();
+                        assert_eq!(
+                            av1p.stdProfile,
+                            vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN
+                        );
+                        saw_codec_profile = true;
+                    },
+                    vk::StructureType::VIDEO_ENCODE_H264_PROFILE_INFO_KHR => {
+                        let h264p = &*cur.cast::<vk::VideoEncodeH264ProfileInfoKHR<'_>>();
+                        assert_eq!(
+                            h264p.std_profile_idc,
+                            vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH
+                        );
+                        saw_codec_profile = true;
+                    },
+                    vk::StructureType::VIDEO_ENCODE_H265_PROFILE_INFO_KHR => {
+                        let h265p = &*cur.cast::<vk::VideoEncodeH265ProfileInfoKHR<'_>>();
+                        assert_eq!(
+                            h265p.std_profile_idc,
+                            vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN
+                        );
+                        saw_codec_profile = true;
+                    },
+                    vk::StructureType::VIDEO_ENCODE_USAGE_INFO_KHR => {
+                        let u = &*cur.cast::<vk::VideoEncodeUsageInfoKHR<'_>>();
+                        assert_eq!(
+                            u.tuning_mode.as_raw(),
+                            vk::VideoEncodeTuningModeKHR::ULTRA_LOW_LATENCY.as_raw()
+                        );
+                        saw_usage = true;
+                    },
+                    other => panic!(
+                        "unexpected sType in query pool pNext chain: {}",
+                        other.as_raw()
+                    ),
+                }
+                cur = hdr.p_next.cast::<c_void>();
+            }
+            assert!(saw_feedback && saw_profile && saw_codec_profile && saw_usage);
+            *p_query_pool = vk::QueryPool::from_raw(0xBEEF);
+        }
+        vk::Result::SUCCESS
+    }
+
+    /// # Safety
+    /// Follows `vkGetQueryPoolResults` C ABI; verifies `SB1` 12-byte bounds
+    /// (`query_count == 1`, `data_size == 12`, `stride == 12`) and writes 3 `u32`s.
+    unsafe extern "system" fn stub_get_query_pool_results(
+        _device: vk::Device,
+        query_pool: vk::QueryPool,
+        first_query: u32,
+        query_count: u32,
+        data_size: usize,
+        p_data: *mut c_void,
+        stride: vk::DeviceSize,
+        flags: vk::QueryResultFlags,
+    ) -> vk::Result {
+        assert_eq!(query_pool.as_raw(), 0xBEEF);
+        assert_eq!(first_query, 0);
+        assert_eq!(query_count, 1);
+        assert_eq!(data_size, 12);
+        assert_eq!(stride, 12);
+        assert!(flags.contains(vk::QueryResultFlags::WAIT | vk::QueryResultFlags::WITH_STATUS_KHR));
+        // SAFETY: `p_data` points to `[[u32; 3]; 1]` (12 writable bytes aligned to 4).
+        unsafe {
+            let out = p_data.cast::<[u32; 3]>();
+            out.write([
+                64,
+                12_345,
+                vk::QueryResultStatusKHR::COMPLETE.as_raw() as u32,
+            ]);
+        }
+        vk::Result::SUCCESS
+    }
+
+    /// # Safety
+    /// Follows `vkCreateVideoSessionParametersKHR` C ABI; walks the full
+    /// `pNext` chain and dereferences all codec std headers under Miri.
+    unsafe extern "system" fn stub_create_session_params(
+        _device: vk::Device,
+        p_create_info: *const vk::VideoSessionParametersCreateInfoKHR<'_>,
+        _p_allocator: *const vk::AllocationCallbacks<'_>,
+        p_params: *mut vk::VideoSessionParametersKHR,
+    ) -> vk::Result {
+        // SAFETY: caller (`create_video_session_parameters_with_fp`) keeps all
+        // chained structs and std parameter bundles live across this call.
+        unsafe {
+            let ci = &*p_create_info;
+            assert_eq!(
+                ci.s_type.as_raw(),
+                vk::StructureType::VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR.as_raw()
+            );
+            let expect_qmap = ci
+                .flags
+                .contains(VIDEO_SESSION_PARAMETERS_CREATE_QUANTIZATION_MAP_COMPATIBLE_BIT_KHR);
+            let mut cur = ci.p_next;
+            let mut saw_codec = false;
+            let mut saw_qmap = false;
+            while !cur.is_null() {
+                let hdr = &*cur.cast::<vk::BaseInStructure<'_>>();
+                match hdr.s_type {
+                    st if st
+                        == STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR =>
+                    {
+                        let p = &*cur.cast::<VkVideoEncodeAV1SessionParametersCreateInfoKHR>();
+                        let seq = &*p.pStdSequenceHeader;
+                        assert_eq!(seq.max_frame_width_minus_1, 1919);
+                        assert_eq!(seq.max_frame_height_minus_1, 1087);
+                        let cc = &*seq.pColorConfig;
+                        assert_eq!(
+                            cc.transfer_characteristics,
+                            vk::native::StdVideoAV1TransferCharacteristics_STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_SRGB
+                        );
+                        let ti = &*seq.pTimingInfo;
+                        assert_eq!(ti.time_scale, 60);
+                        assert_eq!(p.stdOperatingPointCount, 1);
+                        let op = &*p.pStdOperatingPoints;
+                        assert_eq!(
+                            op.flags.0,
+                            StdVideoEncodeAV1OperatingPointInfoFlags::LOW_DELAY_MODE_FLAG
+                        );
+                        saw_codec = true;
+                    },
+                    vk::StructureType::VIDEO_ENCODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR => {
+                        let p = &*cur.cast::<vk::VideoEncodeH264SessionParametersCreateInfoKHR<'_>>();
+                        let add = &*p.p_parameters_add_info;
+                        assert_eq!(add.std_sps_count, 1);
+                        assert_eq!(add.std_pps_count, 1);
+                        let sps = &*add.p_std_sp_ss;
+                        assert_eq!(
+                            sps.profile_idc,
+                            vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH
+                        );
+                        let vui = &*sps.pSequenceParameterSetVui;
+                        assert_eq!(vui.transfer_characteristics, 13);
+                        assert_eq!(vui.max_dec_frame_buffering, 1);
+                        let pps = &*add.p_std_pp_ss;
+                        assert_eq!(pps.flags.transform_8x8_mode_flag(), 1);
+                        saw_codec = true;
+                    },
+                    vk::StructureType::VIDEO_ENCODE_H265_SESSION_PARAMETERS_CREATE_INFO_KHR => {
+                        let p = &*cur.cast::<vk::VideoEncodeH265SessionParametersCreateInfoKHR<'_>>();
+                        let add = &*p.p_parameters_add_info;
+                        assert_eq!(add.std_vps_count, 1);
+                        assert_eq!(add.std_sps_count, 1);
+                        assert_eq!(add.std_pps_count, 1);
+                        let vps = &*add.p_std_vp_ss;
+                        let ptl = &*vps.pProfileTierLevel;
+                        assert_eq!(
+                            ptl.general_profile_idc,
+                            vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN
+                        );
+                        let sps = &*add.p_std_sp_ss;
+                        let vui = &*sps.pSequenceParameterSetVui;
+                        assert_eq!(vui.transfer_characteristics, 13);
+                        let pps = &*add.p_std_pp_ss;
+                        assert_eq!(pps.flags.tiles_enabled_flag(), 1);
+                        assert_eq!(pps.flags.transform_skip_enabled_flag(), 1);
+                        saw_codec = true;
+                    },
+                    st if st
+                        == STRUCTURE_TYPE_VIDEO_ENCODE_QUANTIZATION_MAP_SESSION_PARAMETERS_CREATE_INFO_KHR =>
+                    {
+                        let qm = &*cur
+                            .cast::<VkVideoEncodeQuantizationMapSessionParametersCreateInfoKHR>();
+                        assert_eq!(qm.quantizationMapTexelSize.width, 16);
+                        assert_eq!(qm.quantizationMapTexelSize.height, 16);
+                        saw_qmap = true;
+                    },
+                    other => panic!(
+                        "unexpected sType in session params pNext chain: {}",
+                        other.as_raw()
+                    ),
+                }
+                cur = hdr.p_next.cast::<c_void>();
+            }
+            assert!(saw_codec);
+            assert_eq!(saw_qmap, expect_qmap);
+            *p_params = vk::VideoSessionParametersKHR::from_raw(0xCAFE);
+        }
+        vk::Result::SUCCESS
+    }
+
+    for codec in [VideoCodec::Av1, VideoCodec::H264, VideoCodec::H265] {
+        let caps = make_test_codec_caps(codec, 64, 64, 4096, 4096, 64, 64);
+        let mut chain = VideoProfileChain::new(codec, &caps);
+        let profile_info = chain.link();
+
+        // SAFETY: `stub_create_query_pool` and `stub_get_query_pool_results`
+        // strictly obey Vulkan C ABI without retaining any pointers.
+        let qp = unsafe {
+            create_encode_feedback_query_pool_with_fp(
+                stub_create_query_pool,
+                vk::Device::null(),
+                profile_info,
+            )
+        }
+        .unwrap();
+        assert_eq!(qp.as_raw(), 0xBEEF);
+
+        // SAFETY: `stub_get_query_pool_results` writes exactly 12 bytes.
+        let res = unsafe {
+            read_encode_feedback_query_with_fp(stub_get_query_pool_results, vk::Device::null(), qp)
+        }
+        .unwrap();
+        assert_eq!(res[0], 64);
+        assert_eq!(res[1], 12_345);
+        assert_eq!(res[2], vk::QueryResultStatusKHR::COMPLETE.as_raw() as u32);
+
+        let key = VideoEncoderSessionKey {
+            codec,
+            encoded_width: 1920,
+            encoded_height: 1080,
+            color_space: VideoColorSpace::Bt709Full,
+        };
+        for qmap in [
+            None,
+            Some(vk::Extent2D {
+                width: 16,
+                height: 16,
+            }),
+        ] {
+            // SAFETY: `stub_create_session_params` validates and never retains pointers.
+            let params = unsafe {
+                create_video_session_parameters_with_fp(
+                    stub_create_session_params,
+                    vk::Device::null(),
+                    vk::VideoSessionKHR::from_raw(0x1234),
+                    key,
+                    1920,
+                    1088,
+                    60,
+                    &caps,
+                    qmap,
+                )
+            }
+            .unwrap();
+            assert_eq!(params.as_raw(), 0xCAFE);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Mesa Lavapipe + Khronos Validation + SyncVal tests for bgra_to_nv12,
+// F11 direct-sampled, 68.7.A delta-QP map, 20.7.A nv12_to_bgra, ReadbackShadow,
+// and Item 12 GPU SharpYUV evaluation.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(feature = "av1", not(miri)))]
+fn cpu_bgra_to_i420_bt709(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    color_space: VideoColorSpace,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let cw = width / 2;
+    let ch = height / 2;
+    let mut y = vec![0u8; (width as usize) * (height as usize)];
+    let mut u = vec![0u8; (cw as usize) * (ch as usize)];
+    let mut v = vec![0u8; (cw as usize) * (ch as usize)];
+    let range = match color_space {
+        VideoColorSpace::Bt709Full => yuv::YuvRange::Full,
+        VideoColorSpace::Bt709Limited => yuv::YuvRange::Limited,
+    };
+    let mut planar = yuv::YuvPlanarImageMut {
+        y_plane: yuv::BufferStoreMut::Borrowed(&mut y),
+        y_stride: width,
+        u_plane: yuv::BufferStoreMut::Borrowed(&mut u),
+        u_stride: cw,
+        v_plane: yuv::BufferStoreMut::Borrowed(&mut v),
+        v_stride: cw,
+        width,
+        height,
+    };
+    yuv::bgra_to_yuv420(
+        &mut planar,
+        bgra,
+        width * 4,
+        range,
+        yuv::YuvStandardMatrix::Bt709,
+        yuv::YuvConversionMode::Balanced,
+    )
+    .unwrap();
+    (y, u, v)
+}
+
+#[cfg(all(feature = "av1", not(miri)))]
+fn crop_bgra_rect(src: &[u8], src_w: u32, rect: VideoRect) -> Vec<u8> {
+    let mut out = vec![0u8; (rect.width as usize) * (rect.height as usize) * 4];
+    for y in 0..rect.height as usize {
+        let s_off = ((rect.y as usize + y) * (src_w as usize) + rect.x as usize) * 4;
+        let d_off = y * (rect.width as usize) * 4;
+        out[d_off..d_off + (rect.width as usize) * 4]
+            .copy_from_slice(&src[s_off..s_off + (rect.width as usize) * 4]);
+    }
+    out
+}
+
+#[cfg(all(feature = "av1", not(miri)))]
+#[allow(clippy::too_many_arguments)]
+fn assert_nv12_matches_cpu_i420(
+    label: &str,
+    gpu_y: &[u8],
+    gpu_uv: &[u8],
+    coded_w: u32,
+    coded_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    cpu_y: &[u8],
+    cpu_u: &[u8],
+    cpu_v: &[u8],
+) {
+    assert_eq!(gpu_y.len(), (coded_w as usize) * (coded_h as usize));
+    assert_eq!(gpu_uv.len(), (coded_w as usize) * ((coded_h / 2) as usize));
+
+    let mut max_y_diff = 0u8;
+    for y in 0..dst_h as usize {
+        for x in 0..dst_w as usize {
+            let g = gpu_y[y * (coded_w as usize) + x];
+            let c = cpu_y[y * (dst_w as usize) + x];
+            max_y_diff = max_y_diff.max(g.abs_diff(c));
+        }
+        let edge = gpu_y[y * (coded_w as usize) + (dst_w as usize - 1)];
+        for x in dst_w as usize..coded_w as usize {
+            assert_eq!(
+                gpu_y[y * (coded_w as usize) + x],
+                edge,
+                "{label}: Y horizontal edge padding mismatch at ({x}, {y})"
+            );
+        }
+    }
+    for y in dst_h as usize..coded_h as usize {
+        for x in 0..coded_w as usize {
+            assert_eq!(
+                gpu_y[y * (coded_w as usize) + x],
+                gpu_y[(dst_h as usize - 1) * (coded_w as usize) + x],
+                "{label}: Y vertical edge padding mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    let cw_dst = (dst_w / 2) as usize;
+    let ch_dst = (dst_h / 2) as usize;
+    let cw_coded = (coded_w / 2) as usize;
+    let ch_coded = (coded_h / 2) as usize;
+    let mut max_u_diff = 0u8;
+    let mut max_v_diff = 0u8;
+    for cy in 0..ch_dst {
+        for cx in 0..cw_dst {
+            let off = (cy * cw_coded + cx) * 2;
+            let gu = gpu_uv[off];
+            let gv = gpu_uv[off + 1];
+            let cu = cpu_u[cy * cw_dst + cx];
+            let cv = cpu_v[cy * cw_dst + cx];
+            max_u_diff = max_u_diff.max(gu.abs_diff(cu));
+            max_v_diff = max_v_diff.max(gv.abs_diff(cv));
+        }
+        if cw_dst < cw_coded {
+            let pad_off = (cy * cw_coded + cw_dst) * 2;
+            let pad_uv = [gpu_uv[pad_off], gpu_uv[pad_off + 1]];
+            for cx in cw_dst..cw_coded {
+                let off = (cy * cw_coded + cx) * 2;
+                assert_eq!(
+                    [gpu_uv[off], gpu_uv[off + 1]],
+                    pad_uv,
+                    "{label}: UV horizontal edge padding mismatch at ({cx}, {cy})"
+                );
+            }
+        }
+    }
+    if ch_dst < ch_coded {
+        for cy in ch_dst..ch_coded {
+            for cx in 0..cw_coded {
+                let off = (cy * cw_coded + cx) * 2;
+                let ref_off = (ch_dst * cw_coded + cx) * 2;
+                assert_eq!(
+                    [gpu_uv[off], gpu_uv[off + 1]],
+                    [gpu_uv[ref_off], gpu_uv[ref_off + 1]],
+                    "{label}: UV vertical edge padding mismatch at ({cx}, {cy})"
+                );
+            }
+        }
+    }
+
+    assert!(
+        max_y_diff <= 1 && max_u_diff <= 1 && max_v_diff <= 1,
+        "{label}: GPU bgra_to_nv12 diverged from CPU yuv::bgra_to_yuv420 (max_diff Y={max_y_diff}, U={max_u_diff}, V={max_v_diff})"
+    );
+}
+
+#[cfg(all(feature = "av1", not(miri)))]
+#[test]
+fn test_lavapipe_bgra_to_nv12_bt709_shadow_and_f11_direct_matches_cpu_yuv() {
+    use crate::video::box_downscale_2x_bgra;
+
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+
+    let sid = WlSurfaceId(600);
+    let (surf_w, surf_h) = (400u32, 260u32);
+    let pixels = make_gradient_bgra(surf_w, surf_h, 29, 0xFF);
+    let VulkanFrameOutcome::Dirty(_) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            surf_w,
+            surf_h,
+            &pixels,
+            false,
+            BufferFormat::Xrgb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("initial shadow seed must be Dirty");
+    };
+
+    for color_space in [VideoColorSpace::Bt709Full, VideoColorSpace::Bt709Limited] {
+        let (cpu_y_full, cpu_u_full, cpu_v_full) =
+            cpu_bgra_to_i420_bt709(&pixels, surf_w, surf_h, color_space);
+        // 1. Shadow path (direct storage + copy fallback).
+        for force_copy in [false, true] {
+            let res = engine
+                .run_bgra_to_nv12_for_test(
+                    sid,
+                    VideoRect {
+                        x: 0,
+                        y: 0,
+                        width: surf_w,
+                        height: surf_h,
+                    },
+                    surf_w,
+                    surf_h,
+                    surf_w,
+                    surf_h,
+                    color_space,
+                    false,
+                    false,
+                    None,
+                    None,
+                    force_copy,
+                )
+                .unwrap();
+            if force_copy {
+                assert!(!res.used_direct_storage);
+            }
+            assert_nv12_matches_cpu_i420(
+                &format!(
+                    "full_{color_space:?}_copy={force_copy}_direct={}",
+                    res.used_direct_storage
+                ),
+                &res.y_plane,
+                &res.uv_plane,
+                surf_w,
+                surf_h,
+                surf_w,
+                surf_h,
+                &cpu_y_full,
+                &cpu_u_full,
+                &cpu_v_full,
+            );
+        }
+
+        // 2. `F11` direct-sampled texture path (skipping VRAM shadow), both upright & Y-inverted.
+        let mut flipped = vec![0u8; pixels.len()];
+        let row_bytes = (surf_w as usize) * 4;
+        for y in 0..surf_h as usize {
+            let src_off = (surf_h as usize - 1 - y) * row_bytes;
+            let dst_off = y * row_bytes;
+            flipped[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&pixels[src_off..src_off + row_bytes]);
+        }
+        for (src_buf, y_inv) in [(&pixels[..], false), (&flipped[..], true)] {
+            let res = engine
+                .run_bgra_to_nv12_for_test(
+                    sid,
+                    VideoRect {
+                        x: 0,
+                        y: 0,
+                        width: surf_w,
+                        height: surf_h,
+                    },
+                    surf_w,
+                    surf_h,
+                    surf_w,
+                    surf_h,
+                    color_space,
+                    false,
+                    false,
+                    None,
+                    Some((
+                        src_buf,
+                        surf_w,
+                        surf_h,
+                        vk::Format::B8G8R8A8_UNORM,
+                        y_inv,
+                        false,
+                    )),
+                    false,
+                )
+                .unwrap();
+            assert_nv12_matches_cpu_i420(
+                &format!("f11_direct_{color_space:?}_yinv={y_inv}"),
+                &res.y_plane,
+                &res.uv_plane,
+                surf_w,
+                surf_h,
+                surf_w,
+                surf_h,
+                &cpu_y_full,
+                &cpu_u_full,
+                &cpu_v_full,
+            );
+        }
+
+        // 3. Sub-rect + coded alignment padding.
+        let sub_rect = VideoRect {
+            x: 128,
+            y: 64,
+            width: 192,
+            height: 128,
+        };
+        let sub_bgra = crop_bgra_rect(&pixels, surf_w, sub_rect);
+        let (cpu_y_sub, cpu_u_sub, cpu_v_sub) =
+            cpu_bgra_to_i420_bt709(&sub_bgra, sub_rect.width, sub_rect.height, color_space);
+        let res_sub = engine
+            .run_bgra_to_nv12_for_test(
+                sid,
+                sub_rect,
+                sub_rect.width,
+                sub_rect.height,
+                256,
+                192,
+                color_space,
+                false,
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_nv12_matches_cpu_i420(
+            &format!("subrect_padded_{color_space:?}"),
+            &res_sub.y_plane,
+            &res_sub.uv_plane,
+            256,
+            192,
+            sub_rect.width,
+            sub_rect.height,
+            &cpu_y_sub,
+            &cpu_u_sub,
+            &cpu_v_sub,
+        );
+
+        // 4. 2x box downscale in VRAM + coded padding.
+        let ds_rect = VideoRect {
+            x: 8,
+            y: 4,
+            width: 384,
+            height: 256,
+        };
+        let ds_src = crop_bgra_rect(&pixels, surf_w, ds_rect);
+        let mut cpu_down = Vec::new();
+        let (dw, dh) = box_downscale_2x_bgra(
+            &ds_src,
+            (ds_rect.width * 4) as usize,
+            ds_rect.width,
+            ds_rect.height,
+            &mut cpu_down,
+        );
+        assert_eq!((dw, dh), (192, 128));
+        let (cpu_y_ds, cpu_u_ds, cpu_v_ds) = cpu_bgra_to_i420_bt709(&cpu_down, dw, dh, color_space);
+        let res_ds = engine
+            .run_bgra_to_nv12_for_test(
+                sid,
+                ds_rect,
+                dw,
+                dh,
+                256,
+                192,
+                color_space,
+                true,
+                false,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        assert_nv12_matches_cpu_i420(
+            &format!("downscale2x_padded_{color_space:?}"),
+            &res_ds.y_plane,
+            &res_ds.uv_plane,
+            256,
+            192,
+            dw,
+            dh,
+            &cpu_y_ds,
+            &cpu_u_ds,
+            &cpu_v_ds,
+        );
+    }
+
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_bgra_to_nv12_delta_qp_map_shadow_and_f11_direct() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+
+    // Frame: 256x128 visible (padded to 320x192 coded).
+    // Left half (`x < 128`): smooth dark gradient -> MUST stay delta_qp = 0.
+    // Right half (`160..224, 32..96`): crisp high-contrast 1px/2px colored text
+    // strokes -> MUST receive negative text_delta_qp (`-16`).
+    // Coded padding (`x >= 256` or `y >= 128`): MUST stay delta_qp = 0.
+    let (vis_w, vis_h) = (256u32, 128u32);
+    let (coded_w, coded_h) = (320u32, 192u32);
+    let mut bgra = vec![0u8; (vis_w as usize) * (vis_h as usize) * 4];
+    for y in 0..vis_h as usize {
+        for x in 0..vis_w as usize {
+            let off = (y * (vis_w as usize) + x) * 4;
+            let base_r = 24 + (x / 8) as u8;
+            let base_g = 28 + (y / 8) as u8;
+            let base_b = 34u8;
+            bgra[off] = base_b;
+            bgra[off + 1] = base_g;
+            bgra[off + 2] = base_r;
+            bgra[off + 3] = 0xFF;
+            if (160..224).contains(&x) && (32..96).contains(&y) {
+                let glyph_stroke = ((x % 4) == 1 && (y % 8) < 6) || ((y % 8) == 1 && (x % 4) < 3);
+                if glyph_stroke {
+                    // Crisp orange/white syntax-highlighted text strokes.
+                    bgra[off] = 60;
+                    bgra[off + 1] = 210;
+                    bgra[off + 2] = 250;
+                }
+            }
+        }
+    }
+
+    let sid = WlSurfaceId(602);
+    let VulkanFrameOutcome::Dirty(_) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            vis_w,
+            vis_h,
+            &bgra,
+            false,
+            BufferFormat::Xrgb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("shadow seed must be Dirty");
+    };
+
+    for (texel_w, texel_h, delta) in [
+        (16u32, 16u32, -16i32),
+        (8u32, 8u32, -6i32),
+        (32u32, 32u32, -10i32),
+    ] {
+        let shadow_res = engine
+            .run_bgra_to_nv12_for_test(
+                sid,
+                VideoRect::full(vis_w, vis_h),
+                vis_w,
+                vis_h,
+                coded_w,
+                coded_h,
+                VideoColorSpace::Bt709Full,
+                false,
+                false,
+                Some((texel_w, texel_h, delta)),
+                None,
+                false,
+            )
+            .unwrap();
+        let f11_res = engine
+            .run_bgra_to_nv12_for_test(
+                sid,
+                VideoRect::full(vis_w, vis_h),
+                vis_w,
+                vis_h,
+                coded_w,
+                coded_h,
+                VideoColorSpace::Bt709Full,
+                false,
+                false,
+                Some((texel_w, texel_h, delta)),
+                Some((
+                    &bgra,
+                    vis_w,
+                    vis_h,
+                    vk::Format::B8G8R8A8_UNORM,
+                    false,
+                    false,
+                )),
+                false,
+            )
+            .unwrap();
+
+        // Shadow and `F11` direct-sampled paths must emit bit-identical delta-QP maps!
+        assert_eq!(shadow_res.used_direct_storage, f11_res.used_direct_storage);
+        assert_eq!(shadow_res.delta_qp_map, f11_res.delta_qp_map);
+        let qmap = shadow_res
+            .delta_qp_map
+            .expect("delta_qp_map must be present");
+        let qmap_w = coded_w.div_ceil(texel_w) as usize;
+        let qmap_h = coded_h.div_ceil(texel_h) as usize;
+        assert_eq!(qmap.len(), qmap_w * qmap_h);
+
+        let mut text_hits = 0usize;
+        for qy in 0..qmap_h {
+            for qx in 0..qmap_w {
+                let px0 = qx * (texel_w as usize);
+                let py0 = qy * (texel_h as usize);
+                let val = qmap[qy * qmap_w + qx];
+                if px0 + (texel_w as usize) <= 128 {
+                    assert_eq!(
+                        val, 0,
+                        "smooth gradient block ({qx},{qy}) at texel {texel_w}x{texel_h} must stay 0"
+                    );
+                } else if px0 >= vis_w as usize || py0 >= vis_h as usize {
+                    assert_eq!(
+                        val, 0,
+                        "coded padding block ({qx},{qy}) at texel {texel_w}x{texel_h} must stay 0"
+                    );
+                } else if (160..224).contains(&px0) && (32..96).contains(&py0) {
+                    assert_eq!(
+                        val, delta as i8,
+                        "text block ({qx},{qy}) at texel {texel_w}x{texel_h} must get delta {delta}"
+                    );
+                    text_hits += 1;
+                }
+            }
+        }
+        assert!(text_hits > 0, "expected >=1 text-edge delta-QP blocks");
+    }
+
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_nv12_to_bgra_bt709_and_bt601_and_y_invert() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+
+    let (w, h) = (128u32, 96u32);
+    let mut y_plane = vec![0u8; (w as usize) * (h as usize)];
+    let mut uv_plane = vec![0u8; (w as usize) * ((h / 2) as usize)];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            y_plane[y * (w as usize) + x] = (32 + ((x * 3 + y * 2) % 180)) as u8;
+        }
+    }
+    for cy in 0..(h / 2) as usize {
+        for cx in 0..(w / 2) as usize {
+            let off = (cy * ((w / 2) as usize) + cx) * 2;
+            uv_plane[off] = (64 + ((cx * 5 + cy * 3) % 128)) as u8;
+            uv_plane[off + 1] = (64 + ((cx * 3 + cy * 7) % 128)) as u8;
+        }
+    }
+
+    let cases = [
+        (
+            SurfaceColorCoefficients::Bt709,
+            SurfaceColorRange::Full,
+            false,
+        ),
+        (
+            SurfaceColorCoefficients::Bt709,
+            SurfaceColorRange::Limited,
+            false,
+        ),
+        (
+            SurfaceColorCoefficients::Bt601,
+            SurfaceColorRange::Limited,
+            false,
+        ),
+        (
+            SurfaceColorCoefficients::Bt601,
+            SurfaceColorRange::Full,
+            true,
+        ),
+    ];
+
+    for (coefficients, range, y_invert) in cases {
+        let color = Nv12ColorRepresentation {
+            coefficients,
+            range,
+            chroma_location: SurfaceChromaLocation::Type0,
+        };
+        let rgba = engine
+            .run_nv12_to_bgra_for_test(w, h, &y_plane, &uv_plane, color, y_invert)
+            .unwrap();
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+
+        let full_range = range == SurfaceColorRange::Full;
+        let bt601 = coefficients == SurfaceColorCoefficients::Bt601;
+        let mut max_err = 0u8;
+        for gy in 0..h as usize {
+            let sy = if y_invert { h as usize - 1 - gy } else { gy };
+            for gx in 0..w as usize {
+                let y_raw = f32::from(y_plane[sy * (w as usize) + gx]) / 255.0;
+                let uv_off = ((sy / 2) * ((w / 2) as usize) + (gx / 2)) * 2;
+                let u_raw = f32::from(uv_plane[uv_off]) / 255.0;
+                let v_raw = f32::from(uv_plane[uv_off + 1]) / 255.0;
+                let (yf, uf, vf) = if full_range {
+                    (y_raw, u_raw - 128.0 / 255.0, v_raw - 128.0 / 255.0)
+                } else {
+                    (
+                        (y_raw - 16.0 / 255.0) * (255.0 / 219.0),
+                        (u_raw - 128.0 / 255.0) * (255.0 / 224.0),
+                        (v_raw - 128.0 / 255.0) * (255.0 / 224.0),
+                    )
+                };
+                let (r, g, b) = if bt601 {
+                    (
+                        yf + 1.40200 * vf,
+                        yf - 0.344136 * uf - 0.714136 * vf,
+                        yf + 1.77200 * uf,
+                    )
+                } else {
+                    (
+                        yf + 1.57480 * vf,
+                        yf - 0.187324 * uf - 0.468124 * vf,
+                        yf + 1.85560 * uf,
+                    )
+                };
+                let exp = [
+                    (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    255u8,
+                ];
+                let off = (gy * (w as usize) + gx) * 4;
+                for c in 0..4 {
+                    max_err = max_err.max(rgba[off + c].abs_diff(exp[c]));
+                }
+            }
+        }
+        assert!(
+            max_err <= 2,
+            "nv12_to_bgra ({coefficients:?}, {range:?}, y_invert={y_invert}) max_err={max_err} > 2"
+        );
+    }
+
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_readback_shadow_region_lossless() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+    let sid = WlSurfaceId(601);
+    let (w, h) = (320u32, 220u32);
+    let meta = make_metadata(w, h, BufferFormat::Argb8888);
+    let frame = make_gradient_bgra(w, h, 77, 0xFF);
+
+    let VulkanFrameOutcome::Dirty(_) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &frame,
+            false,
+            BufferFormat::Argb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("shadow seed must be Dirty");
+    };
+
+    // 1. Full-surface shadow readback reconstructs bit-exact lossless pixels.
+    let full_dirty = engine
+        .readback_shadow_region_for_test(
+            sid,
+            w,
+            h,
+            BufferFormat::Argb8888,
+            PendingVideoRefresh::FullSurface,
+        )
+        .unwrap();
+    let full_pixels = build_pixels_from_vulkan_patches(meta, &full_dirty).unwrap();
+    assert_eq!(full_pixels, frame);
+
+    // 2. Sub-rect shadow readback reads ONLY overlapping quadrants and splices
+    //    exact pixels into an existing buffer without touching outside pixels.
+    let sub = VideoRect {
+        x: 128,
+        y: 128,
+        width: 192,
+        height: 92,
+    };
+    let sub_dirty = engine
+        .readback_shadow_region_for_test(
+            sid,
+            w,
+            h,
+            BufferFormat::Argb8888,
+            PendingVideoRefresh::SubRect(sub),
+        )
+        .unwrap();
+    let coords: Vec<(u32, u32)> = sub_dirty
+        .patches
+        .iter()
+        .map(|p| (p.quad_x, p.quad_y))
+        .collect();
+    assert_eq!(coords, vec![(1, 1), (2, 1)]);
+
+    let mut dst_pixels = vec![0x33u8; frame.len()];
+    let mut expected_pixels = dst_pixels.clone();
+    apply_vulkan_frame_in_place(&mut dst_pixels, meta, &sub_dirty).unwrap();
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let off = (y * (w as usize) + x) * 4;
+            if x >= 128 && y >= 128 {
+                expected_pixels[off..off + 4].copy_from_slice(&frame[off..off + 4]);
+            }
+        }
+    }
+    assert_eq!(dst_pixels, expected_pixels);
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_bgra_to_nv12_sharp_yuv_colored_text_evaluation() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+
+    // Synthetic 512x256 desktop UI benchmark split into 4 quadrants:
+    // - y in [0, 96):   Dark-IDE colored 1px/2px syntax text (#181A20 bg)
+    // - y in [96, 192): Light-IDE colored 1px/2px syntax text (#FAFAFA bg)
+    // - y in [192, 224): Anti-aliased monochrome B&W text
+    // - y in [224, 256): Smooth RGB gradient
+    let (w, h) = (512u32, 256u32);
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    let dark_palette: [(u8, u8, u8); 5] = [
+        (255, 40, 40),  // red
+        (40, 240, 80),  // green
+        (40, 220, 255), // cyan
+        (255, 220, 40), // yellow
+        (250, 60, 230), // magenta
+    ];
+    let light_palette: [(u8, u8, u8); 5] = [
+        (200, 20, 20),  // crimson
+        (10, 140, 30),  // forest
+        (15, 70, 220),  // royal blue
+        (165, 30, 180), // purple
+        (185, 95, 0),   // burnt orange
+    ];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let off = (y * (w as usize) + x) * 4;
+            let gx = x % 8;
+            let gy = y % 12;
+            let stroke = (gx == 1 && (1..=9).contains(&gy))
+                || (gy == 1 && (1..=5).contains(&gx))
+                || (gy == 5 && (1..=4).contains(&gx))
+                || (gx == 5 && (2..=4).contains(&gy))
+                || (gx == 3 && (gy == 7 || gy == 8));
+            let col_band = (x / 100).min(4);
+            let in_text = x % 100 >= 8 && x % 100 < 92;
+            let (r, g, b) = if y < 96 {
+                if stroke && in_text && y >= 4 {
+                    dark_palette[col_band]
+                } else {
+                    (24, 26, 32)
+                }
+            } else if y < 192 {
+                if stroke && in_text && y >= 100 {
+                    light_palette[col_band]
+                } else {
+                    (250, 250, 250)
+                }
+            } else if y < 224 {
+                let aa = (gx == 2 && (1..=9).contains(&gy)) || (gy == 2 && (1..=5).contains(&gx));
+                if stroke && in_text {
+                    (235, 235, 235)
+                } else if aa && in_text {
+                    (128, 128, 128)
+                } else {
+                    (20, 20, 20)
+                }
+            } else {
+                (
+                    (((w as usize - 1 - x) * 255) / (w as usize)) as u8,
+                    (((y - 224) * 255) / 32) as u8,
+                    ((x * 255) / (w as usize)) as u8,
+                )
+            };
+            bgra[off] = b;
+            bgra[off + 1] = g;
+            bgra[off + 2] = r;
+            bgra[off + 3] = 0xFF;
+        }
+    }
+
+    let sid = WlSurfaceId(603);
+    let VulkanFrameOutcome::Dirty(_) = engine
+        .process_cpu_pixels_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &bgra,
+            false,
+            BufferFormat::Xrgb8888,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("shadow seed must be Dirty");
+    };
+
+    // Warm up pipeline once, then average compute dispatch_elapsed over 5 runs.
+    let _ = engine
+        .run_bgra_to_nv12_for_test(
+            sid,
+            VideoRect::full(w, h),
+            w,
+            h,
+            w,
+            h,
+            VideoColorSpace::Bt709Full,
+            false,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+    let mut box_us_sum = 0u128;
+    let mut sharp_us_sum = 0u128;
+    let mut res_box = None;
+    let mut res_sharp = None;
+    for _ in 0..5 {
+        let rb = engine
+            .run_bgra_to_nv12_for_test(
+                sid,
+                VideoRect::full(w, h),
+                w,
+                h,
+                w,
+                h,
+                VideoColorSpace::Bt709Full,
+                false,
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        box_us_sum += rb.dispatch_elapsed.as_micros();
+        res_box = Some(rb);
+
+        let rs = engine
+            .run_bgra_to_nv12_for_test(
+                sid,
+                VideoRect::full(w, h),
+                w,
+                h,
+                w,
+                h,
+                VideoColorSpace::Bt709Full,
+                false,
+                true,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        sharp_us_sum += rs.dispatch_elapsed.as_micros();
+        res_sharp = Some(rs);
+    }
+    let res_box = res_box.unwrap();
+    let res_sharp = res_sharp.unwrap();
+
+    let srgb_to_lin = |v: f64| -> f64 {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let sample_uv_bilinear = |uv_plane: &[u8], x: usize, y: usize| -> (f64, f64) {
+        // Center-sited (`Type1` / `CHROMA_SAMPLE_POSITION_UNKNOWN` center) bilinear upsample.
+        let cw = (w / 2) as usize;
+        let ch = (h / 2) as usize;
+        let fx = (x as f64 + 0.5) * 0.5 - 0.5;
+        let fy = (y as f64 + 0.5) * 0.5 - 0.5;
+        let x0 = fx.floor().clamp(0.0, (cw - 1) as f64) as usize;
+        let y0 = fy.floor().clamp(0.0, (ch - 1) as f64) as usize;
+        let x1 = (x0 + 1).min(cw - 1);
+        let y1 = (y0 + 1).min(ch - 1);
+        let tx = (fx - x0 as f64).clamp(0.0, 1.0);
+        let ty = (fy - y0 as f64).clamp(0.0, 1.0);
+        let read = |cx: usize, cy: usize| -> (f64, f64) {
+            let off = (cy * cw + cx) * 2;
+            (
+                (f64::from(uv_plane[off]) - 128.0) / 255.0,
+                (f64::from(uv_plane[off + 1]) - 128.0) / 255.0,
+            )
+        };
+        let (u00, v00) = read(x0, y0);
+        let (u10, v10) = read(x1, y0);
+        let (u01, v01) = read(x0, y1);
+        let (u11, v11) = read(x1, y1);
+        let u = (u00 * (1.0 - tx) + u10 * tx) * (1.0 - ty) + (u01 * (1.0 - tx) + u11 * tx) * ty;
+        let v = (v00 * (1.0 - tx) + v10 * tx) * (1.0 - ty) + (v01 * (1.0 - tx) + v11 * tx) * ty;
+        (u, v)
+    };
+    let eval_region = |y_plane: &[u8],
+                       uv_plane: &[u8],
+                       y_start: usize,
+                       y_end: usize,
+                       bilinear: bool|
+     -> (f64, f64, f64) {
+        let mut sse_rgb = 0.0f64;
+        let mut sse_lin_rgb = 0.0f64;
+        let mut sse_lin_y = 0.0f64;
+        let mut n = 0.0f64;
+        for y in y_start..y_end {
+            for x in 0..w as usize {
+                let off = (y * (w as usize) + x) * 4;
+                let sr = f64::from(bgra[off + 2]) / 255.0;
+                let sg = f64::from(bgra[off + 1]) / 255.0;
+                let sb = f64::from(bgra[off]) / 255.0;
+
+                let yf = f64::from(y_plane[y * (w as usize) + x]) / 255.0;
+                let (uf, vf) = if bilinear {
+                    sample_uv_bilinear(uv_plane, x, y)
+                } else {
+                    let uv_off = ((y / 2) * ((w / 2) as usize) + (x / 2)) * 2;
+                    (
+                        (f64::from(uv_plane[uv_off]) - 128.0) / 255.0,
+                        (f64::from(uv_plane[uv_off + 1]) - 128.0) / 255.0,
+                    )
+                };
+                let rr = (yf + 1.5748 * vf).clamp(0.0, 1.0);
+                let rg = (yf - 0.187324 * uf - 0.468124 * vf).clamp(0.0, 1.0);
+                let rb = (yf + 1.8556 * uf).clamp(0.0, 1.0);
+
+                let dr = (rr - sr) * 255.0;
+                let dg = (rg - sg) * 255.0;
+                let db = (rb - sb) * 255.0;
+                sse_rgb += (dr * dr + dg * dg + db * db) / 3.0;
+                let (lsr, lsg, lsb) = (srgb_to_lin(sr), srgb_to_lin(sg), srgb_to_lin(sb));
+                let (lrr, lrg, lrb) = (srgb_to_lin(rr), srgb_to_lin(rg), srgb_to_lin(rb));
+                sse_lin_rgb +=
+                    ((lrr - lsr).powi(2) + (lrg - lsg).powi(2) + (lrb - lsb).powi(2)) / 3.0;
+                let orig_ly = 0.2126 * lsr + 0.7152 * lsg + 0.0722 * lsb;
+                let rec_ly = 0.2126 * lrr + 0.7152 * lrg + 0.0722 * lrb;
+                let dly = rec_ly - orig_ly;
+                sse_lin_y += dly * dly;
+                n += 1.0;
+            }
+        }
+        let psnr = 10.0 * (255.0f64 * 255.0 / (sse_rgb / n).max(1e-9)).log10();
+        let lin_psnr = -10.0 * (sse_lin_rgb / n).max(1e-12).log10();
+        let lin_y_rmse = (sse_lin_y / n).sqrt();
+        (psnr, lin_psnr, lin_y_rmse)
+    };
+
+    for (name, ys, ye) in [
+        ("dark_text", 0, 96),
+        ("light_text", 96, 192),
+        ("bw_text", 192, 224),
+        ("grad", 224, 256),
+    ] {
+        let (bn_psnr, bn_lin, bn_ly) =
+            eval_region(&res_box.y_plane, &res_box.uv_plane, ys, ye, false);
+        let (sn_psnr, sn_lin, sn_ly) =
+            eval_region(&res_sharp.y_plane, &res_sharp.uv_plane, ys, ye, false);
+        let (bb_psnr, bb_lin, bb_ly) =
+            eval_region(&res_box.y_plane, &res_box.uv_plane, ys, ye, true);
+        let (sb_psnr, sb_lin, sb_ly) =
+            eval_region(&res_sharp.y_plane, &res_sharp.uv_plane, ys, ye, true);
+        eprintln!(
+            "ITEM12_EVAL[{name}] nn_srgb={bn_psnr:.3}->{sn_psnr:.3}dB nn_linRGB={bn_lin:.3}->{sn_lin:.3}dB nn_linY={bn_ly:.5}->{sn_ly:.5} | \
+             bilin_srgb={bb_psnr:.3}->{sb_psnr:.3}dB bilin_linRGB={bb_lin:.3}->{sb_lin:.3}dB bilin_linY={bb_ly:.5}->{sb_ly:.5}"
+        );
+    }
+    eprintln!(
+        "ITEM12_EVAL[timing_5run_avg] box_us={} sharp_us={}",
+        box_us_sum / 5,
+        sharp_us_sum / 5
+    );
+
+    let (box_psnr_grad, _, _) = eval_region(&res_box.y_plane, &res_box.uv_plane, 224, 256, false);
+    let (sharp_psnr_grad, _, _) =
+        eval_region(&res_sharp.y_plane, &res_sharp.uv_plane, 224, 256, false);
+    let (_, box_lin_dark, box_ly_dark) =
+        eval_region(&res_box.y_plane, &res_box.uv_plane, 0, 96, false);
+    let (_, sharp_lin_dark, sharp_ly_dark) =
+        eval_region(&res_sharp.y_plane, &res_sharp.uv_plane, 0, 96, false);
+    let (_, box_lin_light, box_ly_light) =
+        eval_region(&res_box.y_plane, &res_box.uv_plane, 96, 192, false);
+    let (_, sharp_lin_light, sharp_ly_light) =
+        eval_region(&res_sharp.y_plane, &res_sharp.uv_plane, 96, 192, false);
+
+    // Smooth gradients (below local_max_diff >= 12 threshold) must stay bit-exact
+    // with standard 2x2 box averaging.
+    assert!((sharp_psnr_grad - box_psnr_grad).abs() < 0.05);
+    // Linear-light RGB PSNR and luminance RMSE must improve cleanly on BOTH dark
+    // and light colored text.
+    assert!(sharp_lin_dark > box_lin_dark + 3.0);
+    assert!(sharp_lin_light > box_lin_light + 0.5);
+    assert!(sharp_ly_dark < box_ly_dark * 0.4);
+    assert!(sharp_ly_light < box_ly_light * 0.5);
     engine.context().assert_no_validation_errors();
 }

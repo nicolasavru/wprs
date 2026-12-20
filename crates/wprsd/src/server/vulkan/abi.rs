@@ -246,6 +246,92 @@ const_assert_eq!(mem::size_of::<CopyRectShiftPushConstants>(), 16);
 const_assert_eq!(mem::align_of::<CopyRectShiftPushConstants>(), 4);
 const_assert_eq!(mem::offset_of!(CopyRectShiftPushConstants, pass), 0);
 
+/// `bgra_to_nv12.comp` flag: emit BT.709 full-range (`[0, 255]`) instead of
+/// limited-range (`Y [16, 235]`, `UV [16, 240]`).
+pub const BGRA_TO_NV12_FLAG_FULL_RANGE: u32 = 1 << 0;
+
+/// `bgra_to_nv12.comp` flag: apply an in-VRAM 2x2 box downscale matching
+/// `box_downscale_2x_bgra`.
+pub const BGRA_TO_NV12_FLAG_DOWNSCALE_2X: u32 = 1 << 1;
+
+/// `bgra_to_nv12.comp` flag: sample directly from `binding = 4` (`src_tex`)
+/// instead of `binding = 0` (`src_img` VRAM shadow), skipping `diff_and_scan`.
+pub const BGRA_TO_NV12_FLAG_DIRECT_SAMPLED: u32 = 1 << 2;
+
+/// `bgra_to_nv12.comp` flag: source texture is Y-inverted (only used with
+/// `BGRA_TO_NV12_FLAG_DIRECT_SAMPLED`).
+pub const BGRA_TO_NV12_FLAG_Y_INVERT: u32 = 1 << 3;
+
+/// `bgra_to_nv12.comp` flag: apply deterministic spatial Interleaved Gradient
+/// Noise dithering when converting 10-bit RGB direct-sampled sources to 8-bit.
+pub const BGRA_TO_NV12_FLAG_DITHER_10BIT: u32 = 1 << 4;
+
+/// `bgra_to_nv12.comp` flag: emit an `r8i` text-edge delta-QP map to
+/// `binding = 3` (`dst_delta_qp`) in the same pass with zero extra VRAM reads.
+pub const BGRA_TO_NV12_FLAG_WRITE_DELTA_QP: u32 = 1 << 5;
+
+/// `bgra_to_nv12.comp` flag: enable GPU linear-light sharp-YUV chroma and luma
+/// refinement on high-contrast `2x2` blocks.
+pub const BGRA_TO_NV12_FLAG_SHARP_YUV: u32 = 1 << 6;
+
+/// Push constants for `bgra_to_nv12.comp`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
+pub struct BgraToNv12PushConstants {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub coded_w: u32,
+    pub coded_h: u32,
+    pub flags: u32,
+    pub src_img_h: u32,
+    pub qp_texel_w: u32,
+    pub qp_texel_h: u32,
+    pub qp_map_w: u32,
+    pub qp_map_h: u32,
+    pub text_delta_qp: i32,
+}
+
+const_assert_eq!(mem::size_of::<BgraToNv12PushConstants>(), 60);
+const_assert_eq!(mem::align_of::<BgraToNv12PushConstants>(), 4);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, src_x), 0);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, dst_w), 16);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, coded_w), 24);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, flags), 32);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, src_img_h), 36);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, qp_texel_w), 40);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, text_delta_qp), 56);
+
+/// `nv12_to_bgra.comp` flag: input NV12 is full range (`[0, 255]`).
+pub const NV12_TO_BGRA_FLAG_FULL_RANGE: u32 = 1 << 0;
+
+/// `nv12_to_bgra.comp` flag: input NV12 uses BT.601 matrix coefficients instead
+/// of BT.709.
+pub const NV12_TO_BGRA_FLAG_BT601: u32 = 1 << 1;
+
+/// `nv12_to_bgra.comp` flag: input NV12 planes are Y-inverted.
+pub const NV12_TO_BGRA_FLAG_Y_INVERT: u32 = 1 << 2;
+
+/// Push constants for `nv12_to_bgra.comp`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
+pub struct Nv12ToBgraPushConstants {
+    pub width: u32,
+    pub height: u32,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+const_assert_eq!(mem::size_of::<Nv12ToBgraPushConstants>(), 16);
+const_assert_eq!(mem::align_of::<Nv12ToBgraPushConstants>(), 4);
+const_assert_eq!(mem::offset_of!(Nv12ToBgraPushConstants, width), 0);
+const_assert_eq!(mem::offset_of!(Nv12ToBgraPushConstants, height), 4);
+const_assert_eq!(mem::offset_of!(Nv12ToBgraPushConstants, flags), 8);
+const_assert_eq!(mem::offset_of!(Nv12ToBgraPushConstants, reserved), 12);
+
 /// Per-probe coarse block-matching vote emitted by `coarse_me_vote.comp`.
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]

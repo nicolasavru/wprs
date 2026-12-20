@@ -154,6 +154,8 @@ use smithay::reexports::drm::control::Device as DrmControlDevice;
 use smithay::reexports::drm::control::syncobj::Handle as DrmSyncobjHandle;
 #[cfg(feature = "dmabuf")]
 use smithay::reexports::rustix;
+#[cfg(feature = "vulkan")]
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1;
 use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1;
@@ -224,6 +226,8 @@ use wprs_protocol::local_fd::validate_dmabuf_plane_fd;
 use wprs_protocol::prelude::*;
 use wprs_protocol::serialization::ClientId;
 use wprs_protocol::serialization::Request;
+#[cfg(feature = "vulkan")]
+use wprs_protocol::serialization::VideoCodec;
 use wprs_protocol::serialization::geometry::Rectangle;
 use wprs_protocol::serialization::wayland::BufferFormat;
 use wprs_protocol::serialization::wayland::BufferMetadata;
@@ -240,12 +244,13 @@ use crate::proto_conv::WlSurfaceIdExt;
 use crate::server::PendingDamage;
 use crate::server::WprsServerState;
 #[cfg(feature = "vulkan")]
-use crate::server::vulkan::VulkanComputeContext;
-#[cfg(feature = "vulkan")]
+use crate::server::smithay_handlers::color_representation::Nv12ColorRepresentation;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::GpuTileHashKey;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::VramCacheDelta;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanComputeContext;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::VulkanComputeEngine;
 #[cfg(feature = "vulkan")]
@@ -253,11 +258,19 @@ use crate::server::vulkan::VulkanDirtyFrame;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::VulkanFrameOutcome;
 #[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanVideoEncodeRequest;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanVideoProcessOutcome;
+#[cfg(feature = "vulkan")]
 use crate::server::vulkan::abi::apply_vulkan_frame_in_place;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::abi::build_pixels_from_vulkan_patches;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::pipeline::VulkanProcessError;
+#[cfg(feature = "vulkan")]
+use crate::video::tracker::HwVideoEncodeLimits;
+#[cfg(feature = "vulkan")]
+use crate::video::tracker::PendingVideoRefresh;
 
 /// Pixel rectangle in buffer coordinates selected for GLES readback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -498,6 +511,15 @@ pub(crate) fn validate_dmabuf_import_strict(
         validate_dmabuf_import_params(size.w, size.h, num_planes, format_supported, target_format)?;
 
     let height_u32 = size.h as u32;
+    let width_u32 = size.w as u32;
+    let is_nv12 = format.code == Fourcc::Nv12;
+    if is_nv12 && (!width_u32.is_multiple_of(2) || !height_u32.is_multiple_of(2)) {
+        bail!(
+            "dmabuf import rejected: NV12 requires even dimensions (got {}x{}).",
+            size.w,
+            size.h
+        );
+    }
     let is_linear = format.modifier == Modifier::Linear;
     let handles: Vec<BorrowedFd<'_>> = dmabuf.handles().collect();
     let offsets: Vec<u32> = dmabuf.offsets().collect();
@@ -517,12 +539,17 @@ pub(crate) fn validate_dmabuf_import_strict(
         if stride == 0 {
             bail!("dmabuf import rejected: plane {idx} has stride 0.");
         }
+        let plane_height = if is_nv12 && idx == 1 {
+            height_u32 / 2
+        } else {
+            height_u32
+        };
         stride
-            .checked_mul(height_u32)
+            .checked_mul(plane_height)
             .and_then(|bytes| bytes.checked_add(offset))
             .with_context(loc!(), || {
                 format!(
-                    "dmabuf import rejected: plane {idx} size overflow (offset={offset}, stride={stride}, height={height_u32})."
+                    "dmabuf import rejected: plane {idx} size overflow (offset={offset}, stride={stride}, height={plane_height})."
                 )
             })?;
         if idx == 0 {
@@ -533,9 +560,13 @@ pub(crate) fn validate_dmabuf_import_strict(
                 num_planes,
                 stride,
             )?;
+        } else if is_linear && is_nv12 && idx == 1 && stride < width_u32 {
+            bail!(
+                "dmabuf import rejected: linear NV12 UV plane stride {stride} < width {width_u32}."
+            );
         }
         #[cfg(target_os = "linux")]
-        validate_dmabuf_plane_fd(handles[idx], idx, offset, stride, height_u32, is_linear)?;
+        validate_dmabuf_plane_fd(handles[idx], idx, offset, stride, plane_height, is_linear)?;
     }
 
     Ok(metadata)
@@ -2020,6 +2051,8 @@ impl Drop for HeldBufferRelease {
 pub(crate) struct PendingDmabufCommit {
     pub(crate) dmabuf: Dmabuf,
     pub(crate) metadata: BufferMetadata,
+    #[cfg(feature = "vulkan")]
+    pub(crate) nv12_color: Option<Nv12ColorRepresentation>,
     pub(crate) acquire_point: Option<WprsSyncobjPoint>,
     pub(crate) release: HeldBufferRelease,
 }
@@ -2062,6 +2095,13 @@ pub(crate) struct SurfaceDmabufState {
     /// requiring a full VRAM `ReadbackShadow` before resuming incremental diffs.
     #[cfg(feature = "vulkan")]
     pub(crate) vulkan_shadow_desynced: bool,
+    /// Weak reference to the latest DMA-BUF encoded via an `F11` direct-sampled
+    /// or `20.7.A` direct-`NV12` hardware video fast path (bypassing VRAM
+    /// shadow), used for best-effort lossless idle/reconnect readback without
+    /// starving `wl_buffer.release()`.
+    #[cfg(feature = "vulkan")]
+    pub(crate) last_direct_video_dmabuf:
+        Option<(WeakDmabuf, BufferMetadata, Option<Nv12ColorRepresentation>)>,
     /// Active `"wprsd-gl-readback"` job ID for this surface, if any.
     pub(crate) readback_in_flight: Option<u64>,
     /// Whether this surface has ever dispatched a hardware readback since the
@@ -2095,6 +2135,7 @@ impl SurfaceDmabufState {
         {
             self.vulkan_shadow_meta = None;
             self.vulkan_shadow_desynced = false;
+            self.last_direct_video_dmabuf = None;
         }
         self.readback_in_flight = None;
         self.pending_dmabuf = None;
@@ -2119,6 +2160,7 @@ impl SurfaceDmabufState {
         {
             self.vulkan_shadow_meta = None;
             self.vulkan_shadow_desynced = false;
+            self.last_direct_video_dmabuf = None;
         }
         self.readback_in_flight = None;
         self.pending_dmabuf = None;
@@ -2181,6 +2223,7 @@ impl SurfaceDmabufState {
         {
             self.vulkan_shadow_meta = None;
             self.vulkan_shadow_desynced = false;
+            self.last_direct_video_dmabuf = None;
         }
         match self.cpu_backing.as_mut() {
             Some(backing) => backing.apply_readback(metadata, rect, pixels, compressor)?,
@@ -2214,6 +2257,7 @@ impl SurfaceDmabufState {
         }
         self.cpu_backing = None;
         self.vulkan_shadow_meta = Some(metadata);
+        self.last_direct_video_dmabuf = None;
         true
     }
 
@@ -2234,6 +2278,7 @@ impl SurfaceDmabufState {
         {
             self.vulkan_shadow_meta = None;
             self.vulkan_shadow_desynced = false;
+            self.last_direct_video_dmabuf = None;
         }
         self.readback_damage.mark_full();
         true
@@ -3791,6 +3836,20 @@ pub(crate) enum DmabufReadbackPayload {
     VulkanShadowRects {
         rects: Vec<(DmabufReadRect, Vec<u8>)>,
     },
+    /// Headless Vulkan compute diff + zero-copy VRAM hardware video encode
+    /// (plus optional strictly-disjoint outside lossless overlay patches).
+    #[cfg(feature = "vulkan")]
+    VulkanVideo {
+        request: VulkanVideoEncodeRequest,
+        outcome: VulkanVideoProcessOutcome,
+    },
+    /// Direct lossless region readback from a surface's existing VRAM shadow
+    /// image for idle lossless `speshka` refresh after hardware video pauses.
+    #[cfg(feature = "vulkan")]
+    VulkanShadowRegion {
+        region: PendingVideoRefresh,
+        frame: VulkanDirtyFrame,
+    },
 }
 
 #[cfg(feature = "vulkan")]
@@ -3828,6 +3887,10 @@ pub(crate) struct DmabufReadbackJob {
     pub(crate) require_lossless: bool,
     #[cfg(feature = "vulkan")]
     pub(crate) release_point: SignalSyncobjOnDrop,
+    #[cfg(feature = "vulkan")]
+    pub(crate) nv12_color: Option<Nv12ColorRepresentation>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) video_request: Option<VulkanVideoEncodeRequest>,
 }
 
 /// Completed readback result sent from `"wprsd-gl-readback"` back to `wprsd`'s
@@ -3851,6 +3914,12 @@ pub(crate) struct DmabufReadbackDone {
 pub(crate) struct InFlightDmabufReadback {
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) _release: Option<HeldBufferRelease>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) weak_dmabuf: Option<WeakDmabuf>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) nv12_color: Option<Nv12ColorRepresentation>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) idle_video_refresh_finish: bool,
 }
 
 #[cfg(feature = "dmabuf")]
@@ -3862,6 +3931,14 @@ enum DmabufWorkerCommand {
         surface_id: WlSurfaceId,
         generation: u64,
         metadata: BufferMetadata,
+    },
+    #[cfg(feature = "vulkan")]
+    ReadbackShadowRegion {
+        job_id: u64,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        metadata: BufferMetadata,
+        region: PendingVideoRefresh,
     },
     #[cfg(feature = "vulkan")]
     ReadbackShadowRects {
@@ -3881,6 +3958,8 @@ enum DmabufWorkerCommand {
         enabled: bool,
     },
     #[cfg(feature = "vulkan")]
+    DropVideoSession(WlSurfaceId),
+    #[cfg(feature = "vulkan")]
     DestroySurface(WlSurfaceId),
     #[cfg(feature = "vulkan")]
     DestroyBuffer(WeakDmabuf),
@@ -3895,6 +3974,12 @@ struct WorkerInitInfo {
     vulkan_staging_cached: bool,
     #[cfg(feature = "vulkan")]
     vulkan_high_priority: bool,
+    #[cfg(feature = "vulkan")]
+    vulkan_video_high_priority: bool,
+    #[cfg(feature = "vulkan")]
+    vulkan_video_encode_codecs: Vec<(VideoCodec, HwVideoEncodeLimits)>,
+    #[cfg(feature = "vulkan")]
+    vulkan_nv12_modifiers: Vec<Modifier>,
 }
 
 #[cfg(feature = "dmabuf")]
@@ -3993,14 +4078,31 @@ impl DmabufReadbackWorker {
                 };
 
                 #[cfg(feature = "vulkan")]
+                let vulkan_nv12_modifiers = vulkan_engine
+                    .as_mut()
+                    .map(VulkanComputeEngine::query_supported_nv12_modifiers)
+                    .unwrap_or_default();
+
+                #[cfg(feature = "vulkan")]
                 let formats = if let Some(vk) = vulkan_engine.as_mut() {
                     let filtered = filter_vulkan_dmabuf_formats(&gles_formats, |fourcc, modifier| {
                         vk.supports_dmabuf_format_modifier(fourcc, modifier)
                     });
-                    if filtered.iter().next().is_some() {
+                    let base = if filtered.iter().next().is_some() {
                         filtered
                     } else {
                         gles_formats
+                    };
+                    if vulkan_nv12_modifiers.is_empty() {
+                        base
+                    } else {
+                        base.iter()
+                            .copied()
+                            .chain(vulkan_nv12_modifiers.iter().map(|&modifier| Format {
+                                code: Fourcc::Nv12,
+                                modifier,
+                            }))
+                            .collect()
                     }
                 } else {
                     gles_formats
@@ -4022,6 +4124,25 @@ impl DmabufReadbackWorker {
                     vulkan_high_priority: vulkan_engine
                         .as_ref()
                         .is_some_and(VulkanComputeEngine::high_priority_queue),
+                    #[cfg(feature = "vulkan")]
+                    vulkan_video_high_priority: vulkan_engine
+                        .as_ref()
+                        .is_some_and(VulkanComputeEngine::high_priority_video_queue),
+                    #[cfg(feature = "vulkan")]
+                    vulkan_video_encode_codecs: vulkan_engine
+                        .as_ref()
+                        .map(|e| {
+                            e.hw_video_encode_codecs()
+                                .iter()
+                                .filter_map(|&codec| {
+                                    e.hw_video_codec_caps(codec)
+                                        .map(|caps| (codec, caps.tracker_limits()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    #[cfg(feature = "vulkan")]
+                    vulkan_nv12_modifiers,
                 };
                 if init_tx.send(Ok(init_info)).is_err() {
                     return;
@@ -4064,25 +4185,47 @@ impl DmabufReadbackWorker {
                                     acquire_point = None;
                                 }
                                 let mut vk_buf = recycler.take();
-                                let res = vk.process_dmabuf(
-                                    job.surface_id,
-                                    job.generation,
-                                    &job.dmabuf,
-                                    job.metadata.format,
-                                    job.force_full,
-                                    job.damage_rects.as_deref(),
-                                    &mut acquire_sync_fd,
-                                    &mut release_guard.0,
-                                    job.require_lossless,
-                                    &mut vk_buf,
-                                );
+                                let res = if let Some(video_req) = job.video_request {
+                                    vk.process_dmabuf_video(
+                                        job.surface_id,
+                                        job.generation,
+                                        &job.dmabuf,
+                                        job.metadata.format,
+                                        job.nv12_color,
+                                        job.force_full,
+                                        job.damage_rects.as_deref(),
+                                        &mut acquire_sync_fd,
+                                        &mut release_guard.0,
+                                        video_req,
+                                        &mut vk_buf,
+                                    )
+                                    .map(|outcome| DmabufReadbackPayload::VulkanVideo {
+                                        request: video_req,
+                                        outcome,
+                                    })
+                                } else {
+                                    vk.process_dmabuf(
+                                        job.surface_id,
+                                        job.generation,
+                                        &job.dmabuf,
+                                        job.metadata.format,
+                                        job.nv12_color,
+                                        job.force_full,
+                                        job.damage_rects.as_deref(),
+                                        &mut acquire_sync_fd,
+                                        &mut release_guard.0,
+                                        job.require_lossless,
+                                        &mut vk_buf,
+                                    )
+                                    .map(DmabufReadbackPayload::Vulkan)
+                                };
                                 match res {
-                                    Ok(outcome) => {
-                                        if matches!(outcome, VulkanFrameOutcome::Unchanged) {
+                                    Ok(payload) => {
+                                        if vk_buf.capacity() > 0 {
                                             recycler.put(vk_buf, Instant::now());
                                         }
                                         acquire_point = None;
-                                        Some(Ok(DmabufReadbackPayload::Vulkan(outcome)))
+                                        Some(Ok(payload))
                                     },
                                     Err(VulkanProcessError {
                                         fallback_allowed,
@@ -4107,9 +4250,9 @@ impl DmabufReadbackWorker {
                                             vk.destroy_surface(job.surface_id);
                                         }
                                         // Never fall back to GLES once Vulkan already signaled
-                                        // `release_point` (`VK7`): the client may already be
-                                        // overwriting the DMA-BUF.
-                                        if fallback_allowed {
+                                        // `release_point` (`VK7`) or for `Fourcc::Nv12` (GLES
+                                        // lacks YUV matrix/range hints).
+                                        if fallback_allowed && job.dmabuf.format().code != Fourcc::Nv12 {
                                             None
                                         } else {
                                             Some(Err(error))
@@ -4120,7 +4263,13 @@ impl DmabufReadbackWorker {
                                 if let Some(vk) = vulkan_engine.as_mut() {
                                     vk.destroy_surface(job.surface_id);
                                 }
-                                None
+                                if job.dmabuf.format().code == Fourcc::Nv12 {
+                                    Some(Err(anyhow!(
+                                        "NV12 DMA-BUF readback requires an active Vulkan compute engine."
+                                    )))
+                                } else {
+                                    None
+                                }
                             };
 
                             #[cfg(not(feature = "vulkan"))]
@@ -4266,6 +4415,69 @@ impl DmabufReadbackWorker {
                         DmabufWorkerCommand::ResetTileCacheMirror { new_key, enabled } => {
                             if let Some(vk) = vulkan_engine.as_mut() {
                                 vk.reset_tile_cache_mirror(new_key, enabled);
+                            }
+                        },
+                        #[cfg(feature = "vulkan")]
+                        DmabufWorkerCommand::ReadbackShadowRegion {
+                            job_id,
+                            surface_id,
+                            generation,
+                            metadata,
+                            region,
+                        } => {
+                            let mut buf = recycler.take();
+                            let payload = if let Some(vk) = vulkan_engine.as_mut() {
+                                match vk.readback_shadow_region(
+                                    surface_id,
+                                    metadata.width as u32,
+                                    metadata.height as u32,
+                                    metadata.format,
+                                    region,
+                                    &mut buf,
+                                ) {
+                                    Ok(frame) => {
+                                        if buf.capacity() > 0 {
+                                            recycler.put(buf, Instant::now());
+                                        }
+                                        Ok(DmabufReadbackPayload::VulkanShadowRegion {
+                                            region,
+                                            frame,
+                                        })
+                                    },
+                                    Err(err) => {
+                                        recycler.put(buf, Instant::now());
+                                        if vk.is_poisoned() {
+                                            warn!(
+                                                ?err,
+                                                surface = surface_id.0,
+                                                "Vulkan compute engine poisoned during VRAM shadow region readback; disabling Vulkan backend."
+                                            );
+                                            vulkan_engine = None;
+                                        }
+                                        Err(err)
+                                    },
+                                }
+                            } else {
+                                recycler.put(buf, Instant::now());
+                                Err(anyhow!(
+                                    "Vulkan compute engine unavailable for VRAM shadow region readback."
+                                ))
+                            };
+                            let done = DmabufReadbackDone {
+                                job_id,
+                                surface_id,
+                                generation,
+                                metadata,
+                                payload,
+                            };
+                            if done_tx.send(done).is_err() {
+                                break;
+                            }
+                        },
+                        #[cfg(feature = "vulkan")]
+                        DmabufWorkerCommand::DropVideoSession(surface_id) => {
+                            if let Some(vk) = vulkan_engine.as_mut() {
+                                vk.drop_video_session(surface_id);
                             }
                         },
                         #[cfg(feature = "vulkan")]
@@ -4693,6 +4905,31 @@ where
     Err(last_err.unwrap_or_else(|| anyhow!("No hardware DRM render node candidates available.")))
 }
 
+/// Builds a per-surface `zwp_linux_dmabuf_feedback_v1` that places Vulkan-
+/// importable `Fourcc::Nv12` modifiers in a top preference tranche above the
+/// default fallback table (`20.7.A`).
+#[cfg(feature = "vulkan")]
+pub(crate) fn build_nv12_preference_feedback(
+    main_device: libc::dev_t,
+    supported_formats: &FormatSet,
+    nv12_modifiers: &[Modifier],
+) -> Option<DmabufFeedback> {
+    if nv12_modifiers.is_empty() {
+        return None;
+    }
+    let nv12_formats: Vec<Format> = nv12_modifiers
+        .iter()
+        .map(|&modifier| Format {
+            code: Fourcc::Nv12,
+            modifier,
+        })
+        .collect();
+    DmabufFeedbackBuilder::new(main_device, supported_formats.clone())
+        .add_preference_tranche(main_device, TrancheFlags::Sampling, nv12_formats, 3..=6)
+        .build()
+        .ok()
+}
+
 /// Active Linux DMA-BUF + explicit DRM syncobj + worker-thread GLES/Vulkan
 /// readback backend owned by [`WprsServerState`].
 #[cfg(feature = "dmabuf")]
@@ -4705,6 +4942,10 @@ pub(crate) struct DmabufBackend {
     pub(crate) drm_syncobj_state: Option<WprsSyncobjState>,
     #[cfg(feature = "vulkan")]
     vulkan_active: bool,
+    #[cfg(feature = "vulkan")]
+    hw_video_encode_codecs: Vec<(VideoCodec, HwVideoEncodeLimits)>,
+    #[cfg(feature = "vulkan")]
+    nv12_video_feedback: Option<DmabufFeedback>,
     readback_recycler: ReadbackBufferRecycler,
     worker: DmabufReadbackWorker,
 }
@@ -4773,6 +5014,28 @@ impl DmabufBackend {
 
         #[cfg(feature = "vulkan")]
         let vulkan_active = init_info.vulkan_device_name.is_some();
+        #[cfg(feature = "vulkan")]
+        let hw_video_encode_codecs = init_info.vulkan_video_encode_codecs;
+        #[cfg(feature = "vulkan")]
+        let nv12_video_feedback = if vulkan_active && !hw_video_encode_codecs.is_empty() {
+            build_nv12_preference_feedback(
+                main_device,
+                &supported_formats,
+                &init_info.vulkan_nv12_modifiers,
+            )
+        } else {
+            None
+        };
+        #[cfg(feature = "vulkan")]
+        let vulkan_video_summary = if hw_video_encode_codecs.is_empty() {
+            "disabled".to_string()
+        } else {
+            hw_video_encode_codecs
+                .iter()
+                .map(|(codec, _)| codec.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
 
         #[cfg(feature = "vulkan")]
         info!(
@@ -4782,6 +5045,9 @@ impl DmabufBackend {
             vulkan_compute = init_info.vulkan_device_name.as_deref().unwrap_or("disabled"),
             vulkan_staging_cached = init_info.vulkan_staging_cached,
             vulkan_high_priority = init_info.vulkan_high_priority,
+            vulkan_video_high_priority = init_info.vulkan_video_high_priority,
+            vulkan_video_encode = %vulkan_video_summary,
+            vulkan_nv12_modifiers = init_info.vulkan_nv12_modifiers.len(),
             "Initialized Linux DMA-BUF readback backend."
         );
         #[cfg(not(feature = "vulkan"))]
@@ -4801,6 +5067,10 @@ impl DmabufBackend {
             drm_syncobj_state,
             #[cfg(feature = "vulkan")]
             vulkan_active,
+            #[cfg(feature = "vulkan")]
+            hw_video_encode_codecs,
+            #[cfg(feature = "vulkan")]
+            nv12_video_feedback,
             readback_recycler,
             worker,
         })
@@ -4816,6 +5086,52 @@ impl DmabufBackend {
         {
             false
         }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[inline]
+    pub(crate) fn hw_video_encode_codecs(&self) -> &[(VideoCodec, HwVideoEncodeLimits)] {
+        &self.hw_video_encode_codecs
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[inline]
+    pub(crate) fn nv12_video_feedback(&self) -> Option<&DmabufFeedback> {
+        self.nv12_video_feedback.as_ref()
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn notify_video_session_dropped(&self, surface_id: WlSurfaceId) {
+        if self.vulkan_active && !self.hw_video_encode_codecs.is_empty() {
+            self.worker
+                .send_control(DmabufWorkerCommand::DropVideoSession(surface_id));
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enqueue_vulkan_shadow_region_readback(
+        &self,
+        job_id: u64,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        metadata: BufferMetadata,
+        region: PendingVideoRefresh,
+    ) -> Result<()> {
+        if !self.vulkan_active {
+            bail!("Vulkan compute backend is not active for VRAM shadow region readback.");
+        }
+        self.worker
+            .cmd_tx
+            .as_ref()
+            .context(loc!(), "wprsd-gl-readback channel is closed.")?
+            .send(DmabufWorkerCommand::ReadbackShadowRegion {
+                job_id,
+                surface_id,
+                generation,
+                metadata,
+                region,
+            })
+            .map_err(|_| anyhow!("wprsd-gl-readback worker thread stopped unexpectedly."))
     }
 
     #[cfg(feature = "vulkan")]

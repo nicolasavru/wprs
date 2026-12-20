@@ -992,6 +992,12 @@ fn decode_video_frame(
                 },
             }
         },
+        VideoCodec::H264 | VideoCodec::H265 => {
+            return Err(DecodeError::Resync(anyhow!(
+                "Received unnegotiated {:?} VideoFrame; this wprsc build only supports AV1 decoding.",
+                video_frame.codec
+            )));
+        },
     };
 
     let mut buffer = if has_matching_prev {
@@ -1188,6 +1194,10 @@ fn decode_video_frame(
     match video_frame.codec {
         VideoCodec::Av1 => Err(DecodeError::Resync(anyhow!(
             "Received unexpected AV1 VideoFrame, but this wprsc build does not include the `av1` feature."
+        ))),
+        VideoCodec::H264 | VideoCodec::H265 => Err(DecodeError::Resync(anyhow!(
+            "Received unnegotiated {:?} VideoFrame; this wprsc build does not support hardware video decoding.",
+            video_frame.codec
         ))),
     }
 }

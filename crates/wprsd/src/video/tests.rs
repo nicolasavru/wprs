@@ -255,6 +255,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 now: t0 + frame_dt * i,
             },
             fast_localhost,
+            None,
         );
         assert!(!entered);
     }
@@ -279,6 +280,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 now: t0 + frame_dt * i,
             },
             wan_link,
+            None,
         ));
     }
     assert!(!tracker.is_active());
@@ -305,6 +307,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 now: t0 + frame_dt * i,
             },
             wan_link,
+            None,
         ));
     }
     assert!(!tracker.observe_speshka_frame(
@@ -324,6 +327,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
             now: t0 + frame_dt * 3,
         },
         wan_link,
+        None,
     ));
     assert!(!tracker.is_active());
 
@@ -346,6 +350,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 now: t0 + frame_dt * (10 + i),
             },
             wan_link,
+            None,
         ));
     }
     assert!(!tracker.is_active());
@@ -374,6 +379,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 now: t0 + frame_dt * (20 + i),
             },
             wan_link,
+            None,
         );
         if i < 3 {
             assert!(!entered);
@@ -390,6 +396,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
         360,
         true,
         wan_link,
+        None,
     ));
     assert!(!tracker.is_active());
 }
@@ -447,6 +454,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
                 now: t0 + Duration::from_millis(33 * i),
             },
             link_fast,
+            None,
         );
     }
     assert!(tracker.is_active());
@@ -464,6 +472,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
         },
         link_fast,
         t0 + Duration::from_millis(66),
+        None,
     );
     assert!(matches!(
         d0,
@@ -485,6 +494,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
             2160,
             Duration::from_millis(25),
             t0 + Duration::from_millis(100 + 33 * i),
+            None,
         );
     }
     assert!(tracker.is_downscaled());
@@ -500,6 +510,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
         },
         link_fast,
         t0 + Duration::from_millis(220),
+        None,
     );
     assert!(matches!(
         d1,
@@ -520,6 +531,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
             2160,
             Duration::from_millis(3),
             t0 + Duration::from_millis(250 + 33 * i),
+            None,
         );
     }
     assert!(tracker.is_downscaled());
@@ -533,6 +545,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
             2160,
             Duration::from_millis(3),
             t0 + Duration::from_secs(6) + Duration::from_millis(33 * i),
+            None,
         );
     }
     assert!(!tracker.is_downscaled());
@@ -576,6 +589,7 @@ fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downs
                 now: t0 + Duration::from_millis(33 * i),
             },
             link,
+            None,
         );
     }
     assert!(tracker.is_active());
@@ -593,6 +607,7 @@ fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downs
         },
         link,
         t_dispatch,
+        None,
     );
     assert!(matches!(
         decision,
@@ -610,7 +625,15 @@ fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downs
     // `can_downscale_2x` is false, so idle refresh is not immediately due.
     let encode_dur = Duration::from_millis(750);
     let t_done = t_dispatch + encode_dur;
-    tracker.record_encode_duration(&cfg, VideoPolicy::AutoHybrid, 384, 256, encode_dur, t_done);
+    tracker.record_encode_duration(
+        &cfg,
+        VideoPolicy::AutoHybrid,
+        384,
+        256,
+        encode_dur,
+        t_done,
+        None,
+    );
     assert!(!tracker.is_downscaled());
     assert_eq!(tracker.last_video_frame_at(), Some(t_done));
     assert_eq!(
@@ -627,6 +650,7 @@ fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downs
         256,
         encode_dur,
         t_done + Duration::from_secs(2),
+        None,
     );
     assert_eq!(tracker.last_video_frame_at(), Some(t_done));
 }
@@ -667,6 +691,7 @@ fn test_video_tracker_note_frame_acked_advances_idle_deadline() {
             now: t0,
         },
         link,
+        None,
     ));
     let t_dispatch = t0 + Duration::from_millis(16);
     assert!(matches!(
@@ -681,6 +706,7 @@ fn test_video_tracker_note_frame_acked_advances_idle_deadline() {
             },
             link,
             t_dispatch,
+            None,
         ),
         ActiveVideoDecision::Encode { .. }
     ));
@@ -762,6 +788,7 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
                 now: t0 + dt * i,
             },
             link,
+            None,
         );
         assert_eq!(entered, i == 3);
     }
@@ -788,6 +815,7 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
         },
         link,
         t0 + dt * 4,
+        None,
     );
     assert!(matches!(
         d0,
@@ -840,6 +868,7 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
                 now: t0 + dt * i,
             },
             link,
+            None,
         );
     }
     assert_eq!(
@@ -864,7 +893,7 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
     let br_tiles = rect_grid_tiles(5, 4, 4, 3);
     let mut got = None;
     for i in 0..4u32 {
-        got = sub.observe(&cfg, 1025, 769, &br_tiles, t0 + dt * i);
+        got = sub.observe(&cfg, 1025, 769, &br_tiles, t0 + dt * i, None);
     }
     assert_eq!(
         got,
@@ -882,7 +911,7 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
     two_clusters.extend(rect_grid_tiles(4, 2, 4, 3)); // 512x384 (larger)
     let mut picked = None;
     for i in 0..4u32 {
-        picked = multi.observe(&cfg, 1920, 1080, &two_clusters, t0 + dt * i);
+        picked = multi.observe(&cfg, 1920, 1080, &two_clusters, t0 + dt * i, None);
     }
     assert_eq!(
         picked,
@@ -916,6 +945,7 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
                 now: t0 + dt * i,
             },
             link,
+            None,
         ));
     }
     assert!(!noise.is_active());
@@ -925,12 +955,12 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
     let fixed = rect_grid_tiles(1, 1, 3, 2);
     for i in 0..3u32 {
         assert_eq!(
-            resize_sub.observe(&cfg, 1920, 1080, &fixed, t0 + dt * i),
+            resize_sub.observe(&cfg, 1920, 1080, &fixed, t0 + dt * i, None),
             None
         );
     }
     assert_eq!(
-        resize_sub.observe(&cfg, 1920, 1200, &fixed, t0 + dt * 3),
+        resize_sub.observe(&cfg, 1920, 1200, &fixed, t0 + dt * 3, None),
         None
     );
 
@@ -954,6 +984,7 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
                 now: t0 + dt * i,
             },
             link,
+            None,
         ));
     }
     assert!(!scroll_tracker.observe_speshka_frame(
@@ -973,6 +1004,7 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
             now: t0 + dt * 3,
         },
         link,
+        None,
     ));
     assert!(scroll_tracker.is_empty());
 
@@ -998,6 +1030,7 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
                 now: t0 + dt * i,
             },
             link,
+            None,
         );
     }
     assert_eq!(
@@ -1227,7 +1260,7 @@ fn test_video_abr_fps_scaling_max_in_flight_pli_and_resize_settle() {
         dirty_photo_tiles: &[],
         now,
     };
-    assert!(tracker.observe_speshka_frame(&fast_cfg, make_obs(640, 360, t0), link_mid));
+    assert!(tracker.observe_speshka_frame(&fast_cfg, make_obs(640, 360, t0), link_mid, None));
     assert!(matches!(
         tracker.evaluate_active_snapshot(
             &fast_cfg,
@@ -1240,6 +1273,7 @@ fn test_video_abr_fps_scaling_max_in_flight_pli_and_resize_settle() {
             },
             link_mid,
             t0,
+            None,
         ),
         ActiveVideoDecision::Encode {
             force_keyframe: true,
@@ -1258,6 +1292,7 @@ fn test_video_abr_fps_scaling_max_in_flight_pli_and_resize_settle() {
             },
             link_mid,
             t0 + Duration::from_millis(16),
+            None,
         ),
         ActiveVideoDecision::Encode {
             force_keyframe: false,
@@ -1277,6 +1312,7 @@ fn test_video_abr_fps_scaling_max_in_flight_pli_and_resize_settle() {
             },
             link_mid,
             t0 + Duration::from_millis(32),
+            None,
         ),
         ActiveVideoDecision::Encode {
             force_keyframe: true,
@@ -1299,24 +1335,27 @@ fn test_video_abr_fps_scaling_max_in_flight_pli_and_resize_settle() {
             },
             link_mid,
             t_resize,
+            None,
         ),
         ActiveVideoDecision::ExitToSpeshka
     );
     assert!(!tracker.is_active());
     assert!(!tracker.is_empty());
     let t_drag = t_resize + Duration::from_millis(100);
-    assert!(!tracker.observe_speshka_frame(&fast_cfg, make_obs(900, 700, t_drag), link_mid));
+    assert!(!tracker.observe_speshka_frame(&fast_cfg, make_obs(900, 700, t_drag), link_mid, None));
     // Still blocked 100 ms after the second resize (extended window).
     assert!(!tracker.observe_speshka_frame(
         &fast_cfg,
         make_obs(900, 700, t_drag + Duration::from_millis(100)),
         link_mid,
+        None,
     ));
     // Re-enters once `VIDEO_RESIZE_SETTLE` passes after `t_drag`.
     assert!(tracker.observe_speshka_frame(
         &fast_cfg,
         make_obs(900, 700, t_drag + VIDEO_RESIZE_SETTLE),
         link_mid,
+        None,
     ));
 }
 
@@ -1523,6 +1562,7 @@ fn test_ski_rental_entry_scroll_veto_and_game_idle_refresh() {
                 now: t0 + Duration::from_millis(i * 16),
             },
             link,
+            None,
         ));
     }
 
@@ -1555,6 +1595,7 @@ fn test_ski_rental_entry_scroll_veto_and_game_idle_refresh() {
                 now: t0 + Duration::from_millis(i * 16),
             },
             link,
+            None,
         ));
     }
     let mut panning_movie = VideoModeTracker::default();
@@ -1575,6 +1616,7 @@ fn test_ski_rental_entry_scroll_veto_and_game_idle_refresh() {
             now: t0,
         },
         link,
+        None,
     ));
     assert!(panning_movie.observe_speshka_frame(
         &cfg,
@@ -1593,6 +1635,7 @@ fn test_ski_rental_entry_scroll_veto_and_game_idle_refresh() {
             now: t0 + Duration::from_millis(16),
         },
         link,
+        None,
     ));
 
     // 3. `ContentType::Game` enters in 1 frame when `wire_bytes - c_av1 >= B/2`,
@@ -1615,6 +1658,7 @@ fn test_ski_rental_entry_scroll_veto_and_game_idle_refresh() {
             now: t0,
         },
         link,
+        None,
     ));
     let _ = game.evaluate_active_snapshot(
         &cfg,
@@ -1627,6 +1671,7 @@ fn test_ski_rental_entry_scroll_veto_and_game_idle_refresh() {
         },
         link,
         t0,
+        None,
     );
     assert_eq!(game.idle_lossless_refresh_due_at(&cfg), None);
     game.set_content_type(ContentType::Video);
@@ -1668,30 +1713,35 @@ fn test_video_tracker_full_av1_bypasses_content_and_link_gates() {
         VideoPolicy::FullAv1,
         MIN_FULL_AV1_DIM - 1,
         64,
+        None,
     ));
     assert!(!video_geometry_eligible(
         &cfg,
         VideoPolicy::FullAv1,
         64,
         MIN_FULL_AV1_DIM - 1,
+        None,
     ));
     assert!(video_geometry_eligible(
         &cfg,
         VideoPolicy::FullAv1,
         MIN_FULL_AV1_DIM,
         MIN_FULL_AV1_DIM,
+        None,
     ));
     assert!(!video_geometry_eligible(
         &cfg,
         VideoPolicy::FullAv1,
         MAX_VIDEO_ENCODED_WIDTH + 1,
         64,
+        None,
     ));
     assert!(!video_geometry_eligible(
         &cfg,
         VideoPolicy::FullAv1,
         64,
         MAX_VIDEO_ENCODED_HEIGHT + 1,
+        None,
     ));
 
     let t0 = Instant::now();
@@ -1705,6 +1755,7 @@ fn test_video_tracker_full_av1_bypasses_content_and_link_gates() {
         64,
         true,
         fast_localhost,
+        None,
     ));
 
     // Unchanged commit before activation stays inactive and returns Unchanged.
@@ -1720,6 +1771,7 @@ fn test_video_tracker_full_av1_bypasses_content_and_link_gates() {
             },
             fast_localhost,
             t0,
+            None,
         ),
         ActiveVideoDecision::Unchanged
     );
@@ -1737,6 +1789,7 @@ fn test_video_tracker_full_av1_bypasses_content_and_link_gates() {
         },
         fast_localhost,
         t0 + Duration::from_millis(16),
+        None,
     );
     assert!(matches!(
         d1,
@@ -1766,6 +1819,7 @@ fn test_video_tracker_full_av1_bypasses_content_and_link_gates() {
             600,
             true,
             fast_localhost,
+            None,
         ));
         let d = tracker.evaluate_active_snapshot(
             &cfg,
@@ -1778,6 +1832,7 @@ fn test_video_tracker_full_av1_bypasses_content_and_link_gates() {
             },
             fast_localhost,
             t0 + Duration::from_millis(16 * u64::from(i + 1)),
+            None,
         );
         assert!(matches!(
             d,
@@ -1801,6 +1856,7 @@ fn test_video_tracker_full_av1_bypasses_content_and_link_gates() {
             },
             fast_localhost,
             t0 + Duration::from_secs(1),
+            None,
         ),
         ActiveVideoDecision::ExitToSpeshka
     );
@@ -1821,6 +1877,7 @@ fn test_video_tracker_full_av1_bypasses_content_and_link_gates() {
         },
         fast_localhost,
         t0 + Duration::from_secs(2),
+        None,
     );
     assert!(matches!(
         d_back,
@@ -1839,6 +1896,7 @@ fn test_video_tracker_full_av1_bypasses_content_and_link_gates() {
         48,
         false,
         fast_localhost,
+        None,
     ));
     assert!(!tracker.is_active());
 
@@ -2009,4 +2067,301 @@ fn test_av1_encoder_pool_caps_eviction_hysteresis_and_memory_budget() {
     ));
     assert_eq!(mem_pool.active_count(), 1);
     assert!(mem_pool.contains(s1));
+}
+
+#[test]
+fn test_video_codec_negotiation_and_priority_ordering() {
+    use wprs_protocol::serialization::VideoCodec;
+
+    use crate::video::negotiate_video_codecs;
+    use crate::video::select_hw_video_codec;
+    use crate::video::select_preferred_video_codec;
+    use crate::video::server_video_codecs;
+
+    let server_hw_all = server_video_codecs(&[VideoCodec::H264, VideoCodec::Av1, VideoCodec::H265]);
+    assert_eq!(
+        server_hw_all,
+        vec![VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264]
+    );
+    // H.264 / H.265 are never advertised without hardware support.
+    let server_no_hw = server_video_codecs(&[]);
+    if cfg!(feature = "av1") {
+        assert_eq!(server_no_hw, vec![VideoCodec::Av1]);
+    } else {
+        assert!(server_no_hw.is_empty());
+    }
+
+    assert_eq!(
+        negotiate_video_codecs(
+            &[VideoCodec::H264, VideoCodec::Av1],
+            &[VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264],
+        ),
+        vec![VideoCodec::Av1, VideoCodec::H264]
+    );
+    assert_eq!(
+        select_preferred_video_codec(&[VideoCodec::H264, VideoCodec::H265]),
+        Some(VideoCodec::H265)
+    );
+    assert_eq!(
+        select_preferred_video_codec(&[VideoCodec::H264, VideoCodec::Av1]),
+        Some(VideoCodec::Av1)
+    );
+    assert_eq!(select_preferred_video_codec(&[]), None);
+
+    // HW codec selection picks highest-priority mutually negotiated HW codec
+    // and returns `None` (clean CPU SVT-AV1 fallback) when client only supports
+    // AV1 while GPU only has H265/H264.
+    assert_eq!(
+        select_hw_video_codec(
+            &[VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264],
+            &[VideoCodec::H264, VideoCodec::H265],
+        ),
+        Some(VideoCodec::H265)
+    );
+    assert_eq!(
+        select_hw_video_codec(&[VideoCodec::Av1], &[VideoCodec::H265, VideoCodec::H264]),
+        None
+    );
+}
+
+#[test]
+fn test_video_tracker_hw_encode_lifts_lan_and_resolution_gates_preserving_invariants() {
+    use crate::video::tracker::HwVideoEncodeLimits;
+    use crate::video::tracker::video_geometry_eligible;
+
+    let cfg = VideoModeConfig {
+        enabled: true,
+        enter_frames: 3,
+        min_fps: 15,
+        max_bandwidth_bps: 100_000_000,
+        max_encode_budget_ms: 16,
+        downscale_threshold_px: 1920 * 1080,
+        ..VideoModeConfig::default()
+    };
+    let fast_lan = LinkSnapshot {
+        estimated_bps: Some(2_500_000_000),
+        queue_delay: Duration::ZERO,
+        in_flight_frames: 0,
+        max_in_flight_frames: 0,
+        tier_idx: 0,
+        target_framerate_hz: 60,
+    };
+    let hw_4k_val = HwVideoEncodeLimits {
+        min_coded_width: 64,
+        min_coded_height: 64,
+        max_coded_width: 4096,
+        max_coded_height: 4096,
+    };
+    let hw_4k = Some(hw_4k_val);
+    let hw_1080p = Some(HwVideoEncodeLimits {
+        min_coded_width: 128,
+        min_coded_height: 128,
+        max_coded_width: 1920,
+        max_coded_height: 1080,
+    });
+
+    // 1. Hardware geometry limits enforce GPU min/max coded extents while
+    //    allowing native 4K up to `max_coded_width x max_coded_height`.
+    assert!(video_geometry_eligible(
+        &cfg,
+        VideoPolicy::AutoHybrid,
+        3840,
+        2160,
+        hw_4k,
+    ));
+    assert!(!video_geometry_eligible(
+        &cfg,
+        VideoPolicy::AutoHybrid,
+        3840,
+        2160,
+        hw_1080p,
+    ));
+    assert!(!video_geometry_eligible(
+        &cfg,
+        VideoPolicy::FullAv1,
+        64,
+        64,
+        hw_1080p,
+    ));
+    assert!(video_geometry_eligible(
+        &cfg,
+        VideoPolicy::FullAv1,
+        128,
+        128,
+        hw_1080p,
+    ));
+
+    let t0 = Instant::now();
+    let dt = Duration::from_millis(33);
+
+    // 2. On fast 2.5 Gbps LAN, CPU mode (`None`) skips AutoHybrid video mode,
+    //    whereas HW Vulkan Video (`hw_4k`) lifts the LAN bandwidth skip gate
+    //    and enters native 4K video mode!
+    let mut cpu_tracker = VideoModeTracker::default();
+    let mut hw_tracker = VideoModeTracker::default();
+    for i in 0..3u32 {
+        let obs = SpeshkaFrameObservation {
+            width: 3840,
+            height: 2160,
+            dirty_pixels: 3840 * 2160,
+            photo_pixels: 3840 * 2160,
+            wire_bytes: 512 * 1024,
+            had_copy_rects: false,
+            has_translucent_alpha: false,
+            scroll_inertia_active: false,
+            motion: None,
+            content_type: ContentType::None,
+            dirty_photo_tiles: &[],
+            now: t0 + dt * i,
+        };
+        assert!(!cpu_tracker.observe_speshka_frame(&cfg, obs, fast_lan, None));
+        let hw_entered = hw_tracker.observe_speshka_frame(&cfg, obs, fast_lan, hw_4k);
+        // Ski-Rental (`min_frames == 2` for `ContentType::None`) enters on frame 2 (`i == 1`).
+        assert_eq!(hw_entered, i == 1);
+    }
+    assert!(!cpu_tracker.is_active());
+    assert!(hw_tracker.is_active());
+    assert!(hw_tracker.should_stay_active_before_snapshot(
+        &cfg,
+        VideoPolicy::AutoHybrid,
+        3840,
+        2160,
+        false,
+        fast_lan,
+        hw_4k,
+    ));
+
+    // 3. Hardware 4K does NOT trigger CPU 2x downscale even if encode times
+    //    exceed `max_encode_budget_ms` (native 4K stays within `hw_4k` caps).
+    for i in 0..5u32 {
+        hw_tracker.record_encode_duration(
+            &cfg,
+            VideoPolicy::AutoHybrid,
+            3840,
+            2160,
+            Duration::from_millis(25),
+            t0 + Duration::from_millis(200 + 33 * u64::from(i)),
+            hw_4k,
+        );
+    }
+    assert!(!hw_tracker.is_downscaled());
+
+    // 4. `peek_hw_video_plan` + `record_hw_video_frame_sent` tracks native 4K
+    //    keyframes, inter frames (including `F11` `inside_dirty_pixels: None`),
+    //    `PendingVideoRefresh`, and low-motion exit.
+    let plan0 = hw_tracker
+        .peek_hw_video_plan(
+            &cfg,
+            VideoPolicy::AutoHybrid,
+            3840,
+            2160,
+            fast_lan,
+            hw_4k_val,
+        )
+        .expect("active HW surface must yield an encode plan");
+    assert_eq!(
+        plan0.dst_rect,
+        VideoRect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        }
+    );
+    assert_eq!((plan0.encoded_width, plan0.encoded_height), (3840, 2160));
+    assert!(!plan0.downscale_2x);
+    assert!(plan0.force_keyframe);
+    assert_eq!(plan0.region, ActiveVideoRegion::FullSurface);
+
+    assert!(!hw_tracker.record_hw_video_frame_sent(
+        &cfg,
+        VideoPolicy::AutoHybrid,
+        3840,
+        2160,
+        plan0.dst_rect,
+        plan0.encoded_width,
+        plan0.encoded_height,
+        plan0.target_bitrate_kbps,
+        None,
+        Duration::from_millis(3),
+        t0 + Duration::from_millis(400),
+        hw_4k_val,
+    ));
+    assert_eq!(
+        hw_tracker.pending_video_refresh(),
+        Some(PendingVideoRefresh::FullSurface)
+    );
+    let plan1 = hw_tracker
+        .peek_hw_video_plan(
+            &cfg,
+            VideoPolicy::AutoHybrid,
+            3840,
+            2160,
+            fast_lan,
+            hw_4k_val,
+        )
+        .expect("second active HW frame plan");
+    assert!(!plan1.force_keyframe);
+
+    // 5. Invariants remain enforced under HW encode:
+    //    - Scroll hint exits AutoHybrid immediately so CopyRect wins.
+    assert!(!hw_tracker.should_stay_active_before_snapshot(
+        &cfg,
+        VideoPolicy::AutoHybrid,
+        3840,
+        2160,
+        true,
+        fast_lan,
+        hw_4k,
+    ));
+    assert!(!hw_tracker.is_active());
+
+    //    - Translucent alpha still prevents AutoHybrid entry even with HW limits.
+    let mut trans_hw = VideoModeTracker::default();
+    for i in 0..5u32 {
+        assert!(!trans_hw.observe_speshka_frame(
+            &cfg,
+            SpeshkaFrameObservation {
+                width: 1920,
+                height: 1080,
+                dirty_pixels: 1920 * 1080,
+                photo_pixels: 1920 * 1080,
+                wire_bytes: 256 * 1024,
+                had_copy_rects: false,
+                has_translucent_alpha: true,
+                scroll_inertia_active: false,
+                motion: None,
+                content_type: ContentType::Video,
+                dirty_photo_tiles: &[],
+                now: t0 + dt * i,
+            },
+            fast_lan,
+            hw_4k,
+        ));
+    }
+    assert!(!trans_hw.is_active());
+
+    //    - `note_translucent_fallback` exits FullAv1 cleanly and latches fallback.
+    let mut full_hw = VideoModeTracker::default();
+    let full_plan = full_hw
+        .peek_hw_video_plan(&cfg, VideoPolicy::FullAv1, 1920, 1080, fast_lan, hw_4k_val)
+        .expect("FullAv1 HW plan must engage immediately");
+    full_hw.record_hw_video_frame_sent(
+        &cfg,
+        VideoPolicy::FullAv1,
+        1920,
+        1080,
+        full_plan.dst_rect,
+        full_plan.encoded_width,
+        full_plan.encoded_height,
+        full_plan.target_bitrate_kbps,
+        Some(1920 * 1080),
+        Duration::from_millis(2),
+        t0 + Duration::from_secs(1),
+        hw_4k_val,
+    );
+    assert!(full_hw.is_active());
+    full_hw.note_translucent_fallback();
+    assert!(!full_hw.is_active());
+    assert!(full_hw.is_translucent_fallback());
 }
