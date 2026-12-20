@@ -229,6 +229,8 @@ export interface WebClientConfig {
   scale_factor: number;
   refresh_rate_mhz: number;
   av1_supported: boolean;
+  h264_supported?: boolean;
+  h265_supported?: boolean;
   video_only?: boolean;
   tile_cache_l2_mib: number;
   tile_cache_l1_mib: number;
@@ -242,6 +244,10 @@ export interface BrowserCapabilities {
   webgpu: boolean;
   webcodecsAv1: boolean;
   av1MaxLevel: string | null;
+  webcodecsH264: boolean;
+  h264MaxLevel: string | null;
+  webcodecsH265: boolean;
+  h265MaxLevel: string | null;
   webcodecsOpus: boolean;
   sharedArrayBuffer: boolean;
   workerCount: number;

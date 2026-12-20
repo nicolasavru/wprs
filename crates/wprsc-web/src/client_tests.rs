@@ -2149,6 +2149,100 @@ fn video_only_config_handshake_and_validation() {
     let vo_hs = ClientHandshake::read_from(&mut vo_wire.as_slice()).unwrap();
     assert_eq!(vo_hs.supported_video_codecs, vec![VideoCodec::Av1]);
     assert!(vo_hs.video_only);
+
+    // `video_only: true` is also allowed when only H.264/H.265 WebCodecs are supported (`9c`).
+    let mut h264_only = WebClient::new(WebClientConfig {
+        av1_supported: false,
+        h264_supported: true,
+        h265_supported: true,
+        video_only: true,
+        ..Default::default()
+    })
+    .unwrap();
+    h264_only.start_handshake().unwrap();
+    let h26x_wire = h264_only.take_outbound();
+    let h26x_hs = ClientHandshake::read_from(&mut h26x_wire.as_slice()).unwrap();
+    assert_eq!(
+        h26x_hs.supported_video_codecs,
+        vec![VideoCodec::H265, VideoCodec::H264]
+    );
+    assert!(h26x_hs.video_only);
+}
+
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn negotiated_h264_and_h265_video_frames_emit_actions_and_advertise_video_full_range() {
+    let mut client = WebClient::new(WebClientConfig {
+        av1_supported: true,
+        h264_supported: true,
+        h265_supported: true,
+        ..Default::default()
+    })
+    .unwrap();
+    client.start_handshake().unwrap();
+    let hs_wire = client.take_outbound();
+    let hs = ClientHandshake::read_from(&mut hs_wire.as_slice()).unwrap();
+    assert_eq!(
+        hs.supported_video_codecs,
+        vec![VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264]
+    );
+    let shs = ServerHandshake {
+        status: HandshakeStatus::Accepted,
+        server_version: serialization_version().to_string(),
+        local_shm_probe: false,
+    };
+    let mut shs_bytes = Vec::new();
+    shs.write_to(&mut shs_bytes).unwrap();
+    client.feed_bytes(&shs_bytes).unwrap();
+    let _ = drain_actions(&mut client);
+
+    // Verify `HostProtocolCaps` includes `VIDEO_FULL_RANGE`.
+    let events = read_all_client_events(&client.take_outbound());
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        Event::HostProtocolCaps(caps) if caps.contains(HostProtocolCaps::VIDEO_FULL_RANGE)
+    )));
+
+    let meta = BufferMetadata {
+        width: 128,
+        height: 128,
+        stride: 128 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    for (seq, codec, expected_str) in [
+        (1u64, VideoCodec::H264, "h264"),
+        (2u64, VideoCodec::H265, "h265"),
+    ] {
+        let vf = VideoFrame {
+            frame_seq: seq,
+            client: ClientId(1),
+            surface: WlSurfaceId(7),
+            metadata: meta,
+            codec,
+            color_space: VideoColorSpace::Bt709Full,
+            dst_x: 0,
+            dst_y: 0,
+            dst_width: 128,
+            dst_height: 128,
+            encoded_width: 128,
+            encoded_height: 128,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x40, 0x1E],
+        };
+        let mut wire = Vec::new();
+        MessageType::VideoFrame.framed_write(&mut wire).unwrap();
+        vf.framed_write(&mut wire).unwrap();
+        client.feed_bytes(&wire).unwrap();
+        let actions = drain_actions(&mut client);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ClientAction::VideoFrameReady {
+                codec: c,
+                ..
+            } if c == expected_str
+        )));
+    }
 }
 
 #[test]

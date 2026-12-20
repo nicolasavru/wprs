@@ -62,6 +62,9 @@ use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_manager_v1;
+use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_manager_v1::WpColorRepresentationManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_surface_v1::WpColorRepresentationSurfaceV1;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
 use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
@@ -147,6 +150,7 @@ use wayland_protocols_experimental::session_management::v1::client::xx_toplevel_
 use crate::client::ActivationTokenData;
 use crate::client::HostAlphaModifierManager;
 use crate::client::HostBackgroundEffectManager;
+use crate::client::HostColorRepresentationManager;
 use crate::client::HostCommitTimingManager;
 use crate::client::HostDataControlDevice;
 use crate::client::HostFifoManager;
@@ -2014,6 +2018,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFif
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpCommitTimingManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpCommitTimerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtBackgroundEffectSurfaceV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpColorRepresentationSurfaceV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFractionalScaleManagerV1);
@@ -2121,11 +2126,21 @@ impl Dispatch<ZwpLinuxBufferParamsV1, HostDmabufParamsData> for WprsClientState 
         _qh: &QueueHandle<Self>,
     ) {
         if matches!(event, zwp_linux_buffer_params_v1::Event::Failed) {
-            warn!(
-                local_buf_id = data.local_buf_id,
-                "Host compositor reported zwp_linux_buffer_params_v1.failed for local dmabuf import.",
-            );
-            state.local_dmabuf.destroy_buffer(data.local_buf_id);
+            match *data {
+                HostDmabufParamsData::Local { local_buf_id } => {
+                    warn!(
+                        local_buf_id,
+                        "Host compositor reported zwp_linux_buffer_params_v1.failed for local dmabuf import.",
+                    );
+                    state.local_dmabuf.destroy_buffer(local_buf_id);
+                },
+                #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                HostDmabufParamsData::HwVideo => {
+                    warn!(
+                        "Host compositor reported zwp_linux_buffer_params_v1.failed for hardware-decoded NV12 dmabuf import.",
+                    );
+                },
+            }
         }
     }
 }
@@ -2167,6 +2182,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostFifoManager,
         HostCommitTimingManager,
         HostBackgroundEffectManager,
+        HostColorRepresentationManager,
         HostSyncobjManager,
         HostPointerGesturesManager,
         HostRelativePointerManager,
@@ -2425,6 +2441,31 @@ impl Dispatch<ExtBackgroundEffectManagerV1, ()> for WprsClientState {
             WEnum::Unknown(raw) => raw,
         };
         state.on_background_effect_capabilities(proxy, raw_bits);
+    }
+}
+
+impl Dispatch<WpColorRepresentationManagerV1, ()> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &WpColorRepresentationManagerV1,
+        event: wp_color_representation_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_color_representation_manager_v1::Event::SupportedCoefficientsAndRanges {
+                coefficients,
+                range,
+            } => {
+                state.on_color_representation_supported(proxy, coefficients, range);
+            },
+            wp_color_representation_manager_v1::Event::Done => {
+                state.on_color_representation_done(proxy);
+            },
+            _ => {},
+        }
     }
 }
 

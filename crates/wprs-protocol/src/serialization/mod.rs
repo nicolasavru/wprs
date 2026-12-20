@@ -288,6 +288,7 @@ impl HostProtocolCaps {
     pub const XDG_TOPLEVEL_DRAG: Self = Self(1 << 4);
     pub const TEXT_INPUT_V3: Self = Self(1 << 5);
     pub const XDG_DECORATION: Self = Self(1 << 6);
+    pub const VIDEO_FULL_RANGE: Self = Self(1 << 7);
 
     pub const ALL: Self = Self(
         Self::POINTER_WARP.0
@@ -296,7 +297,8 @@ impl HostProtocolCaps {
             | Self::CURSOR_SHAPE.0
             | Self::XDG_TOPLEVEL_DRAG.0
             | Self::TEXT_INPUT_V3.0
-            | Self::XDG_DECORATION.0,
+            | Self::XDG_DECORATION.0
+            | Self::VIDEO_FULL_RANGE.0,
     );
 
     #[inline]
@@ -506,6 +508,11 @@ pub enum Event {
     /// Optional host compositor protocol capabilities advertised by `wprsc`
     /// during initial session sync and whenever a gated global changes.
     HostProtocolCaps(HostProtocolCaps),
+    /// Runtime update of the client's supported video decode codecs (for
+    /// example, revoking hardware-only codecs after a Vulkan Video decode
+    /// context poison so `wprsd` falls back cleanly to software AV1 or
+    /// `speshka` instead of streaming an unrecoverable codec).
+    UpdateVideoDecodeCodecs(Vec<VideoCodec>),
     ActivationTokenDone {
         request_id: u64,
         token: Option<String>,
@@ -1780,6 +1787,21 @@ fn validate_archived_event(archived: &ArchivedEvent) -> Result<()> {
                 crate::constants::MAX_LOG_FILTER_BYTES,
             )?;
         },
+        ArchivedEvent::UpdateVideoDecodeCodecs(codecs) => {
+            if codecs.len() > MAX_HANDSHAKE_VIDEO_CODECS {
+                bail!(
+                    "Wire Event::UpdateVideoDecodeCodecs length {} exceeds MAX_HANDSHAKE_VIDEO_CODECS ({MAX_HANDSHAKE_VIDEO_CODECS}).",
+                    codecs.len()
+                );
+            }
+            for (idx, a) in codecs.iter().enumerate() {
+                for b in &codecs[idx + 1..] {
+                    if std::mem::discriminant(a) == std::mem::discriminant(b) {
+                        bail!("Wire Event::UpdateVideoDecodeCodecs contains duplicate codec.");
+                    }
+                }
+            }
+        },
         ArchivedEvent::PointerConstraint(_)
         | ArchivedEvent::IdleNotify(_)
         | ArchivedEvent::KeyboardShortcutsInhibit(_)
@@ -2077,6 +2099,7 @@ impl Serializable for Event {
             | Self::SetFileDndEnabled(_)
             | Self::ToplevelIconSizes(_)
             | Self::HostProtocolCaps(_)
+            | Self::UpdateVideoDecodeCodecs(_)
             | Self::ActivationTokenDone { .. }
             | Self::LocalShmSlotReleased { .. }
             | Self::LocalDmabufHostCaps(_)
@@ -2162,6 +2185,7 @@ impl Serializable for Event {
             | Self::ToplevelIconSizes(_)
             | Self::ActivationTokenDone { .. }
             | Self::HostProtocolCaps(_)
+            | Self::UpdateVideoDecodeCodecs(_)
             | Self::LocalShmSlotReleased { .. }
             | Self::LocalDmabufHostCaps(_)
             | Self::LocalDmabufBufferReleased { .. }

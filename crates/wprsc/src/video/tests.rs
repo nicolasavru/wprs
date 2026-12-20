@@ -15,9 +15,15 @@
 use wprs_protocol::serialization::VideoCodec;
 #[cfg(feature = "av1")]
 use wprs_protocol::serialization::VideoColorSpace;
+use wprs_protocol::serialization::wayland::LocalDmabufFormat;
+use wprs_protocol::serialization::wayland::LocalDmabufHostCaps;
 
+use crate::video::DRM_FORMAT_NV12;
+use crate::video::ExportableNv12Modifier;
 use crate::video::bilinear_upscale_bgra;
 use crate::video::blend_3_1_u32;
+use crate::video::client_video_codecs;
+use crate::video::intersect_nv12_modifiers;
 #[cfg(feature = "av1")]
 use crate::video::rav1d_dec::Av1Decoder;
 #[cfg(feature = "av1")]
@@ -32,7 +38,7 @@ pub(crate) const TEST_AV1_64X64_SOLID_GREEN_BGRA: [u8; 4] = [46, 188, 91, 0xFF];
 
 /// Valid 64x64 Bt709Full AV1 keyframe OBU encoding solid green BGRA
 /// (`TEST_AV1_64X64_SOLID_GREEN_BGRA`).
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
 pub(crate) const TEST_AV1_64X64_SOLID_GREEN_OBU: &[u8] = &[
     0x12, 0x00, 0x0A, 0x0D, 0x00, 0x00, 0x00, 0x02, 0xAF, 0xFF, 0x89, 0x5F, 0x22, 0x04, 0x04, 0x03,
     0x08, 0x32, 0x16, 0x10, 0x00, 0x90, 0x82, 0x01, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x21, 0x18,
@@ -47,6 +53,93 @@ fn test_supported_video_codecs_matches_av1_feature() {
         Vec::new()
     };
     assert_eq!(supported_video_codecs(), expected);
+}
+
+#[test]
+fn test_client_video_codecs_priority_and_dedup() {
+    let all = client_video_codecs(&[
+        VideoCodec::H264,
+        VideoCodec::H265,
+        VideoCodec::Av1,
+        VideoCodec::H264,
+    ]);
+    assert_eq!(
+        all,
+        vec![VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264]
+    );
+
+    let h26x_only = client_video_codecs(&[VideoCodec::H264, VideoCodec::H265]);
+    if cfg!(feature = "av1") {
+        assert_eq!(
+            h26x_only,
+            vec![VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264]
+        );
+    } else {
+        assert_eq!(h26x_only, vec![VideoCodec::H265, VideoCodec::H264]);
+    }
+
+    assert_eq!(client_video_codecs(&[]), supported_video_codecs());
+}
+
+#[test]
+fn test_intersect_nv12_modifiers_preserves_host_order_and_max_extent() {
+    let host_caps = LocalDmabufHostCaps {
+        main_device: None,
+        formats: vec![
+            LocalDmabufFormat {
+                fourcc: 0x3432_5241, // AR24 (ignored)
+                modifier: 0,
+            },
+            LocalDmabufFormat {
+                fourcc: DRM_FORMAT_NV12,
+                modifier: 0x0100_0000_0000_0001, // tiled (preferred by host)
+            },
+            LocalDmabufFormat {
+                fourcc: DRM_FORMAT_NV12,
+                modifier: 0x0100_0000_0000_0001, // duplicate
+            },
+            LocalDmabufFormat {
+                fourcc: DRM_FORMAT_NV12,
+                modifier: 0, // linear
+            },
+            LocalDmabufFormat {
+                fourcc: DRM_FORMAT_NV12,
+                modifier: 0xDEAD, // zero planes on GPU
+            },
+        ],
+        tranches: Vec::new(),
+        supports_explicit_sync: false,
+    };
+    let tiled = ExportableNv12Modifier {
+        modifier: 0x0100_0000_0000_0001,
+        plane_count: 2,
+        max_width: 4096,
+        max_height: 2160,
+    };
+    let linear = ExportableNv12Modifier {
+        modifier: 0,
+        plane_count: 2,
+        max_width: 2048,
+        max_height: 2048,
+    };
+    let zero_planes = ExportableNv12Modifier {
+        modifier: 0xDEAD,
+        plane_count: 0,
+        max_width: 4096,
+        max_height: 4096,
+    };
+    let five_planes = ExportableNv12Modifier {
+        modifier: 0xBEEF,
+        plane_count: 5,
+        max_width: 4096,
+        max_height: 4096,
+    };
+    let gpu_mods = [linear, tiled, zero_planes, five_planes];
+    let intersected = intersect_nv12_modifiers(&host_caps, &gpu_mods);
+    assert_eq!(intersected, vec![tiled, linear]);
+    assert!(tiled.supports_extent(3840, 2160));
+    assert!(!linear.supports_extent(3840, 2160));
+    assert!(linear.supports_extent(1920, 1088));
 }
 
 #[test]

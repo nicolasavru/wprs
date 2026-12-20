@@ -58,6 +58,7 @@ use smithay_client_toolkit::primary_selection::selection::PrimarySelectionSource
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::WEnum;
 use smithay_client_toolkit::reexports::client::backend::ObjectId as SctkObjectId;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
@@ -72,6 +73,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_manager_v1::WpColorRepresentationManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_surface_v1::Coefficients as ColorRepCoefficients;
+use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_surface_v1::Range as ColorRepRange;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
@@ -244,9 +248,12 @@ use wprs_protocol::wire_trace;
 mod alpha_modifier;
 pub(crate) mod av_sync;
 mod background_effect;
+mod color_representation;
 mod data_control;
 mod debug_overlay;
 mod decode_worker;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+pub mod hw_video;
 mod icon_badge;
 mod idle_inhibit;
 mod idle_notify;
@@ -292,6 +299,7 @@ use background_effect::BlurCapabilityTransition;
 use background_effect::HostBackgroundEffectManager;
 use background_effect::HostBackgroundEffectSurface;
 use background_effect::plan_background_effect_update;
+use color_representation::HostColorRepresentationManager;
 use data_control::HostDataControlDevice;
 use data_control::HostDataControlManager;
 use data_control::HostDataControlOffer;
@@ -299,6 +307,14 @@ use data_control::HostDataControlSource;
 use decode_worker::DecodeError;
 use decode_worker::DecodePipeline;
 pub use decode_worker::DecodeResult;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use hw_video::HwVideoDrawOutcome;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use hw_video::RemoteSurfaceHwVideoState;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use hw_video::ViewportOverride;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+pub use hw_video::probe_host_dmabuf_caps;
 use idle_inhibit::ClientIdleInhibitState;
 use idle_inhibit::HostIdleInhibitManager;
 use idle_inhibit::HostIdleInhibitor;
@@ -483,6 +499,8 @@ pub struct ClientOptions {
     pub ungrab_chord: UngrabChord,
     pub record_wire: Option<PathBuf>,
     pub av_sync_shm: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    pub hw_video_decode_ctx: Option<crate::video::vulkan_decode::VulkanVideoDecodeContext>,
 }
 
 impl Default for ClientOptions {
@@ -507,6 +525,8 @@ impl Default for ClientOptions {
             ungrab_chord: UngrabChord::default(),
             record_wire: None,
             av_sync_shm: None,
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            hw_video_decode_ctx: None,
         }
     }
 }
@@ -757,6 +777,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) commit_timing_manager: Option<HostCommitTimingManager>,
     pub(crate) alpha_modifier_manager: Option<HostAlphaModifierManager>,
     pub(crate) background_effect_manager: Option<HostBackgroundEffectManager>,
+    pub(crate) color_representation_manager: Option<HostColorRepresentationManager>,
     pub(crate) wp_fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
     pub(crate) wp_single_pixel_buffer_manager:
         Option<SimpleGlobal<WpSinglePixelBufferManagerV1, 1>>,
@@ -834,6 +855,7 @@ impl WaylandGlobals {
             fifo_manager: HostFifoManager::bind(globals, qh),
             commit_timing_manager: HostCommitTimingManager::bind(globals, qh),
             background_effect_manager: HostBackgroundEffectManager::bind(globals, qh),
+            color_representation_manager: HostColorRepresentationManager::bind(globals, qh),
             wp_fractional_scale_manager: SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(
                 globals, qh,
             )
@@ -2480,6 +2502,10 @@ pub struct WprsClientState {
     pub(crate) pending_activations: HashMap<ClientSurface, String>,
     initial_sync_completed_sessions: u64,
     pub(crate) initial_output_sync_sent: bool,
+    /// Set once Vulkan Video hardware decode fails/poisons at runtime (`SM2`)
+    /// so reconnects re-emit `Event::UpdateVideoDecodeCodecs` with software
+    /// codecs instead of letting `wprsd` resume dead H.264/H.265 streams.
+    pub(crate) hw_video_decode_runtime_disabled: bool,
     pub(crate) last_sent_host_protocol_caps: Option<HostProtocolCaps>,
     border_color: HostColor,
     border_width: BorderWidth,
@@ -2578,6 +2604,8 @@ impl WprsClientState {
             tile_cache,
             options.debug_overlay,
             options.record_wire.as_deref(),
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            options.hw_video_decode_ctx,
         )
         .location(loc!())?;
         let local_fd_channel = serializer.take_local_fd_channel().map(LocalFdChannel::new);
@@ -2657,6 +2685,7 @@ impl WprsClientState {
             pending_activations: HashMap::new(),
             initial_sync_completed_sessions: 0,
             initial_output_sync_sent: false,
+            hw_video_decode_runtime_disabled: false,
             last_sent_host_protocol_caps: None,
             border_color: options.border_color,
             border_width: options.border_width,
@@ -2766,6 +2795,10 @@ impl WprsClientState {
     }
 
     fn surface_buffer_kind(surface: &RemoteSurface) -> &'static str {
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if surface.hw_video.is_active() {
+            return "hw_video_dmabuf";
+        }
         if surface.local_dmabuf_buffer.is_some() {
             "local_dmabuf"
         } else if surface.local_shm_buffer.is_some() {
@@ -2839,6 +2872,7 @@ impl WprsClientState {
             ungrab_chord: self.input.ungrab_chord.chord().to_string(),
             shortcuts_inhibited_toplevels,
             escaped_toplevels: self.local_grab_overrides.escaped_count(),
+            hw_video_decode_codecs: self.decode_pipeline.hw_video_decode_codecs(),
             standby: self.is_in_standby(),
             output_count: self.globals.output_state.outputs().count(),
         }
@@ -6492,6 +6526,69 @@ impl WprsClientState {
         self.send_host_protocol_caps_if_changed();
     }
 
+    #[instrument(skip(self, proxy), level = "debug")]
+    pub(crate) fn on_color_representation_supported(
+        &mut self,
+        proxy: &WpColorRepresentationManagerV1,
+        coefficients: WEnum<ColorRepCoefficients>,
+        range: WEnum<ColorRepRange>,
+    ) {
+        if let Some(manager) = self.globals.color_representation_manager.as_mut()
+            && manager.manager() == proxy
+        {
+            manager.record_supported_coefficients_and_ranges(coefficients, range);
+        }
+    }
+
+    #[instrument(skip(self, proxy), level = "debug")]
+    pub(crate) fn on_color_representation_done(&mut self, proxy: &WpColorRepresentationManagerV1) {
+        let changed = self
+            .globals
+            .color_representation_manager
+            .as_mut()
+            .is_some_and(|manager| manager.manager() == proxy && manager.on_done());
+        if changed {
+            self.send_host_protocol_caps_if_changed();
+        }
+    }
+
+    #[instrument(skip(self, qh), level = "debug")]
+    pub(crate) fn on_color_representation_global_added(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        name: u32,
+    ) {
+        if self.globals.color_representation_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostColorRepresentationManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.color_representation_manager = Some(manager);
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn on_color_representation_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .color_representation_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                surface.hw_video.clear_color_representation_proxies();
+            }
+        }
+        self.globals.color_representation_manager = None;
+        self.send_host_protocol_caps_if_changed();
+    }
+
     fn materialize_all_toplevel_tags(&mut self) {
         let Some(manager) = self.globals.toplevel_tag_manager.as_ref() else {
             return;
@@ -7294,6 +7391,18 @@ impl WprsClientState {
         if self.globals.xdg_decoration_manager().is_some() {
             caps |= HostProtocolCaps::XDG_DECORATION;
         }
+        // Advertise `VIDEO_FULL_RANGE` when decoding on CPU (RGB SHM output) or
+        // when the host compositor's `wp_color_representation_v1` explicitly
+        // supports `(Bt709, Full)` for zero-copy NV12 DMA-BUFs (`35.10.A`/`CM3`).
+        if !self.decode_pipeline.has_hw_video_decode()
+            || self
+                .globals
+                .color_representation_manager
+                .as_ref()
+                .is_some_and(HostColorRepresentationManager::supports_bt709_full)
+        {
+            caps |= HostProtocolCaps::VIDEO_FULL_RANGE;
+        }
         caps
     }
 
@@ -7355,6 +7464,11 @@ impl WprsClientState {
         let host_caps = self.current_host_protocol_caps();
         self.last_sent_host_protocol_caps = Some(host_caps);
         writer.send(SendType::Object(Event::HostProtocolCaps(host_caps)));
+        if self.hw_video_decode_runtime_disabled {
+            writer.send(SendType::Object(Event::UpdateVideoDecodeCodecs(
+                crate::video::supported_video_codecs(),
+            )));
+        }
         writer.send(SendType::Object(Event::Output(Box::new(
             OutputEvent::SyncComplete,
         ))));
@@ -8360,6 +8474,8 @@ pub(crate) struct SurfaceFlushContext<'a> {
     pub(crate) fifo_manager: Option<&'a HostFifoManager>,
     pub(crate) commit_timing_manager: Option<&'a HostCommitTimingManager>,
     pub(crate) background_effect_manager: Option<&'a HostBackgroundEffectManager>,
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    pub(crate) color_representation_manager: Option<&'a HostColorRepresentationManager>,
     pub(crate) qh: &'a QueueHandle<WprsClientState>,
 }
 
@@ -8378,6 +8494,8 @@ impl<'a> SurfaceFlushContext<'a> {
             fifo_manager: globals.fifo_manager.as_ref(),
             commit_timing_manager: globals.commit_timing_manager.as_ref(),
             background_effect_manager: globals.background_effect_manager.as_ref(),
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            color_representation_manager: globals.color_representation_manager.as_ref(),
             qh,
         }
     }
@@ -8461,6 +8579,12 @@ pub struct RemoteSurface {
     pub(crate) syncobj_surface: Option<HostSyncobjSurface>,
     pub(crate) dmabuf_surface_feedback: Option<HostDmabufSurfaceFeedback>,
     pub(crate) last_dmabuf_surface_feedback: Option<LocalDmabufSurfaceFeedback>,
+    // Declared ahead of `local_surface` and `role` (and torn down in two
+    // explicit phases in `Drop`) so parent `wp_color_representation_surface_v1`
+    // and any child hardware-video `wl_subsurface` drop strictly before the
+    // parent `wl_surface` and cached NV12 `wl_buffer`s drop strictly after.
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    pub(crate) hw_video: RemoteSurfaceHwVideoState,
     // None when the surface is owned by a role object (e.g., a Window).
     pub local_surface: Option<Surface>,
     pub role: Option<Role>,
@@ -8547,6 +8671,8 @@ impl RemoteSurface {
             syncobj_surface: None,
             dmabuf_surface_feedback: None,
             last_dmabuf_surface_feedback: None,
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            hw_video: RemoteSurfaceHwVideoState::new(),
             local_surface: Some(local_surface),
             role: None,
             buffer_scale: 1,
@@ -8583,7 +8709,13 @@ impl RemoteSurface {
     }
 
     pub(crate) fn has_in_flight_buffer(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        let hw_prepared = self.hw_video.has_prepared();
+        #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+        let hw_prepared = false;
+
         self.decoding
+            || hw_prepared
             || matches!(
                 &self.buffer,
                 Some(buffer) if buffer.state == RemoteBufferState::Prepared
@@ -8591,9 +8723,16 @@ impl RemoteSurface {
     }
 
     pub(crate) fn has_dirty_buffer(&self) -> bool {
-        self.buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.state == RemoteBufferState::Dirty)
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        let hw_dirty = self.hw_video.has_dirty();
+        #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+        let hw_dirty = false;
+
+        hw_dirty
+            || self
+                .buffer
+                .as_ref()
+                .is_some_and(|buffer| buffer.state == RemoteBufferState::Dirty)
             || self.local_shm_buffer.as_ref().is_some_and(|buf| buf.dirty)
             || self
                 .local_dmabuf_buffer
@@ -8648,6 +8787,18 @@ impl RemoteSurface {
         self.pending_attrs
             .viewport_state
             .unwrap_or(self.current_viewport_state)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    pub(crate) fn effective_buffer_scale(&self) -> i32 {
+        self.pending_attrs.buffer_scale.unwrap_or(self.buffer_scale)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    pub(crate) fn effective_buffer_transform(&self) -> Transform {
+        self.pending_attrs
+            .buffer_transform
+            .unwrap_or(self.buffer_transform)
     }
 
     /// Stages double-buffered `wl_surface` attributes from an incoming remote
@@ -8814,10 +8965,58 @@ impl RemoteSurface {
         Ok(self.staged_playout.front().map(|f| f.deadline))
     }
 
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    pub(crate) fn restore_parent_viewport(&mut self) {
+        if let Some(viewport) = &self.viewport {
+            match self.current_viewport_state.src {
+                Some(src) => viewport.set_source(src.loc.x, src.loc.y, src.size.w, src.size.h),
+                None => viewport.set_source(-1.0, -1.0, -1.0, -1.0),
+            }
+            match self.current_viewport_state.dst {
+                Some(dst) => viewport.set_destination(dst.w, dst.h),
+                None => viewport.set_destination(-1, -1),
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    pub(crate) fn apply_parent_viewport_override(
+        &mut self,
+        override_vp: Option<ViewportOverride>,
+        wp_viewporter: &Option<SimpleGlobal<WpViewporter, 1>>,
+        qh: &QueueHandle<WprsClientState>,
+    ) {
+        if self.hw_video.applied_parent_viewport_override() == override_vp {
+            return;
+        }
+        match override_vp {
+            Some(ov) => {
+                let Some(wp_vp) = wp_viewporter.as_ref().and_then(|vp| vp.get().ok()) else {
+                    return;
+                };
+                let wl_surface = self.wl_surface().clone();
+                let viewport = self
+                    .viewport
+                    .get_or_insert_with(|| wp_vp.get_viewport(&wl_surface, qh, ()));
+                viewport.set_source(ov.src_x, ov.src_y, ov.src_w, ov.src_h);
+                viewport.set_destination(ov.dst_size.w, ov.dst_size.h);
+                self.hw_video.set_applied_parent_viewport_override(Some(ov));
+            },
+            None => {
+                self.hw_video.set_applied_parent_viewport_override(None);
+                self.restore_parent_viewport();
+            },
+        }
+    }
+
     pub(crate) fn drop_buffer(&mut self) {
         self.buffer = None;
         self.local_shm_buffer = None;
         self.local_dmabuf_buffer = None;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if self.hw_video.clear_for_switch_or_unmap() {
+            self.restore_parent_viewport();
+        }
         self.pending_decoded_damage = None;
         self.clear_staged_playout();
     }
@@ -8829,6 +9028,10 @@ impl RemoteSurface {
         self.local_shm_buffer = None;
         self.local_dmabuf_buffer = None;
         self.single_pixel_buffer = None;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if self.hw_video.clear_for_switch_or_unmap() {
+            self.restore_parent_viewport();
+        }
         self.syncobj_surface = None;
         self.frame_damage = FrameDamage::Empty;
         self.pending_decoded_damage = None;
@@ -8870,10 +9073,18 @@ impl RemoteSurface {
         qh: &QueueHandle<WprsClientState>,
         decode_pipeline: &DecodePipeline,
     ) -> Result<()> {
-        if self.buffer.take().is_some() {
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        let had_hw_video = self.hw_video.is_active();
+        #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+        let had_hw_video = false;
+        if self.buffer.take().is_some() || had_hw_video {
             decode_pipeline
                 .drop_video_decoder(self.client, self.id)
                 .log_and_ignore(loc!());
+        }
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if self.hw_video.clear_for_switch_or_unmap() {
+            self.restore_parent_viewport();
         }
         self.local_shm_buffer = None;
         self.local_dmabuf_buffer = None;
@@ -8944,6 +9155,15 @@ impl RemoteSurface {
     ) -> Result<Option<bool>> {
         match new_buffer {
             Some(BufferAssignment::New(metadata)) => {
+                #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                if self.hw_video.promote_prepared(metadata)? {
+                    self.local_shm_buffer = None;
+                    self.local_dmabuf_buffer = None;
+                    self.single_pixel_buffer = None;
+                    self.syncobj_surface = None;
+                    self.clear_staged_playout();
+                    return Ok(None);
+                }
                 let Some(buffer) = &mut self.buffer else {
                     return Err(anyhow!(
                         "Received buffer commit without decoded buffer data. This can happen if wprsc reattaches between wprsd sending a buffer message and a commit message."
@@ -8967,13 +9187,22 @@ impl RemoteSurface {
             Some(BufferAssignment::LocalShm(buf_ref)) => {
                 let buffer = local_shm_buffer
                     .context(loc!(), "LocalShm commit missing imported host wl_buffer.")?;
+                #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                let had_hw_video = self.hw_video.is_active();
+                #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+                let had_hw_video = false;
                 if self.buffer.take().is_some()
                     || self.single_pixel_buffer.take().is_some()
                     || self.local_dmabuf_buffer.take().is_some()
+                    || had_hw_video
                 {
                     decode_pipeline
                         .drop_video_decoder(self.client, self.id)
                         .log_and_ignore(loc!());
+                }
+                #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                if self.hw_video.clear_for_switch_or_unmap() {
+                    self.restore_parent_viewport();
                 }
                 self.syncobj_surface = None;
                 self.pending_decoded_damage = None;
@@ -8993,13 +9222,22 @@ impl RemoteSurface {
                     loc!(),
                     "LocalDmabuf commit missing imported host wl_buffer.",
                 )?;
+                #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                let had_hw_video = self.hw_video.is_active();
+                #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+                let had_hw_video = false;
                 if self.buffer.take().is_some()
                     || self.local_shm_buffer.take().is_some()
                     || self.single_pixel_buffer.take().is_some()
+                    || had_hw_video
                 {
                     decode_pipeline
                         .drop_video_decoder(self.client, self.id)
                         .log_and_ignore(loc!());
+                }
+                #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                if self.hw_video.clear_for_switch_or_unmap() {
+                    self.restore_parent_viewport();
                 }
                 self.pending_decoded_damage = None;
                 if dmabuf_buf.acquire_sync.is_some()
@@ -9084,102 +9322,189 @@ impl RemoteSurface {
             .take()
             .filter(|delta| delta.x != 0 || delta.y != 0);
         let use_surface_offset = wl_surface.version() >= 5;
-        let attached_size = if let Some(buffer) = &mut self.buffer
-            && buffer.state == RemoteBufferState::Dirty
+
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        let mut hw_video_attached_size: Option<Size<i32>> = None;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        let mut hw_video_direct_attached = false;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
         {
-            if let Some(delta) = (!use_surface_offset).then_some(buffer_delta).flatten() {
-                buffer.active_buffer.activate().context(
-                    loc!(),
-                    "attaching a buffer failed, this probably means we're leaking buffers",
-                )?;
-                wl_surface.attach(Some(buffer.active_buffer.wl_buffer()), delta.x, delta.y);
-            } else {
-                buffer.active_buffer.attach_to(wl_surface).context(
-                    loc!(),
-                    "attaching a buffer failed, this probably means we're leaking buffers",
-                )?;
+            if self.hw_video.apply_pending_teardown_if_any() {
+                self.restore_parent_viewport();
             }
-            self.frame_damage.apply_and_clear(wl_surface);
-            buffer.state = RemoteBufferState::Clean;
-            Some(Size {
-                w: buffer.metadata.width,
-                h: buffer.metadata.height,
-            })
-        } else if let Some(local_buf) = &mut self.local_shm_buffer
-            && local_buf.dirty
-        {
-            if let Some(delta) = (!use_surface_offset).then_some(buffer_delta).flatten() {
-                local_buf
-                    .buffer
-                    .attach_to_with_offset(wl_surface, delta.x, delta.y)
-                    .context(loc!(), "attaching a local SHM buffer failed")?;
-            } else {
-                local_buf
-                    .buffer
-                    .attach_to(wl_surface)
-                    .context(loc!(), "attaching a local SHM buffer failed")?;
+            match self
+                .hw_video
+                .present_dirty(
+                    wl_surface,
+                    flush_ctx.color_representation_manager,
+                    flush_ctx.qh,
+                )
+                .location(loc!())?
+            {
+                HwVideoDrawOutcome::None => {
+                    if self.hw_video.is_active() {
+                        let planned = self.hw_video.planned_parent_viewport_override();
+                        self.apply_parent_viewport_override(
+                            planned,
+                            flush_ctx.wp_viewporter,
+                            flush_ctx.qh,
+                        );
+                    }
+                },
+                HwVideoDrawOutcome::DirectOnParent {
+                    buffer,
+                    coded_w,
+                    coded_h,
+                    surface_size,
+                    viewport_override,
+                } => {
+                    self.apply_parent_viewport_override(
+                        viewport_override,
+                        flush_ctx.wp_viewporter,
+                        flush_ctx.qh,
+                    );
+                    let (dx, dy) = if use_surface_offset {
+                        (0, 0)
+                    } else {
+                        buffer_delta.map_or((0, 0), |delta| (delta.x, delta.y))
+                    };
+                    wl_surface.attach(Some(&buffer), dx, dy);
+                    damage_surface_buffer(wl_surface, 0, 0, coded_w, coded_h);
+                    self.frame_damage = FrameDamage::Empty;
+                    hw_video_attached_size = Some(surface_size);
+                    hw_video_direct_attached = true;
+                },
+                HwVideoDrawOutcome::SubsurfaceCommitted { surface_size } => {
+                    self.apply_parent_viewport_override(
+                        None,
+                        flush_ctx.wp_viewporter,
+                        flush_ctx.qh,
+                    );
+                    hw_video_attached_size = Some(surface_size);
+                },
             }
-            self.frame_damage.apply_and_clear(wl_surface);
-            local_buf.dirty = false;
-            Some(local_buf.size)
-        } else if let Some(dmabuf_buf) = &mut self.local_dmabuf_buffer
-            && dmabuf_buf.dirty
-        {
-            dmabuf_buf.dirty = false;
-            if !dmabuf_buf.buffer.is_alive() {
-                dmabuf_buf
-                    .buffer_data
-                    .send_released(dmabuf_buf.commit_seq, dmabuf_buf.had_release_sync);
-                None
-            } else {
+        }
+        #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+        let hw_video_attached_size: Option<Size<i32>> = None;
+        #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+        let hw_video_direct_attached = false;
+
+        let parent_attached_size = if hw_video_direct_attached {
+            hw_video_attached_size
+        } else {
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            {
+                let parent_rgb_dirty = self
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|b| b.state == RemoteBufferState::Dirty)
+                    || self.local_shm_buffer.as_ref().is_some_and(|b| b.dirty)
+                    || self.local_dmabuf_buffer.as_ref().is_some_and(|b| b.dirty)
+                    || self.single_pixel_buffer.as_ref().is_some_and(|b| b.dirty);
+                if parent_rgb_dirty {
+                    // Never commit an RGB buffer onto a parent surface that still
+                    // holds an NV12 `wp_color_representation_surface_v1` (`CM3`).
+                    self.hw_video.clear_parent_color_rep();
+                }
+            }
+            if let Some(buffer) = &mut self.buffer
+                && buffer.state == RemoteBufferState::Dirty
+            {
+                if let Some(delta) = (!use_surface_offset).then_some(buffer_delta).flatten() {
+                    buffer.active_buffer.activate().context(
+                        loc!(),
+                        "attaching a buffer failed, this probably means we're leaking buffers",
+                    )?;
+                    wl_surface.attach(Some(buffer.active_buffer.wl_buffer()), delta.x, delta.y);
+                } else {
+                    buffer.active_buffer.attach_to(wl_surface).context(
+                        loc!(),
+                        "attaching a buffer failed, this probably means we're leaking buffers",
+                    )?;
+                }
+                self.frame_damage.apply_and_clear(wl_surface);
+                buffer.state = RemoteBufferState::Clean;
+                Some(Size {
+                    w: buffer.metadata.width,
+                    h: buffer.metadata.height,
+                })
+            } else if let Some(local_buf) = &mut self.local_shm_buffer
+                && local_buf.dirty
+            {
+                if let Some(delta) = (!use_surface_offset).then_some(buffer_delta).flatten() {
+                    local_buf
+                        .buffer
+                        .attach_to_with_offset(wl_surface, delta.x, delta.y)
+                        .context(loc!(), "attaching a local SHM buffer failed")?;
+                } else {
+                    local_buf
+                        .buffer
+                        .attach_to(wl_surface)
+                        .context(loc!(), "attaching a local SHM buffer failed")?;
+                }
+                self.frame_damage.apply_and_clear(wl_surface);
+                local_buf.dirty = false;
+                Some(local_buf.size)
+            } else if let Some(dmabuf_buf) = &mut self.local_dmabuf_buffer
+                && dmabuf_buf.dirty
+            {
+                dmabuf_buf.dirty = false;
+                if !dmabuf_buf.buffer.is_alive() {
+                    dmabuf_buf
+                        .buffer_data
+                        .send_released(dmabuf_buf.commit_seq, dmabuf_buf.had_release_sync);
+                    None
+                } else {
+                    let (dx, dy) = if use_surface_offset {
+                        (0, 0)
+                    } else {
+                        buffer_delta.map_or((0, 0), |delta| (delta.x, delta.y))
+                    };
+                    wl_surface.attach(Some(&dmabuf_buf.buffer), dx, dy);
+                    self.frame_damage.apply_and_clear(wl_surface);
+                    let host_committed_explicit_sync =
+                        if let (Some((acq_tl, acq_pt)), Some((rel_tl, rel_pt))) = (
+                            dmabuf_buf.acquire_sync.take(),
+                            dmabuf_buf.release_sync.take(),
+                        ) && acq_tl.is_alive()
+                            && rel_tl.is_alive()
+                            && let Some(syncobj_surface) = &self.syncobj_surface
+                        {
+                            syncobj_surface.set_acquire_point(&acq_tl, acq_pt);
+                            syncobj_surface.set_release_point(&rel_tl, rel_pt);
+                            true
+                        } else {
+                            // Destroy any lingering syncobj surface proxy if a timeline
+                            // was destroyed before commit (e.g., deferred unconfigured
+                            // surface) so attaching a buffer never triggers
+                            // `wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint`.
+                            self.syncobj_surface = None;
+                            false
+                        };
+                    dmabuf_buf.buffer_data.record_commit(
+                        dmabuf_buf.commit_seq,
+                        dmabuf_buf.had_release_sync && !host_committed_explicit_sync,
+                    );
+                    Some(dmabuf_buf.size)
+                }
+            } else if let Some(spb_buf) = &mut self.single_pixel_buffer
+                && spb_buf.dirty
+            {
                 let (dx, dy) = if use_surface_offset {
                     (0, 0)
                 } else {
                     buffer_delta.map_or((0, 0), |delta| (delta.x, delta.y))
                 };
-                wl_surface.attach(Some(&dmabuf_buf.buffer), dx, dy);
-                self.frame_damage.apply_and_clear(wl_surface);
-                let host_committed_explicit_sync =
-                    if let (Some((acq_tl, acq_pt)), Some((rel_tl, rel_pt))) = (
-                        dmabuf_buf.acquire_sync.take(),
-                        dmabuf_buf.release_sync.take(),
-                    ) && acq_tl.is_alive()
-                        && rel_tl.is_alive()
-                        && let Some(syncobj_surface) = &self.syncobj_surface
-                    {
-                        syncobj_surface.set_acquire_point(&acq_tl, acq_pt);
-                        syncobj_surface.set_release_point(&rel_tl, rel_pt);
-                        true
-                    } else {
-                        // Destroy any lingering syncobj surface proxy if a timeline
-                        // was destroyed before commit (e.g., deferred unconfigured
-                        // surface) so attaching a buffer never triggers
-                        // `wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint`.
-                        self.syncobj_surface = None;
-                        false
-                    };
-                dmabuf_buf.buffer_data.record_commit(
-                    dmabuf_buf.commit_seq,
-                    dmabuf_buf.had_release_sync && !host_committed_explicit_sync,
-                );
-                Some(dmabuf_buf.size)
-            }
-        } else if let Some(spb_buf) = &mut self.single_pixel_buffer
-            && spb_buf.dirty
-        {
-            let (dx, dy) = if use_surface_offset {
-                (0, 0)
+                spb_buf.attach_to(wl_surface, dx, dy).location(loc!())?;
+                self.frame_damage = FrameDamage::Empty;
+                damage_surface_buffer(wl_surface, 0, 0, 1, 1);
+                spb_buf.dirty = false;
+                Some(Size { w: 1, h: 1 })
             } else {
-                buffer_delta.map_or((0, 0), |delta| (delta.x, delta.y))
-            };
-            spb_buf.attach_to(wl_surface, dx, dy).location(loc!())?;
-            self.frame_damage = FrameDamage::Empty;
-            damage_surface_buffer(wl_surface, 0, 0, 1, 1);
-            spb_buf.dirty = false;
-            Some(Size { w: 1, h: 1 })
-        } else {
-            None
+                None
+            }
         };
+        let attached_size = parent_attached_size.or(hw_video_attached_size);
         let attached = attached_size.is_some();
         if let Some(delta) = buffer_delta {
             if use_surface_offset {
@@ -9288,6 +9613,11 @@ impl RemoteSurface {
         if !src_changed && !dst_changed {
             return;
         }
+        self.current_viewport_state = desired;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if self.hw_video.has_parent_viewport_override() {
+            return;
+        }
 
         let wl_surface = self.wl_surface().clone();
         let viewport = self
@@ -9309,7 +9639,6 @@ impl RemoteSurface {
                 None => viewport.set_destination(-1, -1),
             }
         }
-        self.current_viewport_state = desired;
     }
 
     pub fn set_content_type(
@@ -9395,6 +9724,8 @@ impl RemoteSurface {
         }
         self.local_dmabuf_buffer = None;
         self.syncobj_surface = None;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        self.hw_video.prepare_for_reconnect_preserve();
         if let Some(spb) = &mut self.single_pixel_buffer {
             spb.dirty = false;
         }
@@ -9578,6 +9909,8 @@ impl RemoteSurface {
 
     pub fn commit(&mut self) {
         self.wl_surface().commit();
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        self.hw_video.flush_retired_buffers();
     }
 
     pub fn frame(&self, qh: &QueueHandle<WprsClientState>) {
@@ -9625,6 +9958,8 @@ impl RemoteSurface {
 
 impl Drop for RemoteSurface {
     fn drop(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        self.hw_video.teardown_for_surface_drop_phase1();
         self.alpha_modifier_surface = None;
         self.tearing_control_surface = None;
         self.fifo_surface = None;
@@ -9642,11 +9977,14 @@ impl Drop for RemoteSurface {
             fractional_scale_obj.destroy();
         }
         // Destroy the host `wl_surface` before sending `wl_buffer.destroy` on
-        // an active native single-pixel buffer so a live surface never
-        // references a destroyed buffer and no host `wl_buffer` leaks when a
-        // compositor omits `wl_buffer.release` after `wl_surface.destroy`.
+        // an active native single-pixel buffer or hardware-video NV12 buffer so
+        // a live surface never references a destroyed buffer and no host
+        // `wl_buffer` leaks when a compositor omits `wl_buffer.release` after
+        // `wl_surface.destroy`.
         self.role = None;
         self.local_surface = None;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        self.hw_video.teardown_for_surface_drop_phase2();
         self.local_dmabuf_buffer = None;
         if let Some(spb_buf) = self.single_pixel_buffer.take() {
             spb_buf.destroy_now_if_native();

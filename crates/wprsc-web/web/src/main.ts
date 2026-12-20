@@ -212,6 +212,8 @@ const videoPool = new VideoDecoderPool({
       dstY: meta.dstY,
       dstWidth: meta.dstWidth,
       dstHeight: meta.dstHeight,
+      encodedWidth: meta.encodedWidth,
+      encodedHeight: meta.encodedHeight,
     });
     renderer.render(currentLayers);
   },
@@ -731,6 +733,8 @@ function buildClientConfig(multiLane: boolean): WebClientConfig {
     scale_factor: stageDpr,
     refresh_rate_mhz: caps?.refreshRateMhz ?? DEFAULT_REFRESH_RATE_MHZ,
     av1_supported: caps?.webcodecsAv1 ?? false,
+    h264_supported: caps?.webcodecsH264 ?? false,
+    h265_supported: caps?.webcodecsH265 ?? false,
     tile_cache_l2_mib: 64,
     tile_cache_l1_mib: vramL1 ? 0 : 32,
     parallel_workers: workerPool !== null && workerPool.workerCount > 0,
@@ -1726,6 +1730,9 @@ async function bootstrap(): Promise<void> {
   measureStageNow();
 
   capabilities = await probeBrowserCapabilities();
+  if (capabilities.h265MaxLevel?.startsWith("hev1.")) {
+    videoPool.setHevcPrefix("hev1");
+  }
   if (capabilities.warnings.length > 0) {
     elNoticeText.textContent = capabilities.warnings.join(" ");
     elNoticeBanner.classList.remove("hidden");

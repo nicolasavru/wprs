@@ -5571,7 +5571,7 @@ impl WprsServerState {
                 return Ok(());
             },
             SurfaceEventPayload::VideoKeyframeRequested => {
-                #[cfg(feature = "av1")]
+                #[cfg(any(feature = "av1", feature = "vulkan"))]
                 if let Some(surface_state) = self
                     .session_mut()
                     .surfaces
@@ -5579,10 +5579,10 @@ impl WprsServerState {
                 {
                     surface_state.video_tracker.request_keyframe();
                 }
-                #[cfg(not(feature = "av1"))]
+                #[cfg(not(any(feature = "av1", feature = "vulkan")))]
                 debug!(
                     surface = surface_event.surface_id.0,
-                    "Ignoring VideoKeyframeRequested because this build lacks the `av1` feature."
+                    "Ignoring VideoKeyframeRequested because this build lacks video features."
                 );
                 return Ok(());
             },
@@ -5813,6 +5813,46 @@ impl WprsServerState {
     fn handle_host_protocol_caps(&mut self, caps: HostProtocolCaps) -> Result<()> {
         self.session_mut().host_protocol_caps_received = true;
         self.apply_host_protocol_caps(caps);
+        Ok(())
+    }
+
+    #[instrument(skip(self), fields(?codecs), level = "debug")]
+    fn handle_update_video_decode_codecs(&mut self, codecs: Vec<VideoCodec>) -> Result<()> {
+        let hw_video_codecs = self.hw_video_encode_codecs();
+        let server_codecs = crate::video::server_video_codecs(&hw_video_codecs);
+        let negotiated = crate::video::negotiate_video_codecs(&server_codecs, &codecs);
+        let surface_ids: Vec<WlSurfaceId> = {
+            let session = self.session_mut();
+            session.negotiated_video_codecs = negotiated.clone();
+            session.peer_supports_av1 = negotiated.contains(&VideoCodec::Av1);
+            if negotiated.is_empty() {
+                session.client_video_only = false;
+            }
+            let ids: Vec<WlSurfaceId> = session.surfaces.keys().copied().collect();
+            for &id in &ids {
+                session.drop_surface_video_encoder(id);
+                #[cfg(any(feature = "av1", feature = "vulkan"))]
+                if let Some(surface) = session.surfaces.get_mut(&id) {
+                    if negotiated.is_empty() {
+                        surface.video_tracker.reset_all();
+                    } else {
+                        surface.video_tracker.request_keyframe();
+                    }
+                }
+            }
+            ids
+        };
+        for id in surface_ids {
+            self.drop_dmabuf_video_session(id);
+        }
+        if let Some(in_flight) = &mut self.encode_in_flight {
+            in_flight.mark_discard_video_encoder();
+        }
+        info!(
+            ?codecs,
+            ?negotiated,
+            "Updated negotiated video decode codecs after client capability downgrade."
+        );
         Ok(())
     }
 
@@ -6088,6 +6128,9 @@ impl WprsServerState {
                 self.handle_toplevel_icon_sizes(sizes)
             },
             RecvType::Object(Event::HostProtocolCaps(caps)) => self.handle_host_protocol_caps(caps),
+            RecvType::Object(Event::UpdateVideoDecodeCodecs(codecs)) => {
+                self.handle_update_video_decode_codecs(codecs)
+            },
             RecvType::Object(Event::ActivationTokenDone { request_id, token }) => {
                 self.handle_activation_token_done(request_id, token)
             },

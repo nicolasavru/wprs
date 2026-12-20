@@ -5113,6 +5113,7 @@ impl VulkanComputeEngine {
             && !handles.y_inverted
             && (handles.supports_video_encode_src || handles.supports_transfer_src)
             && let Some(direct_cs) = nv12_color_eff.direct_wire_color_space()
+            && direct_cs == req.color_space
         {
             let session_key = VideoEncoderSessionKey {
                 codec: req.codec,

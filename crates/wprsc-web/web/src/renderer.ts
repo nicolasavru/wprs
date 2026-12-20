@@ -37,6 +37,9 @@ export interface VideoUploadRect {
   dstY: number;
   dstWidth: number;
   dstHeight: number;
+  /** Visible encoded dimensions prior to macroblock/CTU padding (`SM1`). */
+  encodedWidth?: number;
+  encodedHeight?: number;
 }
 
 export interface DisplayRenderer {
@@ -140,12 +143,24 @@ export function computeVideoSubRectUvs(
   if (clampedW <= 0 || clampedH <= 0 || rect.dstWidth <= 0 || rect.dstHeight <= 0) {
     return null;
   }
-  const u1 = Math.min(1.0, clampedW / rect.dstWidth);
-  const v1 = Math.min(1.0, clampedH / rect.dstHeight);
-  // Display dimensions are already respected by `importExternalTexture` and
-  // WebGL `texSubImage2D(VideoFrame)`, so crop strictly by clipped fraction.
-  void frameDisplayW;
-  void frameDisplayH;
+  let u1 = Math.min(1.0, clampedW / rect.dstWidth);
+  let v1 = Math.min(1.0, clampedH / rect.dstHeight);
+  // Crop macroblock/CTU padding whenever the decoded `VideoFrame` exposes
+  // coded dimensions larger than `encodedWidth x encodedHeight` (`SM1`).
+  if (
+    rect.encodedWidth !== undefined &&
+    rect.encodedWidth > 0 &&
+    frameDisplayW > rect.encodedWidth
+  ) {
+    u1 *= rect.encodedWidth / frameDisplayW;
+  }
+  if (
+    rect.encodedHeight !== undefined &&
+    rect.encodedHeight > 0 &&
+    frameDisplayH > rect.encodedHeight
+  ) {
+    v1 *= rect.encodedHeight / frameDisplayH;
+  }
   return {
     dstX: rect.dstX,
     dstY: rect.dstY,
@@ -1138,7 +1153,15 @@ class WebGl2Renderer implements DisplayRenderer {
     }
     const gl = this.gl;
     try {
+      const hasMacroblockPadding =
+        (rect.encodedWidth !== undefined &&
+          rect.encodedWidth > 0 &&
+          frame.displayWidth > rect.encodedWidth) ||
+        (rect.encodedHeight !== undefined &&
+          rect.encodedHeight > 0 &&
+          frame.displayHeight > rect.encodedHeight);
       const fullSurface =
+        !hasMacroblockPadding &&
         rect.dstX === 0 &&
         rect.dstY === 0 &&
         rect.dstWidth === rect.bufWidth &&

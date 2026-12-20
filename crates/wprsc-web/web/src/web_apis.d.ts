@@ -153,6 +153,11 @@ interface Element {
   requestPointerLock(options?: { unadjustedMovement?: boolean }): Promise<void> | void;
 }
 
+interface VideoDecoderConfig {
+  avc?: { format: "annexb" | "avc" };
+  hevc?: { format: "annexb" | "hevc" };
+}
+
 declare class AudioWorkletProcessor {
   readonly port: MessagePort;
   constructor(options?: unknown);
