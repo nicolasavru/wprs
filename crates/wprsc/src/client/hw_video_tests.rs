@@ -44,6 +44,7 @@ fn test_hw_video_dmabuf_buffer_data_active_drop_and_concurrent_release() {
     // 2. Active drop defers destroy and keeps `in_use = true` until release.
     let in_use = Arc::new(AtomicBool::new(true));
     let data = Arc::new(HwVideoDmabufBufferData::new(Arc::clone(&in_use)));
+    data.activate();
     let mut destroyed = 0usize;
     data.handle_drop(|| destroyed += 1);
     assert_eq!(destroyed, 0);
@@ -59,16 +60,38 @@ fn test_hw_video_dmabuf_buffer_data_active_drop_and_concurrent_release() {
     // 3. Disconnect drops `HwVideoDmabufBufferData` and clears `in_use`.
     let in_use = Arc::new(AtomicBool::new(true));
     let data = Arc::new(HwVideoDmabufBufferData::new(Arc::clone(&in_use)));
+    data.activate();
     data.handle_drop(|| panic!("active buffer must not destroy synchronously"));
     assert!(in_use.load(Ordering::Acquire));
     drop(data);
     assert!(!in_use.load(Ordering::Acquire));
 
-    // 4. Concurrent `handle_drop` vs `handle_release`: destroy fires exactly once.
+    // 4. Retiring an idle buffer while decode holds a new Frame 2 lease still
+    // destroys immediately without clearing Frame 2's `in_use` flag.
+    let in_use = Arc::new(AtomicBool::new(true));
+    let data = Arc::new(HwVideoDmabufBufferData::new(Arc::clone(&in_use)));
+    data.activate();
+    data.handle_release(|| panic!("non-retired buffer must not destroy on release"));
+    assert!(!in_use.load(Ordering::Acquire));
+    in_use.store(true, Ordering::Release);
+    let frame2_lease = HwVideoSlotLease::new(Arc::clone(&in_use));
+    // Duplicate release while Frame 2 lease is live must be a no-op.
+    data.handle_release(|| panic!("duplicate release on idle buffer must not destroy"));
+    assert!(in_use.load(Ordering::Acquire));
+    let mut retired_destroys = 0usize;
+    data.handle_drop(|| retired_destroys += 1);
+    assert_eq!(retired_destroys, 1);
+    drop(data);
+    assert!(in_use.load(Ordering::Acquire));
+    drop(frame2_lease);
+    assert!(!in_use.load(Ordering::Acquire));
+
+    // 5. Concurrent `handle_drop` vs `handle_release`: destroy fires exactly once.
     let iters = if cfg!(miri) { 8 } else { 128 };
     for _ in 0..iters {
         let in_use = Arc::new(AtomicBool::new(true));
         let data = Arc::new(HwVideoDmabufBufferData::new(Arc::clone(&in_use)));
+        data.activate();
         let destroy_count = Arc::new(AtomicUsize::new(0));
         let d1 = Arc::clone(&data);
         let c1 = Arc::clone(&destroy_count);

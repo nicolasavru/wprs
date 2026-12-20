@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::io;
 use std::io::Read;
 use std::io::Write;
@@ -29,11 +30,22 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
-use std::sync::mpsc::SyncSender;
-use std::sync::mpsc::TryRecvError;
-use std::sync::mpsc::TrySendError;
 use std::thread;
 use std::time::Duration;
+
+#[cfg(not(loom))]
+mod sync {
+    pub(super) use std::sync::Arc;
+    pub(super) use std::sync::Condvar;
+    pub(super) use std::sync::Mutex;
+}
+
+#[cfg(loom)]
+mod sync {
+    pub(super) use loom::sync::Arc;
+    pub(super) use loom::sync::Condvar;
+    pub(super) use loom::sync::Mutex;
+}
 
 use anyhow::Context;
 use anyhow::Result;
@@ -78,8 +90,14 @@ use crate::time::KeepaliveAction;
 use crate::time::KeepaliveState;
 
 #[cfg(test)]
+#[cfg(not(loom))]
 #[path = "client_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "client_loom.rs"]
+mod loom_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HID_READ_POLL_ACTIVE: Duration = Duration::from_millis(5);
@@ -129,13 +147,154 @@ impl Default for ClientConfig {
     }
 }
 
-enum HidCommand {
-    WriteReport([u8; HID_REPORT_LEN]),
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HidEnqueueError {
+    Full,
+    Disconnected,
 }
 
-enum PriorityHidCommand {
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HidWorkerCommand {
+    WriteReport([u8; HID_REPORT_LEN]),
     Cancel(u32),
     Shutdown,
+}
+
+struct HidQueueState {
+    writes: VecDeque<[u8; HID_REPORT_LEN]>,
+    cancels: VecDeque<u32>,
+    shutdown: bool,
+    worker_exited: bool,
+}
+
+/// Bounded command queue between the `fidofwd` event loop and the HID worker
+/// thread, pairing normal `WriteReport` slots with an independent priority
+/// `CTAPHID_CANCEL` lane so user cancellations never block behind a full write
+/// queue, atomically purge stale queued writes on the same CID, and never lose
+/// wakeups while the worker is parked waiting for a device.
+struct HidCommandQueue {
+    max_writes: usize,
+    max_cancels: usize,
+    state: sync::Mutex<HidQueueState>,
+    not_empty: sync::Condvar,
+}
+
+impl HidCommandQueue {
+    fn new(max_writes: usize, max_cancels: usize) -> sync::Arc<Self> {
+        assert!(max_writes > 0, "max_writes must be positive.");
+        assert!(max_cancels > 0, "max_cancels must be positive.");
+        sync::Arc::new(Self {
+            max_writes,
+            max_cancels,
+            state: sync::Mutex::new(HidQueueState {
+                writes: VecDeque::new(),
+                cancels: VecDeque::new(),
+                shutdown: false,
+                worker_exited: false,
+            }),
+            not_empty: sync::Condvar::new(),
+        })
+    }
+
+    fn try_enqueue_write(
+        &self,
+        pkt: [u8; HID_REPORT_LEN],
+    ) -> std::result::Result<(), HidEnqueueError> {
+        let mut state = self.state.lock().expect("HID command queue mutex poisoned");
+        if state.worker_exited || state.shutdown {
+            return Err(HidEnqueueError::Disconnected);
+        }
+        if state.writes.len() >= self.max_writes {
+            return Err(HidEnqueueError::Full);
+        }
+        state.writes.push_back(pkt);
+        drop(state);
+        self.not_empty.notify_one();
+        Ok(())
+    }
+
+    /// Enqueues a priority `CTAPHID_CANCEL` for `cid` without ever blocking on
+    /// `max_writes`, purging any stale queued writes for `cid` atomically and
+    /// deduplicating repeated cancels for the same CID.
+    fn enqueue_cancel(&self, cid: u32) -> std::result::Result<bool, HidEnqueueError> {
+        let mut state = self.state.lock().expect("HID command queue mutex poisoned");
+        if state.worker_exited || state.shutdown {
+            return Err(HidEnqueueError::Disconnected);
+        }
+        state.writes.retain(|pkt| extract_cid(pkt) != cid);
+        if state.cancels.contains(&cid) {
+            return Ok(true);
+        }
+        if state.cancels.len() >= self.max_cancels {
+            return Ok(false);
+        }
+        state.cancels.push_back(cid);
+        drop(state);
+        self.not_empty.notify_one();
+        Ok(true)
+    }
+
+    fn request_shutdown(&self) {
+        let mut state = self.state.lock().expect("HID command queue mutex poisoned");
+        state.shutdown = true;
+        drop(state);
+        self.not_empty.notify_all();
+    }
+
+    fn mark_worker_exited(&self) {
+        let mut state = self.state.lock().expect("HID command queue mutex poisoned");
+        state.worker_exited = true;
+        drop(state);
+        self.not_empty.notify_all();
+    }
+
+    fn recv_next_idle(&self) -> HidWorkerCommand {
+        let mut state = self.state.lock().expect("HID command queue mutex poisoned");
+        loop {
+            if state.shutdown {
+                return HidWorkerCommand::Shutdown;
+            }
+            if let Some(cid) = state.cancels.pop_front() {
+                return HidWorkerCommand::Cancel(cid);
+            }
+            if let Some(pkt) = state.writes.pop_front() {
+                return HidWorkerCommand::WriteReport(pkt);
+            }
+            state = self
+                .not_empty
+                .wait(state)
+                .expect("HID command queue mutex poisoned");
+        }
+    }
+
+    fn try_pop_priority(&self) -> Option<HidWorkerCommand> {
+        let mut state = self.state.lock().expect("HID command queue mutex poisoned");
+        if state.shutdown {
+            return Some(HidWorkerCommand::Shutdown);
+        }
+        state.cancels.pop_front().map(HidWorkerCommand::Cancel)
+    }
+
+    fn try_pop_next(&self) -> Option<HidWorkerCommand> {
+        let mut state = self.state.lock().expect("HID command queue mutex poisoned");
+        if state.shutdown {
+            return Some(HidWorkerCommand::Shutdown);
+        }
+        if let Some(cid) = state.cancels.pop_front() {
+            return Some(HidWorkerCommand::Cancel(cid));
+        }
+        state.writes.pop_front().map(HidWorkerCommand::WriteReport)
+    }
+}
+
+struct WorkerExitGuard {
+    queue: sync::Arc<HidCommandQueue>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.queue.mark_worker_exited();
+    }
 }
 
 enum HidEvent {
@@ -281,16 +440,16 @@ fn emit_hid_event(ev_tx: &Sender<HidEvent>, wakeup: &EventFd, event: HidEvent) {
 }
 
 fn drain_priority_commands<B: HidBackend>(
-    priority_rx: &Receiver<PriorityHidCommand>,
+    cmd_queue: &HidCommandQueue,
     active_device: &mut Option<B::Device>,
     last_activity: &mut BootTime,
     ev_tx: &Sender<HidEvent>,
     wakeup: &EventFd,
 ) -> bool {
-    loop {
-        match priority_rx.try_recv() {
-            Ok(PriorityHidCommand::Shutdown) | Err(TryRecvError::Disconnected) => return true,
-            Ok(PriorityHidCommand::Cancel(cid)) => {
+    while let Some(cmd) = cmd_queue.try_pop_priority() {
+        match cmd {
+            HidWorkerCommand::Shutdown => return true,
+            HidWorkerCommand::Cancel(cid) => {
                 if let Some(dev) = active_device.as_mut() {
                     *last_activity = BootTime::now();
                     let cancel_pkt = build_cancel_packet(cid);
@@ -304,25 +463,30 @@ fn drain_priority_commands<B: HidBackend>(
                     }
                 }
             },
-            Err(TryRecvError::Empty) => return false,
+            HidWorkerCommand::WriteReport(_) => {
+                unreachable!("try_pop_priority only returns Shutdown or Cancel")
+            },
         }
     }
+    false
 }
 
 fn run_hid_worker<B: HidBackend>(
     mut backend: B,
     device_path_filter: Option<String>,
-    cmd_rx: Receiver<HidCommand>,
-    priority_rx: Receiver<PriorityHidCommand>,
+    cmd_queue: sync::Arc<HidCommandQueue>,
     ev_tx: Sender<HidEvent>,
     wakeup: Arc<EventFd>,
 ) -> B {
+    let _exit_guard = WorkerExitGuard {
+        queue: sync::Arc::clone(&cmd_queue),
+    };
     let mut active_device: Option<B::Device> = None;
     let mut last_activity = BootTime::now();
 
     loop {
         if drain_priority_commands::<B>(
-            &priority_rx,
+            &cmd_queue,
             &mut active_device,
             &mut last_activity,
             &ev_tx,
@@ -332,18 +496,14 @@ fn run_hid_worker<B: HidBackend>(
         }
 
         if active_device.is_none() {
-            match cmd_rx.recv() {
-                Err(_) => break,
-                Ok(HidCommand::WriteReport(pkt)) => {
-                    if drain_priority_commands::<B>(
-                        &priority_rx,
-                        &mut active_device,
-                        &mut last_activity,
-                        &ev_tx,
-                        &wakeup,
-                    ) {
-                        break;
-                    }
+            match cmd_queue.recv_next_idle() {
+                HidWorkerCommand::Shutdown => break,
+                HidWorkerCommand::Cancel(_) => {
+                    // No device is open and `enqueue_cancel` already purged
+                    // any stale queued writes for this CID.
+                    continue;
+                },
+                HidWorkerCommand::WriteReport(pkt) => {
                     let Some(mut dev) =
                         open_first_fido_device(&mut backend, device_path_filter.as_deref())
                     else {
@@ -377,30 +537,38 @@ fn run_hid_worker<B: HidBackend>(
             }
         }
 
-        // Drain a bounded batch of normal writes while prioritizing cancel and
+        // Drain a bounded batch of commands while prioritizing cancel and
         // shutdown commands, so sustained HidOut traffic cannot starve USB
         // reads or delay user CTAPHID_CANCEL.
         let mut shutdown = false;
         for _ in 0..MAX_WRITES_PER_READ_TURN {
-            if drain_priority_commands::<B>(
-                &priority_rx,
-                &mut active_device,
-                &mut last_activity,
-                &ev_tx,
-                &wakeup,
-            ) {
-                shutdown = true;
-                break;
-            }
-            let Some(dev) = active_device.as_mut() else {
+            let Some(cmd) = cmd_queue.try_pop_next() else {
                 break;
             };
-            match cmd_rx.try_recv() {
-                Err(TryRecvError::Disconnected) => {
+            match cmd {
+                HidWorkerCommand::Shutdown => {
                     shutdown = true;
                     break;
                 },
-                Ok(HidCommand::WriteReport(pkt)) => {
+                HidWorkerCommand::Cancel(cid) => {
+                    if let Some(dev) = active_device.as_mut() {
+                        last_activity = BootTime::now();
+                        let cancel_pkt = build_cancel_packet(cid);
+                        if let Err(err) = dev.write_report(&cancel_pkt) {
+                            warn!(
+                                path = %dev.metadata().path,
+                                "Local FIDO key cancel write failed: {err}",
+                            );
+                            active_device = None;
+                            emit_hid_event(&ev_tx, &wakeup, HidEvent::Disconnected);
+                            break;
+                        }
+                    }
+                },
+                HidWorkerCommand::WriteReport(pkt) => {
+                    let Some(dev) = active_device.as_mut() else {
+                        break;
+                    };
                     last_activity = BootTime::now();
                     if let Err(err) = dev.write_report(&pkt) {
                         warn!(
@@ -438,7 +606,6 @@ fn run_hid_worker<B: HidBackend>(
                         break;
                     }
                 },
-                Err(TryRecvError::Empty) => break,
             }
         }
         if shutdown {
@@ -578,8 +745,7 @@ fn handle_server_frame<P: PromptController>(
     policy: CommandPolicy,
     tracker: &mut CtapHidTracker,
     prompt_state: &mut PromptState<'_, P>,
-    cmd_tx: &SyncSender<HidCommand>,
-    priority_tx: &SyncSender<PriorityHidCommand>,
+    cmd_queue: &HidCommandQueue,
     write_queue: &mut WriteQueue,
 ) -> Result<bool> {
     match frame {
@@ -603,23 +769,26 @@ fn handle_server_frame<P: PromptController>(
                     for raw_pkt in packets {
                         if raw_pkt[4] == CTAPHID_CANCEL {
                             let cid = extract_cid(&raw_pkt);
-                            match priority_tx.try_send(PriorityHidCommand::Cancel(cid)) {
-                                Ok(()) => {},
-                                Err(TrySendError::Full(_)) => {
+                            match cmd_queue.enqueue_cancel(cid) {
+                                Ok(true) => {},
+                                Ok(false) => {
                                     warn!(
                                         cid = format_args!("{cid:#010x}"),
-                                        "Priority HID cancel channel full; dropping duplicate cancel.",
+                                        "Priority HID cancel queue full; dropping duplicate cancel.",
                                     );
                                 },
-                                Err(TrySendError::Disconnected(_)) => {
+                                Err(HidEnqueueError::Disconnected) => {
                                     bail!("HID worker thread terminated unexpectedly.");
+                                },
+                                Err(HidEnqueueError::Full) => {
+                                    unreachable!("enqueue_cancel never returns Full")
                                 },
                             }
                             continue;
                         }
-                        match cmd_tx.try_send(HidCommand::WriteReport(raw_pkt)) {
+                        match cmd_queue.try_enqueue_write(raw_pkt) {
                             Ok(()) => {},
-                            Err(TrySendError::Full(_)) => {
+                            Err(HidEnqueueError::Full) => {
                                 let cid = extract_cid(&raw_pkt);
                                 warn!(
                                     cid = format_args!("{cid:#010x}"),
@@ -634,7 +803,7 @@ fn handle_server_frame<P: PromptController>(
                                 )?;
                                 break;
                             },
-                            Err(TrySendError::Disconnected(_)) => {
+                            Err(HidEnqueueError::Disconnected) => {
                                 bail!("HID worker thread terminated unexpectedly.");
                             },
                         }
@@ -671,8 +840,7 @@ fn run_client_event_loop<P: PromptController>(
     decoder: &mut FrameDecoder,
     tracker: &mut CtapHidTracker,
     prompt_state: &mut PromptState<'_, P>,
-    cmd_tx: &SyncSender<HidCommand>,
-    priority_tx: &SyncSender<PriorityHidCommand>,
+    cmd_queue: &HidCommandQueue,
     ev_rx: &Receiver<HidEvent>,
     cancel_rx: &Receiver<u32>,
     wakeup: &EventFd,
@@ -696,8 +864,7 @@ fn run_client_event_loop<P: PromptController>(
                     config.command_policy,
                     tracker,
                     prompt_state,
-                    cmd_tx,
-                    priority_tx,
+                    cmd_queue,
                     &mut write_queue,
                 )?;
             },
@@ -768,7 +935,7 @@ fn run_client_event_loop<P: PromptController>(
                 } else {
                     prompt_state.apply_event(TrackerEvent::ClosePrompt { cid });
                 }
-                let _ = priority_tx.try_send(PriorityHidCommand::Cancel(cid));
+                let _ = cmd_queue.enqueue_cancel(cid);
             }
 
             while let Ok(ev) = ev_rx.try_recv() {
@@ -821,8 +988,7 @@ fn run_client_event_loop<P: PromptController>(
                                 config.command_policy,
                                 tracker,
                                 prompt_state,
-                                cmd_tx,
-                                priority_tx,
+                                cmd_queue,
                                 &mut write_queue,
                             )?;
                         },
@@ -950,23 +1116,15 @@ fn run_client_session_borrowed<B: HidBackend, P: PromptController>(
             Ok(fd) => Arc::new(fd),
             Err(err) => return (backend, Err(err)),
         };
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<HidCommand>(MAX_HID_CMD_QUEUE);
-    let (priority_tx, priority_rx) =
-        mpsc::sync_channel::<PriorityHidCommand>(MAX_PRIORITY_CMD_QUEUE);
+    let cmd_queue = HidCommandQueue::new(MAX_HID_CMD_QUEUE, MAX_PRIORITY_CMD_QUEUE);
     let (ev_tx, ev_rx) = mpsc::channel::<HidEvent>();
     let (cancel_tx, cancel_rx) = mpsc::channel::<u32>();
 
+    let worker_queue = sync::Arc::clone(&cmd_queue);
     let worker_wakeup = Arc::clone(&wakeup);
     let worker_filter = config.device_path_filter.clone();
     let worker_handle = thread::spawn(move || {
-        run_hid_worker(
-            backend,
-            worker_filter,
-            cmd_rx,
-            priority_rx,
-            ev_tx,
-            worker_wakeup,
-        )
+        run_hid_worker(backend, worker_filter, worker_queue, ev_tx, worker_wakeup)
     });
 
     let mut prompt_state = PromptState {
@@ -986,8 +1144,7 @@ fn run_client_session_borrowed<B: HidBackend, P: PromptController>(
         &mut decoder,
         &mut tracker,
         &mut prompt_state,
-        &cmd_tx,
-        &priority_tx,
+        &cmd_queue,
         &ev_rx,
         &cancel_rx,
         &wakeup,
@@ -995,9 +1152,7 @@ fn run_client_session_borrowed<B: HidBackend, P: PromptController>(
     );
 
     prompt_state.close_all();
-    let _ = priority_tx.try_send(PriorityHidCommand::Shutdown);
-    drop(cmd_tx);
-    drop(priority_tx);
+    cmd_queue.request_shutdown();
     let backend = worker_handle
         .join()
         .expect("HID worker thread panicked unexpectedly");

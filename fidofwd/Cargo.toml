@@ -28,6 +28,9 @@ hidapi = { version = "2.6.7", default-features = false, features = ["linux-nativ
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 hidapi = "2.6.7"
 
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.3"
+
 [dev-dependencies]
 wayland-protocols = { version = "0.32.13", features = ["server", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["server"] }
@@ -40,6 +43,9 @@ path = "src/bin/fidofwdd/main.rs"
 [[bin]]
 name = "fidofwd"
 path = "src/bin/fidofwd/main.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [lints.clippy]
 enum_glob_use = "deny"

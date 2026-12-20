@@ -21,7 +21,14 @@ png = "0.18.1"
 serde = { version = "1.0.229", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# Upstream `zbus 5` pulls in `event-listener 5.4.2`, whose `cfg(loom)` branch
+# references `loom` without a non-dev dependency; gate `zbus` out under `--cfg loom`.
+[target.'cfg(not(loom))'.dependencies]
 zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.3"
 
 [[bin]]
 name = "shellfwdd"
@@ -30,6 +37,9 @@ path = "src/bin/shellfwdd/main.rs"
 [[bin]]
 name = "shellfwd"
 path = "src/bin/shellfwd/main.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [lints.clippy]
 enum_glob_use = "deny"

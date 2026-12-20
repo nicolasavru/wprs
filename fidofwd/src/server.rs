@@ -27,10 +27,21 @@ use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+#[cfg(not(loom))]
+mod sync {
+    pub(super) use std::sync::Arc;
+    pub(super) use std::sync::Mutex;
+}
+
+#[cfg(loom)]
+mod sync {
+    pub(super) use loom::sync::Arc;
+    pub(super) use loom::sync::Mutex;
+}
 
 use anyhow::Context;
 use anyhow::Result;
@@ -63,8 +74,14 @@ use crate::uhid::UhidSessionDevice;
 use crate::uhid::sanitize_uhid_name;
 
 #[cfg(test)]
+#[cfg(not(loom))]
 #[path = "server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "server_loom.rs"]
+mod loom_tests;
 
 /// Default maximum number of concurrent sessions across all users.
 pub const MAX_CONCURRENT_SESSIONS: usize = 32;
@@ -155,7 +172,7 @@ struct SessionCounts {
 pub struct SessionRegistry {
     max_total: usize,
     max_per_uid: usize,
-    counts: Mutex<SessionCounts>,
+    counts: sync::Arc<sync::Mutex<SessionCounts>>,
 }
 
 impl SessionRegistry {
@@ -164,12 +181,11 @@ impl SessionRegistry {
         Self {
             max_total,
             max_per_uid,
-            counts: Mutex::new(SessionCounts::default()),
+            counts: sync::Arc::new(sync::Mutex::new(SessionCounts::default())),
         }
     }
 
-    /// Acquires one session slot for `uid` or returns [`SessionLimitError`].
-    pub fn try_acquire(self: &Arc<Self>, uid: u32) -> Result<SessionPermit, SessionLimitError> {
+    fn try_acquire_inner(&self, uid: u32) -> Result<SessionPermit, SessionLimitError> {
         let mut guard = self.counts.lock().expect("session registry mutex poisoned");
         if guard.total >= self.max_total {
             return Err(SessionLimitError::GlobalLimitReached {
@@ -186,9 +202,14 @@ impl SessionRegistry {
         guard.total += 1;
         *guard.per_uid.entry(uid).or_insert(0) += 1;
         Ok(SessionPermit {
-            registry: Arc::clone(self),
+            counts: sync::Arc::clone(&self.counts),
             uid,
         })
+    }
+
+    /// Acquires one session slot for `uid` or returns [`SessionLimitError`].
+    pub fn try_acquire(self: &Arc<Self>, uid: u32) -> Result<SessionPermit, SessionLimitError> {
+        self.try_acquire_inner(uid)
     }
 
     /// Returns `(total_active, uid_active)` counts for diagnostics and tests.
@@ -196,22 +217,27 @@ impl SessionRegistry {
         let guard = self.counts.lock().expect("session registry mutex poisoned");
         (guard.total, guard.per_uid.get(&uid).copied().unwrap_or(0))
     }
+
+    #[cfg(all(test, loom))]
+    fn tracked_uids(&self) -> usize {
+        self.counts
+            .lock()
+            .expect("session registry mutex poisoned")
+            .per_uid
+            .len()
+    }
 }
 
 /// RAII session permit that unconditionally releases its slot on drop.
 #[derive(Debug)]
 pub struct SessionPermit {
-    registry: Arc<SessionRegistry>,
+    counts: sync::Arc<sync::Mutex<SessionCounts>>,
     uid: u32,
 }
 
 impl Drop for SessionPermit {
     fn drop(&mut self) {
-        let mut guard = self
-            .registry
-            .counts
-            .lock()
-            .expect("session registry mutex poisoned");
+        let mut guard = self.counts.lock().expect("session registry mutex poisoned");
         guard.total = guard.total.saturating_sub(1);
         if let Some(count) = guard.per_uid.get_mut(&self.uid) {
             *count = count.saturating_sub(1);

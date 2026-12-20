@@ -43,6 +43,9 @@ wayland-server.workspace = true
 wprs-protocol = { path = "../wprs-protocol" }
 yuv = { workspace = true, optional = true }
 
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
 [build-dependencies]
 cc = { workspace = true, optional = true }
 cmake = { workspace = true, optional = true }

@@ -22,9 +22,13 @@ use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+#[cfg(not(loom))]
 use std::sync::atomic::AtomicBool;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 
+#[cfg(loom)]
+use loom::sync::atomic::AtomicBool;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::Region as SctkRegion;
 use smithay_client_toolkit::compositor::Surface;
@@ -66,6 +70,7 @@ use crate::client::RemoteBufferState;
 use crate::client::WprsClientState;
 use crate::client::color_representation::HostColorRepresentationManager;
 use crate::client::color_representation::HostColorRepresentationSurface;
+use crate::client::hw_video_slot::HwVideoBufferLifecycle;
 use crate::client::smithay_handlers::SubSurfaceData;
 use crate::local_dmabuf::HostDmabufParamsFactory;
 use crate::local_dmabuf::host_caps_from_format_pairs;
@@ -276,34 +281,31 @@ pub fn probe_host_dmabuf_caps(
 /// active-drop lifetime pattern.
 #[derive(Debug)]
 pub(crate) struct HwVideoDmabufBufferData {
-    in_use: Arc<AtomicBool>,
-    retired: AtomicBool,
-    destroyed_sent: AtomicBool,
+    lifecycle: HwVideoBufferLifecycle,
 }
 
 impl HwVideoDmabufBufferData {
     pub(crate) fn new(in_use: Arc<AtomicBool>) -> Self {
         Self {
-            in_use,
-            retired: AtomicBool::new(false),
-            destroyed_sent: AtomicBool::new(false),
+            lifecycle: HwVideoBufferLifecycle::new(in_use),
         }
+    }
+
+    #[cfg(test)]
+    fn activate(&self) {
+        self.lifecycle.activate();
+    }
+
+    fn activate_and_disarm(&self, lease: &mut HwVideoSlotLease) {
+        self.lifecycle.activate_and_disarm(lease);
     }
 
     fn handle_drop(&self, send_destroy: impl FnOnce()) {
-        self.retired.store(true, Ordering::SeqCst);
-        if !self.in_use.load(Ordering::SeqCst) && !self.destroyed_sent.swap(true, Ordering::AcqRel)
-        {
-            send_destroy();
-        }
+        self.lifecycle.handle_drop(send_destroy);
     }
 
     fn handle_release(&self, send_destroy: impl FnOnce()) {
-        self.in_use.store(false, Ordering::SeqCst);
-        if self.retired.load(Ordering::SeqCst) && !self.destroyed_sent.swap(true, Ordering::AcqRel)
-        {
-            send_destroy();
-        }
+        self.lifecycle.handle_release(send_destroy);
     }
 }
 
@@ -328,12 +330,6 @@ impl ObjectData for HwVideoDmabufBufferData {
     }
 
     fn destroyed(&self, _: ObjectId) {}
-}
-
-impl Drop for HwVideoDmabufBufferData {
-    fn drop(&mut self) {
-        self.in_use.store(false, Ordering::Release);
-    }
 }
 
 #[derive(Debug)]
@@ -1302,6 +1298,7 @@ impl RemoteSurfaceHwVideoState {
             );
         };
         let wl_buffer = cached.buffer.clone();
+        let buffer_data = Arc::clone(&cached.data);
         let coded_w = staged.coded_width as i32;
         let coded_h = staged.coded_height as i32;
         let color_space = staged.color_space;
@@ -1327,7 +1324,7 @@ impl RemoteSurfaceHwVideoState {
                 } else {
                     self.parent_color_rep = None;
                 }
-                staged.slot_lease.disarm();
+                buffer_data.activate_and_disarm(&mut staged.slot_lease);
                 Ok(HwVideoDrawOutcome::DirectOnParent {
                     buffer: wl_buffer,
                     coded_w,
@@ -1348,6 +1345,7 @@ impl RemoteSurfaceHwVideoState {
                     .subsurface
                     .as_mut()
                     .context(loc!(), "HwVideoSubsurface missing for sub-rect NV12 draw.")?;
+                buffer_data.activate_and_disarm(&mut staged.slot_lease);
                 sub.present(
                     &wl_buffer,
                     coded_w,
@@ -1359,7 +1357,6 @@ impl RemoteSurfaceHwVideoState {
                     color_rep_mgr,
                     qh,
                 );
-                staged.slot_lease.disarm();
                 Ok(HwVideoDrawOutcome::SubsurfaceCommitted { surface_size })
             },
             HwVideoPresentationMode::SubsurfaceClipped => {

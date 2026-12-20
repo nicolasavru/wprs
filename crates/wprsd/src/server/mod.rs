@@ -189,6 +189,8 @@ use wprs_protocol::utils::LogReloader;
 pub mod client_handlers;
 pub mod data_device;
 pub mod dmabuf;
+#[cfg(any(feature = "dmabuf", all(test, loom)))]
+pub(crate) mod dmabuf_sync;
 pub mod dnd_lifecycle;
 mod encode_worker;
 pub mod link_estimator;

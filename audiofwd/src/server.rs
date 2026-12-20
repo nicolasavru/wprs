@@ -83,8 +83,14 @@ use crate::time::BootTime;
 use crate::time::monotonic_now_us;
 
 #[cfg(test)]
+#[cfg(not(loom))]
 #[path = "server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "server_loom.rs"]
+mod loom_tests;
 
 /// Default maximum queued unsent audio frames (`6` frames) on a socket before
 /// dropping stale frames under WAN congestion.

@@ -19,7 +19,9 @@
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
+#[cfg(not(loom))]
 use std::sync::Arc;
+#[cfg(not(loom))]
 use std::time::Duration;
 
 use anyhow::Context;
@@ -31,12 +33,16 @@ use http::HeaderName;
 use http::header;
 use nix::unistd::Uid;
 use nix::unistd::User;
+#[cfg(not(loom))]
 use rand::TryRng;
+#[cfg(not(loom))]
 use rand::rngs::SysRng;
 use sha2::Digest;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+#[cfg(not(loom))]
 use tokio::sync::Semaphore;
+#[cfg(not(loom))]
 use wprs_protocol::time::BootTime;
 use wprs_web_session::pam::PamVerifyOutcome;
 use wprs_web_session::pam::verify_credentials;
@@ -199,6 +205,7 @@ pub enum LoginResult {
     Rejected,
 }
 
+#[cfg(not(loom))]
 fn sample_failure_delay(range_ms: (u64, u64)) -> Duration {
     let (min_ms, max_ms) = range_ms;
     if max_ms == 0 {
@@ -217,6 +224,7 @@ fn sample_failure_delay(range_ms: (u64, u64)) -> Duration {
     Duration::from_millis(min_ms.saturating_add(offset))
 }
 
+#[cfg(not(loom))]
 async fn enforce_failure_floor(started: BootTime, range_ms: (u64, u64)) {
     let target = sample_failure_delay(range_ms);
     let remaining = target.saturating_sub(started.elapsed());
@@ -226,6 +234,7 @@ async fn enforce_failure_floor(started: BootTime, range_ms: (u64, u64)) {
 }
 
 /// Configured proxy authentication backend.
+#[cfg(not(loom))]
 #[derive(Debug, Clone)]
 pub enum Authenticator {
     Pam {
@@ -245,6 +254,7 @@ pub enum Authenticator {
     MultiUserPam,
 }
 
+#[cfg(not(loom))]
 impl Authenticator {
     /// Creates a single-user PAM [`Authenticator`] with default bounded
     /// concurrency and randomized failure floor (`1500..=2500 ms`).
@@ -412,5 +422,11 @@ impl Authenticator {
 }
 
 #[cfg(test)]
+#[cfg(not(loom))]
 #[path = "auth_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "auth_loom.rs"]
+mod loom_tests;

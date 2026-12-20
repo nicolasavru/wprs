@@ -283,7 +283,7 @@ const COST_CHUNK_VECS: usize = (u8::MAX / ROW_COST_CAP) as usize;
 #[inline]
 fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
     let len = cur.len().min(dst.len());
-    debug_assert_eq!(cur.len(), dst.len());
+    assert_eq!(cur.len(), dst.len());
     let cur = &cur[..len];
     let dst = &mut dst[..len];
     let zero = _mm_setzero_si128();
@@ -331,8 +331,8 @@ fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
 #[inline]
 fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
     let len = cur.len().min(prev.len()).min(dst_up.len());
-    debug_assert_eq!(prev.len(), cur.len());
-    debug_assert_eq!(dst_up.len(), cur.len());
+    assert_eq!(prev.len(), cur.len());
+    assert_eq!(dst_up.len(), cur.len());
     let cur = &cur[..len];
     let prev = &prev[..len];
     let dst_up = &mut dst_up[..len];
@@ -409,7 +409,7 @@ fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]
 #[inline]
 fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
     let len = src.len().min(dst.len());
-    debug_assert_eq!(src.len(), dst.len());
+    assert_eq!(src.len(), dst.len());
     let src = &src[..len];
     let dst = &mut dst[..len];
     let mut prev = _mm_setzero_si128();
@@ -1729,7 +1729,7 @@ unsafe fn decode_palette_1bpp_row_impl<const STREAM: bool>(
             .checked_add(tw)
             .is_some_and(|end| packed.len() >= end.div_ceil(8))
     );
-    debug_assert!(
+    assert!(
         !STREAM
             || ((dst.as_mut_ptr() as usize).is_multiple_of(16)
                 && tw.is_multiple_of(16)
@@ -3375,7 +3375,7 @@ fn strip_rans_forward_med_and_ctx_ssse3(
     let v_31_8 = _mm_set1_epi8(ESC_SYM as i8);
     let mut esc_lens = [0usize; 3];
 
-    for c in 0..3 {
+    for (c, esc_len) in esc_lens.iter_mut().enumerate() {
         let mut epos = 0usize;
         let ch_ptr = sc.planes[c].as_ptr();
         let sym_ptr = sc.sym_buf[c].as_mut_ptr();
@@ -3443,7 +3443,7 @@ fn strip_rans_forward_med_and_ctx_ssse3(
                 }
             }
         }
-        esc_lens[c] = epos;
+        *esc_len = epos;
     }
 
     for c in 0..3 {

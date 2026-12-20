@@ -32,6 +32,7 @@ use std::os::fd::IntoRawFd;
 use std::os::fd::OwnedFd;
 use std::ptr;
 use std::sync::Arc;
+#[cfg(not(loom))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -41,6 +42,8 @@ use std::time::Instant;
 
 use ash::vk;
 use ash::vk::native;
+#[cfg(loom)]
+use loom::sync::atomic::AtomicBool;
 use nix::poll::PollFd;
 use nix::poll::PollFlags;
 use nix::poll::PollTimeout;
@@ -405,30 +408,8 @@ pub(crate) struct ExportedDmabufPlanes {
     pub(crate) planes: Vec<ExportedDmabufPlane>,
 }
 
-/// RAII lease holding a Vulkan Video output slot's `in_use_by_compositor` flag
-/// until the frame is actually attached to a host `wl_surface` (at which point
-/// `disarm()` transfers release ownership to the host `wl_buffer.release`
-/// callback). Dropping an unattached lease immediately frees the slot.
-#[derive(Debug)]
-pub(crate) struct HwVideoSlotLease(Option<Arc<AtomicBool>>);
-
-impl HwVideoSlotLease {
-    pub(crate) fn new(in_use: Arc<AtomicBool>) -> Self {
-        Self(Some(in_use))
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for HwVideoSlotLease {
-    fn drop(&mut self) {
-        if let Some(flag) = self.0.take() {
-            flag.store(false, Ordering::Release);
-        }
-    }
-}
+pub(crate) use crate::client::hw_video_slot::HwVideoSlotLease;
+pub(crate) use crate::client::hw_video_slot::select_free_output_slot;
 
 /// Zero-copy hardware-decoded NV12 frame returned from `"wprsc-decode"` to
 /// `wprsc`'s main Wayland thread.
@@ -452,29 +433,6 @@ pub(crate) struct HwDecodedVideoFrame {
     pub(crate) dst_rect: TileRect,
     pub(crate) metadata: BufferMetadata,
     pub(crate) color_space: VideoColorSpace,
-}
-
-/// Selects the first available output slot index whose `in_use` flag is false
-/// and whose index is not in `pinned_dpb_slots`.
-pub(crate) fn select_free_output_slot(
-    in_use_flags: &[Arc<AtomicBool>],
-    pinned_dpb_slots: &[usize],
-    cursor: usize,
-) -> Option<usize> {
-    let n = in_use_flags.len();
-    if n == 0 {
-        return None;
-    }
-    for offset in 0..n {
-        let idx = (cursor + offset) % n;
-        if pinned_dpb_slots.contains(&idx) {
-            continue;
-        }
-        if !in_use_flags[idx].load(Ordering::Acquire) {
-            return Some(idx);
-        }
-    }
-    None
 }
 
 /// Pure-Rust AV1 physical DPB slot tracker mapping AV1's 8 logical reference

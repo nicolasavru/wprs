@@ -41,8 +41,6 @@ use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::Condvar;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
@@ -146,12 +144,34 @@ use crate::utils;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::utils::OwnedSocketPath;
 
+#[cfg(all(not(target_arch = "wasm32"), not(loom)))]
+mod sync {
+    pub(super) use std::sync::Arc;
+    pub(super) use std::sync::Condvar;
+    pub(super) use std::sync::Mutex;
+    pub(super) use std::sync::atomic::AtomicBool;
+    pub(super) use std::sync::atomic::AtomicUsize;
+}
+
+#[cfg(all(not(target_arch = "wasm32"), loom))]
+mod sync {
+    pub(super) use loom::sync::Arc;
+    pub(super) use loom::sync::Condvar;
+    pub(super) use loom::sync::Mutex;
+    pub(super) use loom::sync::atomic::AtomicBool;
+    pub(super) use loom::sync::atomic::AtomicUsize;
+}
+
 pub mod framing;
 pub mod geometry;
 mod handshake;
+#[cfg(test)]
+#[cfg(all(not(target_arch = "wasm32"), loom))]
+#[path = "mod_loom.rs"]
+mod loom_tests;
 pub mod tablet;
 #[cfg(test)]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(loom)))]
 mod tests;
 pub mod wayland;
 pub mod xdg_shell;
@@ -2527,23 +2547,23 @@ struct PriorityQueueState<T> {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct PriorityQueueInner<T> {
-    state: Mutex<PriorityQueueState<T>>,
-    not_empty: Condvar,
+    state: sync::Mutex<PriorityQueueState<T>>,
+    not_empty: sync::Condvar,
     /// Notified whenever a `Bulk` item is popped or the channel closes/displaces
     /// so background bulk producers can bound in-flight memory without stalling
     /// the main event loop.
-    bulk_space: Condvar,
+    bulk_space: sync::Condvar,
     /// Set atomically when the peer is displaced so `write_loop` and
     /// `framed_write_with_interleave` abort immediately without draining
     /// queued frames.
-    displaced: AtomicBool,
+    displaced: sync::AtomicBool,
     /// Exact count of queued `High` items, updated under `state` lock and
     /// checked lock-free in `try_recv_high()` at every tile boundary.
-    high_len: AtomicUsize,
+    high_len: sync::AtomicUsize,
     /// Exact count of queued items across all lanes, updated under `state` lock
     /// and checked lock-free in `try_recv_if()` before flushing an `Object`
     /// batch.
-    queued_len: AtomicUsize,
+    queued_len: sync::AtomicUsize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2590,7 +2610,7 @@ fn pop_next_locked<T>(
 
 #[cfg(not(target_arch = "wasm32"))]
 struct PrioritySender<T> {
-    inner: Arc<PriorityQueueInner<T>>,
+    inner: sync::Arc<PriorityQueueInner<T>>,
     high_notify_tx: Sender<()>,
 }
 
@@ -2696,11 +2716,32 @@ impl<T> Drop for PrioritySender<T> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn send_bulk_paced_inner<T: Coalesce>(
+trait CancelFlag {
+    fn is_cancelled(&self) -> bool;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CancelFlag for AtomicBool {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), loom))]
+impl CancelFlag for sync::AtomicBool {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn send_bulk_paced_inner<T: Coalesce, C: CancelFlag>(
     inner: &PriorityQueueInner<T>,
     item: T,
     max_bulk_items: usize,
-    cancel: &AtomicBool,
+    cancel: &C,
 ) -> bool {
     assert!(max_bulk_items > 0, "max_bulk_items must be positive.");
     let mut state = inner.state.lock().unwrap();
@@ -2710,7 +2751,7 @@ fn send_bulk_paced_inner<T: Coalesce>(
         && !state.displaced
         && !state.reject_sends
     {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.is_cancelled() {
             return false;
         }
         let (guard, _) = inner
@@ -2723,7 +2764,7 @@ fn send_bulk_paced_inner<T: Coalesce>(
         || state.sender_closed
         || state.displaced
         || state.reject_sends
-        || cancel.load(Ordering::Acquire)
+        || cancel.is_cancelled()
     {
         return false;
     }
@@ -2747,7 +2788,7 @@ fn send_bulk_paced_inner<T: Coalesce>(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct PriorityReceiver<T> {
-    inner: Arc<PriorityQueueInner<T>>,
+    inner: sync::Arc<PriorityQueueInner<T>>,
     high_notify_rx: Receiver<()>,
 }
 
@@ -2877,8 +2918,8 @@ impl<T> Drop for PriorityReceiver<T> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn priority_channel<T>() -> (PrioritySender<T>, PriorityReceiver<T>) {
-    let inner = Arc::new(PriorityQueueInner {
-        state: Mutex::new(PriorityQueueState {
+    let inner = sync::Arc::new(PriorityQueueInner {
+        state: sync::Mutex::new(PriorityQueueState {
             high: VecDeque::new(),
             normal: VecDeque::new(),
             bulk: VecDeque::new(),
@@ -2887,11 +2928,11 @@ fn priority_channel<T>() -> (PrioritySender<T>, PriorityReceiver<T>) {
             sender_closed: false,
             receiver_closed: false,
         }),
-        not_empty: Condvar::new(),
-        bulk_space: Condvar::new(),
-        displaced: AtomicBool::new(false),
-        high_len: AtomicUsize::new(0),
-        queued_len: AtomicUsize::new(0),
+        not_empty: sync::Condvar::new(),
+        bulk_space: sync::Condvar::new(),
+        displaced: sync::AtomicBool::new(false),
+        high_len: sync::AtomicUsize::new(0),
+        queued_len: sync::AtomicUsize::new(0),
     });
     let (high_notify_tx, high_notify_rx) = crossbeam_channel::bounded(1);
     (
@@ -2933,7 +2974,7 @@ impl<T> ConnectionSender<T> {
         }
     }
 
-    fn bulk_queue_inner(&self) -> Arc<PriorityQueueInner<T>> {
+    fn bulk_queue_inner(&self) -> sync::Arc<PriorityQueueInner<T>> {
         match self {
             Self::Single(sender) => sender.inner.clone(),
             Self::Multi { bulk, .. } => bulk.inner.clone(),
@@ -3004,7 +3045,7 @@ struct ConnectionState<T> {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct ConnectionSlot<T> {
-    state: Mutex<ConnectionState<T>>,
+    state: sync::Mutex<ConnectionState<T>>,
     pacing_bps: Arc<AtomicU64>,
     pacing_delays: Arc<FramePacingDelays>,
     recv_timestamps: Arc<FrameRecvTimestamps>,
@@ -3012,9 +3053,9 @@ struct ConnectionSlot<T> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<T> ConnectionSlot<T> {
-    fn new_disconnected() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(ConnectionState {
+    fn new_disconnected() -> sync::Arc<Self> {
+        sync::Arc::new(Self {
+            state: sync::Mutex::new(ConnectionState {
                 next_conn_id: 0,
                 session: ConnectionSession::Disconnected,
                 disconnect_reason: None,
@@ -3025,16 +3066,16 @@ impl<T> ConnectionSlot<T> {
         })
     }
 
-    fn new_server() -> Arc<Self> {
+    fn new_server() -> sync::Arc<Self> {
         Self::new_disconnected()
     }
 
     fn new_client(
         sender: ConnectionSender<T>,
         close_handle: Option<SessionCloseHandle>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(ConnectionState {
+    ) -> sync::Arc<Self> {
+        sync::Arc::new(Self {
+            state: sync::Mutex::new(ConnectionState {
                 next_conn_id: 1,
                 session: ConnectionSession::Active {
                     conn_id: 1,
@@ -3228,7 +3269,7 @@ impl<T> ConnectionSlot<T> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub struct SerializerWriter<ST>(Arc<ConnectionSlot<SendType<ST>>>)
+pub struct SerializerWriter<ST>(sync::Arc<ConnectionSlot<SendType<ST>>>)
 where
     ST: Serializable,
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
@@ -3281,18 +3322,12 @@ where
         false
     }
 
-    /// Sends a `Bulk`-priority message on `expected_conn_id`, pacing the
-    /// calling background thread while `bulk.len() >= max_bulk_items` so large
-    /// transfers do not buffer unboundedly in memory over slow links.
-    ///
-    /// Drops the connection-slot lock before waiting and wakes promptly on
-    /// bulk drain, disconnect, displacement, or `cancel`.
-    pub fn send_on_connection_bulk_paced(
+    fn send_on_connection_bulk_paced_with<C: CancelFlag>(
         &self,
         expected_conn_id: u64,
         msg: SendType<ST>,
         max_bulk_items: usize,
-        cancel: &AtomicBool,
+        cancel: &C,
     ) -> bool {
         assert_eq!(
             msg.priority(),
@@ -3312,6 +3347,22 @@ where
             }
         };
         send_bulk_paced_inner(&inner, msg, max_bulk_items, cancel)
+    }
+
+    /// Sends a `Bulk`-priority message on `expected_conn_id`, pacing the
+    /// calling background thread while `bulk.len() >= max_bulk_items` so large
+    /// transfers do not buffer unboundedly in memory over slow links.
+    ///
+    /// Drops the connection-slot lock before waiting and wakes promptly on
+    /// bulk drain, disconnect, displacement, or `cancel`.
+    pub fn send_on_connection_bulk_paced(
+        &self,
+        expected_conn_id: u64,
+        msg: SendType<ST>,
+        max_bulk_items: usize,
+        cancel: &AtomicBool,
+    ) -> bool {
+        self.send_on_connection_bulk_paced_with(expected_conn_id, msg, max_bulk_items, cancel)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4239,15 +4290,18 @@ struct ActivePeer {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct PendingHandshakeGuard {
-    counter: Arc<AtomicUsize>,
+    counter: sync::Arc<sync::AtomicUsize>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PendingHandshakeGuard {
-    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+    fn try_acquire_with_limit(
+        counter: &sync::Arc<sync::AtomicUsize>,
+        limit: usize,
+    ) -> Option<Self> {
         let mut current = counter.load(Ordering::Acquire);
         loop {
-            if current >= MAX_CONCURRENT_HANDSHAKES {
+            if current >= limit {
                 return None;
             }
             match counter.compare_exchange_weak(
@@ -4264,6 +4318,10 @@ impl PendingHandshakeGuard {
                 Err(observed) => current = observed,
             }
         }
+    }
+
+    fn try_acquire(counter: &sync::Arc<sync::AtomicUsize>) -> Option<Self> {
+        Self::try_acquire_with_limit(counter, MAX_CONCURRENT_HANDSHAKES)
     }
 }
 
@@ -4468,7 +4526,7 @@ fn server_accept_loop(
     listener: TransportListener,
     control_tx: Sender<ServerControlMsg>,
     shutdown: Arc<AtomicBool>,
-    pending_handshakes: Arc<AtomicUsize>,
+    pending_handshakes: sync::Arc<sync::AtomicUsize>,
     active_listeners: Arc<AtomicUsize>,
     server_version: Arc<str>,
     ready_tx: Sender<Result<LoopSignal>>,
@@ -4589,7 +4647,7 @@ fn server_accept_loop_multi(
     listener: Box<dyn MultiStreamListener>,
     control_tx: Sender<ServerControlMsg>,
     shutdown: Arc<AtomicBool>,
-    pending_handshakes: Arc<AtomicUsize>,
+    pending_handshakes: sync::Arc<sync::AtomicUsize>,
     active_listeners: Arc<AtomicUsize>,
     server_version: Arc<str>,
 ) {
@@ -4774,7 +4832,7 @@ fn server_coordinator_loop<ST, RT>(
     control_rx: Receiver<ServerControlMsg>,
     peer_ended_tx: Sender<ServerControlMsg>,
     read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
-    slot: Arc<ConnectionSlot<SendType<ST>>>,
+    slot: sync::Arc<ConnectionSlot<SendType<ST>>>,
     options: ServerOptions,
     server_version: Arc<str>,
     shutdown: Arc<AtomicBool>,
@@ -5181,7 +5239,7 @@ fn client_loop<ST, RT>(
     stream: TransportStream,
     read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
     write_channel_rx: PriorityReceiver<SendType<ST>>,
-    slot: Arc<ConnectionSlot<SendType<ST>>>,
+    slot: sync::Arc<ConnectionSlot<SendType<ST>>>,
 ) where
     ST: Serializable,
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
@@ -5253,33 +5311,95 @@ fn client_loop<ST, RT>(
 const MULTI_STREAM_PRIMARY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[cfg(not(target_arch = "wasm32"))]
-fn wait_for_multi_stream_read_exit(
-    done_rx: &Receiver<TransportLane>,
-    close_handle: &dyn MultiStreamClose,
+trait LaneDoneQueue {
+    fn recv_lane(&self) -> Option<TransportLane>;
+    fn recv_lane_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<TransportLane, RecvTimeoutError>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LaneDoneQueue for Receiver<TransportLane> {
+    fn recv_lane(&self) -> Option<TransportLane> {
+        self.recv().ok()
+    }
+
+    fn recv_lane_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<TransportLane, RecvTimeoutError> {
+        self.recv_timeout(timeout)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_for_multi_stream_read_exit_with<Q: LaneDoneQueue>(
+    done_rx: &Q,
+    peer_close_code: impl Fn() -> Option<u32>,
     primary_drain_timeout: Duration,
 ) {
-    let Ok(first_lane) = done_rx.recv() else {
+    let Some(first_lane) = done_rx.recv_lane() else {
         return;
     };
     if first_lane == TransportLane::Primary
-        || close_handle.peer_close_code() == Some(MULTI_STREAM_CLOSE_DISPLACED)
+        || peer_close_code() == Some(MULTI_STREAM_CLOSE_DISPLACED)
     {
         return;
     }
 
     let deadline = Instant::now() + primary_drain_timeout;
     loop {
-        if close_handle.peer_close_code() == Some(MULTI_STREAM_CLOSE_DISPLACED) {
+        if peer_close_code() == Some(MULTI_STREAM_CLOSE_DISPLACED) {
             return;
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return;
         };
-        match done_rx.recv_timeout(remaining) {
+        match done_rx.recv_lane_timeout(remaining) {
             Ok(TransportLane::Primary)
             | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
             Ok(TransportLane::Interactive | TransportLane::Bulk) => {},
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_for_multi_stream_read_exit(
+    done_rx: &Receiver<TransportLane>,
+    close_handle: &dyn MultiStreamClose,
+    primary_drain_timeout: Duration,
+) {
+    wait_for_multi_stream_read_exit_with(
+        done_rx,
+        || close_handle.peer_close_code(),
+        primary_drain_timeout,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn classify_multi_stream_disconnect(
+    peer_displaced_before_close: bool,
+    peer_close_code_after_join: Option<u32>,
+    local_disconnect: bool,
+    exits: &[ReadLoopExit],
+) -> DisconnectReason {
+    if peer_displaced_before_close
+        || peer_close_code_after_join == Some(MULTI_STREAM_CLOSE_DISPLACED)
+        || exits
+            .iter()
+            .any(|exit| matches!(exit, ReadLoopExit::Displaced))
+    {
+        DisconnectReason::Displaced
+    } else if local_disconnect {
+        DisconnectReason::LocalClose
+    } else if let Some(ReadLoopExit::Error(err)) = exits
+        .iter()
+        .find(|exit| matches!(exit, ReadLoopExit::Error(_)))
+    {
+        DisconnectReason::TransportError(format!("{err:#}"))
+    } else {
+        DisconnectReason::PeerClosed
     }
 }
 
@@ -5290,7 +5410,7 @@ fn client_loop_multi<ST, RT>(
     primary_rx: PriorityReceiver<SendType<ST>>,
     interactive_rx: PriorityReceiver<SendType<ST>>,
     bulk_rx: PriorityReceiver<SendType<ST>>,
-    slot: Arc<ConnectionSlot<SendType<ST>>>,
+    slot: sync::Arc<ConnectionSlot<SendType<ST>>>,
 ) where
     ST: Serializable,
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
@@ -5361,23 +5481,12 @@ fn client_loop_multi<ST, RT>(
         ];
         debug!("multi-stream read threads joined: {exits:?}");
 
-        let reason = if peer_displaced
-            || close_handle.peer_close_code() == Some(MULTI_STREAM_CLOSE_DISPLACED)
-            || exits
-                .iter()
-                .any(|exit| matches!(exit, ReadLoopExit::Displaced))
-        {
-            DisconnectReason::Displaced
-        } else if local_disconnect {
-            DisconnectReason::LocalClose
-        } else if let Some(ReadLoopExit::Error(err)) = exits
-            .iter()
-            .find(|exit| matches!(exit, ReadLoopExit::Error(_)))
-        {
-            DisconnectReason::TransportError(format!("{err:#}"))
-        } else {
-            DisconnectReason::PeerClosed
-        };
+        let reason = classify_multi_stream_disconnect(
+            peer_displaced,
+            close_handle.peer_close_code(),
+            local_disconnect,
+            &exits,
+        );
 
         slot.set_disconnect_reason_if_unset(reason);
         slot.end_connection(1);
@@ -5400,7 +5509,7 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     read_handle: Option<Channel<(u64, RecvType<RT>)>>,
-    slot: Arc<ConnectionSlot<SendType<ST>>>,
+    slot: sync::Arc<ConnectionSlot<SendType<ST>>>,
     server_shutdown: Option<ServerShutdown>,
     local_fd_channel: Option<OwnedFd>,
     local_endpoint: Option<TransportEndpoint>,
@@ -5513,7 +5622,7 @@ where
         let slot = ConnectionSlot::new_server();
         let (control_tx, control_rx) = crossbeam_channel::unbounded();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let pending_handshakes = Arc::new(AtomicUsize::new(0));
+        let pending_handshakes = sync::Arc::new(sync::AtomicUsize::new(0));
         let active_listeners = Arc::new(AtomicUsize::new(all_listeners.len()));
         let server_version: Arc<str> = Arc::from(serialization_version());
 

@@ -151,6 +151,7 @@ dependencies = [
  "clap",
  "iroh",
  "libloading",
+ "loom",
  "nix",
  "opus",
  "rustls",

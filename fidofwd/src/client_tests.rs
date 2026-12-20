@@ -491,9 +491,7 @@ fn hid_worker_priority_cancel_preempts_queued_writes_and_reads_run() {
     let wakeup = Arc::new(
         EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC).unwrap(),
     );
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<HidCommand>(MAX_HID_CMD_QUEUE);
-    let (priority_tx, priority_rx) =
-        mpsc::sync_channel::<PriorityHidCommand>(MAX_PRIORITY_CMD_QUEUE);
+    let cmd_queue = HidCommandQueue::new(MAX_HID_CMD_QUEUE, MAX_PRIORITY_CMD_QUEUE);
     let (ev_tx, ev_rx) = mpsc::channel::<HidEvent>();
 
     // Pre-fill 24 normal writes before spawning worker.
@@ -501,7 +499,7 @@ fn hid_worker_priority_cancel_preempts_queued_writes_and_reads_run() {
         let mut pkt = [0u8; HID_REPORT_LEN];
         pkt[0..4].copy_from_slice(&(i + 1).to_be_bytes());
         pkt[4] = 0x81;
-        cmd_tx.try_send(HidCommand::WriteReport(pkt)).unwrap();
+        cmd_queue.try_enqueue_write(pkt).unwrap();
     }
     let mut read_pkt = [0u8; HID_REPORT_LEN];
     read_pkt[0..4].copy_from_slice(&0xABCD_0001u32.to_be_bytes());
@@ -509,12 +507,12 @@ fn hid_worker_priority_cancel_preempts_queued_writes_and_reads_run() {
 
     let worker_ctrl = Arc::clone(&ctrl);
     let worker_wakeup = Arc::clone(&wakeup);
+    let worker_queue = Arc::clone(&cmd_queue);
     let handle = thread::spawn(move || {
         run_hid_worker(
             MockHidBackend { ctrl: worker_ctrl },
             None,
-            cmd_rx,
-            priority_rx,
+            worker_queue,
             ev_tx,
             worker_wakeup,
         )
@@ -526,9 +524,7 @@ fn hid_worker_priority_cancel_preempts_queued_writes_and_reads_run() {
     while ctrl.received_writes.lock().unwrap().is_empty() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(1));
     }
-    priority_tx
-        .try_send(PriorityHidCommand::Cancel(0xDEAD_BEEF))
-        .unwrap();
+    assert!(cmd_queue.enqueue_cancel(0xDEAD_BEEF).unwrap());
 
     // Queued read event must be delivered without waiting for an unbounded
     // drain, and all writes + cancel must complete.
@@ -543,8 +539,34 @@ fn hid_worker_priority_cancel_preempts_queued_writes_and_reads_run() {
     assert_eq!(writes.len(), 25);
     assert!(writes.contains(&build_cancel_packet(0xDEAD_BEEF)));
 
-    priority_tx.try_send(PriorityHidCommand::Shutdown).unwrap();
-    drop(cmd_tx);
-    drop(priority_tx);
+    cmd_queue.request_shutdown();
     let _ = handle.join().unwrap();
+}
+
+#[test]
+fn hid_command_queue_cancel_purges_stale_writes_for_same_cid_and_never_blocks_when_full() {
+    let queue = HidCommandQueue::new(2, 4);
+    let mut pkt_a = [0u8; HID_REPORT_LEN];
+    pkt_a[0..4].copy_from_slice(&0x1111_2222u32.to_be_bytes());
+    pkt_a[4] = CTAPHID_CBOR;
+    let mut pkt_b = [0u8; HID_REPORT_LEN];
+    pkt_b[0..4].copy_from_slice(&0x3333_4444u32.to_be_bytes());
+    pkt_b[4] = CTAPHID_CBOR;
+
+    queue.try_enqueue_write(pkt_a).unwrap();
+    queue.try_enqueue_write(pkt_b).unwrap();
+    assert_eq!(queue.try_enqueue_write(pkt_a), Err(HidEnqueueError::Full));
+
+    // Cancel succeeds immediately even while normal queue is full and purges
+    // stale queued writes for the cancelled CID only.
+    assert!(queue.enqueue_cancel(0x1111_2222).unwrap());
+    assert_eq!(
+        queue.try_pop_next(),
+        Some(HidWorkerCommand::Cancel(0x1111_2222))
+    );
+    assert_eq!(
+        queue.try_pop_next(),
+        Some(HidWorkerCommand::WriteReport(pkt_b))
+    );
+    assert_eq!(queue.try_pop_next(), None);
 }

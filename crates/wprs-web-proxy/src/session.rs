@@ -25,7 +25,97 @@ use http::HeaderMap;
 use http::header;
 use rand::TryRng;
 use rand::rngs::SysRng;
+#[cfg(not(loom))]
 use tokio::sync::watch;
+
+#[cfg(loom)]
+pub(crate) mod watch {
+    use loom::sync::Arc;
+    use loom::sync::Condvar;
+    use loom::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct WatchState {
+        value: bool,
+        sender_dropped: bool,
+    }
+
+    #[derive(Debug)]
+    pub struct Sender<T = bool> {
+        state: Arc<Mutex<WatchState>>,
+        cv: Arc<Condvar>,
+        _marker: std::marker::PhantomData<T>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct Receiver<T = bool> {
+        state: Arc<Mutex<WatchState>>,
+        cv: Arc<Condvar>,
+        _marker: std::marker::PhantomData<T>,
+    }
+
+    pub fn channel(initial: bool) -> (Sender<bool>, Receiver<bool>) {
+        let state = Arc::new(Mutex::new(WatchState {
+            value: initial,
+            sender_dropped: false,
+        }));
+        let cv = Arc::new(Condvar::new());
+        (
+            Sender {
+                state: Arc::clone(&state),
+                cv: Arc::clone(&cv),
+                _marker: std::marker::PhantomData,
+            },
+            Receiver {
+                state,
+                cv,
+                _marker: std::marker::PhantomData,
+            },
+        )
+    }
+
+    impl Sender<bool> {
+        pub fn send(&self, value: bool) -> Result<(), ()> {
+            self.state.lock().unwrap().value = value;
+            self.cv.notify_all();
+            Ok(())
+        }
+
+        pub fn subscribe(&self) -> Receiver<bool> {
+            Receiver {
+                state: Arc::clone(&self.state),
+                cv: Arc::clone(&self.cv),
+                _marker: std::marker::PhantomData,
+            }
+        }
+    }
+
+    impl<T> Drop for Sender<T> {
+        fn drop(&mut self) {
+            self.state.lock().unwrap().sender_dropped = true;
+            self.cv.notify_all();
+        }
+    }
+
+    impl Receiver<bool> {
+        /// Mirrors `ws_bridge::wait_cancelled`: returns `true` once cancellation
+        /// is signaled, or `false` if the sender drops without signaling `true`.
+        pub fn wait_cancelled(&self) -> bool {
+            let mut guard = self.state.lock().unwrap();
+            if guard.value {
+                return true;
+            }
+            while !guard.value && !guard.sender_dropped {
+                guard = self.cv.wait(guard).unwrap();
+            }
+            guard.value
+        }
+
+        pub fn is_cancelled(&self) -> bool {
+            self.state.lock().unwrap().value
+        }
+    }
+}
 
 /// Name of the HTTP session cookie issued after login.
 pub const SESSION_COOKIE_NAME: &str = "wprs_session";
@@ -208,7 +298,7 @@ impl SessionStore {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.sessions.len()
     }
 }
@@ -255,5 +345,6 @@ pub fn format_clear_cookie(secure: bool) -> String {
 }
 
 #[cfg(test)]
+#[cfg(not(loom))]
 #[path = "session_tests.rs"]
 mod tests;

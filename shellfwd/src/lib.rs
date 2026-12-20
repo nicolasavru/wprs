@@ -37,7 +37,9 @@
 //! `org.freedesktop.portal.Settings` desktop appearance and font rendering
 //! (`--theme`), and relays interactions and signals back to `shellfwdd`.
 
+#[cfg(not(loom))]
 pub mod client;
+#[cfg(not(loom))]
 pub mod dbus;
 pub mod fontconfig;
 pub mod notifications;
@@ -45,7 +47,9 @@ pub mod protocol;
 pub mod server;
 pub mod systemd;
 pub mod theme;
+#[cfg(not(loom))]
 pub mod theme_dbus;
 pub mod time;
 pub mod tray;
+#[cfg(not(loom))]
 pub mod tray_dbus;

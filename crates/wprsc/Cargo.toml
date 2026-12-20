@@ -42,6 +42,9 @@ zbus = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { workspace = true, optional = true }
 
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
 [dev-dependencies]
 speshka = { path = "../speshka", default-features = false, features = ["encode", "decode", "jpeg"] }
 vsock.workspace = true

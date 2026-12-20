@@ -129,6 +129,7 @@ fn build_jpeg_dqt_shim() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    println!("cargo::rustc-check-cfg=cfg(loom)");
     println!("cargo::rustc-check-cfg=cfg(miri_tree_borrows)");
 
     #[cfg(feature = "jpeg")]

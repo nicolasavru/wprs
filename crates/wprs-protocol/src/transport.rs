@@ -46,9 +46,16 @@ use std::path::PathBuf;
 use std::ptr;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::Mutex;
+#[cfg(not(loom))]
+use std::sync::Arc as LoomArc;
+#[cfg(not(loom))]
+use std::sync::Mutex as LoomMutex;
 use std::time::Duration;
 
+#[cfg(loom)]
+use loom::sync::Arc as LoomArc;
+#[cfg(loom)]
+use loom::sync::Mutex as LoomMutex;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -2011,14 +2018,14 @@ pub struct QuicHandshakeLimiter {
     max_total: usize,
     max_per_source: usize,
     retry_threshold: usize,
-    state: Arc<Mutex<QuicHandshakeState>>,
+    state: LoomArc<LoomMutex<QuicHandshakeState>>,
 }
 
 /// RAII permit releasing a single reserved QUIC handshake slot on drop.
 #[derive(Debug)]
 pub struct QuicHandshakePermit {
     source: QuicHandshakeSource,
-    state: Arc<Mutex<QuicHandshakeState>>,
+    state: LoomArc<LoomMutex<QuicHandshakeState>>,
 }
 
 impl Drop for QuicHandshakePermit {
@@ -2056,7 +2063,7 @@ impl QuicHandshakeLimiter {
             max_total,
             max_per_source,
             retry_threshold,
-            state: Arc::new(Mutex::new(QuicHandshakeState::default())),
+            state: LoomArc::new(LoomMutex::new(QuicHandshakeState::default())),
         }
     }
 
@@ -2084,7 +2091,7 @@ impl QuicHandshakeLimiter {
         *guard.per_source.entry(source).or_insert(0) += 1;
         QuicHandshakeDecision::Allow(QuicHandshakePermit {
             source,
-            state: Arc::clone(&self.state),
+            state: LoomArc::clone(&self.state),
         })
     }
 
@@ -2206,5 +2213,11 @@ pub fn connect_client_transport(
 }
 
 #[cfg(test)]
+#[cfg(not(loom))]
 #[path = "transport_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "transport_loom.rs"]
+mod loom_tests;

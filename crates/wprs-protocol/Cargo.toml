@@ -54,6 +54,9 @@ wayland-client = { workspace = true, optional = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tracing = { workspace = true, features = ["release_max_level_off"] }
 
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
 [build-dependencies]
 proc-macro2.workspace = true
 quote.workspace = true
