@@ -231,12 +231,16 @@ use wprs_protocol::serialization::VideoCodec;
 use wprs_protocol::serialization::geometry::Rectangle;
 use wprs_protocol::serialization::wayland::BufferFormat;
 use wprs_protocol::serialization::wayland::BufferMetadata;
+#[cfg(any(feature = "vulkan", test))]
+use wprs_protocol::serialization::wayland::HdrToneMapMode;
 use wprs_protocol::serialization::wayland::LocalDmabufCommit;
 use wprs_protocol::serialization::wayland::LocalDmabufHostCaps;
 use wprs_protocol::serialization::wayland::LocalDmabufSyncPoint;
 use wprs_protocol::serialization::wayland::LocalDmabufTranche;
 use wprs_protocol::serialization::wayland::MAX_LOCAL_DMABUF_FORMATS;
 use wprs_protocol::serialization::wayland::MAX_LOCAL_DMABUF_TRANCHES;
+#[cfg(any(feature = "vulkan", test))]
+use wprs_protocol::serialization::wayland::SurfaceColorDescription;
 use wprs_protocol::serialization::wayland::WlSurfaceId;
 
 use crate::proto_conv::ClientIdExt;
@@ -406,6 +410,37 @@ pub fn is_10bit_rgb_fourcc(fourcc: Fourcc) -> bool {
     )
 }
 
+/// Returns whether `fourcc` is one of the 2 FP16 RGB formats supported on
+/// Vulkan compute with `CM5` HDR-to-SDR tone-mapping (`59.1.A`).
+///
+/// Always excluded from the GLES-only allowlist (`is_gles_dmabuf_format_allowed`)
+/// because GLES `GL_RGBA8` readback clamps and darkens linear/scRGB FP16.
+#[inline]
+pub fn is_fp16_rgb_fourcc(fourcc: Fourcc) -> bool {
+    matches!(fourcc, Fourcc::Abgr16161616f | Fourcc::Xbgr16161616f)
+}
+
+/// Resolves the GPU compute HDR-to-SDR tone-mapping mode (`CM5`) from a
+/// surface's committed [`SurfaceColorDescription`] and DMA-BUF [`Fourcc`].
+#[cfg(any(feature = "vulkan", test))]
+#[inline]
+pub fn resolve_dmabuf_hdr_tone_map_mode(
+    color_description: Option<&SurfaceColorDescription>,
+    fourcc: Fourcc,
+) -> HdrToneMapMode {
+    if let Some(desc) = color_description {
+        let mode = desc.image_description.hdr_tone_map_mode();
+        if mode != HdrToneMapMode::Sdr {
+            return mode;
+        }
+    }
+    if is_fp16_rgb_fourcc(fourcc) {
+        HdrToneMapMode::LinearScRgb { sdr_white_nits: 80 }
+    } else {
+        HdrToneMapMode::Sdr
+    }
+}
+
 /// Filters an EGL/GLES [`FormatSet`] to the explicit Phase 1 GLES allowlist.
 #[cfg(any(feature = "dmabuf", test))]
 pub fn filter_gles_dmabuf_formats(formats: &FormatSet) -> FormatSet {
@@ -416,10 +451,11 @@ pub fn filter_gles_dmabuf_formats(formats: &FormatSet) -> FormatSet {
         .collect()
 }
 
-/// Filters a [`FormatSet`] to the explicit Vulkan compute allowlist (`CM1`):
-/// keeps allowlisted 8-bit formats plus 10-bit `(fourcc, modifier)` pairs
-/// verified as `SAMPLED_IMAGE` + `DMA_BUF_EXT` `IMPORTABLE` on Vulkan, while
-/// excluding FP16 (`ABGR16161616F`), `P010`, `NV12`, `R8`, and `RG88`.
+/// Filters a [`FormatSet`] to the explicit Vulkan compute allowlist (`CM1`,
+/// `CM5`, `59.1.A`): keeps allowlisted 8-bit formats plus 10-bit and FP16
+/// (`ABGR16161616F`/`XBGR16161616F`) `(fourcc, modifier)` pairs verified as
+/// `SAMPLED_IMAGE` + `DMA_BUF_EXT` `IMPORTABLE` on Vulkan, while excluding
+/// `P010`, `NV12` (added separately via Vulkan modifier query), `R8`, and `RG88`.
 #[cfg(any(feature = "vulkan", test))]
 pub fn filter_vulkan_dmabuf_formats<F>(formats: &FormatSet, mut vk_supports: F) -> FormatSet
 where
@@ -429,14 +465,10 @@ where
         .iter()
         .copied()
         .filter(|fmt| {
-            if !is_gles_dmabuf_format_allowed(fmt.code) {
-                return false;
+            if is_10bit_rgb_fourcc(fmt.code) || is_fp16_rgb_fourcc(fmt.code) {
+                return vk_supports(fmt.code, fmt.modifier);
             }
-            if is_10bit_rgb_fourcc(fmt.code) {
-                vk_supports(fmt.code, fmt.modifier)
-            } else {
-                true
-            }
+            is_gles_dmabuf_format_allowed(fmt.code)
         })
         .collect()
 }
@@ -3890,6 +3922,8 @@ pub(crate) struct DmabufReadbackJob {
     #[cfg(feature = "vulkan")]
     pub(crate) nv12_color: Option<Nv12ColorRepresentation>,
     #[cfg(feature = "vulkan")]
+    pub(crate) hdr_mode: HdrToneMapMode,
+    #[cfg(feature = "vulkan")]
     pub(crate) video_request: Option<VulkanVideoEncodeRequest>,
 }
 
@@ -3989,7 +4023,9 @@ struct DmabufReadbackWorker {
 }
 
 #[cfg(feature = "dmabuf")]
-fn init_worker_gles_renderer(egl_device: EGLDevice) -> Result<(GlesRenderer, FormatSet)> {
+fn init_worker_gles_renderer(
+    egl_device: EGLDevice,
+) -> Result<(GlesRenderer, FormatSet, FormatSet)> {
     // SAFETY:
     // Operation: `EGLDisplay::new(egl_device)`.
     // Contract from `smithay::backend::egl::EGLDisplay::new`:
@@ -4019,7 +4055,7 @@ fn init_worker_gles_renderer(egl_device: EGLDevice) -> Result<(GlesRenderer, For
             "EGL display reported zero allowlisted DMA-BUF formats (missing EGL_EXT_image_dma_buf_import or supported 8-bit/10-bit RGB formats)."
         );
     }
-    Ok((renderer, formats))
+    Ok((renderer, raw_formats, formats))
 }
 
 #[cfg(feature = "dmabuf")]
@@ -4040,14 +4076,16 @@ impl DmabufReadbackWorker {
         let join_handle = thread::Builder::new()
             .name("wprsd-gl-readback".to_string())
             .spawn(move || {
-                let (mut renderer, gles_formats) = match init_worker_gles_renderer(egl_device) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        // Main thread may already have exited; ignore send error.
-                        let _ = init_tx.send(Err(err));
-                        return;
-                    },
-                };
+                #[cfg_attr(not(feature = "vulkan"), allow(unused_variables))]
+                let (mut renderer, raw_formats, gles_formats) =
+                    match init_worker_gles_renderer(egl_device) {
+                        Ok(triple) => triple,
+                        Err(err) => {
+                            // Main thread may already have exited; ignore send error.
+                            let _ = init_tx.send(Err(err));
+                            return;
+                        },
+                    };
 
                 #[cfg(feature = "vulkan")]
                 let mut vulkan_engine = if mode == DmabufMode::Gles {
@@ -4085,9 +4123,10 @@ impl DmabufReadbackWorker {
 
                 #[cfg(feature = "vulkan")]
                 let formats = if let Some(vk) = vulkan_engine.as_mut() {
-                    let filtered = filter_vulkan_dmabuf_formats(&gles_formats, |fourcc, modifier| {
-                        vk.supports_dmabuf_format_modifier(fourcc, modifier)
-                    });
+                    let filtered =
+                        filter_vulkan_dmabuf_formats(&raw_formats, |fourcc, modifier| {
+                            vk.supports_dmabuf_format_modifier(fourcc, modifier)
+                        });
                     let base = if filtered.iter().next().is_some() {
                         filtered
                     } else {
@@ -4192,6 +4231,7 @@ impl DmabufReadbackWorker {
                                         &job.dmabuf,
                                         job.metadata.format,
                                         job.nv12_color,
+                                        job.hdr_mode,
                                         job.force_full,
                                         job.damage_rects.as_deref(),
                                         &mut acquire_sync_fd,
@@ -4210,6 +4250,7 @@ impl DmabufReadbackWorker {
                                         &job.dmabuf,
                                         job.metadata.format,
                                         job.nv12_color,
+                                        job.hdr_mode,
                                         job.force_full,
                                         job.damage_rects.as_deref(),
                                         &mut acquire_sync_fd,
@@ -4250,9 +4291,13 @@ impl DmabufReadbackWorker {
                                             vk.destroy_surface(job.surface_id);
                                         }
                                         // Never fall back to GLES once Vulkan already signaled
-                                        // `release_point` (`VK7`) or for `Fourcc::Nv12` (GLES
-                                        // lacks YUV matrix/range hints).
-                                        if fallback_allowed && job.dmabuf.format().code != Fourcc::Nv12 {
+                                        // `release_point` (`VK7`), for `Fourcc::Nv12` (GLES
+                                        // lacks YUV matrix/range hints), or for FP16 (`CM5` —
+                                        // GLES `GL_RGBA8` clamps/darkens linear/scRGB FP16).
+                                        if fallback_allowed
+                                            && job.dmabuf.format().code != Fourcc::Nv12
+                                            && !is_fp16_rgb_fourcc(job.dmabuf.format().code)
+                                        {
                                             None
                                         } else {
                                             Some(Err(error))
@@ -4266,6 +4311,10 @@ impl DmabufReadbackWorker {
                                 if job.dmabuf.format().code == Fourcc::Nv12 {
                                     Some(Err(anyhow!(
                                         "NV12 DMA-BUF readback requires an active Vulkan compute engine."
+                                    )))
+                                } else if is_fp16_rgb_fourcc(job.dmabuf.format().code) {
+                                    Some(Err(anyhow!(
+                                        "FP16 DMA-BUF readback requires an active Vulkan compute engine for HDR-to-SDR tone-mapping."
                                     )))
                                 } else {
                                     None

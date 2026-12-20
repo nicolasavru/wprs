@@ -29,6 +29,26 @@ import {
 } from "./wgsl_decode.js";
 
 export type RendererBackendName = "webgpu" | "webgl2";
+export type CanvasColorSpace = "srgb" | "display-p3";
+
+/**
+ * Selects the presentation canvas color space (`"display-p3"` when supported
+ * and at least one visible layer is tagged Display-P3, else `"srgb"`).
+ */
+export function selectCanvasColorSpace(
+  layers: readonly CompositeLayer[],
+  displayP3Supported: boolean,
+): CanvasColorSpace {
+  if (!displayP3Supported) {
+    return "srgb";
+  }
+  for (const layer of layers) {
+    if (layer.color_space === "display-p3") {
+      return "display-p3";
+    }
+  }
+  return "srgb";
+}
 
 export interface VideoUploadRect {
   bufWidth: number;
@@ -183,7 +203,7 @@ struct LayerUniforms {
   rect: vec4<f32>,      // x, y, w, h in stage logical px
   stage: vec4<f32>,     // stageW, stageH, alphaMul, opaqueFlag (1.0 = force alpha 1)
   uvRect: vec4<f32>,    // u0, v0, u1, v1
-  xform: vec4<f32>,     // transform (0..7), 0, 0, 0
+  xform: vec4<f32>,     // transform (0..7), convertSrgbToP3 (0 or 1), 0, 0
 };
 
 @group(0) @binding(0) var<uniform> u: LayerUniforms;
@@ -194,6 +214,33 @@ struct VsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
 };
+
+fn srgbToLinear(c: vec3<f32>) -> vec3<f32> {
+  let lo = c / 12.92;
+  let hi = pow(max((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(0.0)), vec3<f32>(2.4));
+  return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn linearToSrgb(c: vec3<f32>) -> vec3<f32> {
+  let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+  let lo = clamped * 12.92;
+  let hi = 1.055 * pow(clamped, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+  return select(hi, lo, clamped <= vec3<f32>(0.0031308));
+}
+
+fn convertSrgbLayerToDisplayP3(rgb: vec3<f32>, srcAlpha: f32) -> vec3<f32> {
+  if (srcAlpha <= 1e-6) {
+    return rgb;
+  }
+  let straight = clamp(rgb / srcAlpha, vec3<f32>(0.0), vec3<f32>(1.0));
+  let lin = srgbToLinear(straight);
+  let p3Lin = vec3<f32>(
+    0.822462 * lin.r + 0.177538 * lin.g,
+    0.033194 * lin.r + 0.966806 * lin.g,
+    0.017083 * lin.r + 0.072397 * lin.g + 0.910520 * lin.b,
+  );
+  return linearToSrgb(p3Lin) * srcAlpha;
+}
 
 fn applyTransform(uv: vec2<f32>, t: u32) -> vec2<f32> {
   switch (t) {
@@ -238,8 +285,12 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let sample = textureSample(tex, samp, in.uv);
-  let a = select(sample.a, 1.0, u.stage.w > 0.5) * u.stage.z;
-  return vec4<f32>(sample.rgb * u.stage.z, a);
+  let srcA = select(sample.a, 1.0, u.stage.w > 0.5);
+  var rgb = sample.rgb;
+  if (u.xform.y > 0.5) {
+    rgb = convertSrgbLayerToDisplayP3(rgb, srcA);
+  }
+  return vec4<f32>(rgb * u.stage.z, srcA * u.stage.z);
 }
 `;
 
@@ -335,6 +386,8 @@ class WebGpuRenderer implements DisplayRenderer {
   private uploadScratch = new Uint8Array(0);
   private logicalW = 1280;
   private logicalH = 720;
+  private displayP3Supported: boolean;
+  private canvasColorSpace: CanvasColorSpace = "srgb";
   private disposed = false;
 
   private constructor(
@@ -342,12 +395,14 @@ class WebGpuRenderer implements DisplayRenderer {
     device: GPUDevice,
     ctx: GPUCanvasContext,
     format: string,
+    displayP3Supported: boolean,
     onContextLost: () => void,
   ) {
     this.canvas = canvas;
     this.device = device;
     this.ctx = ctx;
     this.format = format;
+    this.displayP3Supported = displayP3Supported;
     this.wgslDecoder = WgslTileDecoder.tryCreate(device);
     this.supportsWgslDirectWrite = this.wgslDecoder !== null;
 
@@ -404,6 +459,7 @@ class WebGpuRenderer implements DisplayRenderer {
 
   static async create(
     canvas: HTMLCanvasElement,
+    displayP3Supported: boolean,
     onContextLost: () => void,
   ): Promise<WebGpuRenderer | null> {
     if (!navigator.gpu) {
@@ -432,8 +488,8 @@ class WebGpuRenderer implements DisplayRenderer {
         return null;
       }
       const format = navigator.gpu.getPreferredCanvasFormat();
-      ctx.configure({ device, format, alphaMode: "opaque" });
-      return new WebGpuRenderer(canvas, device, ctx, format, onContextLost);
+      ctx.configure({ device, format, alphaMode: "opaque", colorSpace: "srgb" });
+      return new WebGpuRenderer(canvas, device, ctx, format, displayP3Supported, onContextLost);
     } catch {
       return null;
     }
@@ -719,6 +775,21 @@ class WebGpuRenderer implements DisplayRenderer {
     if (this.disposed || this.canvas.width === 0 || this.canvas.height === 0) {
       return;
     }
+    const desiredColorSpace = selectCanvasColorSpace(layers, this.displayP3Supported);
+    if (desiredColorSpace !== this.canvasColorSpace) {
+      try {
+        this.ctx.configure({
+          device: this.device,
+          format: this.format,
+          alphaMode: "opaque",
+          colorSpace: desiredColorSpace,
+        });
+        this.canvasColorSpace = desiredColorSpace;
+      } catch {
+        this.displayP3Supported = false;
+        this.canvasColorSpace = "srgb";
+      }
+    }
     let currentTexture: GPUTexture;
     try {
       currentTexture = this.ctx.getCurrentTexture();
@@ -741,6 +812,8 @@ class WebGpuRenderer implements DisplayRenderer {
       const key = surfaceKeyStr(layer.client_id, layer.surface_id);
       const entry = this.surfaces.get(key);
       const extVideo = this.externalVideos.get(key);
+      const convertSrgbToP3 =
+        this.canvasColorSpace === "display-p3" && layer.color_space !== "display-p3" ? 1.0 : 0.0;
 
       if (entry) {
         this.uniformData[0] = layer.x;
@@ -756,7 +829,7 @@ class WebGpuRenderer implements DisplayRenderer {
         this.uniformData[10] = layer.u1;
         this.uniformData[11] = layer.v1;
         this.uniformData[12] = layer.transform;
-        this.uniformData[13] = 0;
+        this.uniformData[13] = convertSrgbToP3;
         this.uniformData[14] = 0;
         this.uniformData[15] = 0;
         this.device.queue.writeBuffer(entry.uniformBuffer, 0, this.uniformData);
@@ -792,7 +865,10 @@ class WebGpuRenderer implements DisplayRenderer {
           this.uniformData[15] = 0;
           this.device.queue.writeBuffer(extVideo.uniformBuffer, 0, this.uniformData);
           try {
-            const extTex = this.device.importExternalTexture({ source: extVideo.frame });
+            const extTex = this.device.importExternalTexture({
+              source: extVideo.frame,
+              colorSpace: this.canvasColorSpace,
+            });
             const bg = this.device.createBindGroup({
               layout: this.externalVideoPipeline.getBindGroupLayout(0),
               entries: [
@@ -915,13 +991,38 @@ uniform sampler2D u_tex;
 uniform float u_alpha_mul;
 uniform float u_opaque;
 uniform float u_swap_rb;
+uniform float u_srgb_to_p3;
 in vec2 v_uv;
 out vec4 outColor;
+
+vec3 srgbToLinear(vec3 c) {
+  vec3 lo = c / 12.92;
+  vec3 hi = pow(max((c + vec3(0.055)) / 1.055, vec3(0.0)), vec3(2.4));
+  return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
+}
+
+vec3 linearToSrgb(vec3 c) {
+  vec3 cl = clamp(c, vec3(0.0), vec3(1.0));
+  vec3 lo = cl * 12.92;
+  vec3 hi = 1.055 * pow(cl, vec3(1.0 / 2.4)) - vec3(0.055);
+  return mix(hi, lo, lessThanEqual(cl, vec3(0.0031308)));
+}
+
 void main() {
   vec4 s = texture(u_tex, v_uv);
   vec3 rgb = u_swap_rb > 0.5 ? s.bgr : s.rgb;
-  float a = (u_opaque > 0.5 ? 1.0 : s.a) * u_alpha_mul;
-  outColor = vec4(rgb * u_alpha_mul, a);
+  float srcA = u_opaque > 0.5 ? 1.0 : s.a;
+  if (u_srgb_to_p3 > 0.5 && srcA > 1e-6) {
+    vec3 straight = clamp(rgb / srcA, vec3(0.0), vec3(1.0));
+    vec3 lin = srgbToLinear(straight);
+    vec3 p3Lin = vec3(
+      0.822462 * lin.r + 0.177538 * lin.g,
+      0.033194 * lin.r + 0.966806 * lin.g,
+      0.017083 * lin.r + 0.072397 * lin.g + 0.910520 * lin.b
+    );
+    rgb = linearToSrgb(p3Lin) * srcA;
+  }
+  outColor = vec4(rgb * u_alpha_mul, srcA * u_alpha_mul);
 }
 `;
 
@@ -947,6 +1048,7 @@ class WebGl2Renderer implements DisplayRenderer {
   private readonly locAlphaMul: WebGLUniformLocation | null;
   private readonly locOpaque: WebGLUniformLocation | null;
   private readonly locSwapRb: WebGLUniformLocation | null;
+  private readonly locSrgbToP3: WebGLUniformLocation | null;
   private readonly locTex: WebGLUniformLocation | null;
   private readonly surfaces = new Map<string, WebGlSurfaceEntry>();
   private videoScratchTex: WebGLTexture | null = null;
@@ -957,16 +1059,20 @@ class WebGl2Renderer implements DisplayRenderer {
   private readonly onLostListener: (ev: Event) => void;
   private readonly onRestoredListener: () => void;
   private contextLost = false;
+  private displayP3Supported: boolean;
+  private canvasColorSpace: CanvasColorSpace = "srgb";
   private logicalW = 1280;
   private logicalH = 720;
 
   private constructor(
     canvas: HTMLCanvasElement,
     gl: WebGL2RenderingContext,
+    displayP3Supported: boolean,
     onContextLost: () => void,
   ) {
     this.canvas = canvas;
     this.gl = gl;
+    this.displayP3Supported = displayP3Supported;
 
     const vs = WebGl2Renderer.compileShader(gl, gl.VERTEX_SHADER, WEBGL_VS_SRC);
     const fs = WebGl2Renderer.compileShader(gl, gl.FRAGMENT_SHADER, WEBGL_FS_SRC);
@@ -1005,6 +1111,7 @@ class WebGl2Renderer implements DisplayRenderer {
     this.locAlphaMul = gl.getUniformLocation(prog, "u_alpha_mul");
     this.locOpaque = gl.getUniformLocation(prog, "u_opaque");
     this.locSwapRb = gl.getUniformLocation(prog, "u_swap_rb");
+    this.locSrgbToP3 = gl.getUniformLocation(prog, "u_srgb_to_p3");
     this.locTex = gl.getUniformLocation(prog, "u_tex");
 
     this.onLostListener = (ev: Event) => {
@@ -1039,7 +1146,11 @@ class WebGl2Renderer implements DisplayRenderer {
     return sh;
   }
 
-  static create(canvas: HTMLCanvasElement, onContextLost: () => void): WebGl2Renderer {
+  static create(
+    canvas: HTMLCanvasElement,
+    displayP3Supported: boolean,
+    onContextLost: () => void,
+  ): WebGl2Renderer {
     const gl = canvas.getContext("webgl2", {
       alpha: false,
       antialias: false,
@@ -1051,7 +1162,7 @@ class WebGl2Renderer implements DisplayRenderer {
     if (!gl) {
       throw new Error("Neither WebGPU nor WebGL2 is available in this browser.");
     }
-    return new WebGl2Renderer(canvas, gl, onContextLost);
+    return new WebGl2Renderer(canvas, gl, displayP3Supported, onContextLost);
   }
 
   resize(logicalW: number, logicalH: number, dpr: number, physW?: number, physH?: number): void {
@@ -1266,6 +1377,23 @@ class WebGl2Renderer implements DisplayRenderer {
       return;
     }
     const gl = this.gl;
+    const desiredColorSpace = selectCanvasColorSpace(layers, this.displayP3Supported);
+    if (desiredColorSpace !== this.canvasColorSpace) {
+      const colorGl = gl as WebGL2RenderingContext & { drawingBufferColorSpace?: string };
+      if ("drawingBufferColorSpace" in colorGl) {
+        try {
+          colorGl.drawingBufferColorSpace = desiredColorSpace;
+          this.canvasColorSpace =
+            colorGl.drawingBufferColorSpace === "display-p3" ? "display-p3" : "srgb";
+        } catch {
+          this.displayP3Supported = false;
+          this.canvasColorSpace = "srgb";
+        }
+      } else {
+        this.displayP3Supported = false;
+        this.canvasColorSpace = "srgb";
+      }
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.clearColor(0.055, 0.067, 0.086, 1.0);
@@ -1284,6 +1412,8 @@ class WebGl2Renderer implements DisplayRenderer {
       if (!entry) {
         continue;
       }
+      const convertSrgbToP3 =
+        this.canvasColorSpace === "display-p3" && layer.color_space !== "display-p3" ? 1.0 : 0.0;
       gl.bindTexture(gl.TEXTURE_2D, entry.tex);
       gl.uniform4f(this.locRect, layer.x, layer.y, layer.width, layer.height);
       gl.uniform4f(this.locUvRect, layer.u0, layer.v0, layer.u1, layer.v1);
@@ -1291,6 +1421,7 @@ class WebGl2Renderer implements DisplayRenderer {
       gl.uniform1f(this.locAlphaMul, layer.alpha_multiplier);
       gl.uniform1f(this.locOpaque, layer.opaque ? 1.0 : 0.0);
       gl.uniform1f(this.locSwapRb, entry.isRgba ? 0.0 : 1.0);
+      gl.uniform1f(this.locSrgbToP3, convertSrgbToP3);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
     gl.bindTexture(gl.TEXTURE_2D, null);
@@ -1342,12 +1473,13 @@ export async function createDisplayRenderer(
   canvas: HTMLCanvasElement,
   preferWebGpu: boolean,
   onContextLost: () => void,
+  displayP3Supported = false,
 ): Promise<DisplayRenderer> {
   if (preferWebGpu) {
-    const gpu = await WebGpuRenderer.create(canvas, onContextLost);
+    const gpu = await WebGpuRenderer.create(canvas, displayP3Supported, onContextLost);
     if (gpu) {
       return gpu;
     }
   }
-  return WebGl2Renderer.create(canvas, onContextLost);
+  return WebGl2Renderer.create(canvas, displayP3Supported, onContextLost);
 }

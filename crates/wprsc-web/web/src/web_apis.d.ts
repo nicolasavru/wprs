@@ -26,7 +26,7 @@ interface GPUDevice {
   }): GPUBuffer;
   createBindGroup(desc: unknown): GPUBindGroup;
   createCommandEncoder(): GPUCommandEncoder;
-  importExternalTexture(desc: { source: VideoFrame }): GPUExternalTexture;
+  importExternalTexture(desc: { source: VideoFrame; colorSpace?: "srgb" | "display-p3" }): GPUExternalTexture;
   destroy(): void;
 }
 
@@ -121,6 +121,7 @@ interface GPUCanvasContext {
     device: GPUDevice;
     format: string;
     alphaMode?: "opaque" | "premultiplied";
+    colorSpace?: "srgb" | "display-p3";
   }): void;
   getCurrentTexture(): GPUTexture;
   unconfigure(): void;

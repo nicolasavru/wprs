@@ -28,6 +28,10 @@ const uint FLAG_DITHER_10BIT = 1u << 3u;
 const uint FLAG_CACHE_MIRROR_ENABLED = 1u << 4u;
 const uint FLAG_CACHE_REQUIRE_LOSSLESS = 1u << 5u;
 
+const uint COLOR_MODE_SDR = 0u;
+const uint COLOR_MODE_PQ_BT2020 = 1u;
+const uint COLOR_MODE_LINEAR_SCRGB = 2u;
+
 const uint META_FLAG_IS_SOLID = 1u << 0u;
 const uint META_FLAG_ALL_OPAQUE = 1u << 1u;
 const uint META_FLAG_CACHE_HIT = 1u << 2u;
@@ -99,6 +103,10 @@ layout(push_constant) uniform DiffScanPushConstants {
     uint hash_key1;
     uint hash_key2;
     uint hash_key3;
+    uint src_color_mode;
+    uint sdr_white_nits_bits;
+    uint reserved0;
+    uint reserved1;
 } pc;
 
 layout(set = 0, binding = 0) uniform sampler2D src_tex;
@@ -159,17 +167,104 @@ void chaskey12(inout uint v0, inout uint v1, inout uint v2, inout uint v3) {
     }
 }
 
-uint pack_bgra8(vec4 c, uint gx, uint gy, bool dither_10bit) {
+vec3 sanitize_hdr_rgb(vec3 v, float pos_inf_val) {
+    return vec3(
+        isnan(v.r) ? 0.0 : (isinf(v.r) ? (v.r > 0.0 ? pos_inf_val : 0.0) : v.r),
+        isnan(v.g) ? 0.0 : (isinf(v.g) ? (v.g > 0.0 ? pos_inf_val : 0.0) : v.g),
+        isnan(v.b) ? 0.0 : (isinf(v.b) ? (v.b > 0.0 ? pos_inf_val : 0.0) : v.b)
+    );
+}
+
+float sanitize_unit_alpha(float a) {
+    if (isnan(a)) {
+        return 0.0;
+    }
+    if (isinf(a)) {
+        return a > 0.0 ? 1.0 : 0.0;
+    }
+    return clamp(a, 0.0, 1.0);
+}
+
+// SMPTE ST 2084 PQ EOTF -> absolute luminance in cd/m^2 (`[0, 10000]`).
+vec3 pq_eotf_nits(vec3 e) {
+    const float M1 = 2610.0 / 16384.0;
+    const float M2 = 2523.0 / 4096.0 * 128.0;
+    const float C1 = 3424.0 / 4096.0;
+    const float C2 = 2413.0 / 4096.0 * 32.0;
+    const float C3 = 2392.0 / 4096.0 * 32.0;
+    vec3 p = pow(clamp(e, vec3(0.0), vec3(1.0)), vec3(1.0 / M2));
+    vec3 num = max(p - vec3(C1), vec3(0.0));
+    vec3 den = max(vec3(C2) - C3 * p, vec3(1e-6));
+    return 10000.0 * pow(num / den, vec3(1.0 / M1));
+}
+
+// ITU-R BT.2020 linear -> sRGB/BT.709 linear (D65 white point).
+vec3 bt2020_to_srgb_linear(vec3 c) {
+    return vec3(
+        1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+        -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+        -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+    );
+}
+
+// C1-smooth monotonic highlight shoulder: identity for `peak <= 0.65` (so
+// 50% perceptual gray `0.214` passes through bit-exact to ~128/255), then
+// rational compression approaching `1.0` asymptotically without clipping
+// highlights below `1000+` nits while preserving hue ratios across RGB.
+vec3 tone_map_hdr_linear(vec3 rgb) {
+    vec3 clamped = max(rgb, vec3(0.0));
+    float peak = max(clamped.r, max(clamped.g, clamped.b));
+    const float KNEE = 0.65;
+    if (peak <= KNEE) {
+        return clamped;
+    }
+    float t = peak - KNEE;
+    const float HEADROOM = 1.0 - KNEE;
+    float mapped_peak = KNEE + HEADROOM * (t / (t + HEADROOM));
+    return clamped * (mapped_peak / peak);
+}
+
+// IEC 61966-2-1 sRGB OETF (linear `[0, 1]` -> electrical sRGB `[0, 1]`).
+vec3 linear_to_srgb_oetf(vec3 c) {
+    vec3 clamped = clamp(c, vec3(0.0), vec3(1.0));
+    vec3 lo = clamped * 12.92;
+    vec3 hi = 1.055 * pow(clamped, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, greaterThan(clamped, vec3(0.0031308)));
+}
+
+vec4 prepare_sdr_color(vec4 c, uint color_mode, float sdr_white_nits) {
+    if (color_mode == COLOR_MODE_SDR) {
+        return c;
+    }
+    float white = clamp(sdr_white_nits, 80.0, 1000.0);
+    float a = sanitize_unit_alpha(c.a);
+    vec3 lin;
+    if (color_mode == COLOR_MODE_PQ_BT2020) {
+        vec3 pq = sanitize_hdr_rgb(c.rgb, 1.0);
+        vec3 nits = pq_eotf_nits(pq);
+        lin = bt2020_to_srgb_linear(nits / white);
+    } else {
+        // COLOR_MODE_LINEAR_SCRGB (`1.0 == 80 cd/m^2`).
+        vec3 sc = sanitize_hdr_rgb(c.rgb, 125.0);
+        lin = sc * (80.0 / white);
+    }
+    vec3 mapped = tone_map_hdr_linear(lin);
+    vec3 srgb = linear_to_srgb_oetf(mapped);
+    return vec4(srgb, a);
+}
+
+uint pack_bgra8(vec4 c, uint gx, uint gy, bool dither) {
+    vec4 sdr = prepare_sdr_color(c, pc.src_color_mode, uintBitsToFloat(pc.sdr_white_nits_bits));
     float bias = 0.5;
-    if (dither_10bit) {
+    if (dither) {
         // Deterministic spatial Interleaved Gradient Noise (Jimenez 2014):
-        // breaks 10-bit -> 8-bit banding while keeping static frames bit-exact.
+        // breaks 10-bit/FP16 -> 8-bit banding while keeping static frames bit-exact.
         bias = fract(52.9829189 * fract(0.06711056 * float(gx) + 0.00583715 * float(gy)));
     }
-    uint b = uint(clamp(clamp(c.b, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
-    uint g = uint(clamp(clamp(c.g, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
-    uint r = uint(clamp(clamp(c.r, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
-    uint a = uint(clamp(c.a, 0.0, 1.0) * 255.0 + 0.5);
+    uint b = uint(clamp(clamp(sdr.b, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    uint g = uint(clamp(clamp(sdr.g, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    uint r = uint(clamp(clamp(sdr.r, 0.0, 1.0) * 255.0 + bias, 0.0, 255.0));
+    uint a = uint(clamp(sdr.a, 0.0, 1.0) * 255.0 + 0.5);
     return b | (g << 8u) | (r << 16u) | (a << 24u);
 }
 
@@ -235,7 +330,7 @@ void main() {
     bool has_alpha = (pc.flags & FLAG_HAS_ALPHA) != 0u;
     bool force_full = (pc.flags & FLAG_FORCE_FULL) != 0u;
     bool y_invert = (pc.flags & FLAG_Y_INVERT) != 0u;
-    bool dither_10bit = (pc.flags & FLAG_DITHER_10BIT) != 0u;
+    bool dither_10bit = (pc.flags & FLAG_DITHER_10BIT) != 0u || (pc.src_color_mode != COLOR_MODE_SDR);
     bool cache_enabled = (pc.flags & FLAG_CACHE_MIRROR_ENABLED) != 0u;
     // When VRAM CopyRect shifted `shadow_img` in-place, scan the full frame so
     // any non-scrolling overlay or newly exposed region is verified bit-exact.

@@ -289,6 +289,7 @@ impl HostProtocolCaps {
     pub const TEXT_INPUT_V3: Self = Self(1 << 5);
     pub const XDG_DECORATION: Self = Self(1 << 6);
     pub const VIDEO_FULL_RANGE: Self = Self(1 << 7);
+    pub const COLOR_MANAGEMENT: Self = Self(1 << 8);
 
     pub const ALL: Self = Self(
         Self::POINTER_WARP.0
@@ -298,7 +299,8 @@ impl HostProtocolCaps {
             | Self::XDG_TOPLEVEL_DRAG.0
             | Self::TEXT_INPUT_V3.0
             | Self::XDG_DECORATION.0
-            | Self::VIDEO_FULL_RANGE.0,
+            | Self::VIDEO_FULL_RANGE.0
+            | Self::COLOR_MANAGEMENT.0,
     );
 
     #[inline]
@@ -508,6 +510,9 @@ pub enum Event {
     /// Optional host compositor protocol capabilities advertised by `wprsc`
     /// during initial session sync and whenever a gated global changes.
     HostProtocolCaps(HostProtocolCaps),
+    /// Host compositor `wp_color_management_v1` parametric/Windows capabilities
+    /// and preferred output image description (`CM4`).
+    ColorManagerHostCaps(Box<wayland::ColorManagerHostCaps>),
     /// Runtime update of the client's supported video decode codecs (for
     /// example, revoking hardware-only codecs after a Vulkan Video decode
     /// context poison so `wprsd` falls back cleanly to software AV1 or
@@ -1005,10 +1010,63 @@ fn validate_archived_toplevel_icon(icon: &wayland::ArchivedToplevelIconUpdate) -
     Ok(())
 }
 
+fn validate_archived_parametric_image_description(
+    desc: &wayland::ArchivedParametricImageDescription,
+) -> Result<()> {
+    match desc {
+        wayland::ArchivedParametricImageDescription::WindowsScRgb
+        | wayland::ArchivedParametricImageDescription::WindowsBt2100 => Ok(()),
+        wayland::ArchivedParametricImageDescription::Parametric {
+            primaries,
+            transfer_function,
+            luminances,
+            mastering_primaries,
+            mastering_luminance,
+            ..
+        } => {
+            if let wayland::ArchivedColorPrimariesSpec::Custom(coords) = primaries {
+                let arr = coords.map(rkyv::rend::i32_le::to_native);
+                wayland::validate_color_primaries_coords(arr)?;
+            }
+            let is_pq = matches!(
+                transfer_function,
+                wayland::ArchivedColorTransferFunctionSpec::Named(
+                    wayland::ArchivedColorTransferFunctionNamed::St2084Pq
+                )
+            );
+            if let wayland::ArchivedColorTransferFunctionSpec::Power(eexp) = transfer_function {
+                wayland::validate_tf_power(eexp.to_native())?;
+            }
+            if let Some(lum) = luminances.as_ref() {
+                wayland::validate_color_luminances(
+                    lum.min_lum.to_native(),
+                    lum.max_lum.to_native(),
+                    lum.reference_lum.to_native(),
+                    is_pq,
+                )?;
+            }
+            if let Some(mp) = mastering_primaries.as_ref() {
+                let arr = mp.map(rkyv::rend::i32_le::to_native);
+                wayland::validate_color_primaries_coords(arr)?;
+            }
+            if let Some(ml) = mastering_luminance.as_ref() {
+                wayland::validate_mastering_luminance(
+                    ml.min_lum.to_native(),
+                    ml.max_lum.to_native(),
+                )?;
+            }
+            Ok(())
+        },
+    }
+}
+
 fn validate_archived_surface_state(state: &wayland::ArchivedSurfaceState) -> Result<()> {
     validate_archived_region("SurfaceState.opaque_region", &state.opaque_region)?;
     validate_archived_region("SurfaceState.input_region", &state.input_region)?;
     validate_archived_region("SurfaceState.blur_region", &state.blur_region)?;
+    if let Some(color_desc) = state.color_description.as_ref() {
+        validate_archived_parametric_image_description(&color_desc.image_description)?;
+    }
     if state.z_ordered_children.len() > MAX_WIRE_SURFACE_CHILDREN {
         bail!(
             "Wire SurfaceState.z_ordered_children length {} exceeds {MAX_WIRE_SURFACE_CHILDREN}.",
@@ -1787,6 +1845,11 @@ fn validate_archived_event(archived: &ArchivedEvent) -> Result<()> {
                 crate::constants::MAX_LOG_FILTER_BYTES,
             )?;
         },
+        ArchivedEvent::ColorManagerHostCaps(caps) => {
+            if let Some(pref) = caps.preferred_description.as_ref() {
+                validate_archived_parametric_image_description(pref)?;
+            }
+        },
         ArchivedEvent::UpdateVideoDecodeCodecs(codecs) => {
             if codecs.len() > MAX_HANDSHAKE_VIDEO_CODECS {
                 bail!(
@@ -2099,6 +2162,7 @@ impl Serializable for Event {
             | Self::SetFileDndEnabled(_)
             | Self::ToplevelIconSizes(_)
             | Self::HostProtocolCaps(_)
+            | Self::ColorManagerHostCaps(_)
             | Self::UpdateVideoDecodeCodecs(_)
             | Self::ActivationTokenDone { .. }
             | Self::LocalShmSlotReleased { .. }
@@ -2185,6 +2249,7 @@ impl Serializable for Event {
             | Self::ToplevelIconSizes(_)
             | Self::ActivationTokenDone { .. }
             | Self::HostProtocolCaps(_)
+            | Self::ColorManagerHostCaps(_)
             | Self::UpdateVideoDecodeCodecs(_)
             | Self::LocalShmSlotReleased { .. }
             | Self::LocalDmabufHostCaps(_)

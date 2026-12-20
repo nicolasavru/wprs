@@ -594,6 +594,7 @@ impl WprsClientState {
                 alpha_multiplier: Some(surface_state.alpha_multiplier),
                 presentation_hint: Some(surface_state.presentation_hint),
                 blur_region: Some(surface_state.blur_region.take()),
+                color_description: Some(surface_state.color_description),
                 input_region: Some(surface_state.input_region.take()),
                 opaque_region: Some(surface_state.opaque_region.take()),
                 fifo: surface_state.fifo,

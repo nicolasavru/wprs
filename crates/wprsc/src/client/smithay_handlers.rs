@@ -62,6 +62,16 @@ use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_color_management_output_v1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_color_management_output_v1::WpColorManagementOutputV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_color_management_surface_v1::WpColorManagementSurfaceV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_color_manager_v1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_color_manager_v1::WpColorManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_image_description_info_v1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_image_description_info_v1::WpImageDescriptionInfoV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_image_description_v1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_image_description_v1::WpImageDescriptionV1;
 use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_manager_v1;
 use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_manager_v1::WpColorRepresentationManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_surface_v1::WpColorRepresentationSurfaceV1;
@@ -150,7 +160,10 @@ use wayland_protocols_experimental::session_management::v1::client::xx_toplevel_
 use crate::client::ActivationTokenData;
 use crate::client::HostAlphaModifierManager;
 use crate::client::HostBackgroundEffectManager;
+use crate::client::HostColorManagementManager;
 use crate::client::HostColorRepresentationManager;
+use crate::client::HostImageDescriptionInfoData;
+use crate::client::HostImageDescriptionTarget;
 use crate::client::HostCommitTimingManager;
 use crate::client::HostDataControlDevice;
 use crate::client::HostFifoManager;
@@ -514,8 +527,8 @@ impl OutputHandler for WprsClientState {
         &mut self.globals.output_state
     }
 
-    #[instrument(skip(self, _conn, _qh), level = "debug")]
-    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
+    #[instrument(skip(self, _conn, qh), level = "debug")]
+    fn new_output(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, output: WlOutput) {
         let Some(output_info) = self
             .output_state()
             .info(&output)
@@ -524,9 +537,11 @@ impl OutputHandler for WprsClientState {
             warn!("Ignoring new_output with missing SCTK OutputInfo or modes.");
             return;
         };
+        let output_id = output_info.id;
         if let Some(pres) = self.globals.presentation.as_ref() {
             pres.reset_probe_throttle();
         }
+        self.on_color_management_output_added(output_id, &output, qh);
         self.serializer
             .writer()
             .send(SendType::Object(Event::Output(Box::new(OutputEvent::New(
@@ -566,6 +581,7 @@ impl OutputHandler for WprsClientState {
             return;
         };
         let destroyed_id = output_info.id;
+        self.on_color_management_output_removed(destroyed_id);
         self.serializer
             .writer()
             .send(SendType::Object(Event::Output(Box::new(
@@ -2019,6 +2035,8 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpCom
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpCommitTimerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtBackgroundEffectSurfaceV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpColorRepresentationSurfaceV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpColorManagementSurfaceV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpImageDescriptionCreatorParamsV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFractionalScaleManagerV1);
@@ -2182,6 +2200,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostFifoManager,
         HostCommitTimingManager,
         HostBackgroundEffectManager,
+        HostColorManagementManager,
         HostColorRepresentationManager,
         HostSyncobjManager,
         HostPointerGesturesManager,
@@ -2466,6 +2485,97 @@ impl Dispatch<WpColorRepresentationManagerV1, ()> for WprsClientState {
             },
             _ => {},
         }
+    }
+}
+
+impl Dispatch<WpColorManagerV1, ()> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &WpColorManagerV1,
+        event: wp_color_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_color_manager_v1::Event::SupportedIntent { render_intent } => {
+                state.on_color_management_supported_intent(proxy, render_intent);
+            },
+            wp_color_manager_v1::Event::SupportedFeature { feature } => {
+                state.on_color_management_supported_feature(proxy, feature);
+            },
+            wp_color_manager_v1::Event::SupportedTfNamed { tf } => {
+                state.on_color_management_supported_tf(proxy, tf);
+            },
+            wp_color_manager_v1::Event::SupportedPrimariesNamed { primaries } => {
+                state.on_color_management_supported_primaries(proxy, primaries);
+            },
+            wp_color_manager_v1::Event::Done => {
+                state.on_color_management_done(proxy, qh);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WpColorManagementOutputV1, u32> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        _proxy: &WpColorManagementOutputV1,
+        event: wp_color_management_output_v1::Event,
+        &output_id: &u32,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if matches!(
+            event,
+            wp_color_management_output_v1::Event::ImageDescriptionChanged
+        ) {
+            state.on_color_management_output_changed(output_id, qh);
+        }
+    }
+}
+
+impl Dispatch<WpImageDescriptionV1, HostImageDescriptionTarget> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &WpImageDescriptionV1,
+        event: wp_image_description_v1::Event,
+        &target: &HostImageDescriptionTarget,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_image_description_v1::Event::Ready { .. }
+            | wp_image_description_v1::Event::Ready2 { .. } => {
+                state.on_host_image_description_ready(proxy, target, qh);
+            },
+            wp_image_description_v1::Event::Failed { cause, msg } => {
+                let cause_u32 = match cause {
+                    WEnum::Value(c) => c as u32,
+                    WEnum::Unknown(v) => v,
+                };
+                state.on_host_image_description_failed(proxy, target, cause_u32, msg);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WpImageDescriptionInfoV1, HostImageDescriptionInfoData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        _proxy: &WpImageDescriptionInfoV1,
+        event: wp_image_description_info_v1::Event,
+        data: &HostImageDescriptionInfoData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state.on_host_image_description_info_event(data, event);
     }
 }
 

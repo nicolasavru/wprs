@@ -81,6 +81,7 @@ export interface CompositeLayer {
   u1: number;
   v1: number;
   transform: number;
+  color_space?: "srgb" | "display-p3";
 }
 
 export interface DirtyRect {
@@ -238,6 +239,7 @@ export interface WebClientConfig {
   multi_lane?: boolean;
   vram_l1_enabled?: boolean;
   vram_wgsl_enabled?: boolean;
+  display_p3_supported?: boolean;
 }
 
 export interface BrowserCapabilities {
@@ -249,6 +251,7 @@ export interface BrowserCapabilities {
   webcodecsH265: boolean;
   h265MaxLevel: string | null;
   webcodecsOpus: boolean;
+  displayP3: boolean;
   sharedArrayBuffer: boolean;
   workerCount: number;
   refreshRateMhz: number;

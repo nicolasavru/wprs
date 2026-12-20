@@ -72,6 +72,7 @@ use wprs_protocol::serialization::wayland::AxisRelativeDirection;
 use wprs_protocol::serialization::wayland::AxisScroll;
 use wprs_protocol::serialization::wayland::AxisSource;
 use wprs_protocol::serialization::wayland::ClientSurface;
+use wprs_protocol::serialization::wayland::ColorManagerHostCaps;
 use wprs_protocol::serialization::wayland::CursorImage;
 use wprs_protocol::serialization::wayland::CursorImageStatus;
 use wprs_protocol::serialization::wayland::CursorShape;
@@ -201,6 +202,8 @@ pub struct WebClientConfig {
     pub vram_l1_enabled: bool,
     #[serde(default)]
     pub vram_wgsl_enabled: bool,
+    #[serde(default)]
+    pub display_p3_supported: bool,
 }
 
 fn default_viewport_width() -> i32 {
@@ -246,6 +249,7 @@ impl Default for WebClientConfig {
             multi_lane: false,
             vram_l1_enabled: false,
             vram_wgsl_enabled: false,
+            display_p3_supported: false,
         }
     }
 }
@@ -1002,14 +1006,23 @@ impl WebClient {
         self.wire_writer
             .write_event(&Event::Output(Box::new(OutputEvent::SyncComplete)))?;
         // Advertise browser-supported Wayland protocol globals (cursor shape,
-        // text-input-v3 IME bridge, and full-range WebCodecs video color space).
-        let caps = HostProtocolCaps::from_bits_truncate(
-            HostProtocolCaps::CURSOR_SHAPE.bits()
-                | HostProtocolCaps::TEXT_INPUT_V3.bits()
-                | HostProtocolCaps::VIDEO_FULL_RANGE.bits(),
-        );
+        // text-input-v3 IME bridge, full-range WebCodecs video color space,
+        // and Display-P3 SDR color management when the display gamut is P3).
+        let mut cap_bits = HostProtocolCaps::CURSOR_SHAPE.bits()
+            | HostProtocolCaps::TEXT_INPUT_V3.bits()
+            | HostProtocolCaps::VIDEO_FULL_RANGE.bits();
+        if self.config.display_p3_supported {
+            cap_bits |= HostProtocolCaps::COLOR_MANAGEMENT.bits();
+        }
+        let caps = HostProtocolCaps::from_bits_truncate(cap_bits);
         self.wire_writer
             .write_event(&Event::HostProtocolCaps(caps))?;
+        if self.config.display_p3_supported {
+            self.wire_writer
+                .write_event(&Event::ColorManagerHostCaps(Box::new(
+                    ColorManagerHostCaps::web_display_p3_sdr(),
+                )))?;
+        }
         // Browser DOM drives key repeat locally (`57.4.A` `P4`): tell remote
         // clients to disable server-side repeat timers so WAN jitter never
         // produces stuck or doubled repeated characters.

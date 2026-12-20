@@ -2466,6 +2466,7 @@ pub struct WprsServerState {
     pub alpha_modifier_state: AlphaModifierState,
     pub color_representation_manager_state:
         smithay_handlers::color_representation::ColorRepresentationManagerState,
+    pub color_management_state: smithay_handlers::ColorManagementState,
     pub(crate) host_protocol_caps: HostProtocolCaps,
     pub background_effect_state: Option<BackgroundEffectState>,
     pub cursor_shape_manager_state: Option<smithay_handlers::WprsCursorShapeManagerState>,
@@ -2807,6 +2808,11 @@ impl WprsServerState {
             alpha_modifier_state: AlphaModifierState::new::<Self>(&dh),
             color_representation_manager_state:
                 smithay_handlers::color_representation::ColorRepresentationManagerState::new(&dh),
+            color_management_state: {
+                let mut cm = smithay_handlers::ColorManagementState::new();
+                cm.ensure_global(&dh);
+                cm
+            },
             host_protocol_caps: HostProtocolCaps::ALL,
             background_effect_state: Some(BackgroundEffectState::new::<Self>(&dh)),
             cursor_shape_manager_state: Some(smithay_handlers::WprsCursorShapeManagerState::new(
@@ -2970,6 +2976,15 @@ impl WprsServerState {
                 to_retire.extend(retired);
                 changed = true;
             }
+        }
+
+        if caps.contains(HostProtocolCaps::COLOR_MANAGEMENT) {
+            if self.color_management_state.ensure_global(&self.dh) {
+                changed = true;
+            }
+        } else if let Some(id) = self.color_management_state.take_global() {
+            to_retire.push(id);
+            changed = true;
         }
 
         for id in to_retire {

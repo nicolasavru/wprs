@@ -99,6 +99,17 @@ pub const META_FLAG_CACHE_HIT: u32 = 1 << 2;
 /// of the full `quad_w x quad_h` quadrant.
 pub const META_FLAG_HASH_VALID: u32 = 1 << 3;
 
+/// Push-constant `src_color_mode`: standard 8-bit/10-bit SDR passthrough.
+pub const DIFF_COLOR_MODE_SDR: u32 = 0;
+
+/// Push-constant `src_color_mode`: SMPTE ST 2084 PQ BT.2020 -> 8-bit sRGB
+/// tone-mapping (`CM5`).
+pub const DIFF_COLOR_MODE_PQ_BT2020: u32 = 1;
+
+/// Push-constant `src_color_mode`: linear scRGB (`1.0 = 80 cd/m²`) -> 8-bit
+/// sRGB tone-mapping (`CM5`).
+pub const DIFF_COLOR_MODE_LINEAR_SCRGB: u32 = 2;
+
 /// Push constants for `diff_and_scan.comp` (`std430` / Vulkan push constant block).
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
@@ -115,9 +126,13 @@ pub struct DiffScanPushConstants {
     pub hash_key1: u32,
     pub hash_key2: u32,
     pub hash_key3: u32,
+    pub src_color_mode: u32,
+    pub sdr_white_nits_bits: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
 }
 
-const_assert_eq!(mem::size_of::<DiffScanPushConstants>(), 48);
+const_assert_eq!(mem::size_of::<DiffScanPushConstants>(), 64);
 const_assert_eq!(mem::align_of::<DiffScanPushConstants>(), 4);
 const_assert_eq!(mem::offset_of!(DiffScanPushConstants, width), 0);
 const_assert_eq!(mem::offset_of!(DiffScanPushConstants, height), 4);
@@ -137,6 +152,13 @@ const_assert_eq!(mem::offset_of!(DiffScanPushConstants, hash_key0), 32);
 const_assert_eq!(mem::offset_of!(DiffScanPushConstants, hash_key1), 36);
 const_assert_eq!(mem::offset_of!(DiffScanPushConstants, hash_key2), 40);
 const_assert_eq!(mem::offset_of!(DiffScanPushConstants, hash_key3), 44);
+const_assert_eq!(mem::offset_of!(DiffScanPushConstants, src_color_mode), 48);
+const_assert_eq!(
+    mem::offset_of!(DiffScanPushConstants, sdr_white_nits_bits),
+    52
+);
+const_assert_eq!(mem::offset_of!(DiffScanPushConstants, reserved0), 56);
+const_assert_eq!(mem::offset_of!(DiffScanPushConstants, reserved1), 60);
 
 /// Push constants for `pack_dirty_tiles.comp`.
 #[repr(C)]

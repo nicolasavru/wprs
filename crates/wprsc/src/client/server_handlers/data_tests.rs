@@ -6881,6 +6881,7 @@ fn make_client_surface_state(
         commit_timing_delay_ns: None,
         alpha_multiplier: None,
         blur_region: None,
+        color_description: None,
         xdg_surface_state: None,
     }
 }

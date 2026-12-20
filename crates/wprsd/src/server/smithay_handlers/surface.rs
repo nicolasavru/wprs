@@ -102,6 +102,8 @@ use wprs_protocol::serialization::wayland::Role;
 use wprs_protocol::serialization::wayland::SinglePixelBuffer;
 use wprs_protocol::serialization::wayland::SubSurfaceState;
 use wprs_protocol::serialization::wayland::SubsurfacePosition;
+#[cfg(feature = "vulkan")]
+use wprs_protocol::serialization::wayland::SurfaceColorDescription;
 use wprs_protocol::serialization::wayland::SurfaceRequest;
 use wprs_protocol::serialization::wayland::SurfaceRequestPayload;
 use wprs_protocol::serialization::wayland::SurfaceState;
@@ -164,6 +166,8 @@ use crate::server::dmabuf::SignalSyncobjOnDrop;
 use crate::server::dmabuf::WprsSyncobjPoint;
 #[cfg(feature = "dmabuf")]
 use crate::server::dmabuf::plan_dmabuf_read_rect;
+#[cfg(feature = "vulkan")]
+use crate::server::dmabuf::resolve_dmabuf_hdr_tone_map_mode;
 use crate::server::encode_worker::EncodeJob;
 use crate::server::encode_worker::EncodeJobKind;
 #[cfg(feature = "av1")]
@@ -909,6 +913,8 @@ fn commit_dmabuf_buffer(
                 #[cfg(feature = "vulkan")]
                 nv12_color,
                 #[cfg(feature = "vulkan")]
+                tracked.state.color_description,
+                #[cfg(feature = "vulkan")]
                 video_request,
                 #[cfg(feature = "vulkan")]
                 false,
@@ -1197,6 +1203,11 @@ pub fn set_blur_region(surface_data: &SurfaceData, surface_state: &mut SurfaceSt
     } else {
         None
     };
+}
+
+pub fn set_color_description(surface_data: &SurfaceData, surface_state: &mut SurfaceState) {
+    surface_state.color_description =
+        super::color_management::read_committed_color_description(surface_data);
 }
 
 #[derive(Copy, Clone)]
@@ -3277,6 +3288,7 @@ impl WprsServerState {
         damage_rects: Option<Vec<Rectangle<i32>>>,
         release: Option<HeldBufferRelease>,
         #[cfg(feature = "vulkan")] nv12_color: Option<Nv12ColorRepresentation>,
+        #[cfg(feature = "vulkan")] color_description: Option<SurfaceColorDescription>,
         #[cfg(feature = "vulkan")] video_request: Option<VulkanVideoEncodeRequest>,
         #[cfg(feature = "vulkan")] idle_video_refresh_finish: bool,
     ) -> Result<u64> {
@@ -3293,6 +3305,9 @@ impl WprsServerState {
             .expect("dmabuf job_id counter overflowed u64");
         self.next_dmabuf_job_id = job_id;
 
+        #[cfg(feature = "vulkan")]
+        let hdr_mode =
+            resolve_dmabuf_hdr_tone_map_mode(color_description.as_ref(), dmabuf.format().code);
         #[cfg(feature = "vulkan")]
         let weak_dmabuf = video_request.is_some().then(|| dmabuf.weak());
 
@@ -3336,6 +3351,8 @@ impl WprsServerState {
                 release_point: worker_release_point,
                 #[cfg(feature = "vulkan")]
                 nv12_color,
+                #[cfg(feature = "vulkan")]
+                hdr_mode,
                 #[cfg(feature = "vulkan")]
                 video_request,
             })
@@ -5142,6 +5159,8 @@ impl WprsServerState {
                     #[cfg(feature = "vulkan")]
                     next.nv12_color,
                     #[cfg(feature = "vulkan")]
+                    tracked.state.color_description,
+                    #[cfg(feature = "vulkan")]
                     video_request,
                     #[cfg(feature = "vulkan")]
                     false,
@@ -5839,6 +5858,7 @@ pub(crate) fn commit_impl(
     set_presentation_hint(surface_data, &mut tracked.state);
     set_alpha_multiplier(surface_data, &mut tracked.state);
     set_blur_region(surface_data, &mut tracked.state);
+    set_color_description(surface_data, &mut tracked.state);
     set_xdg_surface_attributes(surface_data, &mut tracked.state);
 
     match &mut tracked.state.role {

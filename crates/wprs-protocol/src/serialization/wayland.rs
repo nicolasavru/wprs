@@ -1930,6 +1930,9 @@ pub struct SurfaceState {
     /// Double-buffered `ext_background_effect_v1` surface-local blur region, or
     /// `None` when no blur is applied.
     pub blur_region: Option<Region>,
+    /// Double-buffered `wp_color_management_v1` parametric / Windows HDR image
+    /// description and render intent, or `None` for the protocol default sRGB.
+    pub color_description: Option<SurfaceColorDescription>,
 
     // Interfaces
     pub xdg_surface_state: Option<xdg_shell::XdgSurfaceState>,
@@ -1957,6 +1960,7 @@ impl SurfaceState {
             commit_timing_delay_ns: None,
             alpha_multiplier: None,
             blur_region: None,
+            color_description: None,
             xdg_surface_state: None,
         }
     }
@@ -2623,6 +2627,643 @@ pub struct KeyboardShortcutsInhibitRequest {
 pub struct KeyboardShortcutsInhibitEvent {
     pub surface: ClientSurface,
     pub active: bool,
+}
+
+// ===========================================================================
+// `wp_color_management_v1` (v1..=v3) parametric + Windows HDR wire types (`CM4`)
+// ===========================================================================
+
+/// Supported `wp_color_manager_v1::feature` bit positions (`1 << feature`).
+///
+/// Bit 0 (`icc_v2_v4`) is intentionally excluded: `wprs` never forwards raw
+/// ICC profile file descriptors or bakes 3D LUTs.
+pub const COLOR_FEATURE_PARAMETRIC: u32 = 1 << 1;
+pub const COLOR_FEATURE_SET_PRIMARIES: u32 = 1 << 2;
+pub const COLOR_FEATURE_SET_TF_POWER: u32 = 1 << 3;
+pub const COLOR_FEATURE_SET_LUMINANCES: u32 = 1 << 4;
+pub const COLOR_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES: u32 = 1 << 5;
+pub const COLOR_FEATURE_EXTENDED_TARGET_VOLUME: u32 = 1 << 6;
+pub const COLOR_FEATURE_WINDOWS_SCRGB: u32 = 1 << 7;
+pub const COLOR_FEATURE_WINDOWS_BT2100: u32 = 1 << 8;
+
+/// Mask of all `wp_color_manager_v1::feature` bits supported by `wprs` (v1..=v3).
+pub const COLOR_FEATURES_SUPPORTED_MASK: u32 = COLOR_FEATURE_PARAMETRIC
+    | COLOR_FEATURE_SET_PRIMARIES
+    | COLOR_FEATURE_SET_TF_POWER
+    | COLOR_FEATURE_SET_LUMINANCES
+    | COLOR_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES
+    | COLOR_FEATURE_EXTENDED_TARGET_VOLUME
+    | COLOR_FEATURE_WINDOWS_SCRGB
+    | COLOR_FEATURE_WINDOWS_BT2100;
+
+/// Mask of all `wp_color_manager_v1::render_intent` bits (`0..=5`).
+pub const COLOR_INTENTS_SUPPORTED_MASK: u32 =
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
+
+/// Mask of all `wp_color_manager_v1::primaries` bits (`1..=10`).
+pub const COLOR_PRIMARIES_SUPPORTED_MASK: u32 = (1 << 1)
+    | (1 << 2)
+    | (1 << 3)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 9)
+    | (1 << 10);
+
+/// Mask of all `wp_color_manager_v1::transfer_function` bits (`1..=14`).
+pub const COLOR_TFS_SUPPORTED_MASK: u32 = (1 << 1)
+    | (1 << 2)
+    | (1 << 3)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 9)
+    | (1 << 10)
+    | (1 << 11)
+    | (1 << 12)
+    | (1 << 13)
+    | (1 << 14);
+
+/// Minimum and maximum valid `set_tf_power` exponent (`1.0..=10.0` scaled by
+/// `10_000`) per `color-management-v1.xml`.
+pub const COLOR_TF_POWER_MIN: u32 = 10_000;
+pub const COLOR_TF_POWER_MAX: u32 = 100_000;
+
+/// Inclusive bounds on `set_primaries` / `set_mastering_display_primaries`
+/// coordinates in `1 / 1_000_000` CIE 1931 xy units (`[-1.0, 10.0]`).
+pub const COLOR_PRIMARIES_COORD_MIN: i32 = -1_000_000;
+pub const COLOR_PRIMARIES_COORD_MAX: i32 = 10_000_000;
+
+/// `wp_color_manager_v1::render_intent` values (v1..=v3).
+#[repr(u8)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub enum ColorRenderIntent {
+    Perceptual = 0,
+    Relative = 1,
+    Saturation = 2,
+    Absolute = 3,
+    RelativeBpc = 4,
+    AbsoluteNoAdaptation = 5,
+}
+
+impl ColorRenderIntent {
+    #[inline]
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u32)
+    }
+
+    #[inline]
+    pub const fn from_protocol_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Perceptual),
+            1 => Some(Self::Relative),
+            2 => Some(Self::Saturation),
+            3 => Some(Self::Absolute),
+            4 => Some(Self::RelativeBpc),
+            5 => Some(Self::AbsoluteNoAdaptation),
+            _ => None,
+        }
+    }
+}
+
+/// `wp_color_manager_v1::primaries` named primaries (v1..=v3).
+#[repr(u8)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub enum ColorPrimariesNamed {
+    Srgb = 1,
+    PalM = 2,
+    Pal = 3,
+    Ntsc = 4,
+    GenericFilm = 5,
+    Bt2020 = 6,
+    Cie1931Xyz = 7,
+    DciP3 = 8,
+    DisplayP3 = 9,
+    AdobeRgb = 10,
+}
+
+impl ColorPrimariesNamed {
+    #[inline]
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u32)
+    }
+
+    #[inline]
+    pub const fn from_protocol_u32(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::Srgb),
+            2 => Some(Self::PalM),
+            3 => Some(Self::Pal),
+            4 => Some(Self::Ntsc),
+            5 => Some(Self::GenericFilm),
+            6 => Some(Self::Bt2020),
+            7 => Some(Self::Cie1931Xyz),
+            8 => Some(Self::DciP3),
+            9 => Some(Self::DisplayP3),
+            10 => Some(Self::AdobeRgb),
+            _ => None,
+        }
+    }
+}
+
+/// `wp_color_manager_v1::transfer_function` named transfer functions (v1..=v3).
+#[repr(u8)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub enum ColorTransferFunctionNamed {
+    Bt1886 = 1,
+    Gamma22 = 2,
+    Gamma28 = 3,
+    St240 = 4,
+    ExtLinear = 5,
+    Log100 = 6,
+    Log316 = 7,
+    XvYcc = 8,
+    Srgb = 9,
+    ExtSrgb = 10,
+    St2084Pq = 11,
+    St428 = 12,
+    Hlg = 13,
+    CompoundPower24 = 14,
+}
+
+impl ColorTransferFunctionNamed {
+    #[inline]
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u32)
+    }
+
+    #[inline]
+    pub const fn from_protocol_u32(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::Bt1886),
+            2 => Some(Self::Gamma22),
+            3 => Some(Self::Gamma28),
+            4 => Some(Self::St240),
+            5 => Some(Self::ExtLinear),
+            6 => Some(Self::Log100),
+            7 => Some(Self::Log316),
+            8 => Some(Self::XvYcc),
+            9 => Some(Self::Srgb),
+            10 => Some(Self::ExtSrgb),
+            11 => Some(Self::St2084Pq),
+            12 => Some(Self::St428),
+            13 => Some(Self::Hlg),
+            14 => Some(Self::CompoundPower24),
+            _ => None,
+        }
+    }
+}
+
+/// Primaries specification for a parametric `wp_image_description_v1`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub enum ColorPrimariesSpec {
+    Named(ColorPrimariesNamed),
+    /// `[r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y]` in `1 / 1_000_000` units.
+    Custom([i32; 8]),
+}
+
+/// Transfer function specification for a parametric `wp_image_description_v1`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub enum ColorTransferFunctionSpec {
+    Named(ColorTransferFunctionNamed),
+    /// Pure power-law exponent scaled by `10_000` (`10_000..=100_000`).
+    Power(u32),
+}
+
+/// Primary color volume luminance metadata (`set_luminances`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub struct ColorLuminances {
+    /// Minimum luminance in `0.0001 cd/m²` units.
+    pub min_lum: u32,
+    /// Maximum luminance in integer `cd/m²`.
+    pub max_lum: u32,
+    /// Reference white luminance in integer `cd/m²`.
+    pub reference_lum: u32,
+}
+
+/// Mastering display luminance metadata (`set_mastering_luminance`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub struct ColorMasteringLuminance {
+    /// Minimum mastering luminance in `0.0001 cd/m²` units.
+    pub min_lum: u32,
+    /// Maximum mastering luminance in integer `cd/m²`.
+    pub max_lum: u32,
+}
+
+/// Compact wire representation of a parametric or Windows HDR
+/// `wp_image_description_v1` (zero ICC blobs).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub enum ParametricImageDescription {
+    WindowsScRgb,
+    WindowsBt2100,
+    Parametric {
+        primaries: ColorPrimariesSpec,
+        transfer_function: ColorTransferFunctionSpec,
+        luminances: Option<ColorLuminances>,
+        mastering_primaries: Option<[i32; 8]>,
+        mastering_luminance: Option<ColorMasteringLuminance>,
+        max_cll: Option<u32>,
+        max_fall: Option<u32>,
+    },
+}
+
+/// Double-buffered surface color description attached via
+/// `wp_color_management_surface_v1::set_image_description`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub struct SurfaceColorDescription {
+    pub image_description: ParametricImageDescription,
+    pub render_intent: ColorRenderIntent,
+}
+
+/// Host compositor `wp_color_management_v1` parametric/Windows capabilities and
+/// preferred output image description advertised from `wprsc`/`wprsc-web` to
+/// `wprsd`.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub struct ColorManagerHostCaps {
+    /// Bitmask of advertised `wp_color_manager_v1::feature` bits (`1 << f`),
+    /// always excluding bit 0 (`icc_v2_v4`).
+    pub supported_features: u32,
+    /// Bitmask of advertised `wp_color_manager_v1::transfer_function` bits.
+    pub supported_tfs: u32,
+    /// Bitmask of advertised `wp_color_manager_v1::primaries` bits.
+    pub supported_primaries: u32,
+    /// Bitmask of advertised `wp_color_manager_v1::render_intent` bits.
+    pub supported_intents: u32,
+    /// Preferred parametric image description reported by the host output, if
+    /// available (for example, Display-P3 SDR or BT.2020 PQ HDR).
+    pub preferred_description: Option<ParametricImageDescription>,
+}
+
+/// GPU compute `diff_and_scan.comp` HDR-to-SDR tone-mapping mode derived from a
+/// surface's committed color description and pixel format (`CM5`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum HdrToneMapMode {
+    /// Standard 8-bit/10-bit SDR sRGB or Display-P3 passthrough (`src_color_mode = 0`).
+    Sdr,
+    /// SMPTE ST 2084 PQ BT.2020 -> 8-bit sRGB tone-mapping (`src_color_mode = 1`).
+    PqBt2020 { sdr_white_nits: u32 },
+    /// Linear scRGB (`1.0 = 80 cd/m²` or `ext_linear`) -> 8-bit sRGB tone-mapping
+    /// (`src_color_mode = 2`).
+    LinearScRgb { sdr_white_nits: u32 },
+}
+
+/// Converts a CTA-861.3 / ST.2086 chromaticity value in `1 / 50_000` units
+/// (`0..=50_000`) into `wp_color_management_v1` `1 / 1_000_000` units using
+/// exact 64-bit arithmetic so values `>= 2148` never overflow `i32`.
+#[inline]
+pub fn scale_st2086_chromaticity_to_wayland(val_50k: u16) -> i32 {
+    let scaled = i64::from(val_50k) * 20;
+    i32::try_from(scaled).expect("u16 * 20 always fits in i32")
+}
+
+/// Validates `[r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y]` CIE 1931 chromaticity
+/// coordinates (`1 / 1_000_000` units) for finite range, positive white point,
+/// and non-degenerate (invertible) primary triangle area.
+pub fn validate_color_primaries_coords(coords: [i32; 8]) -> Result<()> {
+    for c in coords {
+        if !(COLOR_PRIMARIES_COORD_MIN..=COLOR_PRIMARIES_COORD_MAX).contains(&c) {
+            bail!(
+                "Color primaries coordinate {c} outside valid range {COLOR_PRIMARIES_COORD_MIN}..={COLOR_PRIMARIES_COORD_MAX}."
+            );
+        }
+    }
+    let [rx, ry, gx, gy, bx, by, wx, wy] = coords;
+    if wx <= 0 || wy <= 0 {
+        bail!("Color primaries white point ({wx}, {wy}) must be strictly positive.");
+    }
+    let cross = (i128::from(gx) - i128::from(rx)) * (i128::from(by) - i128::from(ry))
+        - (i128::from(gy) - i128::from(ry)) * (i128::from(bx) - i128::from(rx));
+    if cross == 0 {
+        bail!("Color primaries triangle is degenerate (collinear primaries).");
+    }
+    Ok(())
+}
+
+/// Validates `set_tf_power` exponent bounds (`10_000..=100_000`).
+pub fn validate_tf_power(eexp: u32) -> Result<()> {
+    if !(COLOR_TF_POWER_MIN..=COLOR_TF_POWER_MAX).contains(&eexp) {
+        bail!(
+            "Color transfer function power exponent {eexp} outside valid range {COLOR_TF_POWER_MIN}..={COLOR_TF_POWER_MAX}."
+        );
+    }
+    Ok(())
+}
+
+/// Validates `set_luminances(min_lum, max_lum, reference_lum)` ordering using
+/// exact `u64` scaling (`min_lum` is in `0.0001 cd/m²`, `max_lum` and
+/// `reference_lum` are in `cd/m²`).
+///
+/// Per `color-management-v1.xml`, `max_lum` is ignored when the transfer
+/// function is `st2084_pq` (treated as `min_lum + 10_000 cd/m²`), whereas
+/// `reference_lum` must always strictly exceed `min_lum / 10_000`.
+pub fn validate_color_luminances(
+    min_lum: u32,
+    max_lum: u32,
+    reference_lum: u32,
+    is_pq: bool,
+) -> Result<()> {
+    let min_scaled = u64::from(min_lum);
+    if !is_pq && u64::from(max_lum) * 10_000 <= min_scaled {
+        bail!(
+            "Invalid color luminances: max_lum ({max_lum} cd/m²) must exceed min_lum ({min_lum} * 1e-4 cd/m²)."
+        );
+    }
+    if u64::from(reference_lum) * 10_000 <= min_scaled {
+        bail!(
+            "Invalid color luminances: reference_lum ({reference_lum} cd/m²) must exceed min_lum ({min_lum} * 1e-4 cd/m²)."
+        );
+    }
+    Ok(())
+}
+
+/// Validates `set_mastering_luminance(min_lum, max_lum)` ordering (`(0, 0)`
+/// unsets the mastering luminance; otherwise `max_lum > min_lum / 10_000`).
+pub fn validate_mastering_luminance(min_lum: u32, max_lum: u32) -> Result<()> {
+    if min_lum == 0 && max_lum == 0 {
+        return Ok(());
+    }
+    if u64::from(max_lum) * 10_000 <= u64::from(min_lum) {
+        bail!(
+            "Invalid mastering luminance: max_lum ({max_lum} cd/m²) must exceed min_lum ({min_lum} * 1e-4 cd/m²)."
+        );
+    }
+    Ok(())
+}
+
+impl ParametricImageDescription {
+    /// Returns the default parametric sRGB description (`Srgb` primaries,
+    /// `Gamma22` transfer function).
+    pub const fn srgb_default() -> Self {
+        Self::Parametric {
+            primaries: ColorPrimariesSpec::Named(ColorPrimariesNamed::Srgb),
+            transfer_function: ColorTransferFunctionSpec::Named(
+                ColorTransferFunctionNamed::Gamma22,
+            ),
+            luminances: None,
+            mastering_primaries: None,
+            mastering_luminance: None,
+            max_cll: None,
+            max_fall: None,
+        }
+    }
+
+    /// Returns a Display-P3 SDR parametric image description (used by
+    /// Display-P3 browser canvases and remote P3 outputs).
+    pub const fn display_p3_sdr() -> Self {
+        Self::Parametric {
+            primaries: ColorPrimariesSpec::Named(ColorPrimariesNamed::DisplayP3),
+            transfer_function: ColorTransferFunctionSpec::Named(
+                ColorTransferFunctionNamed::Gamma22,
+            ),
+            luminances: None,
+            mastering_primaries: None,
+            mastering_luminance: None,
+            max_cll: None,
+            max_fall: None,
+        }
+    }
+
+    /// Validates all internal parametric invariants (primaries invertibility,
+    /// power exponent range, and `u64` luminance ordering).
+    pub fn validate(&self) -> Result<()> {
+        match *self {
+            Self::WindowsScRgb | Self::WindowsBt2100 => Ok(()),
+            Self::Parametric {
+                primaries,
+                transfer_function,
+                luminances,
+                mastering_primaries,
+                mastering_luminance,
+                ..
+            } => {
+                if let ColorPrimariesSpec::Custom(coords) = primaries {
+                    validate_color_primaries_coords(coords)?;
+                }
+                let is_pq = matches!(
+                    transfer_function,
+                    ColorTransferFunctionSpec::Named(ColorTransferFunctionNamed::St2084Pq)
+                );
+                if let ColorTransferFunctionSpec::Power(eexp) = transfer_function {
+                    validate_tf_power(eexp)?;
+                }
+                if let Some(lum) = luminances {
+                    validate_color_luminances(lum.min_lum, lum.max_lum, lum.reference_lum, is_pq)?;
+                }
+                if let Some(mp) = mastering_primaries {
+                    validate_color_primaries_coords(mp)?;
+                }
+                if let Some(ml) = mastering_luminance {
+                    validate_mastering_luminance(ml.min_lum, ml.max_lum)?;
+                }
+                Ok(())
+            },
+        }
+    }
+
+    /// Returns `true` when this description tags an SDR Display-P3 surface
+    /// suitable for 8-bit Display-P3 passthrough on `speshka` and `wprsc-web`.
+    pub const fn is_display_p3_sdr(&self) -> bool {
+        matches!(
+            self,
+            Self::Parametric {
+                primaries: ColorPrimariesSpec::Named(ColorPrimariesNamed::DisplayP3),
+                transfer_function: ColorTransferFunctionSpec::Named(
+                    ColorTransferFunctionNamed::Srgb
+                        | ColorTransferFunctionNamed::Gamma22
+                        | ColorTransferFunctionNamed::CompoundPower24
+                ),
+                ..
+            }
+        )
+    }
+
+    /// Classifies the GPU compute tone-mapping mode needed when converting
+    /// this surface to 8-bit SDR sRGB (`CM5`).
+    pub const fn hdr_tone_map_mode(&self) -> HdrToneMapMode {
+        match *self {
+            Self::WindowsScRgb => HdrToneMapMode::LinearScRgb { sdr_white_nits: 80 },
+            Self::WindowsBt2100 => HdrToneMapMode::PqBt2020 {
+                sdr_white_nits: 203,
+            },
+            Self::Parametric {
+                transfer_function:
+                    ColorTransferFunctionSpec::Named(ColorTransferFunctionNamed::St2084Pq),
+                luminances,
+                ..
+            } => {
+                let nits = match luminances {
+                    Some(l) if l.reference_lum >= 80 && l.reference_lum <= 1000 => l.reference_lum,
+                    _ => 203,
+                };
+                HdrToneMapMode::PqBt2020 {
+                    sdr_white_nits: nits,
+                }
+            },
+            Self::Parametric {
+                transfer_function:
+                    ColorTransferFunctionSpec::Named(ColorTransferFunctionNamed::ExtLinear),
+                ..
+            } => HdrToneMapMode::LinearScRgb { sdr_white_nits: 80 },
+            Self::Parametric { .. } => HdrToneMapMode::Sdr,
+        }
+    }
+}
+
+impl ColorManagerHostCaps {
+    /// Returns the baseline capability set supported by `wprsd` itself (never
+    /// includes `icc_v2_v4`).
+    pub const fn server_supported() -> Self {
+        Self {
+            supported_features: COLOR_FEATURES_SUPPORTED_MASK,
+            supported_tfs: COLOR_TFS_SUPPORTED_MASK,
+            supported_primaries: COLOR_PRIMARIES_SUPPORTED_MASK,
+            supported_intents: COLOR_INTENTS_SUPPORTED_MASK,
+            preferred_description: None,
+        }
+    }
+
+    /// Returns a Display-P3 SDR capability set advertised by `wprsc-web` when
+    /// the browser reports `matchMedia("(color-gamut: p3)").matches`.
+    pub const fn web_display_p3_sdr() -> Self {
+        Self {
+            supported_features: COLOR_FEATURE_PARAMETRIC,
+            supported_tfs: ColorTransferFunctionNamed::Gamma22.bit()
+                | ColorTransferFunctionNamed::Srgb.bit()
+                | ColorTransferFunctionNamed::CompoundPower24.bit(),
+            supported_primaries: ColorPrimariesNamed::Srgb.bit()
+                | ColorPrimariesNamed::DisplayP3.bit(),
+            supported_intents: ColorRenderIntent::Perceptual.bit()
+                | ColorRenderIntent::Relative.bit(),
+            preferred_description: Some(ParametricImageDescription::display_p3_sdr()),
+        }
+    }
+
+    /// Masks out unsupported/unknown bits (including `icc_v2_v4` bit 0) and
+    /// drops any invalid `preferred_description`.
+    pub fn sanitize(self) -> Self {
+        let preferred_description = self
+            .preferred_description
+            .filter(|desc| desc.validate().is_ok());
+        Self {
+            supported_features: self.supported_features & COLOR_FEATURES_SUPPORTED_MASK,
+            supported_tfs: self.supported_tfs & COLOR_TFS_SUPPORTED_MASK,
+            supported_primaries: self.supported_primaries & COLOR_PRIMARIES_SUPPORTED_MASK,
+            supported_intents: self.supported_intents & COLOR_INTENTS_SUPPORTED_MASK,
+            preferred_description,
+        }
+    }
+
+    /// Intersects `self` (host capabilities) with `other` (`wprsd` capabilities)
+    /// while preserving `self.preferred_description` if valid.
+    pub fn intersect(self, other: Self) -> Self {
+        let a = self.sanitize();
+        let b = other.sanitize();
+        Self {
+            supported_features: a.supported_features & b.supported_features,
+            supported_tfs: a.supported_tfs & b.supported_tfs,
+            supported_primaries: a.supported_primaries & b.supported_primaries,
+            supported_intents: a.supported_intents & b.supported_intents,
+            preferred_description: a.preferred_description,
+        }
+    }
+
+    /// Returns `true` when at least one usable image-description creation
+    /// feature and at least one render intent are available.
+    pub const fn is_usable(&self) -> bool {
+        let has_creator = (self.supported_features
+            & (COLOR_FEATURE_PARAMETRIC
+                | COLOR_FEATURE_WINDOWS_SCRGB
+                | COLOR_FEATURE_WINDOWS_BT2100))
+            != 0;
+        has_creator && self.supported_intents != 0
+    }
+
+    /// Returns `true` iff every feature, transfer function, primaries value,
+    /// and render intent required to construct `desc` and apply `intent` is
+    /// advertised in `self`.
+    pub fn supports_description(
+        &self,
+        desc: &ParametricImageDescription,
+        intent: ColorRenderIntent,
+    ) -> bool {
+        if (self.supported_intents & intent.bit()) == 0 {
+            return false;
+        }
+        if desc.validate().is_err() {
+            return false;
+        }
+        match *desc {
+            ParametricImageDescription::WindowsScRgb => {
+                (self.supported_features & COLOR_FEATURE_WINDOWS_SCRGB) != 0
+            },
+            ParametricImageDescription::WindowsBt2100 => {
+                (self.supported_features & COLOR_FEATURE_WINDOWS_BT2100) != 0
+            },
+            ParametricImageDescription::Parametric {
+                primaries,
+                transfer_function,
+                luminances,
+                mastering_primaries,
+                mastering_luminance,
+                max_cll,
+                max_fall,
+            } => {
+                if (self.supported_features & COLOR_FEATURE_PARAMETRIC) == 0 {
+                    return false;
+                }
+                match primaries {
+                    ColorPrimariesSpec::Named(p) => {
+                        if (self.supported_primaries & p.bit()) == 0 {
+                            return false;
+                        }
+                    },
+                    ColorPrimariesSpec::Custom(_) => {
+                        if (self.supported_features & COLOR_FEATURE_SET_PRIMARIES) == 0 {
+                            return false;
+                        }
+                    },
+                }
+                match transfer_function {
+                    ColorTransferFunctionSpec::Named(tf) => {
+                        if (self.supported_tfs & tf.bit()) == 0 {
+                            return false;
+                        }
+                    },
+                    ColorTransferFunctionSpec::Power(_) => {
+                        if (self.supported_features & COLOR_FEATURE_SET_TF_POWER) == 0 {
+                            return false;
+                        }
+                    },
+                }
+                if let Some(lum) = luminances {
+                    if (self.supported_features & COLOR_FEATURE_SET_LUMINANCES) == 0 {
+                        return false;
+                    }
+                    let is_pq = matches!(
+                        transfer_function,
+                        ColorTransferFunctionSpec::Named(ColorTransferFunctionNamed::St2084Pq)
+                    );
+                    if !is_pq
+                        && lum.reference_lum > lum.max_lum
+                        && (self.supported_features & COLOR_FEATURE_EXTENDED_TARGET_VOLUME) == 0
+                    {
+                        return false;
+                    }
+                }
+                let has_mastering = mastering_primaries.is_some()
+                    || mastering_luminance.is_some()
+                    || max_cll.is_some()
+                    || max_fall.is_some();
+                !(has_mastering
+                    && (self.supported_features & COLOR_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES)
+                        == 0)
+            },
+        }
+    }
 }
 
 #[cfg(test)]
