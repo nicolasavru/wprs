@@ -5222,6 +5222,7 @@ impl WprsServerState {
             now + Duration::from_nanos(remaining_ns)
         });
 
+        let awaiting_initial_output_enter = !self.outputs.is_empty() && output_ids.is_empty();
         let immediate_frame = ((content_type == ContentType::Game
             || (presentation_hint == PresentationHint::Async && !has_fifo_constraint))
             && allow_immediate_game)
@@ -5229,10 +5230,11 @@ impl WprsServerState {
                 && extra_pace.is_zero()
                 && !link_period.is_zero()
                 && !has_fifo_constraint
+                && !awaiting_initial_output_enter
                 && last_frame_callback_at
                     .is_none_or(|prev| now.saturating_duration_since(prev) >= link_period));
 
-        let frame_ready_at = if immediate_frame {
+        let mut frame_ready_at = if immediate_frame {
             now
         } else {
             self.presentation_pacer.next_frame_wake_for_output(
@@ -5243,6 +5245,13 @@ impl WprsServerState {
                 extra_pace,
             )
         };
+        if awaiting_initial_output_enter && !link_period.is_zero() {
+            // Give the host compositor roundtrip at least one frame interval to
+            // map the newly created surface and emit `wl_surface.enter` before
+            // waking a client waiting on its initial `wl_surface.frame`.
+            let min_initial_ready = now.checked_add(link_period).unwrap_or(now);
+            frame_ready_at = frame_ready_at.max(min_initial_ready);
+        }
 
         let base_present_at = if self.frame_interval.is_zero() {
             now
