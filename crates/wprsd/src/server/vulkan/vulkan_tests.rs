@@ -3317,22 +3317,23 @@ fn test_gpu_chaskey12_hash_key_separation_avalanche_and_domain_bit() {
     }
 
     // Xrgb8888 ignores garbage alpha bytes; Argb8888 distinguishes alpha.
-    let mut xrgb_a = make_gradient_bgra(17, 17, 9, 0x11);
+    let xrgb_dim = if cfg!(miri) { 9 } else { 17 };
+    let mut xrgb_a = make_gradient_bgra(xrgb_dim, xrgb_dim, 9, 0x11);
     let mut xrgb_b = xrgb_a.clone();
     for px in xrgb_b.as_chunks_mut::<4>().0 {
         px[3] = 0xEE;
     }
-    let hx_a = hash_quad_slice_chaskey12_cpu(key1, &xrgb_a, 17, 17, false);
-    let hx_b = hash_quad_slice_chaskey12_cpu(key1, &xrgb_b, 17, 17, false);
+    let hx_a = hash_quad_slice_chaskey12_cpu(key1, &xrgb_a, xrgb_dim, xrgb_dim, false);
+    let hx_b = hash_quad_slice_chaskey12_cpu(key1, &xrgb_b, xrgb_dim, xrgb_dim, false);
     assert_eq!(hx_a, hx_b);
     assert_ne!(
-        hash_quad_slice_chaskey12_cpu(key1, &xrgb_a, 17, 17, true),
-        hash_quad_slice_chaskey12_cpu(key1, &xrgb_b, 17, 17, true),
+        hash_quad_slice_chaskey12_cpu(key1, &xrgb_a, xrgb_dim, xrgb_dim, true),
+        hash_quad_slice_chaskey12_cpu(key1, &xrgb_b, xrgb_dim, xrgb_dim, true),
     );
     // Changing a non-alpha byte changes Xrgb8888 too.
     xrgb_a[2] ^= 1;
     assert_ne!(
-        hash_quad_slice_chaskey12_cpu(key1, &xrgb_a, 17, 17, false),
+        hash_quad_slice_chaskey12_cpu(key1, &xrgb_a, xrgb_dim, xrgb_dim, false),
         hx_b,
     );
 }

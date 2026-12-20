@@ -41,7 +41,10 @@ pub(crate) const APP_SESSIONS_FILE_NAME: &str = "app-sessions.json";
 /// Maximum number of app sessions retained in `<state_dir>/app-sessions.json`
 /// (including active sessions) before rejecting new sessions or evicting the
 /// least-recently-used inactive sessions.
+#[cfg(not(miri))]
 pub(crate) const MAX_PERSISTED_APP_SESSIONS: usize = 256;
+#[cfg(miri)]
+pub(crate) const MAX_PERSISTED_APP_SESSIONS: usize = 32;
 
 /// Maximum number of concurrently active persisted app sessions held by a
 /// single Wayland client.

@@ -27,7 +27,10 @@ fi
 
 # https://github.com/rust-lang/miri#using-miri
 # rustup +nightly component add miri
-if ! MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test -p speshka -p wprs-protocol --lib
+if ! cargo +nightly miri test -p speshka --locked --lib -- --skip filtering:: \
+    || ! cargo +nightly miri test -p wprs-protocol --locked --lib \
+    || ! MIRIFLAGS="-Zmiri-tree-borrows" RUSTFLAGS="--cfg miri_tree_borrows" cargo +nightly miri test -p speshka --locked --lib -- --skip filtering:: \
+    || ! MIRIFLAGS="-Zmiri-tree-borrows" RUSTFLAGS="--cfg miri_tree_borrows" cargo +nightly miri test -p wprs-protocol --locked --lib
 then
     echo "Miri detected undefined behaviour."
     exit 1

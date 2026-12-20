@@ -974,9 +974,12 @@ pub fn raise_nofile_soft_limit(target: u64) -> Option<u64> {
             return None;
         },
     };
-    let desired = hard.min(target);
+    #[allow(clippy::useless_conversion)]
+    let target_rlim = libc::rlim_t::try_from(target).unwrap_or(libc::rlim_t::MAX);
+    let desired = hard.min(target_rlim);
     if soft >= desired {
-        return Some(soft);
+        #[allow(clippy::useless_conversion)]
+        return Some(u64::from(soft));
     }
     match resource::setrlimit(Resource::RLIMIT_NOFILE, desired, hard) {
         Ok(()) => {
@@ -986,7 +989,8 @@ pub fn raise_nofile_soft_limit(target: u64) -> Option<u64> {
                 hard,
                 "Raised RLIMIT_NOFILE soft limit.",
             );
-            Some(desired)
+            #[allow(clippy::useless_conversion)]
+            Some(u64::from(desired))
         },
         Err(err) => {
             warn!(

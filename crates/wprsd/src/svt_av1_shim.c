@@ -33,6 +33,10 @@
 
 #include <EbSvtAv1Enc.h>
 
+#if !defined(SVT_AV1_VERSION_MAJOR) || SVT_AV1_VERSION_MAJOR != 4
+#error "wprs_svt_av1_shim requires SVT-AV1 4.x headers (SVT_AV1_VERSION_MAJOR == 4)"
+#endif
+
 #define WPRS_SVT_MIN_DIM 64u
 #define WPRS_SVT_MAX_WIDTH 16384u
 #define WPRS_SVT_MAX_HEIGHT 8704u

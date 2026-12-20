@@ -20,7 +20,7 @@ use std::ffi::c_char;
 use std::ffi::c_int;
 #[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
 use std::ffi::c_uint;
-#[cfg(any(feature = "encode", feature = "decode"))]
+#[cfg(any(feature = "encode", all(feature = "decode", not(miri))))]
 use std::ffi::c_void;
 #[cfg(any(feature = "encode", feature = "decode"))]
 use std::mem::MaybeUninit;

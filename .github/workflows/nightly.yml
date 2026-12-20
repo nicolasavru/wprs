@@ -28,6 +28,14 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny --workspace --locked --all-features check
+      # `fuzz` pulls `libfuzzer-sys` (`NCSA` license, intentionally absent from
+      # root `deny.toml`'s production allowlist), so enforce `advisories`,
+      # `bans`, and `sources`.
+      - run: cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml --locked check advisories bans sources
+      - run: cargo deny --manifest-path wlcs/Cargo.toml --config deny.toml --locked check
+      - run: cargo deny --manifest-path fidofwd/Cargo.toml --config deny.toml --locked check
+      - run: cargo deny --manifest-path audiofwd/Cargo.toml --config deny.toml --locked --all-features check
+      - run: cargo deny --manifest-path shellfwd/Cargo.toml --config deny.toml --locked check
 
   tsan:
     name: ThreadSanitizer (--lib)
@@ -42,19 +50,25 @@ jobs:
           toolchain: nightly
           components: rust-src
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm llvm pipewire-bin
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm llvm libegl1 libegl-mesa0 libgles2 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers pipewire-bin
       # `-Z build-std` instruments `std::sync` primitives to avoid false
       # positives; `--cfg=rustix_use_libc` routes rustix `mmap`/`munmap`/socket
       # syscalls through libc so TSan interceptors observe mapping reuse;
       # `crates/speshka/build.rs` and `crates/wprsd/build.rs` compile both C
-      # shims with `-fsanitize=thread`; `--skip sigbus` skips the intentional
-      # SIGBUS `mmap(MAP_FIXED)` nullification tests whose page replacement TSan
-      # models as a racing write.
-      - name: ThreadSanitizer (--lib)
+      # shims and bundled SVT-AV1 with `-fsanitize=thread`; `--skip sigbus`
+      # skips the intentional SIGBUS `mmap(MAP_FIXED)` nullification tests whose
+      # page replacement TSan models as a racing write; `--skip quic::tests::` /
+      # `--skip quic::tests::loopback_quic_` skip multi-threaded Tokio UDP
+      # `epoll_ctl`->`epoll_wait` `ScheduledIo` false positives under Linux TSan.
+      - name: ThreadSanitizer (--lib, --all-features & companions)
         env:
           RUSTFLAGS: "-C target-cpu=x86-64-v3 -Z sanitizer=thread --cfg=rustix_use_libc"
           TSAN_OPTIONS: "symbolize=1"
-        run: cargo +nightly test --workspace --locked -Z build-std --target x86_64-unknown-linux-gnu --lib -- --skip sigbus
+        run: |
+          cargo +nightly test --workspace --locked -Z build-std --target x86_64-unknown-linux-gnu --lib --all-features -- --skip sigbus --skip quic::tests::
+          cargo +nightly test --manifest-path fidofwd/Cargo.toml --locked -Z build-std --target x86_64-unknown-linux-gnu --lib
+          cargo +nightly test --manifest-path audiofwd/Cargo.toml --locked --all-features -Z build-std --target x86_64-unknown-linux-gnu --lib -- --skip quic::tests::loopback_quic_
+          cargo +nightly test --manifest-path shellfwd/Cargo.toml --locked -Z build-std --target x86_64-unknown-linux-gnu --lib
 
   release-lto:
     name: Release tests & release-lto build
@@ -68,7 +82,21 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme libegl1 libegl-mesa0 libgles2 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers dbus-daemon pipewire-bin
       - run: cargo build --workspace --locked --release --bins --all-features
       - run: cargo test --workspace --locked --release --all-features
-      - run: cargo build --workspace --locked --profile release-lto
+      # Exercise Arch/Debian-style distro C/C++ flags alongside release-lto
+      # so bundled C libraries (aws-lc-sys, zstd-sys, libjpeg-turbo, SVT-AV1)
+      # cannot regress under -O2/-flto=auto/-D_FORTIFY_SOURCE=2.
+      - name: cargo build --workspace --locked --profile release-lto (distro CFLAGS/CPPFLAGS)
+        env:
+          CFLAGS: "-O2 -pipe -fstack-protector-strong -flto=auto -ffat-lto-objects"
+          CXXFLAGS: "-O2 -pipe -fstack-protector-strong -flto=auto -ffat-lto-objects"
+          CPPFLAGS: "-D_FORTIFY_SOURCE=2"
+        run: cargo build --workspace --locked --profile release-lto
+      - run: cargo build --manifest-path fidofwd/Cargo.toml --locked --release --bins
+      - run: cargo test --manifest-path fidofwd/Cargo.toml --locked --release
+      - run: cargo build --manifest-path audiofwd/Cargo.toml --locked --release --bins --all-features
+      - run: cargo test --manifest-path audiofwd/Cargo.toml --locked --release --all-features
+      - run: cargo build --manifest-path shellfwd/Cargo.toml --locked --release --bins
+      - run: cargo test --manifest-path shellfwd/Cargo.toml --locked --release
 
   test-nightly:
     name: cargo +nightly test --workspace --locked --all-features
@@ -88,6 +116,9 @@ jobs:
       # presubmit and release-lto.
       - run: cargo +nightly build --workspace --locked --bins --all-features
       - run: cargo +nightly test --workspace --locked --all-features -- --skip compile_fail
+      - run: cargo +nightly test --manifest-path fidofwd/Cargo.toml --locked
+      - run: cargo +nightly test --manifest-path audiofwd/Cargo.toml --locked --all-features
+      - run: cargo +nightly test --manifest-path shellfwd/Cargo.toml --locked
 
   wlcs-asan:
     name: WLCS Wayland conformance suite (ASan + UBSan)

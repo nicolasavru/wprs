@@ -510,6 +510,7 @@ fn aegis128l_rect_soft<const HAS_ALPHA: bool>(
     aegis128l_finalize_soft(s, data_bytes * 8)
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn aegis128x2_rect_soft<const HAS_ALPHA: bool>(
     key: &TileHashKey,
     src: &[u8],
@@ -574,6 +575,7 @@ fn aegis128x2_rect_soft<const HAS_ALPHA: bool>(
     aegis128x2_finalize_soft(s0, s1, data_bytes * 8)
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn aegis128l_combine_soft(key: &TileHashKey, w: u32, h: u32, quad_hashes: &[TileHash]) -> TileHash {
     let mut s = key.init_128l;
     let n = quad_hashes.len();
@@ -1789,6 +1791,7 @@ fn test_tile_hash_domain_separation_and_keying() {
 /// parity of `x86_aes` (`AEGIS-128L`), `x86_vaes256` (`AEGIS-128X2`), and
 /// `aarch64_aes` (`AEGIS-128X2`) against the pure-Rust RFC 10032 reference
 /// implementations across widths `1..=256`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn test_tile_hash_hw_matches_rfc10032_reference() {
     #[cfg(target_arch = "x86_64")]
@@ -1930,6 +1933,7 @@ fn test_tile_hash_hw_matches_rfc10032_reference() {
 /// `x86_vaes256` and `aarch64_aes` (both RFC 10032 `AEGIS-128X2`), between
 /// `x86_aes` and `aegis128l_rect_soft`, and across all hardware AES tiers on
 /// `combine_quad_hashes` (`AEGIS-128L`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn test_tile_hash_cross_arch_aegis_parity() {
     let supported = Backend::all_supported();

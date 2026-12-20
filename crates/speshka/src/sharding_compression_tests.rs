@@ -14,7 +14,6 @@
 
 use std::panic;
 use std::panic::AssertUnwindSafe;
-use std::ptr;
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
@@ -1337,7 +1336,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
                     ),
                     0
                 );
-                let mut jpeg_buf: *mut u8 = ptr::null_mut();
+                let mut jpeg_buf: *mut u8 = std::ptr::null_mut();
                 let mut jpeg_size: turbojpeg::raw::size_t = 0;
                 let rc = turbojpeg::raw::tj3Compress8(
                     h_tj,

@@ -86,6 +86,7 @@ fn write_u24<W: Write>(val: u32, stream: &mut W) -> Result<()> {
     write_fixed::<3, _>(stream, |cur| cur.put_uint(u64::from(val), 3))
 }
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn test_usize_framed_write_u32_overflow() {
     assert!(
