@@ -249,6 +249,19 @@ Linux build and runtime dependencies:
 - Native crates (`wprsc`, `wprsd`, `xwayland-xdg-shell`, `wprs-shadow`): `libxkbcommon-dev`, `libwayland-dev`, `cmake`, `pkg-config`, and `nasm` (on `x86`/`x86_64` only, for bundled `libjpeg-turbo` SIMD).
 - Optional runtime components: `libegl1` + `libgles2` (remote DMA-BUF readback), `libvulkan1` (optional Vulkan compute DMA-BUF diff/pack and Vulkan Video hardware encode/decode with `--features vulkan`), `pipewire` + `xdg-desktop-portal` (`wprs-shadow`), `xorg-xwayland` (X11 apps), `xdg-utils` (default `wprs-open` URL opener), `python3` + `openssh-client` (`wprs` launcher).
 
+### macOS Client (Wawona & CoreAudio, Experimental)
+
+The Wayland client (`wprsc`), native CoreAudio client (`audiofwd`), and launcher (`wprs`) include experimental macOS support for running against a macOS Wayland compositor such as Wawona (`wprsd` and `audiofwdd` remain Linux-only). This support is cross-compile checked locally for `aarch64-apple-darwin` and CI-tested on `macos-latest` (`speshka`, `wprs-protocol`, `audiofwd`, and `wprs`), and has **not** been tested on physical macOS hardware.
+
+```bash
+brew install cmake pkg-config libxkbcommon
+cargo build --manifest-path audiofwd/Cargo.toml --release --bin audiofwd
+```
+
+Building `wprsc` on macOS currently requires applying a single Apple `pipe(2)` + `FD_CLOEXEC` patch to `smithay-client-toolkit 0.21.1` (replacing Linux-only `rustix::pipe::pipe_with(PipeFlags::CLOEXEC)` in `src/data_device_manager/data_offer.rs` and `src/primary_selection/offer.rs`) until upstream `Smithay/client-toolkit#476` is released.
+
+On macOS, `wprsc` and `wprs` fall back to a private `0700` per-user runtime directory at `$TMPDIR/wprs-<uid>` when `XDG_RUNTIME_DIR` is unset (shortening hashed socket names and moving OpenSSH `ControlPath` under `/tmp` when needed to stay within Darwin's 103-byte `sun_path` cap), `wprsc` uses unlinked file-backed SHM pools with APFS `F_PREALLOCATE`/`F_PUNCHHOLE` reclamation, falls back to a built-in SHM cursor when neither `wp_cursor_shape_v1` nor xcursor themes are available, opens URLs with `open`, and shares `CLOCK_MONOTONIC` AV lip-sync shm with `audiofwd`. `audiofwd` defaults to native macOS CoreAudio (`--backend auto|coreaudio`) with live HAL + AudioQueue output latency reporting and opt-in `--mic` capture. `wprs` supervises detached `wprsc` and `audiofwd` processes directly without `systemd-run`.
+
 Useful Cargo features:
 
 | Feature | Crate(s) | Default | Description |

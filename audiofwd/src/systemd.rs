@@ -20,6 +20,11 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+#[cfg(not(target_os = "linux"))]
+use std::mem;
+use std::os::fd::AsFd;
+#[cfg(not(target_os = "linux"))]
+use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
@@ -37,6 +42,12 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
+#[cfg(not(target_os = "linux"))]
+use std::ptr;
+#[cfg(not(target_os = "linux"))]
+use std::sync::OnceLock;
+#[cfg(not(target_os = "linux"))]
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -47,7 +58,22 @@ use nix::errno::Errno;
 use nix::fcntl::FcntlArg;
 use nix::fcntl::FdFlag;
 use nix::fcntl::OFlag;
+#[cfg(target_os = "linux")]
+use nix::sys::eventfd::EfdFlags;
+#[cfg(target_os = "linux")]
+use nix::sys::eventfd::EventFd;
+#[cfg(target_os = "linux")]
+use nix::sys::signal::SigSet;
+#[cfg(target_os = "linux")]
+use nix::sys::signal::Signal;
+#[cfg(target_os = "linux")]
+use nix::sys::signalfd::SfdFlags;
+#[cfg(target_os = "linux")]
+use nix::sys::signalfd::SignalFd;
+use nix::sys::socket::AddressFamily;
 use nix::sys::socket::SockType;
+use nix::sys::socket::SockaddrLike;
+use nix::sys::socket::SockaddrStorage;
 use nix::sys::socket::UnixAddr;
 use nix::sys::socket::sockopt::AcceptConn;
 use nix::sys::socket::sockopt::SockType as SockTypeOpt;
@@ -122,18 +148,42 @@ pub fn parse_systemd_listen_fd(
     }
 }
 
-fn validate_listening_unix_stream_options(fd: BorrowedFd<'_>, raw_fd: RawFd) -> Result<()> {
+fn validate_listening_unix_stream_options(
+    fd: BorrowedFd<'_>,
+    raw_fd: RawFd,
+    bound_addr: &SockaddrStorage,
+) -> Result<()> {
     let sock_type = nix::sys::socket::getsockopt(&fd, SockTypeOpt)
         .with_context(|| format!("Failed to query SO_TYPE on inherited fd {raw_fd}."))?;
     if sock_type != SockType::Stream {
         bail!("Inherited fd {raw_fd} is not a SOCK_STREAM socket (got {sock_type:?}).");
     }
-    let listening = nix::sys::socket::getsockopt(&fd, AcceptConn)
-        .with_context(|| format!("Failed to query SO_ACCEPTCONN on inherited fd {raw_fd}."))?;
-    if !listening {
-        bail!("Inherited fd {raw_fd} is not a listening socket.");
+    match nix::sys::socket::getsockopt(&fd, AcceptConn) {
+        Ok(true) => Ok(()),
+        Ok(false) => bail!("Inherited fd {raw_fd} is not a listening socket."),
+        Err(Errno::ENOPROTOOPT) if cfg!(target_os = "macos") => {
+            // XNU does not implement `SO_ACCEPTCONN` in `sogetopt`, returning
+            // `ENOPROTOOPT` for `AF_UNIX` sockets. Reject connected streams via
+            // `getpeername` and unbound sockets via missing bound Unix path.
+            match nix::sys::socket::getpeername::<SockaddrStorage>(raw_fd) {
+                Err(Errno::ENOTCONN) => {},
+                Ok(_) | Err(Errno::EINVAL) => {
+                    bail!("Inherited fd {raw_fd} is a connected stream, not a listening socket.");
+                },
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("Failed to query peer state on inherited fd {raw_fd}.")
+                    });
+                },
+            }
+            if bound_addr.as_unix_addr().and_then(UnixAddr::path).is_none() {
+                bail!("Inherited fd {raw_fd} is not bound to a Unix socket path.");
+            }
+            Ok(())
+        },
+        Err(err) => Err(err)
+            .with_context(|| format!("Failed to query SO_ACCEPTCONN on inherited fd {raw_fd}.")),
     }
-    Ok(())
 }
 
 /// Validates and adopts raw descriptor `raw_fd` (`>= SD_LISTEN_FDS_START`) as
@@ -153,10 +203,14 @@ pub unsafe fn adopt_listening_unix_fd(raw_fd: RawFd) -> Result<UnixListener> {
     if raw_fd < SD_LISTEN_FDS_START {
         bail!("Invalid inherited socket fd {raw_fd}: expected fd >= {SD_LISTEN_FDS_START}.");
     }
-    // `getsockname::<UnixAddr>` safely rejects closed fds (`EBADF`),
-    // non-sockets (`ENOTSOCK`), and non-`AF_UNIX` sockets (`EINVAL`).
-    let _addr = nix::sys::socket::getsockname::<UnixAddr>(raw_fd)
+    // `getsockname::<SockaddrStorage>` safely rejects closed fds (`EBADF`) and
+    // non-sockets (`ENOTSOCK`) without tripping `nix::UnixAddr` length asserts
+    // on unnamed macOS `socketpair` descriptors.
+    let bound_addr = nix::sys::socket::getsockname::<SockaddrStorage>(raw_fd)
         .with_context(|| format!("Inherited fd {raw_fd} is not an open AF_UNIX socket."))?;
+    if bound_addr.family() != Some(AddressFamily::Unix) {
+        bail!("Inherited fd {raw_fd} is not an AF_UNIX socket.");
+    }
 
     // SAFETY:
     // Operation: `BorrowedFd::borrow_raw(raw_fd)`.
@@ -165,13 +219,13 @@ pub unsafe fn adopt_listening_unix_fd(raw_fd: RawFd) -> Result<UnixListener> {
     // returned `BorrowedFd`.
     // Evidence:
     // - `raw_fd >= SD_LISTEN_FDS_START` (`3`) was checked above, so `raw_fd != -1`.
-    // - `getsockname::<UnixAddr>(raw_fd)` succeeded immediately above, proving
-    //   `raw_fd` is currently an open kernel socket descriptor.
+    // - `getsockname::<SockaddrStorage>(raw_fd)` succeeded immediately above,
+    //   proving `raw_fd` is currently an open kernel socket descriptor.
     // - By this function's `# Safety` precondition, no other thread closes or
     //   reassigns `raw_fd` during this call.
     // - `borrowed` does not escape this stack frame.
     let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd) };
-    validate_listening_unix_stream_options(borrowed, raw_fd)?;
+    validate_listening_unix_stream_options(borrowed, raw_fd, &bound_addr)?;
 
     // SAFETY:
     // Operation: `OwnedFd::from_raw_fd(raw_fd)`.
@@ -448,4 +502,210 @@ pub fn bind_unix_socket(path: &Path, mode: u32) -> Result<(UnixListener, BoundSo
     let _ = fs::remove_file(&stage_sock);
     let _ = fs::remove_dir(&stage_dir);
     bind_result
+}
+
+/// Creates a portable non-blocking, `FD_CLOEXEC` pipe pair (`(read_end, write_end)`).
+pub fn create_nonblocking_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(target_os = "linux")]
+    {
+        nix::unistd::pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).map_err(io::Error::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (read_fd, write_fd) = nix::unistd::pipe().map_err(io::Error::from)?;
+        for fd in [&read_fd, &write_fd] {
+            nix::fcntl::fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+                .map_err(io::Error::from)?;
+            let flags = nix::fcntl::fcntl(fd, FcntlArg::F_GETFL).map_err(io::Error::from)?;
+            let next = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+            nix::fcntl::fcntl(fd, FcntlArg::F_SETFL(next)).map_err(io::Error::from)?;
+        }
+        Ok((read_fd, write_fd))
+    }
+}
+
+/// Portable non-blocking `poll(2)` wakeup descriptor backed by Linux `eventfd`
+/// and a non-blocking `FD_CLOEXEC` self-pipe on macOS / non-Linux Unix.
+#[derive(Debug)]
+pub struct WakeupFd {
+    #[cfg(target_os = "linux")]
+    inner: EventFd,
+    #[cfg(not(target_os = "linux"))]
+    read_fd: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    write_fd: OwnedFd,
+}
+
+impl WakeupFd {
+    /// Creates a new non-blocking `FD_CLOEXEC` wakeup descriptor.
+    pub fn new() -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let inner =
+                EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
+                    .map_err(io::Error::from)?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (read_fd, write_fd) = create_nonblocking_cloexec_pipe()?;
+            Ok(Self { read_fd, write_fd })
+        }
+    }
+
+    /// Signals readability without blocking (safe to call from audio callback
+    /// threads; silently coalesces when already signaled).
+    pub fn wake(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.inner.write(1);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = nix::unistd::write(&self.write_fd, &[1u8]);
+        }
+    }
+
+    /// Drains all pending wake notifications without blocking.
+    pub fn drain(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.inner.read();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut buf = [0u8; 64];
+            loop {
+                match nix::unistd::read(&self.read_fd, &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(Errno::EINTR) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+impl AsFd for WakeupFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.as_fd()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.read_fd.as_fd()
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+static SHUTDOWN_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+#[cfg(not(target_os = "linux"))]
+static SHUTDOWN_PIPE_WRITE_OWNER: OnceLock<OwnedFd> = OnceLock::new();
+
+#[cfg(not(target_os = "linux"))]
+extern "C" fn handle_shutdown_signal(sig: nix::libc::c_int) {
+    let fd = SHUTDOWN_PIPE_WRITE_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return;
+    }
+    let byte = sig as u8;
+    let saved_errno = Errno::last_raw();
+    // SAFETY:
+    // Operation: `libc::write(fd, &byte, 1)`.
+    // Contract: Signal handlers may only invoke async-signal-safe functions;
+    // `write(2)` is async-signal-safe per POSIX `signal-safety(7)`.
+    // Evidence:
+    // - `fd >= 0` was published with `Release` strictly after storing its
+    //   owning `OwnedFd` in `SHUTDOWN_PIPE_WRITE_OWNER`, so `fd` stays open for
+    //   the lifetime of the process.
+    // - `&raw const byte` points to 1 initialized stack byte valid for the call.
+    // - `errno` is saved before and restored after the syscall.
+    unsafe {
+        let _ = nix::libc::write(fd, (&raw const byte).cast(), 1);
+    }
+    Errno::set_raw(saved_errno);
+}
+
+/// Portable `poll(2)`-able `SIGINT`/`SIGTERM` shutdown notification handle.
+///
+/// Uses `signalfd(2)` on Linux and an async-signal-safe `sigaction(2)`
+/// self-pipe on macOS / non-Linux Unix.
+#[derive(Debug)]
+pub struct ShutdownSignal {
+    #[cfg(target_os = "linux")]
+    inner: SignalFd,
+    #[cfg(not(target_os = "linux"))]
+    read_fd: OwnedFd,
+}
+
+impl ShutdownSignal {
+    /// Installs `SIGINT` and `SIGTERM` shutdown handling for the process.
+    pub fn install() -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut mask = SigSet::empty();
+            mask.add(Signal::SIGINT);
+            mask.add(Signal::SIGTERM);
+            mask.thread_block()
+                .context("Failed to block SIGINT/SIGTERM for signalfd handling.")?;
+            let inner = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)
+                .context("Failed to create signalfd for SIGINT/SIGTERM.")?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (read_fd, write_fd) = create_nonblocking_cloexec_pipe()
+                .context("Failed to create shutdown signal self-pipe.")?;
+            let write_raw = write_fd.as_raw_fd();
+            if SHUTDOWN_PIPE_WRITE_OWNER.set(write_fd).is_err() {
+                bail!("ShutdownSignal::install may only be called once per process.");
+            }
+            SHUTDOWN_PIPE_WRITE_FD.store(write_raw, Ordering::Release);
+
+            for sig in [nix::libc::SIGINT, nix::libc::SIGTERM] {
+                // SAFETY:
+                // Operation: `mem::zeroed::<libc::sigaction>()`,
+                // `libc::sigemptyset`, and `libc::sigaction`.
+                // Contract:
+                // - `libc::sigaction` is a C POD struct whose all-zero bit
+                //   pattern is a valid initial representation.
+                // - `sa.sa_mask` is initialized with `sigemptyset` before use.
+                // - `handle_shutdown_signal` is an `extern "C" fn(c_int)` that
+                //   only invokes async-signal-safe operations and never unwinds.
+                // Evidence: `SHUTDOWN_PIPE_WRITE_FD` was already published with
+                // `Release` ordering above before registering the handler.
+                unsafe {
+                    let mut sa: nix::libc::sigaction = mem::zeroed();
+                    sa.sa_sigaction =
+                        handle_shutdown_signal as *const () as nix::libc::sighandler_t;
+                    sa.sa_flags = nix::libc::SA_RESTART | nix::libc::SA_RESETHAND;
+                    if nix::libc::sigemptyset(&raw mut sa.sa_mask) != 0 {
+                        return Err(io::Error::last_os_error())
+                            .context("Failed to initialize sigaction mask.");
+                    }
+                    if nix::libc::sigaction(sig, &raw const sa, ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error())
+                            .with_context(|| format!("Failed to install signal handler {sig}."));
+                    }
+                }
+            }
+            Ok(Self { read_fd })
+        }
+    }
+}
+
+impl AsFd for ShutdownSignal {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.as_fd()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.read_fd.as_fd()
+        }
+    }
 }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(not(target_os = "macos"))]
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -39,7 +40,11 @@ use crate::protocol::write_header;
 static QUIC_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn temp_dir(label: &str) -> PathBuf {
-    let dir = env::temp_dir().join(format!(
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = env::temp_dir();
+    let dir = base.join(format!(
         "af-quic-{label}-{}-{}",
         process::id(),
         QUIC_TEST_SEQ.fetch_add(1, Ordering::Relaxed),

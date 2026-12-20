@@ -69,14 +69,12 @@ use nix::fcntl;
 use nix::fcntl::FcntlArg;
 #[cfg(target_os = "linux")]
 use nix::fcntl::FdFlag;
-use nix::fcntl::OFlag;
 #[cfg(target_os = "linux")]
 use nix::sys::socket;
 #[cfg(target_os = "linux")]
 use nix::sys::socket::UnixAddr;
 #[cfg(target_os = "linux")]
 use nix::sys::socket::sockopt;
-use nix::unistd;
 
 use crate::prelude::*;
 
@@ -984,7 +982,7 @@ impl TerminationSignalSource {
     /// self-pipe. May only be called once per process.
     #[instrument(level = "debug")]
     pub fn install() -> Result<Self> {
-        let (read_fd, write_fd) = unistd::pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
+        let (read_fd, write_fd) = crate::pipe_pump::create_nonblocking_pipe()
             .context(loc!(), "Failed to create termination signal self-pipe.")?;
         let write_raw = write_fd.as_raw_fd();
 

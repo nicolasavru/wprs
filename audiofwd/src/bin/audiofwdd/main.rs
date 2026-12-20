@@ -21,7 +21,6 @@
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 
-use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use audiofwd::codec::ChannelLayout;
@@ -58,16 +57,13 @@ use audiofwd::quic::parse_host_port;
 use audiofwd::server::PulseCliMicOutputFactory;
 use audiofwd::server::ServerConfig;
 use audiofwd::server::run_server;
+use audiofwd::systemd::ShutdownSignal;
 use audiofwd::systemd::adopt_systemd_socket;
 use audiofwd::systemd::bind_unix_socket;
 use audiofwd::systemd::default_socket_path;
 use audiofwd::systemd::notify_ready;
 use clap::ArgAction;
 use clap::Parser;
-use nix::sys::signal::SigSet;
-use nix::sys::signal::Signal;
-use nix::sys::signalfd::SfdFlags;
-use nix::sys::signalfd::SignalFd;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -227,16 +223,6 @@ fn init_logging(log_level: &str) {
         .init();
 }
 
-fn setup_shutdown_signalfd() -> Result<SignalFd> {
-    let mut mask = SigSet::empty();
-    mask.add(Signal::SIGINT);
-    mask.add(Signal::SIGTERM);
-    mask.thread_block()
-        .context("Failed to block SIGINT/SIGTERM for signalfd handling.")?;
-    SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)
-        .context("Failed to create signalfd for SIGINT/SIGTERM.")
-}
-
 fn validate_args(args: &Args) -> Result<()> {
     validate_pulse_identifier(&args.sink_name, "sink_name")?;
     validate_pulse_description(&args.sink_description)?;
@@ -290,6 +276,11 @@ fn build_capture_factory(resolved: ResolvedBackend, args: &Args) -> Result<Selec
             };
             Ok(SelectedCaptureFactory::Pulse(factory))
         },
+        ResolvedBackend::CoreAudio => {
+            bail!(
+                "audiofwdd requires a Linux PipeWire/PulseAudio virtual null sink (run audiofwd on macOS)."
+            )
+        },
     }
 }
 
@@ -317,6 +308,11 @@ fn build_mic_output_factory(
                 preferred_default_sink,
             )?,
         )),
+        ResolvedBackend::CoreAudio => {
+            bail!(
+                "audiofwdd requires a Linux PipeWire/PulseAudio virtual microphone sink (run audiofwd on macOS)."
+            )
+        },
     }
 }
 
@@ -355,7 +351,7 @@ fn main() -> Result<()> {
         },
     };
 
-    let signal_fd = setup_shutdown_signalfd()?;
+    let signal_fd = ShutdownSignal::install()?;
     let resolved_backend = resolve_backend(args.backend)?;
     let preferred_default_sink = args.set_default_sink.then(|| args.sink_name.clone());
     let mic_output_factory =

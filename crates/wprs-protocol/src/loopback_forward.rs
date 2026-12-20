@@ -39,6 +39,7 @@ use std::net::TcpListener;
 use std::net::TcpStream;
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
@@ -69,6 +70,8 @@ use nix::sys::socket::SockaddrIn;
 use nix::sys::socket::SockaddrIn6;
 use nix::sys::socket::sockopt;
 
+#[cfg(not(target_os = "linux"))]
+use crate::pipe_pump::set_cloexec;
 use crate::pipe_pump::set_nonblocking;
 use crate::prelude::*;
 use crate::serialization::Event;
@@ -702,18 +705,33 @@ fn shutdown_write_ignore_not_connected(stream: &TcpStream) -> io::Result<()> {
     }
 }
 
+fn create_nonblocking_cloexec_tcp_socket(family: AddressFamily) -> io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        socket::socket(
+            family,
+            SockType::Stream,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+            None,
+        )
+        .map_err(io::Error::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fd = socket::socket(family, SockType::Stream, SockFlag::empty(), None)
+            .map_err(io::Error::from)?;
+        set_cloexec(fd.as_fd())?;
+        set_nonblocking(fd.as_fd())?;
+        Ok(fd)
+    }
+}
+
 fn bind_loopback_listener(addr: SocketAddr) -> io::Result<TcpListener> {
     let family = match addr {
         SocketAddr::V4(_) => AddressFamily::Inet,
         SocketAddr::V6(_) => AddressFamily::Inet6,
     };
-    let fd = socket::socket(
-        family,
-        SockType::Stream,
-        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
-        None,
-    )
-    .map_err(io::Error::from)?;
+    let fd = create_nonblocking_cloexec_tcp_socket(family)?;
     // Allow rebinding across TIME_WAIT without enabling SO_REUSEPORT so an
     // active listener on the same port still fails loudly with AddrInUse.
     socket::setsockopt(&fd, sockopt::ReuseAddr, &true).map_err(io::Error::from)?;
@@ -763,13 +781,7 @@ fn start_nonblocking_connect(addr: SocketAddr) -> io::Result<ConnectStart> {
         SocketAddr::V4(_) => AddressFamily::Inet,
         SocketAddr::V6(_) => AddressFamily::Inet6,
     };
-    let fd = socket::socket(
-        family,
-        SockType::Stream,
-        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
-        None,
-    )
-    .map_err(io::Error::from)?;
+    let fd = create_nonblocking_cloexec_tcp_socket(family)?;
     // Best-effort low-latency TCP framing on loopback.
     let _ = socket::setsockopt(&fd, sockopt::TcpNoDelay, &true);
     let res = match addr {

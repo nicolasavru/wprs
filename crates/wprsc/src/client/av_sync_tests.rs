@@ -255,7 +255,7 @@ fn test_av_sync_controller_records_snapshots_with_throttling_and_clock_offset() 
     disabled.record_video_frame(ContentType::Video, 100, 200, 0, t0);
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 #[test]
 fn test_av_sync_shm_file_mode_exact_bytes_and_validation() {
     use std::fs;

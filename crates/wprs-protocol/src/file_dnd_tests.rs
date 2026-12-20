@@ -832,7 +832,6 @@ mod os_tests {
         use std::io::Read as _;
 
         use calloop::EventLoop;
-        use nix::unistd;
 
         struct TestHost {
             store: ManagedDropStagingStore<Self>,
@@ -866,7 +865,7 @@ mod os_tests {
         };
 
         // 1. Complete multi-chunk drop stages off-thread and delivers rewritten URI list via calloop.
-        let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        let (r_fd, w_fd) = crate::pipe_pump::create_cloexec_pipe().unwrap();
         let tid = TransferId(101);
         host.pipe_pump.start_write(tid, w_fd);
 

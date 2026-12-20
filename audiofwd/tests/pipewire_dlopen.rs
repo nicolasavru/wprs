@@ -42,9 +42,10 @@ mod tests {
         let lib = match PipeWireLib::load() {
             Ok(lib) => lib,
             Err(err) => {
+                let require_in_ci = cfg!(target_os = "linux") && env::var_os("CI").is_some();
                 assert!(
-                    !host_has_libpipewire && env::var_os("CI").is_none(),
-                    "libpipewire-0.3.so.0 must load in CI or when present on this host: {err:#}",
+                    !host_has_libpipewire && !require_in_ci,
+                    "libpipewire-0.3.so.0 must load in Linux CI or when present on this host: {err:#}",
                 );
                 return;
             },

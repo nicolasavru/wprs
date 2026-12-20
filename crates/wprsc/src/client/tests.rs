@@ -1786,3 +1786,68 @@ fn test_format_toplevel_title_variants() {
         "[reconnecting] [remote] "
     );
 }
+
+#[test]
+fn test_plain_fallback_cursor_shape_mapping_and_bitmaps() {
+    use wprs_protocol::serialization::wayland::CursorShape;
+
+    use crate::client::FALLBACK_CURSOR_SIZE;
+    use crate::client::FallbackCursorKind;
+    use crate::client::fallback_cursor_hotspot;
+    use crate::client::fallback_cursor_kind_for_shape;
+    use crate::client::render_fallback_cursor_argb8888;
+
+    assert_eq!(
+        fallback_cursor_kind_for_shape(CursorShape::Default),
+        FallbackCursorKind::Arrow,
+    );
+    assert_eq!(
+        fallback_cursor_kind_for_shape(CursorShape::Pointer),
+        FallbackCursorKind::Arrow,
+    );
+    assert_eq!(
+        fallback_cursor_kind_for_shape(CursorShape::Text),
+        FallbackCursorKind::IBeam,
+    );
+    assert_eq!(
+        fallback_cursor_kind_for_shape(CursorShape::VerticalText),
+        FallbackCursorKind::IBeam,
+    );
+
+    assert_eq!(
+        fallback_cursor_hotspot(FallbackCursorKind::Arrow),
+        Point { x: 0, y: 0 },
+    );
+    assert_eq!(
+        fallback_cursor_hotspot(FallbackCursorKind::IBeam),
+        Point { x: 7, y: 8 },
+    );
+
+    for kind in [FallbackCursorKind::Arrow, FallbackCursorKind::IBeam] {
+        let pixels = render_fallback_cursor_argb8888(kind);
+        assert_eq!(
+            pixels.len(),
+            FALLBACK_CURSOR_SIZE * FALLBACK_CURSOR_SIZE * 4
+        );
+        let mut black_count = 0usize;
+        let mut white_count = 0usize;
+        let mut transparent_count = 0usize;
+        for chunk in pixels.as_chunks::<4>().0 {
+            match *chunk {
+                [0x00, 0x00, 0x00, 0xFF] => black_count += 1,
+                [0xFF, 0xFF, 0xFF, 0xFF] => white_count += 1,
+                [0x00, 0x00, 0x00, 0x00] => transparent_count += 1,
+                other => panic!("unexpected fallback cursor pixel {other:?}"),
+            }
+        }
+        assert!(
+            black_count > 10,
+            "{kind:?} must have a visible black outline"
+        );
+        assert!(white_count > 5, "{kind:?} must have a visible white fill");
+        assert!(
+            transparent_count > 0,
+            "{kind:?} must have transparent background"
+        );
+    }
+}

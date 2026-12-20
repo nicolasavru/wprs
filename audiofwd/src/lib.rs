@@ -33,6 +33,7 @@
 pub mod av_sync;
 pub mod client;
 pub mod codec;
+pub mod coreaudio;
 pub mod dtx;
 pub mod jitter;
 pub mod pipewire;

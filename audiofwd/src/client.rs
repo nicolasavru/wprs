@@ -738,8 +738,9 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback, MF: MicInputFacto
     );
     let output_latency_us = config
         .output_latency_ms
-        .unwrap_or_else(|| frame_duration.duration_ms())
-        .saturating_mul(1000);
+        .map(|ms| ms.saturating_mul(1000))
+        .or_else(|| playback.estimated_output_latency_us())
+        .unwrap_or_else(|| frame_duration.duration_ms().saturating_mul(1000));
     let mut av_sync = AvSyncController::new_48khz(output_latency_us);
     let mut av_sync_shm = config
         .av_sync_shm_path
@@ -825,6 +826,11 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback, MF: MicInputFacto
 
         if now.saturating_duration_since(last_av_sync_update) >= AV_SYNC_UPDATE_INTERVAL {
             last_av_sync_update = now;
+            if config.output_latency_ms.is_none()
+                && let Some(est_us) = driver.playback.estimated_output_latency_us()
+            {
+                av_sync.set_output_latency_us(est_us);
+            }
             if av_sync_shm.is_none()
                 && let Some(path) = config.av_sync_shm_path.as_deref()
             {

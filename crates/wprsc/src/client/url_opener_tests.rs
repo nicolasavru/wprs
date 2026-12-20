@@ -70,6 +70,10 @@ fn build_open_url_command_uses_double_dash_except_for_xdg_open() {
         );
     }
 
+    // Platform-default selector returns `"open"` on macOS and `"xdg-open"` otherwise.
+    assert_eq!(default_open_url_command_for_os(true), "open");
+    assert_eq!(default_open_url_command_for_os(false), "xdg-open");
+
     // Default platform opener matches `DEFAULT_OPEN_URL_COMMAND`.
     let default_cmd = build_open_url_command(&url, None);
     assert_eq!(

@@ -40,8 +40,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use wprs_protocol::serialization::PriorityReceiver;
-use nix::fcntl::OFlag;
-use nix::unistd;
 use calloop::EventLoop;
 use wayland_protocols::ext::background_effect::v1::server::ext_background_effect_manager_v1 as server_be_mgr;
 use wayland_protocols::ext::background_effect::v1::server::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1 as ServerBackgroundEffectManager;
@@ -6048,7 +6046,7 @@ fn test_wprsc_start_drag_origin_subsurface_leave_and_silent_host_reject() {
     h.sync();
 
     let host_source = h.host.last_source.clone().unwrap();
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = wprs_protocol::pipe_pump::create_cloexec_pipe().unwrap();
     host_source.target(Some("text/plain".to_string()));
     host_source.action(ServerDndAction::Move);
     host_source.dnd_drop_performed();
@@ -6242,7 +6240,7 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
             .collect(),
     ];
     for expected in recv_cases {
-        let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        let (r_fd, w_fd) = wprs_protocol::pipe_pump::create_cloexec_pipe().unwrap();
         host_source.send("text/plain".to_string(), w_fd.as_fd());
         drop(w_fd);
         h.sync();
@@ -6297,7 +6295,7 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
 
     // BrokenPipe: host destination drops read end immediately; multi-chunk
     // delivery discards cleanly and `pipe_pump` clears immediately.
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = wprs_protocol::pipe_pump::create_cloexec_pipe().unwrap();
     host_source.send("text/plain".to_string(), w_fd.as_fd());
     drop(w_fd);
     drop(r_fd);
@@ -6529,7 +6527,7 @@ fn test_wprsc_ext_data_control_background_sync_echo_dedup_and_finished_fallback(
 
     // Host reads Primary from the active `ext_data_control_source_v1`.
     let primary_src = h.host.last_ext_dc_source.clone().unwrap();
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = wprs_protocol::pipe_pump::create_cloexec_pipe().unwrap();
     primary_src.send("text/plain;charset=utf-8".to_string(), w_fd.as_fd());
     drop(w_fd);
     h.sync();
@@ -15477,7 +15475,7 @@ fn test_wprsc_session_locked_rejects_transfer_clears_pipes_and_resyncs_on_unlock
         })
         .unwrap();
 
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = wprs_protocol::pipe_pump::create_cloexec_pipe().unwrap();
     let in_flight_tid = h.client.selection.coordinator.allocate_transfer_id();
     h.client.pipe_pump.start_write(in_flight_tid, w_fd);
     assert!(!h.client.pipe_pump.is_empty());
@@ -18501,4 +18499,87 @@ fn test_wprsc_wire_record_control_commands_and_info() {
     assert!(!h.client.collect_info().wire_record.unwrap().active);
 
     let _ = fs::remove_file(&trace_path);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_plain_pointer_fallback_cursor_restores_after_hide_and_omits_cursor_shape_cap() {
+    use wprs_protocol::serialization::HostProtocolCaps;
+    use wprs_protocol::serialization::wayland::CursorImage;
+    use wprs_protocol::serialization::wayland::CursorImageStatus;
+    use wprs_protocol::serialization::wayland::CursorShape;
+
+    use crate::client::HostPointer;
+    use crate::client::PlainFallbackCursor;
+
+    let mut h = ClientDndHarness::new_with_cursor_shape(None);
+    assert!(
+        !h.client
+            .current_host_protocol_caps()
+            .contains(HostProtocolCaps::CURSOR_SHAPE),
+        "Host without wp_cursor_shape_v1 must not advertise CURSOR_SHAPE to wprsd",
+    );
+
+    // Replace the seat pointer with a `HostPointer::with_plain` carrying the
+    // built-in SHM fallback cursor (matching macOS / hosts without xcursor).
+    let seat = h.client.input.seat_objects[0].seat.clone();
+    let plain_wl_ptr = h
+        .client
+        .globals
+        .seat_state
+        .get_pointer(&h.client.qh, &seat)
+        .expect("create plain wl_pointer");
+    let fallback_cursor = PlainFallbackCursor::new(
+        h.client
+            .globals
+            .compositor_state
+            .create_surface(&h.client.qh),
+        &h.client.globals.shm_state,
+    )
+    .expect("create PlainFallbackCursor");
+    h.client.input.seat_objects[0]
+        .pointer
+        .replace(HostPointer::with_plain(
+            plain_wl_ptr,
+            Some(fallback_cursor),
+            None,
+            None,
+        ));
+    h.sync();
+
+    let _surf = h.create_remote_surface(1, 50);
+    h.sync();
+    let host_surf = h.host.surfaces.last().unwrap().clone();
+    let host_ptr = h.host.pointer.clone().unwrap();
+    host_ptr.enter(201, &host_surf, 8.0, 8.0);
+    host_ptr.frame();
+    h.sync();
+    h.host.cursor_set_has_surface.clear();
+
+    // Hide the cursor, then request named shapes (as a remote app that bound
+    // `wp_cursor_shape_v1` while detached would). The built-in SHM fallback
+    // cursor must restore a visible surface instead of leaving the pointer
+    // permanently hidden.
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+            serial: Some(201),
+            seq: 1,
+            status: CursorImageStatus::Hidden,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+            serial: Some(201),
+            seq: 2,
+            status: CursorImageStatus::Named(CursorShape::Default),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+            serial: Some(201),
+            seq: 3,
+            status: CursorImageStatus::Named(CursorShape::Text),
+        })));
+    h.sync();
+
+    assert!(h.host.cursor_shape_set_shapes.is_empty());
+    assert_eq!(h.host.cursor_set_has_surface, vec![false, true, true]);
 }

@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Suspend-aware monotonic timestamps backed by Linux `CLOCK_BOOTTIME`,
-//! shared-host `CLOCK_MONOTONIC` microsecond reads for AV lip-sync, and a
-//! deterministic keepalive / pong-timeout state machine.
+//! Suspend-aware monotonic timestamps backed by Linux `CLOCK_BOOTTIME` /
+//! macOS `CLOCK_MONOTONIC_RAW`, shared-host `CLOCK_MONOTONIC` microsecond reads
+//! for AV lip-sync, and a deterministic keepalive / pong-timeout state machine.
 
 #![forbid(unsafe_code)]
 
@@ -37,8 +37,9 @@ pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Monotonic timestamp that continues advancing across system suspend.
 ///
-/// Backed by `CLOCK_BOOTTIME` on Linux (outside Miri) and a process-local
-/// monotonic [`std::time::Instant`] epoch on non-Linux targets and under Miri.
+/// Backed by `CLOCK_BOOTTIME` on Linux (outside Miri), `CLOCK_MONOTONIC_RAW`
+/// on macOS (outside Miri), and a process-local monotonic [`std::time::Instant`]
+/// epoch on other targets and under Miri.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct BootTime(Duration);
 
@@ -57,9 +58,25 @@ impl BootTime {
         Self(Duration::new(ts.tv_sec() as u64, ts.tv_nsec() as u32))
     }
 
+    /// Returns the current monotonic timestamp using Darwin `CLOCK_MONOTONIC_RAW`
+    /// on macOS (outside Miri).
+    #[cfg(all(target_os = "macos", not(miri)))]
+    pub fn now() -> Self {
+        let clock = nix::time::ClockId::from_raw(nix::libc::CLOCK_MONOTONIC_RAW);
+        let ts =
+            nix::time::clock_gettime(clock).expect("clock_gettime(CLOCK_MONOTONIC_RAW) failed");
+        assert!(
+            ts.tv_sec() >= 0 && (0..1_000_000_000).contains(&ts.tv_nsec()),
+            "clock_gettime(CLOCK_MONOTONIC_RAW) returned out-of-range timespec: ({}, {})",
+            ts.tv_sec(),
+            ts.tv_nsec(),
+        );
+        Self(Duration::new(ts.tv_sec() as u64, ts.tv_nsec() as u32))
+    }
+
     /// Returns the current monotonic timestamp using a process-local epoch on
-    /// non-Linux targets and under Miri.
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    /// other targets and under Miri.
+    #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
     pub fn now() -> Self {
         use std::sync::OnceLock;
         use std::time::Instant;
@@ -144,7 +161,7 @@ impl Sub<Duration> for BootTime {
 ///
 /// Used for shared-host AV lip-sync (`Frame::ClockSync`) where sibling daemons
 /// on the same kernel observe identical `CLOCK_MONOTONIC` epochs.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 pub fn monotonic_now_us() -> u64 {
     let ts = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
         .expect("clock_gettime(CLOCK_MONOTONIC) failed");
@@ -160,8 +177,8 @@ pub fn monotonic_now_us() -> u64 {
 }
 
 /// Returns a monotonic microsecond timestamp using a process-local epoch on
-/// non-Linux targets and under Miri.
-#[cfg(not(all(target_os = "linux", not(miri))))]
+/// other targets and under Miri.
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
 pub fn monotonic_now_us() -> u64 {
     BootTime::now().as_duration().as_micros() as u64
 }

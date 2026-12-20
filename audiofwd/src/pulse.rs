@@ -163,6 +163,12 @@ pub trait AudioPlayback: Send {
 
     /// Returns `true` when a playback stream is currently active.
     fn is_active(&self) -> bool;
+
+    /// Returns the backend's live estimated playback output latency in
+    /// microseconds (hardware + OS queue + backend ring), when measurable.
+    fn estimated_output_latency_us(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Validates a PulseAudio/PipeWire sink/source identifier (`a-zA-Z0-9._-`,

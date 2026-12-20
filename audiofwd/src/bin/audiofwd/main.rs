@@ -19,7 +19,6 @@
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 
-use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use audiofwd::client::ClientConfig;
@@ -30,6 +29,11 @@ use audiofwd::client::run_client_with_connector;
 use audiofwd::codec::ChannelLayout;
 use audiofwd::codec::MAX_PLC_FRAMES;
 use audiofwd::codec::OpusAudioDecoder;
+#[cfg(target_os = "macos")]
+use audiofwd::coreaudio::CoreAudioMicInputFactory;
+#[cfg(target_os = "macos")]
+use audiofwd::coreaudio::CoreAudioPlayback;
+use audiofwd::coreaudio::validate_coreaudio_device_uid;
 use audiofwd::jitter::DEFAULT_MAX_JITTER_FRAMES;
 use audiofwd::jitter::DEFAULT_MIN_JITTER_FRAMES;
 use audiofwd::jitter::JitterConfig;
@@ -54,13 +58,10 @@ use audiofwd::quic::QuicAudioClientBridge;
 use audiofwd::quic::format_endpoint_id;
 #[cfg(feature = "quic")]
 use audiofwd::quic::parse_quic_connect_target;
+use audiofwd::systemd::ShutdownSignal;
 use audiofwd::systemd::default_socket_path;
 use clap::ArgAction;
 use clap::Parser;
-use nix::sys::signal::SigSet;
-use nix::sys::signal::Signal;
-use nix::sys::signalfd::SfdFlags;
-use nix::sys::signalfd::SignalFd;
 #[cfg(feature = "quic")]
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -128,12 +129,14 @@ struct Args {
     #[arg(short, long, env = "AUDIOFWD_SOCKET")]
     socket: Option<PathBuf>,
 
-    /// Audio playback/capture backend (`auto`, `pipewire`, or `pulse`; default
-    /// `auto` prefers in-process PipeWire and falls back to PulseAudio CLI).
+    /// Audio playback/capture backend (`auto`, `pipewire`, `pulse`, or
+    /// `coreaudio`; default `auto` selects CoreAudio on macOS, or PipeWire
+    /// with PulseAudio CLI fallback on Linux).
     #[arg(long, value_enum, default_value_t = AudioBackend::Auto, env = "AUDIOFWD_BACKEND")]
     backend: AudioBackend,
 
-    /// Optional local PulseAudio/PipeWire playback sink name.
+    /// Optional local playback sink name (PulseAudio/PipeWire name on Linux,
+    /// CoreAudio device UID on macOS).
     #[arg(long)]
     device: Option<String>,
 
@@ -238,16 +241,6 @@ fn init_logging(log_level: &str) {
         .init();
 }
 
-fn setup_shutdown_signalfd() -> Result<SignalFd> {
-    let mut mask = SigSet::empty();
-    mask.add(Signal::SIGINT);
-    mask.add(Signal::SIGTERM);
-    mask.thread_block()
-        .context("Failed to block SIGINT/SIGTERM for signalfd handling.")?;
-    SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)
-        .context("Failed to create signalfd for SIGINT/SIGTERM.")
-}
-
 fn build_playback_sink(
     resolved: ResolvedBackend,
     device: Option<String>,
@@ -261,6 +254,15 @@ fn build_playback_sink(
             device,
             ChannelLayout::Stereo,
         )?)),
+        #[cfg(target_os = "macos")]
+        ResolvedBackend::CoreAudio => Ok(AudioPlaybackSink::CoreAudio(CoreAudioPlayback::try_new(
+            device,
+            ChannelLayout::Stereo,
+        )?)),
+        #[cfg(not(target_os = "macos"))]
+        ResolvedBackend::CoreAudio => {
+            bail!("CoreAudio backend is only supported on macOS.")
+        },
     }
 }
 
@@ -275,6 +277,14 @@ fn build_mic_input_factory(
         ResolvedBackend::Pulse => Ok(SelectedMicInputFactory::Pulse(
             PulseCliMicInputFactory::try_new(mic_device)?,
         )),
+        #[cfg(target_os = "macos")]
+        ResolvedBackend::CoreAudio => Ok(SelectedMicInputFactory::CoreAudio(
+            CoreAudioMicInputFactory::try_new(mic_device)?,
+        )),
+        #[cfg(not(target_os = "macos"))]
+        ResolvedBackend::CoreAudio => {
+            bail!("CoreAudio backend is only supported on macOS.")
+        },
     }
 }
 
@@ -291,11 +301,15 @@ fn main() -> Result<()> {
         Some(build_mic_input_factory(resolved_backend, args.mic_device)?)
     } else {
         if let Some(dev) = &args.mic_device {
-            validate_pulse_device(dev)?;
+            if resolved_backend == ResolvedBackend::CoreAudio {
+                validate_coreaudio_device_uid(dev)?;
+            } else {
+                validate_pulse_device(dev)?;
+            }
         }
         None
     };
-    let signal_fd = setup_shutdown_signalfd()?;
+    let signal_fd = ShutdownSignal::install()?;
 
     let config = ClientConfig {
         requested_bitrate_kbps: args.bitrate_kbps,

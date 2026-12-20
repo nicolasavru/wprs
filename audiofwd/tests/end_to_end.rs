@@ -17,6 +17,7 @@
 //! for both stereo desktop playback and opt-in reverse mono VoIP microphone
 //! forwarding.
 
+#[cfg(not(target_os = "macos"))]
 use std::env;
 use std::f64::consts::TAU;
 use std::fs;
@@ -81,14 +82,17 @@ use audiofwd::server::MicOutputFactory;
 use audiofwd::server::NoMicOutput;
 use audiofwd::server::ServerConfig;
 use audiofwd::server::run_server;
+use audiofwd::systemd::WakeupFd;
 use audiofwd::time::monotonic_now_us;
-use nix::sys::eventfd::EfdFlags;
-use nix::sys::eventfd::EventFd;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn temp_socket(label: &str) -> (PathBuf, PathBuf) {
-    let dir = env::temp_dir().join(format!(
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = env::temp_dir();
+    let dir = base.join(format!(
         "af-e2e-{label}-{}-{}",
         process::id(),
         TEST_SEQ.fetch_add(1, Ordering::Relaxed),
@@ -356,14 +360,8 @@ mod tests {
     fn e2e_opus_sine_wave_streaming_and_dtx_pause_resume() {
         let (dir, sock_path) = temp_socket("opus-dtx");
         let listener = UnixListener::bind(&sock_path).unwrap();
-        let srv_shutdown = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
-        let cli_shutdown = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let srv_shutdown = Arc::new(WakeupFd::new().unwrap());
+        let cli_shutdown = Arc::new(WakeupFd::new().unwrap());
         let cap_factory = Arc::new(MockCaptureFactory::new(ChannelLayout::Stereo));
 
         let srv_cap = Arc::clone(&cap_factory);
@@ -464,7 +462,7 @@ mod tests {
             "decoded Opus frames after DTX resume",
         );
 
-        cli_shutdown.write(1).unwrap();
+        cli_shutdown.wake();
         cli_handle.join().unwrap();
         wait_until(
             Duration::from_secs(2),
@@ -472,7 +470,7 @@ mod tests {
             "server capture teardown after client disconnect",
         );
 
-        srv_shutdown.write(1).unwrap();
+        srv_shutdown.wake();
         srv_handle.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -491,14 +489,8 @@ mod tests {
         });
 
         let listener = UnixListener::bind(&sock_path).unwrap();
-        let srv_shutdown = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
-        let cli_shutdown = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let srv_shutdown = Arc::new(WakeupFd::new().unwrap());
+        let cli_shutdown = Arc::new(WakeupFd::new().unwrap());
         let playback_cap = Arc::new(MockCaptureFactory::new(ChannelLayout::Stereo));
         let remote_mic_out = Arc::new(RealOpusMicOutputFactory::new());
         let local_mic_in = Arc::new(MockCaptureFactory::new(ChannelLayout::Mono));
@@ -578,7 +570,17 @@ mod tests {
         );
 
         // Simultaneously stream 10 ms stereo desktop audio AND 10 ms mono VoIP mic!
-        for idx in 0..65 {
+        // Pace against wall clock (`stream_start + idx * 10 ms`) rather than
+        // sleeping a fixed 10 ms per frame: on loaded VMs (especially macOS
+        // runners with timer coalescing), fixed sleeps can stretch to 30-50 ms,
+        // starving the 10 ms jitter buffer and causing the fake capture clock
+        // to lag >200 ms behind live `monotonic_now_us()` video snapshots.
+        let stream_start = Instant::now();
+        for idx in 0..80 {
+            let target = stream_start + Duration::from_millis((idx as u64) * 10);
+            if let Some(rem) = target.checked_duration_since(Instant::now()) {
+                thread::sleep(rem);
+            }
             let now_us = monotonic_now_us();
             shm.write_video_snapshot(VideoSyncSnapshot {
                 content_type: ContentType::Game,
@@ -602,18 +604,23 @@ mod tests {
             );
             playback_cap.push_pcm(&stereo);
             local_mic_in.push_pcm(&mono);
-            thread::sleep(Duration::from_millis(10));
         }
 
-        wait_until(
-            Duration::from_secs(3),
-            || {
-                local_playback.loud_frame_count(3_000.0) >= 20
-                    && remote_mic_out.playback.loud_frame_count(2_500.0) >= 20
-                    && shm.read_audio_telemetry().is_some()
-            },
-            "bidirectional 10 ms Opus playback, reverse mono mic, and AV sync telemetry",
-        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !(local_playback.loud_frame_count(3_000.0) >= 20
+            && remote_mic_out.playback.loud_frame_count(2_500.0) >= 20
+            && shm.read_audio_telemetry().is_some())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for bidirectional 10 ms Opus playback, reverse mono mic, \
+                 and AV sync telemetry (local_loud={}, mic_loud={}, telem={:?})",
+                local_playback.loud_frame_count(3_000.0),
+                remote_mic_out.playback.loud_frame_count(2_500.0),
+                shm.read_audio_telemetry(),
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
             local_playback.log.lock().unwrap().last_frame_duration,
             Some(FrameDuration::Ms10),
@@ -643,7 +650,7 @@ mod tests {
             "remote virtual mic pause on room-noise mic DTX",
         );
 
-        cli_shutdown.write(1).unwrap();
+        cli_shutdown.wake();
         cli_handle.join().unwrap();
         wait_until(
             Duration::from_secs(2),
@@ -654,7 +661,7 @@ mod tests {
             "teardown of both stereo and mono capture streams",
         );
 
-        srv_shutdown.write(1).unwrap();
+        srv_shutdown.wake();
         srv_handle.join().unwrap();
         drop(shm);
         fs::remove_dir_all(&dir).unwrap();
@@ -663,10 +670,7 @@ mod tests {
     #[test]
     fn e2e_opus_fec_recovery_and_plc_fadeout_over_socket() {
         let (mut server_stream, client_stream) = UnixStream::pair().unwrap();
-        let shutdown = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let shutdown = Arc::new(WakeupFd::new().unwrap());
         let playback = SharedPlayback::new(ChannelLayout::Stereo);
         let mut cli_playback = playback.clone();
         let cli_shut = Arc::clone(&shutdown);
@@ -765,7 +769,7 @@ mod tests {
         );
         drop(log);
 
-        shutdown.write(1).unwrap();
+        shutdown.wake();
         let outcome = cli_handle.join().unwrap();
         assert_eq!(outcome, SessionOutcome::Shutdown);
     }
@@ -774,10 +778,7 @@ mod tests {
     fn e2e_client_displacement_cleanly_hands_off_to_new_client() {
         let (dir, sock_path) = temp_socket("displacement");
         let listener = UnixListener::bind(&sock_path).unwrap();
-        let srv_shutdown = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let srv_shutdown = Arc::new(WakeupFd::new().unwrap());
         let cap_factory = Arc::new(MockCaptureFactory::new(ChannelLayout::Stereo));
 
         let srv_cap = Arc::clone(&cap_factory);
@@ -794,10 +795,7 @@ mod tests {
             .unwrap();
         });
 
-        let shut1 = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let shut1 = Arc::new(WakeupFd::new().unwrap());
         let pb1 = SharedPlayback::new(ChannelLayout::Stereo);
         let pb1_clone = pb1.clone();
         let sock1 = sock_path.clone();
@@ -842,10 +840,7 @@ mod tests {
             "client 1 decoded audio",
         );
 
-        let shut2 = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let shut2 = Arc::new(WakeupFd::new().unwrap());
         let pb2 = SharedPlayback::new(ChannelLayout::Stereo);
         let pb2_clone = pb2.clone();
         let shut2_clone = Arc::clone(&shut2);
@@ -886,9 +881,9 @@ mod tests {
             "client 2 decoded audio after displacement",
         );
 
-        shut2.write(1).unwrap();
+        shut2.wake();
         h2.join().unwrap();
-        srv_shutdown.write(1).unwrap();
+        srv_shutdown.wake();
         srv_handle.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -898,10 +893,7 @@ mod tests {
         let (dir, sock_path) = temp_socket("reconnect");
 
         let listener1 = UnixListener::bind(&sock_path).unwrap();
-        let srv1_shut = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let srv1_shut = Arc::new(WakeupFd::new().unwrap());
         let cap1 = Arc::new(MockCaptureFactory::new(ChannelLayout::Stereo));
         let cap1_clone = Arc::clone(&cap1);
         let srv1_shut_clone = Arc::clone(&srv1_shut);
@@ -917,10 +909,7 @@ mod tests {
             .unwrap();
         });
 
-        let cli_shut = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let cli_shut = Arc::new(WakeupFd::new().unwrap());
         let playback = SharedPlayback::new(ChannelLayout::Stereo);
         let cli_playback = playback.clone();
         let cli_sock = sock_path.clone();
@@ -967,16 +956,13 @@ mod tests {
         );
         let phase1_loud = playback.loud_frame_count(3_000.0);
 
-        srv1_shut.write(1).unwrap();
+        srv1_shut.wake();
         srv1_handle.join().unwrap();
         fs::remove_file(&sock_path).unwrap();
         thread::sleep(Duration::from_millis(60));
 
         let listener2 = UnixListener::bind(&sock_path).unwrap();
-        let srv2_shut = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let srv2_shut = Arc::new(WakeupFd::new().unwrap());
         let cap2 = Arc::new(MockCaptureFactory::new(ChannelLayout::Stereo));
         let cap2_clone = Arc::clone(&cap2);
         let srv2_shut_clone = Arc::clone(&srv2_shut);
@@ -1013,9 +999,9 @@ mod tests {
             "phase 2 audio frames after reconnect",
         );
 
-        cli_shut.write(1).unwrap();
+        cli_shut.wake();
         cli_handle.join().unwrap();
-        srv2_shut.write(1).unwrap();
+        srv2_shut.wake();
         srv2_handle.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1061,10 +1047,7 @@ mod tests {
             .unwrap(),
         );
 
-        let srv_shut = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let srv_shut = Arc::new(WakeupFd::new().unwrap());
         let cap_factory = Arc::new(MockCaptureFactory::new(ChannelLayout::Stereo));
         let mic_out_factory = Arc::new(RealOpusMicOutputFactory::new());
         let srv_cap = Arc::clone(&cap_factory);
@@ -1085,10 +1068,7 @@ mod tests {
             .unwrap();
         });
 
-        let cli_shut = Arc::new(
-            EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
-                .unwrap(),
-        );
+        let cli_shut = Arc::new(WakeupFd::new().unwrap());
         let playback = SharedPlayback::new(ChannelLayout::Stereo);
         let cli_playback = playback.clone();
         let mic_in_factory = Arc::new(MockCaptureFactory::new(ChannelLayout::Mono));
@@ -1133,7 +1113,12 @@ mod tests {
             "QUIC audiofwd client attach with stereo playback and mono mic",
         );
 
-        for idx in 0..12 {
+        let quic_stream_start = Instant::now();
+        for idx in 0..25 {
+            let target = quic_stream_start + Duration::from_millis((idx as u64) * 10);
+            if let Some(rem) = target.checked_duration_since(Instant::now()) {
+                thread::sleep(rem);
+            }
             cap_factory.push_pcm(&sine_frame(
                 idx,
                 ChannelLayout::Stereo,
@@ -1148,7 +1133,6 @@ mod tests {
                 660.0,
                 12_000.0,
             ));
-            thread::sleep(Duration::from_millis(4));
         }
 
         wait_until(
@@ -1171,9 +1155,9 @@ mod tests {
             "expected STREAM_MIC Opus frames over QUIC datagrams: srv={srv_stats:?} cli={cli_stats:?}",
         );
 
-        cli_shut.write(1).unwrap();
+        cli_shut.wake();
         cli_handle.join().unwrap();
-        srv_shut.write(1).unwrap();
+        srv_shut.wake();
         srv_handle.join().unwrap();
         drop(quic_client);
         drop(quic_server);

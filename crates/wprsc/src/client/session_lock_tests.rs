@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use std::collections::HashMap;
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use zbus::OwnedVariant;
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use zbus::Variant;
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use zbus::message::Message;
 
 use super::*;
@@ -121,7 +121,7 @@ fn test_dbus_reconnect_backoff_exponential_and_stability_reset() {
     );
 }
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 #[test]
 fn test_parse_logind_properties_changed() {
     let mut changed = HashMap::new();
@@ -168,7 +168,7 @@ fn test_parse_logind_properties_changed() {
     );
 }
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 #[test]
 fn test_parse_logind_and_screensaver_dbus_signals() {
     let session_path = "/org/freedesktop/login1/session/_31";
@@ -266,7 +266,7 @@ fn test_session_lock_monitor_start_and_drop_cleanly() {
     );
 }
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_session_lock_monitor_drop_wakes_immediately_from_reconnect_backoff() {

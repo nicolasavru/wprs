@@ -15,7 +15,7 @@
 //! End-to-end D-Bus integration tests for `wprs-tray` against a private
 //! ephemeral `dbus-daemon --session` instance.
 
-#![cfg(feature = "dbus")]
+#![cfg(all(feature = "dbus", target_os = "linux"))]
 
 use std::collections::HashMap;
 use std::fs;
