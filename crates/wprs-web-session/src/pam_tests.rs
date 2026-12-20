@@ -412,6 +412,9 @@ fn leave_fake_pam() {
 
 static mut FAKE_SENTINEL_STORAGE: u8 = 0;
 
+/// # Safety
+/// Caller must pass a valid, writable `pamh` out-pointer and serialize calls
+/// under `PAM_LOCK`.
 unsafe extern "C" fn fake_fail_pam_start(
     _service: *const c_char,
     _user: *const c_char,
@@ -422,6 +425,7 @@ unsafe extern "C" fn fake_fail_pam_start(
     // Deliberately write a non-null sentinel pointer into `*pamh` while
     // returning an error code, mirroring broken/undefined `pam_start(3)` output
     // on failure (SB8 regression).
+    // SAFETY: Caller passes a valid writable `pamh` out-pointer.
     unsafe {
         *pamh = (&raw mut FAKE_SENTINEL_STORAGE).cast::<PamHandle>();
     }
@@ -429,16 +433,23 @@ unsafe extern "C" fn fake_fail_pam_start(
     7
 }
 
+/// # Safety
+/// No pointer preconditions; ignores `_pamh` and records the call count.
 unsafe extern "C" fn fake_fail_pam_end(_pamh: *mut PamHandle, _status: c_int) -> c_int {
     FAKE_FAIL_START_END_CALLS.fetch_add(1, Ordering::SeqCst);
     PAM_SUCCESS
 }
 
+/// # Safety
+/// No pointer dereference; inspects only whether `pamh` is null and returns a
+/// static NUL-terminated string.
 unsafe extern "C" fn fake_fail_pam_strerror(pamh: *mut PamHandle, _errnum: c_int) -> *const c_char {
     FAKE_FAIL_START_STRERROR_WAS_NULL.store(pamh.is_null(), Ordering::SeqCst);
     c"simulated pam_start error".as_ptr()
 }
 
+/// # Safety
+/// No pointer preconditions; ignores `_pamh` and returns `PAM_SUCCESS`.
 unsafe extern "C" fn fake_noop_flags(_pamh: *mut PamHandle, _flags: c_int) -> c_int {
     PAM_SUCCESS
 }
@@ -482,6 +493,9 @@ fn failed_pam_start_with_non_null_sentinel_never_calls_pam_end_or_passes_handle_
     );
 }
 
+/// # Safety
+/// Caller must pass a valid readable `conv`, a writable `pamh` out-pointer,
+/// and serialize calls under `PAM_LOCK`.
 unsafe extern "C" fn fake_ok_pam_start(
     _service: *const c_char,
     _user: *const c_char,
@@ -489,10 +503,13 @@ unsafe extern "C" fn fake_ok_pam_start(
     pamh: *mut *mut PamHandle,
 ) -> c_int {
     enter_fake_pam();
+    // SAFETY: Caller passes a valid readable `PamConv` pointer.
+    let conv_val = unsafe { ptr::read(conv) };
     let state = Box::new(FakePamState {
-        conv: unsafe { ptr::read(conv) },
+        conv: conv_val,
         auth_rc: PAM_SUCCESS,
     });
+    // SAFETY: Caller passes a valid writable `pamh` out-pointer.
     unsafe {
         *pamh = Box::into_raw(state).cast::<PamHandle>();
     }
@@ -500,6 +517,8 @@ unsafe extern "C" fn fake_ok_pam_start(
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; `item` is only null-checked.
 unsafe extern "C" fn fake_ok_pam_set_item(
     _pamh: *mut PamHandle,
     item_type: c_int,
@@ -512,6 +531,8 @@ unsafe extern "C" fn fake_ok_pam_set_item(
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh`.
 unsafe extern "C" fn fake_ok_pam_fail_delay(_pamh: *mut PamHandle, usec: c_uint) -> c_int {
     enter_fake_pam();
     assert_eq!(usec, 0);
@@ -520,9 +541,13 @@ unsafe extern "C" fn fake_ok_pam_fail_delay(_pamh: *mut PamHandle, usec: c_uint)
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must pass a `pamh` returned by `fake_ok_pam_start` (not yet passed
+/// to `fake_ok_pam_end`) and serialize calls under `PAM_LOCK`.
 unsafe extern "C" fn fake_ok_pam_authenticate(pamh: *mut PamHandle, flags: c_int) -> c_int {
     enter_fake_pam();
     FAKE_LAST_AUTH_FLAGS.store(flags, Ordering::SeqCst);
+    // SAFETY: `pamh` was allocated by `fake_ok_pam_start` and is exclusively accessed under `PAM_LOCK`.
     let state = unsafe { &mut *pamh.cast::<FakePamState>() };
 
     // Drive `pam_conversation_cb` with ECHO_OFF + ECHO_ON + TEXT_INFO to
@@ -541,16 +566,19 @@ unsafe extern "C" fn fake_ok_pam_authenticate(pamh: *mut PamHandle, flags: c_int
     };
     let msgs: [*const PamMessage; 3] = [&raw const m0, &raw const m1, &raw const m2];
     let mut resp_ptr: *mut PamResponse = ptr::null_mut();
+    // SAFETY: `msgs`, `resp_ptr`, and `state.conv.appdata_ptr` are valid for the conversation callback.
     let conv_rc =
         unsafe { (state.conv.conv)(3, msgs.as_ptr(), &raw mut resp_ptr, state.conv.appdata_ptr) };
     let rc = if conv_rc != PAM_SUCCESS || resp_ptr.is_null() {
         PAM_CONV_ERR
     } else {
+        // SAFETY: On `PAM_SUCCESS`, `pam_conversation_cb` allocated a 3-element `PamResponse` array via `calloc` with NUL-terminated strings.
         let pw_ok = unsafe {
             let r0 = (*resp_ptr).resp;
             !r0.is_null() && CStr::from_ptr(r0).to_bytes() == b"good-pass"
         };
         // Free the C-allocated response array just like real `libpam`.
+        // SAFETY: `resp_ptr` and each non-null `.resp` came from `calloc`/`malloc` inside `pam_conversation_cb`.
         unsafe {
             for i in 0..3 {
                 let p = (*resp_ptr.add(i)).resp;
@@ -567,6 +595,8 @@ unsafe extern "C" fn fake_ok_pam_authenticate(pamh: *mut PamHandle, flags: c_int
     rc
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh`.
 unsafe extern "C" fn fake_ok_pam_acct_mgmt(_pamh: *mut PamHandle, flags: c_int) -> c_int {
     enter_fake_pam();
     assert_eq!(flags, PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK);
@@ -574,21 +604,29 @@ unsafe extern "C" fn fake_ok_pam_acct_mgmt(_pamh: *mut PamHandle, flags: c_int) 
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh`.
 unsafe extern "C" fn fake_ok_pam_setcred(_pamh: *mut PamHandle, _flags: c_int) -> c_int {
     enter_fake_pam();
     leave_fake_pam();
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh`.
 unsafe extern "C" fn fake_ok_pam_session(_pamh: *mut PamHandle, _flags: c_int) -> c_int {
     enter_fake_pam();
     leave_fake_pam();
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must pass a `pamh` returned by `fake_ok_pam_start` at most once and
+/// serialize calls under `PAM_LOCK`.
 unsafe extern "C" fn fake_ok_pam_end(pamh: *mut PamHandle, _status: c_int) -> c_int {
     enter_fake_pam();
     FAKE_END_CALLS.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: `pamh` came from `Box::into_raw` in `fake_ok_pam_start` and is freed once here.
     unsafe {
         drop(Box::from_raw(pamh.cast::<FakePamState>()));
     }
@@ -596,6 +634,8 @@ unsafe extern "C" fn fake_ok_pam_end(pamh: *mut PamHandle, _status: c_int) -> c_
     PAM_SUCCESS
 }
 
+/// # Safety
+/// No pointer preconditions; ignores `_pamh` and returns a static NUL-terminated string.
 unsafe extern "C" fn fake_ok_pam_strerror(_pamh: *mut PamHandle, _errnum: c_int) -> *const c_char {
     c"Authentication failure".as_ptr()
 }

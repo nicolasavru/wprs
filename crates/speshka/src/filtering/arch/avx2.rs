@@ -225,6 +225,8 @@ use crate::format::packed_palette_indices_len;
 use crate::prelude::*;
 use crate::vec4u8::Vec4u8;
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn hsum2_epi64(a0: __m256i, a1: __m256i) -> (u64, u64) {
@@ -239,6 +241,8 @@ fn hsum2_epi64(a0: __m256i, a1: __m256i) -> (u64, u64) {
     )
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn hsum4_epi64(a0: __m256i, a1: __m256i, a2: __m256i, a3: __m256i) -> [u64; 4] {
@@ -247,6 +251,8 @@ fn hsum4_epi64(a0: __m256i, a1: __m256i, a2: __m256i, a3: __m256i) -> [u64; 4] {
     [s0, s1, s2, s3]
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
@@ -408,6 +414,8 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
 /// `u64` (`31 * ROW_COST_CAP = 248 <= 255`).
 const COST_CHUNK_VECS: usize = (u8::MAX / ROW_COST_CAP) as usize;
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
@@ -461,6 +469,8 @@ fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
     (s_none, s_sub)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
@@ -546,6 +556,8 @@ fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]
     sums
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
@@ -597,6 +609,8 @@ fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
@@ -637,6 +651,8 @@ fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn load_12(src: &[u8; 12]) -> __m128i {
@@ -645,6 +661,8 @@ fn load_12(src: &[u8; 12]) -> __m128i {
     _mm_unpacklo_epi64(lo8, hi4)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn store_12(dst: &mut [u8; 12], v: __m128i) {
@@ -652,6 +670,8 @@ fn store_12(dst: &mut [u8; 12], v: __m128i) {
     *dst.last_chunk_mut::<4>().unwrap() = _mm_cvtsi128_si32(_mm_srli_si128::<8>(v)).to_ne_bytes();
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn load_24_lanes(src: &[u8; 24]) -> (__m128i, __m128i) {
@@ -663,6 +683,8 @@ fn load_24_lanes(src: &[u8; 24]) -> (__m128i, __m128i) {
     (b0_15, _mm_alignr_epi8::<12>(b16_23, b0_15))
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn store_24_exact(dst: &mut [u8; 24], lo: __m128i, hi: __m128i) {
@@ -789,6 +811,8 @@ unsafe fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn row_up_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
@@ -968,6 +992,8 @@ unsafe fn store_8px_bgra_ptr<const STREAM: bool>(dst_p: *mut MaybeUninit<Vec4u8>
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -997,6 +1023,8 @@ fn unpack_8px_bgr_to_bgra<const CONST_ALPHA: bool, const ADD_BG: bool>(
     _mm256_or_si256(_mm256_add_epi8(sg, g), alpha_vec)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn subgreen_bgr3_to_bgra_impl<
@@ -1209,6 +1237,8 @@ unsafe fn subgreen_bgr3_to_bgra_impl<
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
@@ -1436,6 +1466,8 @@ unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
@@ -1444,6 +1476,8 @@ unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>], pi
     unsafe { simd_bytes::splat_row::<Avx2Bytes, STREAM>(dst, pixel) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `dst` is aligned to this tier's stream alignment, `dst.len()` is a multiple of 16 pixels, and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
@@ -1451,6 +1485,8 @@ unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) 
     unsafe { simd_bytes::copy_row_stream::<Avx2Bytes>(src, dst) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn merge_8px_alpha<const CONST_ALPHA: bool>(
@@ -1468,6 +1504,8 @@ fn merge_8px_alpha<const CONST_ALPHA: bool>(
     _mm256_or_si256(_mm256_and_si256(v, rgb_mask), alpha_vec)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn merge_bgrx_alpha_row_impl<const STREAM: bool, const CONST_ALPHA: bool>(
@@ -1519,6 +1557,8 @@ unsafe fn merge_bgrx_alpha_row_impl<const STREAM: bool, const CONST_ALPHA: bool>
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn merge_bgrx_alpha_row_in_place_impl<const CONST_ALPHA: bool>(
@@ -1553,6 +1593,8 @@ fn merge_bgrx_alpha_row_in_place_impl<const CONST_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
@@ -1560,6 +1602,8 @@ fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
     unsafe { simd_bytes::is_constant_plane::<Avx2Bytes>(data) }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn row_up_forward_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
@@ -1567,6 +1611,8 @@ fn row_up_forward_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
     unsafe { simd_bytes::row_up_forward::<Avx2Bytes>(cur, prev, dst) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
@@ -1594,6 +1640,8 @@ fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn diff_and_update_row_impl<const HAS_ALPHA: bool>(
@@ -1624,6 +1672,8 @@ fn diff_and_update_copied_row_impl<const HAS_ALPHA: bool>(
 pub(super) struct Kernel(());
 
 impl Kernel {
+    /// # Safety
+    /// Caller must ensure the CPU supports `avx2`.
     #[inline]
     #[target_feature(enable = "avx2")]
     pub(super) fn new() -> Self {
@@ -1631,6 +1681,8 @@ impl Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn hash_strip_avx2<const HAS_ALPHA: bool>(c0: __m256i, c1: __m256i, rgb_mask: __m256i) -> u64 {
@@ -1658,6 +1710,8 @@ fn hash_strip_avx2<const HAS_ALPHA: bool>(c0: __m256i, c1: __m256i, rgb_mask: __
     crate::filtering::scroll::finalize_strip_hash(x0, x1)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `curr` and `prev` are each valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn probe_strip_activity_impl<const HAS_ALPHA: bool>(
@@ -1691,6 +1745,8 @@ unsafe fn probe_strip_activity_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `curr` and `prev` are each valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn probe_curr_strip_hash_impl<const HAS_ALPHA: bool>(
@@ -1727,6 +1783,8 @@ unsafe fn probe_curr_strip_hash_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `prev` is valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn hash_prev_strip_non_uniform_impl<const HAS_ALPHA: bool>(
@@ -1751,6 +1809,8 @@ unsafe fn hash_prev_strip_non_uniform_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `curr`, `prev_src`, and `prev_dst` are each valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn score_strip_row_impl<const HAS_ALPHA: bool>(
@@ -2188,6 +2248,8 @@ impl AosKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
@@ -2593,6 +2655,8 @@ unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn scan_bimodal_row_impl(row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
@@ -2664,6 +2728,8 @@ fn scan_bimodal_row_impl(row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `r0` and `r1` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn has_chroma_bleed_2x2_row_pair_impl(
@@ -2745,6 +2811,8 @@ unsafe fn has_chroma_bleed_2x2_row_pair_impl(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `row_ptr` is valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn scan_guillotine_strip_row_impl(
@@ -3037,6 +3105,8 @@ impl PaletteKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn hsum_epi32_256(v: __m256i) -> usize {
@@ -3046,6 +3116,8 @@ fn hsum_epi32_256(v: __m256i) -> usize {
     _mm_cvtsi128_si32(sum1).cast_unsigned() as usize
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `r0` and `r1` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn scan_sel_s8_row_pair_impl(
@@ -3168,6 +3240,8 @@ unsafe fn scan_sel_s8_row_pair_impl(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `a` and `b` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn rows_eq_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> bool {
@@ -3190,6 +3264,8 @@ unsafe fn rows_eq_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> boo
     true
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn transpose8x8_u32_avx2(r: &mut [__m256i; 8]) {
@@ -3221,6 +3297,8 @@ fn transpose8x8_u32_avx2(r: &mut [__m256i; 8]) {
     r[7] = _mm256_permute2x128_si256::<0x31>(s3, s7);
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `dst` is valid for 28 consecutive writable bytes.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn store_sg_bgr3_sub_8px_avx2(
@@ -3243,6 +3321,8 @@ unsafe fn store_sg_bgr3_sub_8px_avx2(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `src` is valid for 28 consecutive initialized readable bytes.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn load_sg_bgr3_add_8px_avx2(
@@ -3267,6 +3347,8 @@ unsafe fn load_sg_bgr3_add_8px_avx2(
     _mm256_or_si256(_mm256_add_epi8(u, g), amask)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `rem_b <= 28` and `off + rem_b <= src.len()`.
 #[target_feature(enable = "avx2")]
 #[cold]
 #[inline(never)]
@@ -3285,6 +3367,8 @@ unsafe fn load_sg_bgr3_add_tail_avx2(
     unsafe { load_sg_bgr3_add_8px_avx2(tail.as_ptr(), shuf_unpk, shuf_g, amask, add_sg) }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `len <= 144`, `src` is valid for `len` readable bytes, and `dst` is valid for `len` writable bytes.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn copy_col_bytes_avx2(src: *const u8, dst: *mut u8, len: usize) {
@@ -3364,6 +3448,8 @@ unsafe fn copy_col_bytes_avx2(src: *const u8, dst: *mut u8, len: usize) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `col_ptr` is valid for 176 writable bytes and `start < col_b <= 144`.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn zero_pad_col_avx2(col_ptr: *mut u8, start: usize, col_b: usize, zero: __m256i) {
@@ -3398,6 +3484,8 @@ struct ColBgra8 {
     _data: [[u32; 48]; 8],
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `a` and `b` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn row_first_diff_x_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
@@ -3424,6 +3512,8 @@ unsafe fn row_first_diff_x_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usiz
     tw as u16
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `a` and `b` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn row_last_diff_end_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
@@ -3450,6 +3540,8 @@ unsafe fn row_last_diff_end_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usi
     0
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn build_side_rep_words_impl<const IS_LEFT: bool>(
@@ -3499,6 +3591,8 @@ fn build_side_rep_words_impl<const IS_LEFT: bool>(
     words
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `col_ptr` is valid for 176 writable bytes and `bh < pad_h <= 48`.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn pad_col_3b_avx2(col_ptr: *mut u8, bh: usize, pad_h: usize, pad_u32: u32) {
@@ -3514,6 +3608,8 @@ unsafe fn pad_col_3b_avx2(col_ptr: *mut u8, bh: usize, pad_h: usize, pad_u32: u3
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `1 <= bh <= pad_h <= 48`, `src_base` is valid for `bh` rows of `tw` pixels at `stride_px`, `tmpl_row` (when `Some`) is valid for `tw` reads, `mask_out.len() == tw.div_ceil(8)`, and `dst.len() >= tw * pad_h * 3`.
 #[target_feature(enable = "avx2")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -3657,6 +3753,8 @@ unsafe fn encode_sc_band_subtmpl_impl<const SUB_BG: bool>(
     out_pos
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `1 <= bh <= pad_h <= 48`, `mask_in` has trailing bits zeroed with `src.len() >= active_cols * pad_h * 3`, `dst_base` is valid for exclusive writes to `bh` rows of `tw` pixels at `stride_px`, and `tmpl_row` (when `Some`) is valid for `tw` initialized reads disjoint from `dst_base`.
 #[target_feature(enable = "avx2")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -3912,6 +4010,8 @@ impl BandRepRowKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn transpose_8x8_u32_avx2(r: &mut [__m256i; 8]) {
@@ -3941,6 +4041,8 @@ fn transpose_8x8_u32_avx2(r: &mut [__m256i; 8]) {
     r[7] = _mm256_permute2x128_si256::<0x31>(s3, s7);
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn ctx8_16x16_avx2(gs: __m256i) -> __m256i {
@@ -3955,6 +4057,8 @@ fn ctx8_16x16_avx2(gs: __m256i) -> __m256i {
     c
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn ctx8_8x16_avx2(gs: __m128i) -> __m128i {
@@ -3969,6 +4073,8 @@ fn ctx8_8x16_avx2(gs: __m128i) -> __m128i {
     c
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn strip_rans_bgra_to_planes_avx2(
@@ -4038,6 +4144,8 @@ fn strip_rans_bgra_to_planes_avx2(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn compute_row_north_ctx8_avx2(
@@ -4196,6 +4304,8 @@ fn compute_row_north_ctx8_avx2(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn strip_rans_forward_med_and_ctx_avx2(
@@ -4378,6 +4488,8 @@ fn strip_rans_forward_med_and_ctx_avx2(
     [epos_g, epos_b, epos_r]
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `cp` and `sp` are valid for 8 readable bytes (`ctx < 8`, `sym < 32`), `enc_rcp` and `enc_fs` each point to 256 initialized `u32`s, and `*rp_ptr` has at least 8 writable `u16` elements preceding it.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn rans8_enc_step_avx2(
@@ -4433,6 +4545,8 @@ unsafe fn rans8_enc_step_avx2(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn strip_rans_encode_32way_avx2(
@@ -4502,6 +4616,8 @@ fn strip_rans_encode_32way_avx2(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[cold]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
@@ -4535,6 +4651,8 @@ fn rans8_dec_refill_tail_avx2(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and every lane of `v_ctx` is in `0..8` so lookup indices stay within `clut`.
 #[target_feature(enable = "avx2")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -4598,6 +4716,8 @@ unsafe fn rans8_dec_step_avx2(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `(dy + 1) * row_len <= MAX_PLANE_BYTES`, `pw * BANDS == row_len`, `rup` is valid for `row_len` readable bytes, and `ch_mut` and `ae_mut` are disjoint buffers valid for `(dy + 1) * row_len` bytes.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn inv_med_row_avx2<const IS_GREEN: bool>(
@@ -4712,6 +4832,8 @@ unsafe fn inv_med_row_avx2<const IS_GREEN: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2`.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn strip_rans_decode_channels_avx2(
@@ -4907,6 +5029,8 @@ fn strip_rans_decode_channels_avx2(
     verify_decode_eos(gpos, group_streams, esc_pos, esc_stream, flat_st)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `p0`, `p1`, and `p2` are each valid for `row_base + (bx + 8) * BANDS` readable bytes.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn unpack_8x8_block_avx2(
@@ -4941,6 +5065,8 @@ unsafe fn unpack_8x8_block_avx2(
     r
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and when `STREAM` is `true`, every row of `dst` is 32-byte aligned and the caller issues `_mm_sfence` before any subsequent read of `dst`.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn strip_rans_planes_to_bgra_avx2<const STREAM: bool>(

@@ -1629,6 +1629,7 @@ fn verify_diff_and_scan_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name
         for (i, px) in row_xrgb.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *px = [0x12, 0x34, 0x56, (i.wrapping_mul(29) & 0xFF) as u8];
         }
+        // SAFETY: `row_xrgb` is readable and `scan_dst_s` is exclusively writable for `tw * 4` bytes.
         let r_s = unsafe {
             ScalarKernel.copy_and_scan_row::<false>(
                 row_xrgb.as_ptr(),
@@ -1637,6 +1638,7 @@ fn verify_diff_and_scan_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name
                 first_opq,
             )
         };
+        // SAFETY: `row_xrgb` is readable and `scan_dst_k` is exclusively writable for `tw * 4` bytes.
         let r_k = unsafe {
             kernel.copy_and_scan_row::<false>(
                 row_xrgb.as_ptr(),
@@ -1652,11 +1654,8 @@ fn verify_diff_and_scan_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name
         );
         let ctx = format!("[{tier_name}] copy_and_scan_row raw X bytes tw={tw}");
         // SAFETY: `copy_and_scan_row` initialized all `tw * 4` bytes above.
-        assert_eq!(
-            unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) },
-            row_xrgb.as_slice(),
-            "{ctx}"
-        );
+        let got_xrgb = unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) };
+        assert_eq!(got_xrgb, row_xrgb.as_slice(), "{ctx}");
 
         let mut row_argb = vec![0u8; tw * 4];
         for px in row_argb.as_chunks_mut::<4>().0 {
@@ -1670,6 +1669,7 @@ fn verify_diff_and_scan_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name
         for pos in scan_positions {
             let mut alt = row_argb.clone();
             alt[pos * 4 + 3] = 0xFE;
+            // SAFETY: `alt` is readable and `scan_dst_s` is exclusively writable for `tw * 4` bytes.
             let r_s = unsafe {
                 ScalarKernel.copy_and_scan_row::<true>(
                     alt.as_ptr(),
@@ -1678,6 +1678,7 @@ fn verify_diff_and_scan_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name
                     first_opq,
                 )
             };
+            // SAFETY: `alt` is readable and `scan_dst_k` is exclusively writable for `tw * 4` bytes.
             let r_k = unsafe {
                 kernel.copy_and_scan_row::<true>(
                     alt.as_ptr(),
@@ -1693,14 +1694,12 @@ fn verify_diff_and_scan_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name
             );
             let ctx = format!("[{tier_name}] copy_and_scan_row argb fe tw={tw} pos={pos}");
             // SAFETY: `copy_and_scan_row` initialized all `tw * 4` bytes above.
-            assert_eq!(
-                unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) },
-                alt.as_slice(),
-                "{ctx}"
-            );
+            let got_fe = unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) };
+            assert_eq!(got_fe, alt.as_slice(), "{ctx}");
 
             alt[pos * 4 + 3] = 0xFF;
             alt[pos * 4] ^= 0x01;
+            // SAFETY: `alt` is readable and `scan_dst_s` is exclusively writable for `tw * 4` bytes.
             let r_s = unsafe {
                 ScalarKernel.copy_and_scan_row::<true>(
                     alt.as_ptr(),
@@ -1709,6 +1708,7 @@ fn verify_diff_and_scan_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name
                     first_opq,
                 )
             };
+            // SAFETY: `alt` is readable and `scan_dst_k` is exclusively writable for `tw * 4` bytes.
             let r_k = unsafe {
                 kernel.copy_and_scan_row::<true>(
                     alt.as_ptr(),
@@ -1724,16 +1724,14 @@ fn verify_diff_and_scan_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name
             );
             let ctx = format!("[{tier_name}] copy_and_scan_row argb rgb diff tw={tw} pos={pos}");
             // SAFETY: `copy_and_scan_row` initialized all `tw * 4` bytes above.
-            assert_eq!(
-                unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) },
-                alt.as_slice(),
-                "{ctx}"
-            );
+            let got_rgb = unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) };
+            assert_eq!(got_rgb, alt.as_slice(), "{ctx}");
         }
         let mut row_tr = vec![0u8; tw * 4];
         for px in row_tr.as_chunks_mut::<4>().0 {
             *px = [0x12, 0x34, 0x56, 0x80];
         }
+        // SAFETY: `row_tr` is readable and `scan_dst_s` is exclusively writable for `tw * 4` bytes.
         let r_s = unsafe {
             ScalarKernel.copy_and_scan_row::<true>(
                 row_tr.as_ptr(),
@@ -1742,6 +1740,7 @@ fn verify_diff_and_scan_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name
                 first_tr,
             )
         };
+        // SAFETY: `row_tr` is readable and `scan_dst_k` is exclusively writable for `tw * 4` bytes.
         let r_k = unsafe {
             kernel.copy_and_scan_row::<true>(
                 row_tr.as_ptr(),
@@ -1757,11 +1756,8 @@ fn verify_diff_and_scan_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name
         );
         let ctx = format!("[{tier_name}] copy_and_scan_row argb solid tr tw={tw}");
         // SAFETY: `copy_and_scan_row` initialized all `tw * 4` bytes above.
-        assert_eq!(
-            unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) },
-            row_tr.as_slice(),
-            "{ctx}"
-        );
+        let got_tr = unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) };
+        assert_eq!(got_tr, row_tr.as_slice(), "{ctx}");
     }
 }
 
@@ -2025,6 +2021,7 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
         let cp = cbuf.as_ptr().wrapping_add(off).cast::<Vec4u8>();
         let pp = pbuf.as_ptr().wrapping_add(off).cast::<Vec4u8>();
 
+        // SAFETY: `cp` and `pp` each point to 16 initialized `Vec4u8` pixels (`off + 64 <= 128`).
         let (act_s0, act_k0) = unsafe {
             (
                 ScalarKernel.probe_strip_activity::<false>(cp, pp),
@@ -2036,6 +2033,7 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
             "[{tier_name}] probe_strip_activity<false> {tag} off={off}"
         );
 
+        // SAFETY: `cp` and `pp` each point to 16 initialized `Vec4u8` pixels (`off + 64 <= 128`).
         let (act_s1, act_k1) = unsafe {
             (
                 ScalarKernel.probe_strip_activity::<true>(cp, pp),
@@ -2047,6 +2045,7 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
             "[{tier_name}] probe_strip_activity<true> {tag} off={off}"
         );
 
+        // SAFETY: `cp` and `pp` each point to 16 initialized `Vec4u8` pixels (`off + 64 <= 128`).
         let (ch_s0, ch_k0) = unsafe {
             (
                 ScalarKernel.probe_curr_strip_hash::<false>(cp, pp),
@@ -2058,6 +2057,7 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
             "[{tier_name}] probe_curr_strip_hash<false> {tag} off={off}"
         );
 
+        // SAFETY: `cp` and `pp` each point to 16 initialized `Vec4u8` pixels (`off + 64 <= 128`).
         let (ch_s1, ch_k1) = unsafe {
             (
                 ScalarKernel.probe_curr_strip_hash::<true>(cp, pp),
@@ -2069,6 +2069,7 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
             "[{tier_name}] probe_curr_strip_hash<true> {tag} off={off}"
         );
 
+        // SAFETY: `cp` points to 16 initialized `Vec4u8` pixels (`off + 64 <= 128`).
         let (ph_s0, ph_k0) = unsafe {
             (
                 ScalarKernel.hash_prev_strip_non_uniform::<false>(cp),
@@ -2091,6 +2092,7 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
             );
         }
 
+        // SAFETY: `cp` points to 16 initialized `Vec4u8` pixels (`off + 64 <= 128`).
         let (ph_s1, ph_k1) = unsafe {
             (
                 ScalarKernel.hash_prev_strip_non_uniform::<true>(cp),
@@ -2175,28 +2177,38 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
         let cp = curr_raw.as_ptr().wrapping_add(4).cast::<Vec4u8>();
         let psp = prev_raw.as_ptr().wrapping_add(8).cast::<Vec4u8>();
         let pdp = prev_dst_raw.as_ptr().wrapping_add(12).cast::<Vec4u8>();
-        let s0 = unsafe { ScalarKernel.score_strip_row::<false>(cp, psp, pdp) };
-        let k0 = unsafe { kernel.score_strip_row::<false>(cp, psp, pdp) };
+        // SAFETY: `cp`, `psp`, and `pdp` each point to 16 initialized `Vec4u8` pixels.
+        let (s0, k0, s1, k1) = unsafe {
+            (
+                ScalarKernel.score_strip_row::<false>(cp, psp, pdp),
+                kernel.score_strip_row::<false>(cp, psp, pdp),
+                ScalarKernel.score_strip_row::<true>(cp, psp, pdp),
+                kernel.score_strip_row::<true>(cp, psp, pdp),
+            )
+        };
         assert_eq!(
             k0, s0,
             "[{tier_name}] score_strip_row<false> static ok={ok}"
         );
-        let s1 = unsafe { ScalarKernel.score_strip_row::<true>(cp, psp, pdp) };
-        let k1 = unsafe { kernel.score_strip_row::<true>(cp, psp, pdp) };
         assert_eq!(k1, s1, "[{tier_name}] score_strip_row<true> static ok={ok}");
 
         for &move_lane in move_lanes {
             let mut pd_rgb = curr;
             pd_rgb[move_lane].2 ^= 0x7F;
             prev_dst_raw[12..76].copy_from_slice(bytemuck::bytes_of(&pd_rgb));
-            let s0 = unsafe { ScalarKernel.score_strip_row::<false>(cp, psp, pdp) };
-            let k0 = unsafe { kernel.score_strip_row::<false>(cp, psp, pdp) };
+            // SAFETY: `cp`, `psp`, and `pdp` each point to 16 initialized `Vec4u8` pixels.
+            let (s0, k0, s1, k1) = unsafe {
+                (
+                    ScalarKernel.score_strip_row::<false>(cp, psp, pdp),
+                    kernel.score_strip_row::<false>(cp, psp, pdp),
+                    ScalarKernel.score_strip_row::<true>(cp, psp, pdp),
+                    kernel.score_strip_row::<true>(cp, psp, pdp),
+                )
+            };
             assert_eq!(
                 k0, s0,
                 "[{tier_name}] score_strip_row<false> moved ok={ok} lane={move_lane}"
             );
-            let s1 = unsafe { ScalarKernel.score_strip_row::<true>(cp, psp, pdp) };
-            let k1 = unsafe { kernel.score_strip_row::<true>(cp, psp, pdp) };
             assert_eq!(
                 k1, s1,
                 "[{tier_name}] score_strip_row<true> moved ok={ok} lane={move_lane}"
@@ -2205,14 +2217,19 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
             let mut pd_alpha = curr;
             pd_alpha[move_lane].3 ^= 0x44;
             prev_dst_raw[12..76].copy_from_slice(bytemuck::bytes_of(&pd_alpha));
-            let s0 = unsafe { ScalarKernel.score_strip_row::<false>(cp, psp, pdp) };
-            let k0 = unsafe { kernel.score_strip_row::<false>(cp, psp, pdp) };
+            // SAFETY: `cp`, `psp`, and `pdp` each point to 16 initialized `Vec4u8` pixels.
+            let (s0, k0, s1, k1) = unsafe {
+                (
+                    ScalarKernel.score_strip_row::<false>(cp, psp, pdp),
+                    kernel.score_strip_row::<false>(cp, psp, pdp),
+                    ScalarKernel.score_strip_row::<true>(cp, psp, pdp),
+                    kernel.score_strip_row::<true>(cp, psp, pdp),
+                )
+            };
             assert_eq!(
                 k0, s0,
                 "[{tier_name}] score_strip_row<false> alpha_move ok={ok} lane={move_lane}"
             );
-            let s1 = unsafe { ScalarKernel.score_strip_row::<true>(cp, psp, pdp) };
-            let k1 = unsafe { kernel.score_strip_row::<true>(cp, psp, pdp) };
             assert_eq!(
                 k1, s1,
                 "[{tier_name}] score_strip_row<true> alpha_move ok={ok} lane={move_lane}"

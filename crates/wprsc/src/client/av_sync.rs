@@ -663,19 +663,19 @@ impl AvSyncShm {
 #[cfg(all(target_os = "linux", not(miri)))]
 impl Drop for AvSyncShm {
     fn drop(&mut self) {
-        // SAFETY:
-        // Operation: `nix::sys::mman::munmap(self.ptr, AV_SYNC_SHM_BYTES)`.
-        // Obligations: `self.ptr` and `AV_SYNC_SHM_BYTES` must match an active
-        // mapping owned by this type, and no live references into the mapping
-        // may remain after `munmap`.
-        // Evidence: By `AvSyncShm::ptr`'s safety invariant, `self.ptr` came
-        // from `mmap` with length `AV_SYNC_SHM_BYTES` (`64`), `Drop` runs at
-        // most once with exclusive `&mut self` (so no `&AvSyncShmBlock` borrow
-        // from `block(&self)` can still be alive), and no other owner holds a
-        // handle to this mapping.
-        if let Err(err) =
-            unsafe { nix::sys::mman::munmap(self.ptr.cast::<c_void>(), AV_SYNC_SHM_BYTES) }
-        {
+        let unmap_res =
+            // SAFETY:
+            // Operation: `nix::sys::mman::munmap(self.ptr, AV_SYNC_SHM_BYTES)`.
+            // Obligations: `self.ptr` and `AV_SYNC_SHM_BYTES` must match an active
+            // mapping owned by this type, and no live references into the mapping
+            // may remain after `munmap`.
+            // Evidence: By `AvSyncShm::ptr`'s safety invariant, `self.ptr` came
+            // from `mmap` with length `AV_SYNC_SHM_BYTES` (`64`), `Drop` runs at
+            // most once with exclusive `&mut self` (so no `&AvSyncShmBlock` borrow
+            // from `block(&self)` can still be alive), and no other owner holds a
+            // handle to this mapping.
+            unsafe { nix::sys::mman::munmap(self.ptr.cast::<c_void>(), AV_SYNC_SHM_BYTES) };
+        if let Err(err) = unmap_res {
             warn!(%err, "Failed to unmap AV sync shared memory.");
         }
     }

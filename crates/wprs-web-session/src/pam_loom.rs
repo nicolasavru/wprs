@@ -70,6 +70,9 @@ fn leave_loom_pam() {
     assert_eq!(prev, 1, "unbalanced libpam FFI exit");
 }
 
+/// # Safety
+/// Caller must pass a valid readable `pam_conversation`, a writable `pamh`
+/// out-pointer, and serialize calls under `PAM_LOCK`.
 unsafe extern "C" fn loom_pam_start(
     _service: *const c_char,
     _user: *const c_char,
@@ -94,6 +97,8 @@ unsafe extern "C" fn loom_pam_start(
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; `item` is only null-checked.
 unsafe extern "C" fn loom_pam_set_item(
     _pamh: *mut PamHandle,
     item_type: c_int,
@@ -106,6 +111,8 @@ unsafe extern "C" fn loom_pam_set_item(
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh`.
 unsafe extern "C" fn loom_pam_fail_delay(_pamh: *mut PamHandle, usec: c_uint) -> c_int {
     enter_loom_pam();
     assert_eq!(usec, 0);
@@ -113,6 +120,9 @@ unsafe extern "C" fn loom_pam_fail_delay(_pamh: *mut PamHandle, usec: c_uint) ->
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must pass a `pamh` returned by `loom_pam_start` (not yet passed to
+/// `loom_pam_end`) and serialize calls under `PAM_LOCK`.
 unsafe extern "C" fn loom_pam_authenticate(pamh: *mut PamHandle, flags: c_int) -> c_int {
     enter_loom_pam();
     assert_eq!(flags, PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK);
@@ -156,6 +166,8 @@ unsafe extern "C" fn loom_pam_authenticate(pamh: *mut PamHandle, flags: c_int) -
     rc
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh`.
 unsafe extern "C" fn loom_pam_acct_mgmt(_pamh: *mut PamHandle, flags: c_int) -> c_int {
     enter_loom_pam();
     assert_eq!(flags, PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK);
@@ -163,6 +175,8 @@ unsafe extern "C" fn loom_pam_acct_mgmt(_pamh: *mut PamHandle, flags: c_int) -> 
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh`.
 unsafe extern "C" fn loom_pam_setcred(_pamh: *mut PamHandle, flags: c_int) -> c_int {
     enter_loom_pam();
     if flags & super::PAM_DELETE_CRED != 0 {
@@ -172,24 +186,33 @@ unsafe extern "C" fn loom_pam_setcred(_pamh: *mut PamHandle, flags: c_int) -> c_
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh`.
 unsafe extern "C" fn loom_pam_open_session_ok(_pamh: *mut PamHandle, _flags: c_int) -> c_int {
     enter_loom_pam();
     leave_loom_pam();
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh`.
 unsafe extern "C" fn loom_pam_open_session_fail(_pamh: *mut PamHandle, _flags: c_int) -> c_int {
     enter_loom_pam();
     leave_loom_pam();
     14
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh`.
 unsafe extern "C" fn loom_pam_close_session(_pamh: *mut PamHandle, _flags: c_int) -> c_int {
     enter_loom_pam();
     leave_loom_pam();
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must pass a `pamh` returned by `loom_pam_start` at most once and
+/// serialize calls under `PAM_LOCK`.
 unsafe extern "C" fn loom_pam_end(pamh: *mut PamHandle, _status: c_int) -> c_int {
     enter_loom_pam();
     let prev = LOOM_LIVE_HANDLES.fetch_sub(1, Ordering::AcqRel);
@@ -203,6 +226,9 @@ unsafe extern "C" fn loom_pam_end(pamh: *mut PamHandle, _status: c_int) -> c_int
     PAM_SUCCESS
 }
 
+/// # Safety
+/// Caller must serialize calls under `PAM_LOCK`; ignores `_pamh` and returns a
+/// static NUL-terminated string.
 unsafe extern "C" fn loom_pam_strerror(_pamh: *mut PamHandle, _errnum: c_int) -> *const c_char {
     enter_loom_pam();
     leave_loom_pam();

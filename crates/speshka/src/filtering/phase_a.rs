@@ -2486,9 +2486,9 @@ unsafe fn diff_and_update_strip_slot_with<K: RowDiffKernel, const HAS_ALPHA: boo
     slot_scans: Option<&SlotScans>,
 ) {
     // SAFETY: Caller guarantees `rect` is in-bounds and disjoint across workers.
-    if let Some(copy_from_ry) =
-        unsafe { diff_and_update_strip_prefix_with::<K, HAS_ALPHA>(kernel, src_img, shadow, rect) }
-    {
+    let diff_ry =
+        unsafe { diff_and_update_strip_prefix_with::<K, HAS_ALPHA>(kernel, src_img, shadow, rect) };
+    if let Some(copy_from_ry) = diff_ry {
         // SAFETY: Rows `0..copy_from_ry` are updated in `shadow`; `rect` is
         // exclusively owned by this worker.
         unsafe {
@@ -5265,6 +5265,9 @@ pub(crate) unsafe fn diff_and_update_worker(
     }
 }
 
+/// # Safety
+/// Caller must ensure `rect` lies within both `src_img` and `shadow` and is
+/// disjoint from all regions concurrently accessed by other threads.
 #[cfg(test)]
 pub(crate) unsafe fn diff_and_update_strip_with_tier<const HAS_ALPHA: bool>(
     tier: arch::Tier,
@@ -5305,6 +5308,10 @@ pub(crate) unsafe fn diff_and_update_strip_with_tier<const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure `y0..y1` lies within `src_img` and `shadow`, `data` has
+/// matching row stride and length for `y0..y1`, `dirty_slots` has one entry per
+/// horizontal quadrant, and `y0..y1` is disjoint from concurrent workers.
 #[cfg(test)]
 pub(crate) unsafe fn diff_and_update_row_band_2d_with_tier<const HAS_ALPHA: bool>(
     tier: arch::Tier,

@@ -607,6 +607,9 @@ mod threaded_pool {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure `ctx` points to a live, initialized `F` that remains
+    /// valid for shared reads for the entire duration of this call.
     unsafe fn call_closure<F, S>(ctx: *const (), state: &mut S)
     where
         F: Fn(&mut S) + Sync,
@@ -2083,9 +2086,9 @@ impl WorkerZstdCompressor {
         // SAFETY: `dict_cctx` is in `zcss_init`.
         let detach_rc = unsafe { zstd_sys::ZSTD_CCtx_refCDict(dict_cctx, ptr::null()) };
         // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        let detach_err = unsafe { zstd_sys::ZSTD_isError(detach_rc) };
         assert_eq!(
-            unsafe { zstd_sys::ZSTD_isError(detach_rc) },
-            0,
+            detach_err, 0,
             "ZSTD_CCtx_refCDict(NULL) failed after compress_with_cdict"
         );
         if failed {

@@ -15703,6 +15703,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
     {
         h.host.damage_buffers.clear();
         let ptr = frame.as_ptr();
+        // SAFETY: `frame` is a live, immutable slice of `len` initialized bytes for this call.
         let bp = unsafe { BufferPointer::new(&ptr, len) };
         let mut streaming = None;
         let damage = if full {

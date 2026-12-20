@@ -1393,9 +1393,9 @@ fn create_test_instance_with_validation(entry: &ash::Entry) -> Result<InstanceGu
     }
     if has_validation_layer {
         // SAFETY: `entry` is live and `VALIDATION_LAYER` is a valid static C string.
-        if let Ok(layer_exts) =
-            unsafe { entry.enumerate_instance_extension_properties(Some(VALIDATION_LAYER)) }
-        {
+        let layer_exts =
+            unsafe { entry.enumerate_instance_extension_properties(Some(VALIDATION_LAYER)) };
+        if let Ok(layer_exts) = layer_exts {
             for ext in layer_exts {
                 if let Ok(name) = ext.extension_name_as_c_str() {
                     available_exts.insert(name.to_owned());

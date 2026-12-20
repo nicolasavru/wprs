@@ -5822,18 +5822,22 @@ impl VulkanComputeEngine {
             && fmt_props
                 .optimal_tiling_features
                 .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
-            && unsafe {
-                self.ctx
-                    .instance
-                    .get_physical_device_image_format_properties(
-                        self.ctx.physical_device,
-                        vk::Format::G8_B8R8_2PLANE_420_UNORM,
-                        vk::ImageType::TYPE_2D,
-                        vk::ImageTiling::OPTIMAL,
-                        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
-                        vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
-                    )
-                    .is_ok()
+            && {
+                // SAFETY: `self.ctx.physical_device` belongs to `self.ctx.instance`.
+                unsafe {
+                    self.ctx
+                        .instance
+                        .get_physical_device_image_format_properties(
+                            self.ctx.physical_device,
+                            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+                            vk::ImageType::TYPE_2D,
+                            vk::ImageTiling::OPTIMAL,
+                            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+                            vk::ImageCreateFlags::MUTABLE_FORMAT
+                                | vk::ImageCreateFlags::EXTENDED_USAGE,
+                        )
+                        .is_ok()
+                }
             };
 
         let mut cleanup_imgs: Vec<(vk::Image, vk::DeviceMemory)> = Vec::new();
@@ -6078,6 +6082,7 @@ impl VulkanComputeEngine {
                 let yv = unsafe { self.ctx.device.create_image_view(&y_ci, None) }
                     .context(loc!(), "Failed to create direct NV12 Y test view.")?;
                 cleanup_views.push(yv);
+                // SAFETY: `nv12_img` supports `MUTABLE_FORMAT | EXTENDED_USAGE | STORAGE`.
                 let uvv = unsafe { self.ctx.device.create_image_view(&uv_ci, None) }
                     .context(loc!(), "Failed to create direct NV12 UV test view.")?;
                 cleanup_views.push(uvv);
@@ -6111,10 +6116,11 @@ impl VulkanComputeEngine {
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(vk::Format::R8G8_UNORM)
                     .subresource_range(color_sub);
-                // SAFETY: `y_img` and `uv_img` are bound.
+                // SAFETY: `y_img` is bound to device memory on `self.ctx.device`.
                 let yv = unsafe { self.ctx.device.create_image_view(&y_ci, None) }
                     .context(loc!(), "Failed to create fallback Y test view.")?;
                 cleanup_views.push(yv);
+                // SAFETY: `uv_img` is bound to device memory on `self.ctx.device`.
                 let uvv = unsafe { self.ctx.device.create_image_view(&uv_ci, None) }
                     .context(loc!(), "Failed to create fallback UV test view.")?;
                 cleanup_views.push(uvv);

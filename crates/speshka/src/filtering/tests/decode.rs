@@ -1184,6 +1184,7 @@ fn test_padded_stride_decode_roundtrip_scroll_cache_and_validation() {
             // Frame 0: full cold frame (AoS + Palette + Solid + right edge).
             let mut wire0 = Vec::new();
             let p0 = f0.as_ptr();
+            // SAFETY: `f0` is a live initialized frame slice for this encode call.
             let bp0 = unsafe { BufferPointer::new(&p0, f0.len()) };
             let mut st0 = None;
             filter_and_compress_full_streaming(
@@ -1219,6 +1220,7 @@ fn test_padded_stride_decode_roundtrip_scroll_cache_and_validation() {
             // Frame 1: vertical scroll (`dy = -64`) + newly exposed dirty strip.
             let mut wire1 = Vec::new();
             let p1 = f1.as_ptr();
+            // SAFETY: `f1` is a live initialized frame slice for this encode call.
             let bp1 = unsafe { BufferPointer::new(&p1, f1.len()) };
             let mut st1 = None;
             let diff1 = filter_and_compress_incremental_streaming(
@@ -1267,6 +1269,7 @@ fn test_padded_stride_decode_roundtrip_scroll_cache_and_validation() {
             // Frame 2: return to `f0` exercising `ClientTileCache` `CacheHit` blits.
             let mut wire2 = Vec::new();
             let p2 = f0.as_ptr();
+            // SAFETY: `f0` is a live initialized frame slice for this encode call.
             let bp2 = unsafe { BufferPointer::new(&p2, f0.len()) };
             let mut st2 = None;
             filter_and_compress_incremental_streaming(
@@ -1323,6 +1326,7 @@ fn test_padded_stride_decode_roundtrip_scroll_cache_and_validation() {
         let frame = make_rich_frame(w, h, 0, true);
         let mut wire = Vec::new();
         let p = frame.as_ptr();
+        // SAFETY: `frame` is a live initialized frame slice for this encode call.
         let bp = unsafe { BufferPointer::new(&p, frame.len()) };
         let mut st = None;
         filter_and_compress_full_streaming(
@@ -1378,6 +1382,7 @@ fn test_padded_stride_decode_roundtrip_scroll_cache_and_validation() {
     let frame = vec![0x42u8; 33 * 16 * 4];
     let mut wire = Vec::new();
     let p = frame.as_ptr();
+    // SAFETY: `frame` is a live initialized frame slice for this encode call.
     let bp = unsafe { BufferPointer::new(&p, frame.len()) };
     let mut st = None;
     filter_and_compress_full_streaming(

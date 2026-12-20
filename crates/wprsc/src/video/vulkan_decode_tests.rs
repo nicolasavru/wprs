@@ -337,6 +337,11 @@ thread_local! {
         RefCell::new(StubSessionParamsState::default());
 }
 
+/// # Safety
+/// Caller must pass a valid, non-null `p_create_info` whose `p_next` chains a
+/// matching AV1/H.264/H.265 `VideoDecode*SessionParametersCreateInfoKHR` with
+/// valid nested `StdVideo*` pointers, and a writable `p_video_session_parameters`
+/// out-pointer.
 unsafe extern "system" fn stub_create_video_session_parameters_khr(
     _device: vk::Device,
     p_create_info: *const vk::VideoSessionParametersCreateInfoKHR<'_>,
@@ -414,6 +419,8 @@ unsafe extern "system" fn stub_create_video_session_parameters_khr(
     }
 }
 
+/// # Safety
+/// No pointer preconditions; ignores `_p_allocator` and records the raw handle.
 unsafe extern "system" fn stub_destroy_video_session_parameters_khr(
     _device: vk::Device,
     video_session_parameters: vk::VideoSessionParametersKHR,
@@ -533,6 +540,11 @@ thread_local! {
     static STUB_SAW_PROFILE_LIST: RefCell<usize> = const { RefCell::new(0) };
 }
 
+/// # Safety
+/// Caller must pass a valid, writable `p_format_properties` whose `p_next`
+/// points to a valid `DrmFormatModifierPropertiesListEXT`; if
+/// `p_drm_format_modifier_properties` is non-null, it must be writable for
+/// `drm_format_modifier_count` elements.
 unsafe extern "system" fn stub_get_format_props2(
     _physical_device: vk::PhysicalDevice,
     format: vk::Format,
@@ -583,6 +595,11 @@ unsafe extern "system" fn stub_get_format_props2(
     }
 }
 
+/// # Safety
+/// Caller must pass a valid `p_image_format_info` chaining
+/// `PhysicalDeviceExternalImageFormatInfo`, `PhysicalDeviceImageDrmFormatModifierInfoEXT`,
+/// and `VideoProfileListInfoKHR`, plus a writable `p_image_format_properties`
+/// chaining `ExternalImageFormatProperties`.
 unsafe extern "system" fn stub_get_image_format_props2(
     _physical_device: vk::PhysicalDevice,
     p_image_format_info: *const vk::PhysicalDeviceImageFormatInfo2<'_>,

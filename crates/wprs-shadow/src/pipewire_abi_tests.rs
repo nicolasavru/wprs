@@ -19,6 +19,8 @@ use super::*;
 
 static REMOVED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+/// # Safety
+/// No pointer preconditions; ignores `_hook` and increments an atomic counter.
 unsafe extern "C" fn record_removed(_hook: *mut SpaHook) {
     REMOVED_CALLS.fetch_add(1, Ordering::SeqCst);
 }

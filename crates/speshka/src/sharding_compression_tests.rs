@@ -602,9 +602,9 @@ fn test_compress_literal_only_resets_session_stage_for_set_parameter() {
         // SAFETY: `comp.cctx` is a valid live `ZSTD_CCtx` and null detaches any CDict.
         let ref_rc = unsafe { zstd_sys::ZSTD_CCtx_refCDict(comp.cctx, std::ptr::null()) };
         // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        let ref_err = unsafe { zstd_sys::ZSTD_isError(ref_rc) };
         assert_eq!(
-            unsafe { zstd_sys::ZSTD_isError(ref_rc) },
-            0,
+            ref_err, 0,
             "ZSTD_CCtx_refCDict(NULL) must succeed immediately after compress_literal_only"
         );
 
@@ -658,9 +658,13 @@ fn test_compress_aos_bgr_level_neg2_and_class_switching() {
     let ref_l1_pal = ref_scratch[..ref_l1_pal_n].to_vec();
 
     // Reference L-2 + ZSTD_lcm_huffman + MinMatch(7) (AoS BGR).
+    // SAFETY: `ZSTD_createCCtx` allocates a new standalone compression context.
     let ref_neg2_cctx = unsafe { zstd_sys::ZSTD_createCCtx() };
     assert!(!ref_neg2_cctx.is_null());
     let mut ref_neg2 = vec![0u8; zstd_safe::compress_bound(max_len)];
+    // SAFETY: `ref_neg2_cctx` is non-null and owned exclusively here; `aos_buf`
+    // and `ref_neg2` are live disjoint slices for `ZSTD_compress2`, and
+    // `ZSTD_freeCCtx` frees `ref_neg2_cctx` once before returning.
     let ref_neg2_n = unsafe {
         assert_eq!(
             zstd_sys::ZSTD_isError(zstd_sys::ZSTD_CCtx_setParameter(
@@ -746,6 +750,7 @@ fn test_compress_aos_bgr_level_neg2_and_class_switching() {
         let mut l1_only = WorkerZstdCompressor::new(1).unwrap();
         let mut sc = Vec::with_capacity(zstd_safe::compress_bound(max_len));
         l1_only.compress_to_buffer(&aos_buf, &mut sc).unwrap();
+        // SAFETY: `l1_only.cctx` is a live `ZSTD_CCtx` owned by `l1_only`.
         unsafe { zstd_sys::ZSTD_sizeof_CCtx(l1_only.cctx) }
     };
     assert!(
@@ -1171,22 +1176,20 @@ fn test_jpeg_error_recovery_and_invalid_args() {
         assert!(JpegQuality::new(bad_q).is_err());
     }
     // SAFETY: Geometry check rejects before reading `src`.
-    assert!(
-        unsafe {
-            comp.compress_bgrx_into(
-                src.as_ptr(),
-                w,
-                w * 4 - 1,
-                h,
-                JpegQuality::DEFAULT,
-                JpegSubsamp::Sub444,
-                false,
-                JpegQuantMode::ZeroBias,
-                &mut ok_buf,
-            )
-        }
-        .is_err()
-    );
+    let bad_pitch_res = unsafe {
+        comp.compress_bgrx_into(
+            src.as_ptr(),
+            w,
+            w * 4 - 1,
+            h,
+            JpegQuality::DEFAULT,
+            JpegSubsamp::Sub444,
+            false,
+            JpegQuantMode::ZeroBias,
+            &mut ok_buf,
+        )
+    };
+    assert!(bad_pitch_res.is_err());
 
     // Subsequent compress on the same handle must succeed and match a fresh
     // compressor bit-for-bit.
@@ -1264,19 +1267,17 @@ fn test_jpeg_error_recovery_and_invalid_args() {
     }
     let mut small_pitch_dst = vec![0u8; w * h * 4];
     // SAFETY: Geometry check rejects before writing `small_pitch_dst`.
-    assert!(
-        unsafe {
-            decomp_state.decompress_jpeg_into_raw(
-                &ok_buf[..written],
-                JpegQuality::DEFAULT,
-                w,
-                h,
-                small_pitch_dst.as_mut_ptr(),
-                w * 4 - 1,
-            )
-        }
-        .is_err()
-    );
+    let bad_dec_pitch_res = unsafe {
+        decomp_state.decompress_jpeg_into_raw(
+            &ok_buf[..written],
+            JpegQuality::DEFAULT,
+            w,
+            h,
+            small_pitch_dst.as_mut_ptr(),
+            w * 4 - 1,
+        )
+    };
+    assert!(bad_dec_pitch_res.is_err());
 
     // 2. Truncated streams (including missing EOI) must fail loudly instead of
     //    returning corrupt partial pixels via libjpeg warnings.

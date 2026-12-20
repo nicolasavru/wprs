@@ -2574,8 +2574,9 @@ fn stage1_vertical<K: RowDiffKernel, const HAS_ALPHA: bool>(
                 if is_round0 || !excluded.contains_pt(sx, yp) {
                     let prev_strip = view.prev_strip_ptr(yp, sx);
                     // SAFETY: `prev_strip_ptr` validated `STRIP_W == 16` readable pixels.
-                    if let Some(h) =
-                        unsafe { kernel.hash_prev_strip_non_uniform::<HAS_ALPHA>(prev_strip) }
+                    let strip_hash =
+                        unsafe { kernel.hash_prev_strip_non_uniform::<HAS_ALPHA>(prev_strip) };
+                    if let Some(h) = strip_hash
                         && let Some(y_off) = table.lookup_unique(h)
                     {
                         let yc = band_y0 + usize::from(y_off);

@@ -250,6 +250,10 @@ macro_rules! impl_diff_and_update_active_band_body {
         $absorb_macro:ident,
         $alpha_mask:expr
     ) => {
+        /// # Safety
+        /// Caller must ensure the CPU supports `$feat` and that `ctx` describes
+        /// valid, disjoint rows `[ctx.y0, ctx.y1)` in `ctx.src`, `ctx.data`,
+        /// and `ctx.shadow` with exclusive access to `ctx.slot_base..`.
         #[inline(never)]
         #[target_feature(enable = $feat)]
         unsafe fn $fn_name<const HAS_ALPHA: bool>(
@@ -510,6 +514,10 @@ macro_rules! impl_diff_and_update_active_band_body {
 #[cfg(target_arch = "x86_64")]
 macro_rules! impl_finish_active_row_band_aes {
     ($base_feat:literal, $aes_feat:literal) => {
+        /// # Safety
+        /// Caller must ensure the CPU supports `$base_feat` and uphold the
+        /// disjoint-row shadow bounds invariants of
+        /// `diff_and_update_row_band_2d_with`.
         #[inline(never)]
         #[target_feature(enable = $base_feat)]
         unsafe fn diff_and_update_row_band_2d_impl<const HAS_ALPHA: bool>(
@@ -527,6 +535,10 @@ macro_rules! impl_finish_active_row_band_aes {
             }
         }
 
+        /// # Safety
+        /// Caller must ensure the CPU supports `$base_feat` and uphold the
+        /// disjoint-row shadow bounds invariants of
+        /// `finish_active_row_band_2d_with`.
         #[cold]
         #[inline(never)]
         #[target_feature(enable = $base_feat)]
@@ -561,6 +573,10 @@ macro_rules! impl_finish_active_row_band_aes {
             )
         );
 
+        /// # Safety
+        /// Caller must ensure the CPU supports `$base_feat` and uphold the
+        /// disjoint-quadrant shadow bounds invariants of
+        /// `diff_and_update_single_quad_with`.
         #[cold]
         #[inline(never)]
         #[target_feature(enable = $base_feat)]
@@ -579,6 +595,10 @@ macro_rules! impl_finish_active_row_band_aes {
             }
         }
 
+        /// # Safety
+        /// Caller must ensure the CPU supports `$base_feat` and uphold the
+        /// disjoint-row shadow bounds and hash-slice invariants of
+        /// `screen_and_diff_row_band_2d_with`.
         #[cold]
         #[inline(never)]
         #[target_feature(enable = $base_feat)]
@@ -601,6 +621,10 @@ macro_rules! impl_finish_active_row_band_aes {
             }
         }
 
+        /// # Safety
+        /// Caller must ensure the CPU supports `$base_feat`, `start_qx < n_qx`,
+        /// and rows `[ctx.y0, ctx.y1)` in `ctx.shadow` and `scans` slots from
+        /// `ctx.slot_base + start_qx` onward are exclusively owned.
         #[cold]
         #[inline(never)]
         #[target_feature(enable = $base_feat)]
@@ -648,6 +672,10 @@ macro_rules! impl_finish_active_row_band_aes {
             }
         }
 
+        /// # Safety
+        /// Caller must ensure the CPU supports `$aes_feat` and that rows
+        /// `[ctx.y0, ctx.y1)` in `ctx.shadow` and `scans` slots from
+        /// `ctx.slot_base` are exclusively owned by this worker.
         #[inline(never)]
         #[target_feature(enable = $aes_feat)]
         unsafe fn screen_and_diff_row_band_aes<const HAS_ALPHA: bool>(
@@ -881,6 +909,8 @@ macro_rules! impl_finish_active_row_band_aes {
             true
         }
 
+        /// # Safety
+        /// Caller must ensure the CPU supports `$base_feat`.
         #[inline(never)]
         #[target_feature(enable = $base_feat)]
         fn detect_copy_rects_after_tier0_impl<const HAS_ALPHA: bool>(
@@ -916,6 +946,10 @@ macro_rules! impl_finish_active_row_band_vaes {
             )
         );
 
+        /// # Safety
+        /// Caller must ensure the CPU supports `vaes`, `aes`, and `avx2` and
+        /// that rows `[ctx.y0, ctx.y1)` in `ctx.shadow` and `scans` slots from
+        /// `ctx.slot_base` are exclusively owned by this worker.
         #[inline(never)]
         #[target_feature(enable = "vaes,aes,avx2")]
         unsafe fn screen_and_diff_row_band_vaes256<const HAS_ALPHA: bool>(
@@ -1186,6 +1220,8 @@ macro_rules! define_tier_dispatch {
         tier_mod: $tier_mod:ident,
         feature: $feat:literal,
     ) => {
+        /// # Safety
+        /// Caller must ensure the CPU supports `$feat`.
         #[inline]
         #[target_feature(enable = $feat)]
         fn $dispatch_fn<V: WithRowKernel>(visitor: V) -> V::Output {
@@ -1193,6 +1229,8 @@ macro_rules! define_tier_dispatch {
             visitor.call(kernel)
         }
 
+        /// # Safety
+        /// Caller must ensure the CPU supports `$feat`.
         #[inline(never)]
         #[target_feature(enable = $feat)]
         fn $dispatch_ool_fn<V: WithRowKernel>(visitor: V) -> V::Output {
@@ -1200,6 +1238,9 @@ macro_rules! define_tier_dispatch {
             visitor.call(kernel)
         }
 
+        /// # Safety
+        /// Caller must ensure the CPU supports `$feat` and uphold all safety
+        /// preconditions required by `V::call`.
         #[inline]
         #[target_feature(enable = $feat)]
         unsafe fn $dispatch_unsafe_fn<V: UnsafeWithRowKernel>(visitor: V) -> V::Output {
@@ -1207,6 +1248,9 @@ macro_rules! define_tier_dispatch {
             unsafe { visitor.call($tier_mod::Kernel::new()) }
         }
 
+        /// # Safety
+        /// Caller must ensure the CPU supports `$feat` and uphold all safety
+        /// preconditions required by `V::call`.
         #[inline(never)]
         #[target_feature(enable = $feat)]
         unsafe fn $dispatch_unsafe_ool_fn<V: UnsafeWithRowKernel>(visitor: V) -> V::Output {
@@ -1231,6 +1275,8 @@ fn dispatch_scalar_out_of_line<V: WithRowKernel>(visitor: V) -> V::Output {
     visitor.call(ScalarKernel)
 }
 
+/// # Safety
+/// Caller must uphold all safety preconditions required by `V::call`.
 #[cfg(all(
     target_arch = "x86_64",
     not(target_feature = "ssse3"),

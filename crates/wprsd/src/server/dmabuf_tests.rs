@@ -1024,34 +1024,31 @@ fn try_init_test_gles_renderer() -> Option<GlesRenderer> {
         // headless testing, matching Smithay's own `context_activation_tests`.
         ordered.sort_by_key(|d| !d.is_software());
         for device in ordered {
-            // SAFETY:
-            // Operation: `EGLDisplay::new(device)` and `GlesRenderer::new(ctx)`.
-            // Contract: no external non-Smithay code terminates the EGLDisplay,
-            // and `ctx` is freshly created on this test thread and not active
-            // on any other thread.
-            // Evidence: isolated unit-test context created and owned locally.
-            if let Ok(display) = unsafe { EGLDisplay::new(device) }
-                && let Ok(ctx) = EGLContext::new(&display)
-                && let Ok(mut renderer) = unsafe { GlesRenderer::new(ctx) }
-            {
+            // SAFETY: No external non-Smithay code terminates this isolated test `EGLDisplay`.
+            let Ok(display) = (unsafe { EGLDisplay::new(device) }) else {
+                continue;
+            };
+            let Ok(ctx) = EGLContext::new(&display) else {
+                continue;
+            };
+            // SAFETY: `ctx` is freshly created on this test thread and not active elsewhere.
+            if let Ok(mut renderer) = unsafe { GlesRenderer::new(ctx) } {
                 let _ = renderer.downscale_filter(TextureFilter::Nearest);
                 let _ = renderer.upscale_filter(TextureFilter::Nearest);
                 return Some(renderer);
             }
         }
     }
-    // SAFETY:
-    // Operation: `EGLDisplay::new(EGLSurfacelessDisplay)` and `GlesRenderer::new(ctx)`.
-    // Contract: no external non-Smithay code terminates the EGLDisplay, and
-    // `ctx` is freshly created on this test thread and not active elsewhere.
-    // Evidence: isolated unit-test context created and owned locally.
+    // SAFETY: No external non-Smithay code terminates this isolated test `EGLDisplay`.
     if let Ok(display) = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }
         && let Ok(ctx) = EGLContext::new(&display)
-        && let Ok(mut renderer) = unsafe { GlesRenderer::new(ctx) }
     {
-        let _ = renderer.downscale_filter(TextureFilter::Nearest);
-        let _ = renderer.upscale_filter(TextureFilter::Nearest);
-        return Some(renderer);
+        // SAFETY: `ctx` is freshly created on this test thread and not active elsewhere.
+        if let Ok(mut renderer) = unsafe { GlesRenderer::new(ctx) } {
+            let _ = renderer.downscale_filter(TextureFilter::Nearest);
+            let _ = renderer.upscale_filter(TextureFilter::Nearest);
+            return Some(renderer);
+        }
     }
     None
 }

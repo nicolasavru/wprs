@@ -2313,7 +2313,9 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
         });
         let jpeg_slot = Mutex::new(Vec::new());
         comp.pool.execute(1, |state| {
+            // SAFETY: `(3 + th <= th + 5)` and `(7 + tw <= tw + 13)` keep the sub-rect inside `src`.
             let tile_ptr = unsafe { src.as_ptr().add((3 * stride_px + 7) * 4) };
+            // SAFETY: `tile_ptr` is valid for `th` rows of `tw * 4` bytes at stride `stride_px * 4`.
             let out = unsafe {
                 state
                     .compress_jpeg_strided_raw(
@@ -2368,7 +2370,9 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
             let canvas_cell = Mutex::new(vec![0x5Au8; dst_h * dst_stride_px * 4]);
             decomp.pool.execute(1, |state| {
                 let mut canvas = canvas_cell.lock().unwrap();
+                // SAFETY: `(2 + th <= dst_h)` and `(x_off + tw <= dst_stride_px)` keep `dst_ptr` in bounds.
                 let dst_ptr = unsafe { canvas.as_mut_ptr().add((2 * dst_stride_px + x_off) * 4) };
+                // SAFETY: `dst_ptr` is exclusively writable for `th` rows of `tw * 4` bytes at `dst_stride_px * 4`.
                 unsafe {
                     state
                         .decompress_jpeg_into_raw(
@@ -2481,6 +2485,7 @@ fn test_hybrid_strided_jpeg_corners_edges_and_alpha() {
             format,
         };
         let p = src.as_ptr();
+        // SAFETY: `src` is a live initialized frame slice for this encode call.
         let bp = unsafe { BufferPointer::new(&p, src.len()) };
 
         // 1. Stateless bounce path (`shadow_out = None`) produces baseline wire & pixels.
@@ -2580,6 +2585,7 @@ fn test_hybrid_strided_jpeg_corners_edges_and_alpha() {
                 }
             }
             let p2 = src2.as_ptr();
+            // SAFETY: `src2` is a live initialized frame slice for this incremental encode call.
             let bp2 = unsafe { BufferPointer::new(&p2, src2.len()) };
             let mut inc_stream = None;
             let res = filter_and_compress_incremental_streaming(
@@ -3875,6 +3881,7 @@ fn test_hybrid_l2_cache_hit_across_adaptive_quality_shifts() {
                      out: &mut [u8]|
      -> Vec<CompressedTile> {
         let p = src.as_ptr();
+        // SAFETY: `src` is a live initialized frame slice for this encode call.
         let bp = unsafe { BufferPointer::new(&p, src.len()) };
         let mut streamed = None;
         if full {

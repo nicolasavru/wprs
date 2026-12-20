@@ -234,6 +234,8 @@ const LAST3_TBL: [u8; 16] = [9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 
 /// before folding via `vpaddlq_u8` + `vaddvq_u16` (`31 * ROW_COST_CAP = 248 <= 255`).
 const COST_CHUNK_VECS: usize = (u8::MAX / ROW_COST_CAP) as usize;
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[inline]
 #[target_feature(enable = "neon")]
 fn abs_signed_u8(v: uint8x16_t) -> uint8x16_t {
@@ -245,6 +247,8 @@ fn abs_signed_u8(v: uint8x16_t) -> uint8x16_t {
 #[derive(Copy, Clone)]
 pub(super) struct Kernel(());
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[inline]
 #[target_feature(enable = "neon")]
 fn hash_strip_neon<const HAS_ALPHA: bool>(
@@ -519,6 +523,8 @@ impl RowDiffKernel for Kernel {
     fn fence_stream(self) {}
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
@@ -603,6 +609,8 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn subgreen_bgr3_to_bgra_impl<const CONST_ALPHA: bool, const ADD_BG: bool>(
@@ -704,6 +712,8 @@ fn subgreen_bgr3_to_bgra_impl<const CONST_ALPHA: bool, const ADD_BG: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
@@ -750,6 +760,8 @@ fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
     (s_none, s_sub)
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
@@ -819,6 +831,8 @@ fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]
     sums
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
@@ -843,6 +857,8 @@ fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
@@ -874,6 +890,8 @@ fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
@@ -935,6 +953,8 @@ fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
@@ -1006,6 +1026,8 @@ fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn row_up_subgreen_bgr3_to_bgra_impl<const CONST_ALPHA: bool, const WRITE_DEC: bool>(
@@ -1128,6 +1150,8 @@ fn row_up_subgreen_bgr3_to_bgra_impl<const CONST_ALPHA: bool, const WRITE_DEC: b
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
@@ -1153,6 +1177,8 @@ fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn merge_bgrx_alpha_row_impl<const CONST_ALPHA: bool>(
@@ -1228,6 +1254,8 @@ fn merge_bgrx_alpha_row_impl<const CONST_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn merge_bgrx_alpha_row_in_place_impl<const CONST_ALPHA: bool>(
@@ -1439,6 +1467,8 @@ impl AosKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
@@ -1502,6 +1532,8 @@ fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8])
     out_len
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn decode_palette_1bpp_row_impl(
@@ -1551,6 +1583,8 @@ fn decode_palette_1bpp_row_impl(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn decode_palette_2bpp_row_impl(
@@ -1626,6 +1660,8 @@ fn decode_palette_2bpp_row_impl(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn decode_palette_4bpp_row_impl(
@@ -2000,6 +2036,8 @@ impl PaletteKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[inline(always)]
 unsafe fn transpose4x4_u32_neon(r: &mut [uint32x4_t; 4]) {
     // SAFETY: NEON is mandatory on AArch64.
@@ -2027,6 +2065,8 @@ unsafe fn transpose4x4_u32_neon(r: &mut [uint32x4_t; 4]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[cold]
 #[inline(never)]
 unsafe fn load_16_tail_neon(src: &[u8], off: usize, rem_b: usize) -> uint8x16_t {
@@ -2036,6 +2076,9 @@ unsafe fn load_16_tail_neon(src: &[u8], off: usize, rem_b: usize) -> uint8x16_t 
     unsafe { vld1q_u8(tmp.as_ptr()) }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported, `len <= 144`, `src` is valid for
+/// `len` readable bytes, and `dst` is valid for `len` writable bytes.
 #[inline]
 unsafe fn copy_col_bytes_neon(src: *const u8, dst: *mut u8, len: usize) {
     // Loop-free overlapping stores keep LLVM's loop-idiom pass from turning
@@ -2100,6 +2143,9 @@ unsafe fn copy_col_bytes_neon(src: *const u8, dst: *mut u8, len: usize) {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported, `col_ptr` is valid for 160 writable
+/// bytes, and `start < col_b <= 144`.
 #[inline]
 unsafe fn zero_pad_col_neon(col_ptr: *mut u8, start: usize, col_b: usize, zero_u8: uint8x16_t) {
     // SAFETY: NEON is mandatory on AArch64; caller guarantees `col_ptr` is
@@ -2133,6 +2179,9 @@ unsafe fn zero_pad_col_neon(col_ptr: *mut u8, start: usize, col_b: usize, zero_u
     }
 }
 
+/// # Safety
+/// Caller must ensure `col_ptr` is valid for 160 writable bytes and
+/// `bh < pad_h <= 48`.
 #[inline]
 unsafe fn pad_col_3b_neon(col_ptr: *mut u8, bh: usize, pad_h: usize, pad_u32: u32) {
     // SAFETY: Caller guarantees `col_ptr` is writable for 160 bytes and `bh < pad_h <= 48`.
@@ -2669,6 +2718,8 @@ impl BandRepRowKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn ctx8_8x16_neon(gs: int16x8_t) -> int16x8_t {
@@ -2683,6 +2734,9 @@ fn ctx8_8x16_neon(gs: int16x8_t) -> int16x8_t {
     c
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU and `ptr` is valid
+/// for reading 8 contiguous bytes.
 #[target_feature(enable = "neon")]
 #[inline]
 fn load_i16x8_neon(ptr: *const u8, signed: bool) -> int16x8_t {
@@ -2695,12 +2749,16 @@ fn load_i16x8_neon(ptr: *const u8, signed: bool) -> int16x8_t {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn tbl8_from_16_neon(tbl: uint8x16_t, idx: uint8x8_t) -> uint8x8_t {
     vget_low_u8(vqtbl1q_u8(tbl, vcombine_u8(idx, idx)))
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn strip_rans_bgra_to_planes_neon(
@@ -2795,6 +2853,8 @@ fn strip_rans_bgra_to_planes_neon(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn compute_row_north_ctx8_neon(
@@ -2863,6 +2923,8 @@ fn compute_row_north_ctx8_neon(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn strip_rans_forward_med_and_ctx_neon(
@@ -2959,6 +3021,8 @@ fn strip_rans_forward_med_and_ctx_neon(
     esc_lens
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported and every lane of `sh` is `< 32`.
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn vshr_var_u32_neon(a: uint32x4_t, sh: uint32x4_t) -> uint32x4_t {
@@ -2985,6 +3049,11 @@ unsafe fn vshr_var_u32_neon(a: uint32x4_t, sh: uint32x4_t) -> uint32x4_t {
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported, `cp` and `sp` are valid for 4
+/// readable bytes (`ctx < 8`, `sym < 32`), `enc_rcp` and `enc_fs` each point
+/// to 256 initialized `u32`s, and `*rp_ptr` has at least 4 writable `u16`
+/// elements preceding it.
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn rans4_enc_step_neon(
@@ -3039,6 +3108,8 @@ unsafe fn rans4_enc_step_neon(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn strip_rans_encode_32way_neon(
@@ -3106,6 +3177,8 @@ fn strip_rans_encode_32way_neon(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[cold]
 #[target_feature(enable = "neon")]
 #[inline(never)]
@@ -3137,6 +3210,9 @@ fn rans4_dec_refill_tail_neon(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported and `ctx4` is valid for 4 readable
+/// bytes each in `0..8`.
 #[target_feature(enable = "neon")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -3189,6 +3265,8 @@ unsafe fn rans4_dec_step_neon(
     }
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn strip_rans_decode_channels_neon(
@@ -3397,6 +3475,8 @@ fn strip_rans_decode_channels_neon(
     verify_decode_eos(gpos, group_streams, esc_pos, esc_stream, flat_st)
 }
 
+/// # Safety
+/// Caller must ensure NEON is supported on the current CPU.
 #[target_feature(enable = "neon")]
 #[inline]
 fn strip_rans_planes_to_bgra_neon(

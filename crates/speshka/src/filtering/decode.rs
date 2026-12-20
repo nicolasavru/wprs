@@ -236,6 +236,10 @@ pub(super) fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// When `STREAM` is `true`, every row of `dst` must be aligned to
+/// `K::STREAM_ALIGN` and the caller must issue `K::stream_fence()` before any
+/// subsequent read of the written rows.
 #[cfg(any(feature = "jpeg", feature = "pure-rust-decode"))]
 #[inline(always)]
 unsafe fn decode_jpeg_alpha_rows_with<K: AosKernel, const STREAM: bool, const CONST_ALPHA: bool>(
