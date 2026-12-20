@@ -5657,6 +5657,34 @@ impl RemoteApp {
         self.state.syncobj_manager.is_some()
     }
 
+    pub fn get_syncobj_surface(&self, surface: &WlSurface) -> WpLinuxDrmSyncobjSurfaceV1 {
+        let mgr = self
+            .state
+            .syncobj_manager
+            .as_ref()
+            .expect("Remote app has not bound wp_linux_drm_syncobj_manager_v1.");
+        let sync_surf = mgr.get_surface(surface, &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush wp_linux_drm_syncobj_manager_v1.get_surface.");
+        sync_surf
+    }
+
+    pub fn import_mock_syncobj_timeline(&self) -> (WpLinuxDrmSyncobjTimelineV1, OwnedFd) {
+        let mgr = self
+            .state
+            .syncobj_manager
+            .as_ref()
+            .expect("Remote app has not bound wp_linux_drm_syncobj_manager_v1.");
+        let fd = memfd::memfd_create(c"wprs-e2e-syncobj", MFdFlags::MFD_CLOEXEC)
+            .expect("memfd_create for e2e mock syncobj timeline failed.");
+        let timeline = mgr.import_timeline(fd.as_fd(), &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush wp_linux_drm_syncobj_manager_v1.import_timeline.");
+        (timeline, fd)
+    }
+
     pub fn subscribe_dmabuf_surface_feedback(
         &self,
         surface: &WlSurface,
