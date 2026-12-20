@@ -50,6 +50,7 @@ use wprs_protocol::serialization::VideoColorSpace;
 use wprs_protocol::serialization::geometry::Rectangle;
 use wprs_protocol::serialization::wayland::BufferFormat;
 use wprs_protocol::serialization::wayland::BufferMetadata;
+use wprs_protocol::serialization::wayland::HdrToneMapMode;
 use wprs_protocol::serialization::wayland::WlSurfaceId;
 
 use crate::server::dmabuf::DmabufReadRect;
@@ -76,6 +77,9 @@ use crate::server::vulkan::abi::BGRA_TO_NV12_FLAG_Y_INVERT;
 use crate::server::vulkan::abi::BgraToNv12PushConstants;
 use crate::server::vulkan::abi::CoarseMePushConstants;
 use crate::server::vulkan::abi::CopyRectShiftPushConstants;
+use crate::server::vulkan::abi::DIFF_COLOR_MODE_LINEAR_SCRGB;
+use crate::server::vulkan::abi::DIFF_COLOR_MODE_PQ_BT2020;
+use crate::server::vulkan::abi::DIFF_COLOR_MODE_SDR;
 use crate::server::vulkan::abi::DIFF_FLAG_CACHE_MIRROR_ENABLED;
 use crate::server::vulkan::abi::DIFF_FLAG_CACHE_REQUIRE_LOSSLESS;
 use crate::server::vulkan::abi::DIFF_FLAG_DITHER_10BIT;
@@ -426,6 +430,7 @@ pub(crate) struct VkFourccInfo {
     pub(crate) vk_format: vk::Format,
     pub(crate) has_alpha: bool,
     pub(crate) is_10bit: bool,
+    pub(crate) is_fp16: bool,
     pub(crate) is_nv12: bool,
 }
 
@@ -435,72 +440,97 @@ impl fmt::Debug for VkFourccInfo {
             .field("vk_format_raw", &self.vk_format.as_raw())
             .field("has_alpha", &self.has_alpha)
             .field("is_10bit", &self.is_10bit)
+            .field("is_fp16", &self.is_fp16)
             .field("is_nv12", &self.is_nv12)
             .finish()
     }
 }
 
 /// Maps a DRM `Fourcc` supported by our direct Vulkan compute and video encode
-/// pipelines (strictly via `SAMPLED` `sampler2D` for RGB/10-bit, avoiding
+/// pipelines (strictly via `SAMPLED` `sampler2D` for RGB/10-bit/FP16, avoiding
 /// NVIDIA's `A2R10G10B10` storage-image R/B swap, plus semi-planar `NV12`
 /// `G8_B8R8_2PLANE_420_UNORM` for `20.7.A` zero-copy video import).
 ///
-/// Supports the 4 8-bit RGB formats, 4 10-bit RGB formats, and `NV12`;
-/// excludes FP16, `P010`, `R8`, and `RG88`.
+/// Supports the 4 8-bit RGB formats, 4 10-bit RGB formats, 2 FP16 RGB formats
+/// (`ABGR16161616F`/`XBGR16161616F` with `CM5` compute tone-mapping), and
+/// `NV12`; excludes `P010`, `R8`, and `RG88`.
 pub(crate) fn vk_format_for_fourcc(fourcc: Fourcc) -> Option<VkFourccInfo> {
     match fourcc {
         Fourcc::Argb8888 => Some(VkFourccInfo {
             vk_format: vk::Format::B8G8R8A8_UNORM,
             has_alpha: true,
             is_10bit: false,
+            is_fp16: false,
             is_nv12: false,
         }),
         Fourcc::Xrgb8888 => Some(VkFourccInfo {
             vk_format: vk::Format::B8G8R8A8_UNORM,
             has_alpha: false,
             is_10bit: false,
+            is_fp16: false,
             is_nv12: false,
         }),
         Fourcc::Abgr8888 => Some(VkFourccInfo {
             vk_format: vk::Format::R8G8B8A8_UNORM,
             has_alpha: true,
             is_10bit: false,
+            is_fp16: false,
             is_nv12: false,
         }),
         Fourcc::Xbgr8888 => Some(VkFourccInfo {
             vk_format: vk::Format::R8G8B8A8_UNORM,
             has_alpha: false,
             is_10bit: false,
+            is_fp16: false,
             is_nv12: false,
         }),
         Fourcc::Argb2101010 => Some(VkFourccInfo {
             vk_format: vk::Format::A2R10G10B10_UNORM_PACK32,
             has_alpha: true,
             is_10bit: true,
+            is_fp16: false,
             is_nv12: false,
         }),
         Fourcc::Xrgb2101010 => Some(VkFourccInfo {
             vk_format: vk::Format::A2R10G10B10_UNORM_PACK32,
             has_alpha: false,
             is_10bit: true,
+            is_fp16: false,
             is_nv12: false,
         }),
         Fourcc::Abgr2101010 => Some(VkFourccInfo {
             vk_format: vk::Format::A2B10G10R10_UNORM_PACK32,
             has_alpha: true,
             is_10bit: true,
+            is_fp16: false,
             is_nv12: false,
         }),
         Fourcc::Xbgr2101010 => Some(VkFourccInfo {
             vk_format: vk::Format::A2B10G10R10_UNORM_PACK32,
             has_alpha: false,
             is_10bit: true,
+            is_fp16: false,
+            is_nv12: false,
+        }),
+        Fourcc::Abgr16161616f => Some(VkFourccInfo {
+            vk_format: vk::Format::R16G16B16A16_SFLOAT,
+            has_alpha: true,
+            is_10bit: false,
+            is_fp16: true,
+            is_nv12: false,
+        }),
+        Fourcc::Xbgr16161616f => Some(VkFourccInfo {
+            vk_format: vk::Format::R16G16B16A16_SFLOAT,
+            has_alpha: false,
+            is_10bit: false,
+            is_fp16: true,
             is_nv12: false,
         }),
         Fourcc::Nv12 => Some(VkFourccInfo {
             vk_format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
             has_alpha: false,
             is_10bit: false,
+            is_fp16: false,
             is_nv12: true,
         }),
         _ => None,
@@ -1125,6 +1155,7 @@ struct SurfaceShadowImage {
     generation: u64,
     layout: vk::ImageLayout,
     initialized: bool,
+    last_hdr_mode: HdrToneMapMode,
     last_motion: Option<(i32, i32)>,
 }
 
@@ -1148,6 +1179,7 @@ impl SurfaceShadowImage {
             generation,
             layout: vk::ImageLayout::UNDEFINED,
             initialized: false,
+            last_hdr_mode: HdrToneMapMode::Sdr,
             last_motion: None,
         };
 
@@ -1382,6 +1414,7 @@ struct ImportedDmabufImage {
     height: u32,
     y_inverted: bool,
     is_10bit: bool,
+    is_fp16: bool,
     is_nv12: bool,
     supports_video_encode_src: bool,
     supports_transfer_src: bool,
@@ -1397,6 +1430,7 @@ struct ImportedDmabufHandles {
     height: u32,
     y_inverted: bool,
     is_10bit: bool,
+    is_fp16: bool,
     is_nv12: bool,
     supports_video_encode_src: bool,
     supports_transfer_src: bool,
@@ -1413,6 +1447,7 @@ impl ImportedDmabufImage {
             height: self.height,
             y_inverted: self.y_inverted,
             is_10bit: self.is_10bit,
+            is_fp16: self.is_fp16,
             is_nv12: self.is_nv12,
             supports_video_encode_src: self.supports_video_encode_src,
             supports_transfer_src: self.supports_transfer_src,
@@ -1766,6 +1801,7 @@ fn import_dmabuf_vk_image(
         height,
         y_inverted: dmabuf.y_inverted(),
         is_10bit: fourcc_info.is_10bit,
+        is_fp16: fourcc_info.is_fp16,
         is_nv12: fourcc_info.is_nv12,
         supports_video_encode_src: caps.supports_video_encode_src,
         supports_transfer_src: caps.supports_transfer_src,
@@ -3251,6 +3287,7 @@ impl VulkanComputeEngine {
         format: BufferFormat,
         y_inverted: bool,
         dither_10bit: bool,
+        hdr_mode: HdrToneMapMode,
         force_full: bool,
         damage_rects: Option<&[Rectangle<i32>]>,
         acquire_sync_fd: &mut Option<OwnedFd>,
@@ -3293,7 +3330,8 @@ impl VulkanComputeEngine {
             .shadows
             .get(&surface_id)
             .expect("ensure_surface_shadow populated surface");
-        let effective_force_full = force_full || !shadow.initialized;
+        let effective_force_full =
+            force_full || !shadow.initialized || shadow.last_hdr_mode != hdr_mode;
         let shadow_image = shadow.image;
         let shadow_view = shadow.r32ui_view;
         let shadow_old_layout = shadow.layout;
@@ -3305,7 +3343,7 @@ impl VulkanComputeEngine {
             shadow.last_motion
         };
 
-        let me_plan = if is_diff_only {
+        let me_plan = if is_diff_only || hdr_mode != HdrToneMapMode::Sdr {
             None
         } else {
             plan_coarse_me_grid(width, height).filter(|_| shadow_prev_luma_buf.is_some())
@@ -3588,6 +3626,15 @@ impl VulkanComputeEngine {
             .context(loc!(), "staging_cap_bytes exceeds u32.")
             .map_err(pre_err)?;
         let hash_key = self.vram_cache_key.words();
+        let (src_color_mode, sdr_white_nits) = match hdr_mode {
+            HdrToneMapMode::Sdr => (DIFF_COLOR_MODE_SDR, 203.0_f32),
+            HdrToneMapMode::PqBt2020 { sdr_white_nits } => {
+                (DIFF_COLOR_MODE_PQ_BT2020, sdr_white_nits as f32)
+            },
+            HdrToneMapMode::LinearScRgb { sdr_white_nits } => {
+                (DIFF_COLOR_MODE_LINEAR_SCRGB, sdr_white_nits as f32)
+            },
+        };
         let diff_pc = DiffScanPushConstants {
             width,
             height,
@@ -3601,6 +3648,10 @@ impl VulkanComputeEngine {
             hash_key1: hash_key[1],
             hash_key2: hash_key[2],
             hash_key3: hash_key[3],
+            src_color_mode,
+            sdr_white_nits_bits: sdr_white_nits.to_bits(),
+            reserved0: 0,
+            reserved1: 0,
         };
         let pack_pc = PackPushConstants {
             flags,
@@ -4152,6 +4203,7 @@ impl VulkanComputeEngine {
                 .expect("surface shadow exists");
             shadow_mut.layout = vk::ImageLayout::GENERAL;
             shadow_mut.initialized = true;
+            shadow_mut.last_hdr_mode = hdr_mode;
         }
 
         // SAFETY: `self.ctx.fence` signaled above and `post_barriers` flushed
@@ -4279,6 +4331,7 @@ impl VulkanComputeEngine {
         format: BufferFormat,
         y_inverted: bool,
         dither_10bit: bool,
+        hdr_mode: HdrToneMapMode,
         force_full: bool,
         damage_rects: Option<&[Rectangle<i32>]>,
         acquire_sync_fd: &mut Option<OwnedFd>,
@@ -4299,6 +4352,7 @@ impl VulkanComputeEngine {
             format,
             y_inverted,
             dither_10bit,
+            hdr_mode,
             force_full,
             damage_rects,
             acquire_sync_fd,
@@ -4999,6 +5053,7 @@ impl VulkanComputeEngine {
         dmabuf: &Dmabuf,
         format: BufferFormat,
         nv12_color: Option<Nv12ColorRepresentation>,
+        hdr_mode: HdrToneMapMode,
         force_full: bool,
         damage_rects: Option<&[Rectangle<i32>]>,
         acquire_sync_fd: &mut Option<OwnedFd>,
@@ -5028,6 +5083,7 @@ impl VulkanComputeEngine {
                     format,
                     false,
                     false,
+                    HdrToneMapMode::Sdr,
                     force_full,
                     damage_rects,
                     &mut no_acq,
@@ -5056,6 +5112,7 @@ impl VulkanComputeEngine {
             format,
             handles.y_inverted,
             handles.is_10bit,
+            hdr_mode,
             force_full,
             damage_rects,
             acquire_sync_fd,
@@ -5086,6 +5143,7 @@ impl VulkanComputeEngine {
         dmabuf: &Dmabuf,
         format: BufferFormat,
         nv12_color: Option<Nv12ColorRepresentation>,
+        hdr_mode: HdrToneMapMode,
         force_full: bool,
         damage_rects: Option<&[Rectangle<i32>]>,
         acquire_sync_fd: &mut Option<OwnedFd>,
@@ -5225,6 +5283,7 @@ impl VulkanComputeEngine {
                     format,
                     false,
                     false,
+                    HdrToneMapMode::Sdr,
                     true,
                     None,
                     &mut no_acq,
@@ -5250,11 +5309,17 @@ impl VulkanComputeEngine {
             };
         }
 
-        // Path B (`F11`): direct full-surface opaque GPU encode skipping
+        // Path B (`F11`): direct full-surface opaque SDR GPU encode skipping
         // `diff_and_scan.spv` and Fence #1 completely while emitting the
         // `68.7.A` `r8i` text-edge delta-QP map in the same `bgra_to_nv12.spv`
-        // dispatch.
-        if !handles.is_nv12 && covers_full_surface && !format.has_alpha() {
+        // dispatch. HDR/FP16 surfaces bypass Path B so `diff_and_scan.spv`
+        // tone-maps them to 8-bit sRGB in `shadow_img` first (`CM5`).
+        if !handles.is_nv12
+            && !handles.is_fp16
+            && hdr_mode == HdrToneMapMode::Sdr
+            && covers_full_surface
+            && !format.has_alpha()
+        {
             let session_key = VideoEncoderSessionKey {
                 codec: req.codec,
                 encoded_width: req.encoded_width,
@@ -5358,6 +5423,7 @@ impl VulkanComputeEngine {
                 format,
                 handles.y_inverted,
                 handles.is_10bit,
+                hdr_mode,
                 true,
                 None,
                 acquire_sync_fd,
@@ -5415,6 +5481,7 @@ impl VulkanComputeEngine {
                 format,
                 y_inverted,
                 dither_10bit,
+                HdrToneMapMode::Sdr,
                 force_full,
                 damage_rects,
                 &mut no_acq,
@@ -5439,6 +5506,7 @@ impl VulkanComputeEngine {
                 format,
                 y_inverted,
                 dither_10bit,
+                hdr_mode,
                 force_full,
                 damage_rects,
                 acquire_sync_fd,
@@ -7016,10 +7084,56 @@ impl VulkanComputeEngine {
         require_lossless: bool,
         recycled_packed_buf: &mut Vec<u8>,
     ) -> Result<VulkanFrameOutcome> {
+        self.process_cpu_pixels_with_vk_format_and_hdr_for_test(
+            surface_id,
+            generation,
+            width,
+            height,
+            pixels,
+            vk_format,
+            dither_10bit,
+            HdrToneMapMode::Sdr,
+            format,
+            y_inverted,
+            force_full,
+            damage_rects,
+            override_use_cached_copy,
+            signal_acquire_semaphore_first,
+            require_lossless,
+            recycled_packed_buf,
+        )
+    }
+
+    #[cfg(all(test, not(miri)))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_cpu_pixels_with_vk_format_and_hdr_for_test(
+        &mut self,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        vk_format: vk::Format,
+        dither_10bit: bool,
+        hdr_mode: HdrToneMapMode,
+        format: BufferFormat,
+        y_inverted: bool,
+        force_full: bool,
+        damage_rects: Option<&[Rectangle<i32>]>,
+        override_use_cached_copy: Option<bool>,
+        signal_acquire_semaphore_first: bool,
+        require_lossless: bool,
+        recycled_packed_buf: &mut Vec<u8>,
+    ) -> Result<VulkanFrameOutcome> {
+        let bpp = if vk_format == vk::Format::R16G16B16A16_SFLOAT {
+            8usize
+        } else {
+            4usize
+        };
         assert_eq!(
             pixels.len(),
-            (width as usize) * (height as usize) * 4,
-            "test pixel slice must match tightly packed width * height * 4"
+            (width as usize) * (height as usize) * bpp,
+            "test pixel slice must match tightly packed width * height * {bpp}"
         );
         if self.poisoned {
             bail!("Vulkan compute engine is poisoned.");
@@ -7239,6 +7353,7 @@ impl VulkanComputeEngine {
                 format,
                 y_inverted,
                 dither_10bit,
+                hdr_mode,
                 force_full,
                 damage_rects,
                 &mut no_acquire,

@@ -35,6 +35,7 @@ import { AvSyncController } from "../src/av_sync.js";
 import {
   av1CodecStringForSize,
   av1CodecStringFromObu,
+  detectDisplayP3Support,
   h264CodecStringForSize,
   h264CodecStringFromAnnexB,
   h265CodecStringForSize,
@@ -58,6 +59,7 @@ import { buildXkbKeymapString } from "../src/keymaps.js";
 import {
   computeVideoSubRectUvs,
   packDirtyRectBgra256,
+  selectCanvasColorSpace,
   shouldCollapseDirtyUpload,
 } from "../src/renderer.js";
 import {
@@ -1044,6 +1046,55 @@ test("H.264/H.265 WebCodecs Annex-B codec strings, sRGB colorSpace, and decoder 
       delete (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk;
     } else {
       (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = prevChunk;
+    }
+  }
+});
+
+test("Display-P3 SDR canvas color-space selection and capability detection (CM4)", () => {
+  const srgbLayer = {
+    client_id: "1",
+    surface_id: "10",
+    x: 0,
+    y: 0,
+    width: 800,
+    height: 600,
+    buf_width: 800,
+    buf_height: 600,
+    opaque: true,
+    alpha_multiplier: 1,
+    is_popup: false,
+    u0: 0,
+    v0: 0,
+    u1: 1,
+    v1: 1,
+    transform: 0,
+    color_space: "srgb" as const,
+  };
+  const p3Layer = {
+    ...srgbLayer,
+    surface_id: "20",
+    color_space: "display-p3" as const,
+  };
+
+  assert.equal(selectCanvasColorSpace([srgbLayer], true), "srgb");
+  assert.equal(selectCanvasColorSpace([p3Layer], false), "srgb");
+  assert.equal(selectCanvasColorSpace([srgbLayer, p3Layer], true), "display-p3");
+  assert.equal(selectCanvasColorSpace([], true), "srgb");
+
+  // In Node without `globalThis.matchMedia`, `detectDisplayP3Support()` safely returns false.
+  assert.equal(detectDisplayP3Support(), false);
+
+  const prevMatchMedia = (globalThis as { matchMedia?: unknown }).matchMedia;
+  (globalThis as { matchMedia?: unknown }).matchMedia = (query: string) => ({
+    matches: query === "(color-gamut: p3)",
+  });
+  try {
+    assert.equal(detectDisplayP3Support(), true);
+  } finally {
+    if (prevMatchMedia === undefined) {
+      delete (globalThis as { matchMedia?: unknown }).matchMedia;
+    } else {
+      (globalThis as { matchMedia?: unknown }).matchMedia = prevMatchMedia;
     }
   }
 });

@@ -532,9 +532,14 @@ async function handleRendererContextLost(previousBackend: "webgpu" | "webgl2"): 
       renderer = null;
     }
     const preferWebGpu = previousBackend !== "webgpu" && (capabilities?.webgpu ?? false);
-    const next = await createDisplayRenderer(elCanvas, preferWebGpu, () => {
-      void handleRendererContextLost(next.backend);
-    });
+    const next = await createDisplayRenderer(
+      elCanvas,
+      preferWebGpu,
+      () => {
+        void handleRendererContextLost(next.backend);
+      },
+      capabilities?.displayP3 ?? false,
+    );
     renderer = next;
     renderer.resize(stageWidth, stageHeight, stageDpr, stagePhysWidth, stagePhysHeight);
 
@@ -741,6 +746,7 @@ function buildClientConfig(multiLane: boolean): WebClientConfig {
     multi_lane: multiLane,
     vram_l1_enabled: vramL1,
     vram_wgsl_enabled: vramWgsl,
+    display_p3_supported: caps?.displayP3 ?? false,
   };
 }
 
@@ -1082,9 +1088,14 @@ async function connectDisplay(): Promise<void> {
   }
   const caps = capabilities;
   if (!renderer) {
-    const created = await createDisplayRenderer(elCanvas, caps?.webgpu ?? false, () => {
-      void handleRendererContextLost(created.backend);
-    });
+    const created = await createDisplayRenderer(
+      elCanvas,
+      caps?.webgpu ?? false,
+      () => {
+        void handleRendererContextLost(created.backend);
+      },
+      caps?.displayP3 ?? false,
+    );
     renderer = created;
   }
   measureStageNow();

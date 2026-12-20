@@ -1629,6 +1629,94 @@ fn test_cm1_f12_gles_dmabuf_format_allowlist() {
 }
 
 #[test]
+fn test_cm5_fp16_gles_exclusion_vs_vulkan_inclusion_and_hdr_mode_resolution() {
+    use wprs_protocol::serialization::wayland::ColorLuminances;
+    use wprs_protocol::serialization::wayland::ColorPrimariesNamed;
+    use wprs_protocol::serialization::wayland::ColorPrimariesSpec;
+    use wprs_protocol::serialization::wayland::ColorRenderIntent;
+    use wprs_protocol::serialization::wayland::ColorTransferFunctionNamed;
+    use wprs_protocol::serialization::wayland::ColorTransferFunctionSpec;
+    use wprs_protocol::serialization::wayland::HdrToneMapMode;
+    use wprs_protocol::serialization::wayland::ParametricImageDescription;
+    use wprs_protocol::serialization::wayland::SurfaceColorDescription;
+
+    // `59.1.A`: GLES-only hosts MUST exclude FP16 even after `CM5`.
+    assert!(is_fp16_rgb_fourcc(Fourcc::Abgr16161616f));
+    assert!(is_fp16_rgb_fourcc(Fourcc::Xbgr16161616f));
+    assert!(!is_gles_dmabuf_format_allowed(Fourcc::Abgr16161616f));
+    assert!(!is_gles_dmabuf_format_allowed(Fourcc::Xbgr16161616f));
+
+    // Untagged FP16 defaults to linear scRGB (80 nits SDR white) so apps using
+    // FP16 surfaces without `wp_color_management_v1` still tone-map cleanly.
+    assert_eq!(
+        resolve_dmabuf_hdr_tone_map_mode(None, Fourcc::Abgr16161616f),
+        HdrToneMapMode::LinearScRgb { sdr_white_nits: 80 }
+    );
+    // Untagged 8-bit / 10-bit stays SDR.
+    assert_eq!(
+        resolve_dmabuf_hdr_tone_map_mode(None, Fourcc::Argb8888),
+        HdrToneMapMode::Sdr
+    );
+    assert_eq!(
+        resolve_dmabuf_hdr_tone_map_mode(None, Fourcc::Abgr2101010),
+        HdrToneMapMode::Sdr
+    );
+
+    // Explicit `windows_scrgb`, `windows_bt2100`, and parametric PQ/ExtLinear.
+    let scrgb = SurfaceColorDescription {
+        image_description: ParametricImageDescription::WindowsScRgb,
+        render_intent: ColorRenderIntent::Perceptual,
+    };
+    assert_eq!(
+        resolve_dmabuf_hdr_tone_map_mode(Some(&scrgb), Fourcc::Abgr16161616f),
+        HdrToneMapMode::LinearScRgb { sdr_white_nits: 80 }
+    );
+    let bt2100 = SurfaceColorDescription {
+        image_description: ParametricImageDescription::WindowsBt2100,
+        render_intent: ColorRenderIntent::Perceptual,
+    };
+    assert_eq!(
+        resolve_dmabuf_hdr_tone_map_mode(Some(&bt2100), Fourcc::Abgr2101010),
+        HdrToneMapMode::PqBt2020 {
+            sdr_white_nits: 203
+        }
+    );
+    let custom_pq = SurfaceColorDescription {
+        image_description: ParametricImageDescription::Parametric {
+            primaries: ColorPrimariesSpec::Named(ColorPrimariesNamed::Bt2020),
+            transfer_function: ColorTransferFunctionSpec::Named(
+                ColorTransferFunctionNamed::St2084Pq,
+            ),
+            luminances: Some(ColorLuminances {
+                min_lum: 50,
+                max_lum: 1000,
+                reference_lum: 250,
+            }),
+            mastering_primaries: None,
+            mastering_luminance: None,
+            max_cll: None,
+            max_fall: None,
+        },
+        render_intent: ColorRenderIntent::Perceptual,
+    };
+    assert_eq!(
+        resolve_dmabuf_hdr_tone_map_mode(Some(&custom_pq), Fourcc::Abgr2101010),
+        HdrToneMapMode::PqBt2020 {
+            sdr_white_nits: 250
+        }
+    );
+    // Display-P3 SDR stays `HdrToneMapMode::Sdr` (no HDR tone compression!).
+    let p3 = SurfaceColorDescription {
+        image_description: ParametricImageDescription::display_p3_sdr(),
+        render_intent: ColorRenderIntent::Relative,
+    };
+    assert_eq!(
+        resolve_dmabuf_hdr_tone_map_mode(Some(&p3), Fourcc::Argb8888),
+        HdrToneMapMode::Sdr
+    );
+}
+
+#[test]
 fn test_k4_readback_buffer_recycler_and_in_place_backing_reuse() {
     let recycler = ReadbackBufferRecycler::new();
     let t0 = Instant::now();

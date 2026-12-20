@@ -30,6 +30,8 @@ use wprs_protocol::serialization::geometry::Rectangle;
 use wprs_protocol::serialization::wayland::BufferFormat;
 use wprs_protocol::serialization::wayland::BufferMetadata;
 #[cfg(not(miri))]
+use wprs_protocol::serialization::wayland::HdrToneMapMode;
+#[cfg(not(miri))]
 use wprs_protocol::serialization::wayland::WlSurfaceId;
 
 use crate::server::dmabuf::DmabufCpuBacking;
@@ -293,7 +295,7 @@ fn try_lavapipe_engine() -> Option<VulkanComputeEngine> {
 
 #[test]
 fn test_shader_abi_layouts_and_bytemuck_roundtrip() {
-    assert_eq!(mem::size_of::<DiffScanPushConstants>(), 48);
+    assert_eq!(mem::size_of::<DiffScanPushConstants>(), 64);
     assert_eq!(mem::size_of::<PackPushConstants>(), 16);
     assert_eq!(mem::size_of::<IndirectDispatchHeader>(), 16);
     assert_eq!(mem::size_of::<DamageRectGpu>(), 16);
@@ -614,6 +616,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::B8G8R8A8_UNORM,
             has_alpha: true,
             is_10bit: false,
+            is_fp16: false,
             is_nv12: false,
         })
     );
@@ -623,6 +626,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::B8G8R8A8_UNORM,
             has_alpha: false,
             is_10bit: false,
+            is_fp16: false,
             is_nv12: false,
         })
     );
@@ -632,6 +636,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::R8G8B8A8_UNORM,
             has_alpha: true,
             is_10bit: false,
+            is_fp16: false,
             is_nv12: false,
         })
     );
@@ -641,6 +646,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::R8G8B8A8_UNORM,
             has_alpha: false,
             is_10bit: false,
+            is_fp16: false,
             is_nv12: false,
         })
     );
@@ -650,6 +656,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::A2R10G10B10_UNORM_PACK32,
             has_alpha: true,
             is_10bit: true,
+            is_fp16: false,
             is_nv12: false,
         })
     );
@@ -659,6 +666,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::A2R10G10B10_UNORM_PACK32,
             has_alpha: false,
             is_10bit: true,
+            is_fp16: false,
             is_nv12: false,
         })
     );
@@ -668,6 +676,7 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::A2B10G10R10_UNORM_PACK32,
             has_alpha: true,
             is_10bit: true,
+            is_fp16: false,
             is_nv12: false,
         })
     );
@@ -677,6 +686,27 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::A2B10G10R10_UNORM_PACK32,
             has_alpha: false,
             is_10bit: true,
+            is_fp16: false,
+            is_nv12: false,
+        })
+    );
+    assert_eq!(
+        vk_format_for_fourcc(Fourcc::Abgr16161616f),
+        Some(VkFourccInfo {
+            vk_format: vk::Format::R16G16B16A16_SFLOAT,
+            has_alpha: true,
+            is_10bit: false,
+            is_fp16: true,
+            is_nv12: false,
+        })
+    );
+    assert_eq!(
+        vk_format_for_fourcc(Fourcc::Xbgr16161616f),
+        Some(VkFourccInfo {
+            vk_format: vk::Format::R16G16B16A16_SFLOAT,
+            has_alpha: false,
+            is_10bit: false,
+            is_fp16: true,
             is_nv12: false,
         })
     );
@@ -686,18 +716,13 @@ fn test_vk_format_for_fourcc_8bit_and_10bit_allowlist() {
             vk_format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
             has_alpha: false,
             is_10bit: false,
+            is_fp16: false,
             is_nv12: true,
         })
     );
 
-    // FP16, P010, R8, RG88 remain explicitly excluded (`CM1`).
-    for excluded in [
-        Fourcc::Abgr16161616f,
-        Fourcc::Xbgr16161616f,
-        Fourcc::P010,
-        Fourcc::R8,
-        Fourcc::Rg88,
-    ] {
+    // P010, R8, RG88 remain explicitly excluded.
+    for excluded in [Fourcc::P010, Fourcc::R8, Fourcc::Rg88] {
         assert_eq!(vk_format_for_fourcc(excluded), None);
     }
 }
@@ -722,6 +747,10 @@ fn test_filter_vulkan_dmabuf_formats_allowlist() {
             modifier: Modifier::Linear,
         },
         Format {
+            code: Fourcc::Xbgr16161616f,
+            modifier: Modifier::Invalid,
+        },
+        Format {
             code: Fourcc::P010,
             modifier: Modifier::Linear,
         },
@@ -737,7 +766,7 @@ fn test_filter_vulkan_dmabuf_formats_allowlist() {
     .into_iter()
     .collect();
 
-    // Only allow `Linear` modifier for 10-bit on Vulkan.
+    // Only allow `Linear` modifier for 10-bit and FP16 on Vulkan (`CM5`).
     let filtered =
         filter_vulkan_dmabuf_formats(&raw, |_fourcc, modifier| modifier == Modifier::Linear);
     assert!(filtered.contains(&Format {
@@ -752,9 +781,13 @@ fn test_filter_vulkan_dmabuf_formats_allowlist() {
         code: Fourcc::Xrgb2101010,
         modifier: Modifier::Invalid,
     }));
-    assert!(!filtered.contains(&Format {
+    assert!(filtered.contains(&Format {
         code: Fourcc::Abgr16161616f,
         modifier: Modifier::Linear,
+    }));
+    assert!(!filtered.contains(&Format {
+        code: Fourcc::Xbgr16161616f,
+        modifier: Modifier::Invalid,
     }));
     assert!(!filtered.contains(&Format {
         code: Fourcc::P010,
@@ -5801,5 +5834,332 @@ fn test_lavapipe_bgra_to_nv12_sharp_yuv_colored_text_evaluation() {
     assert!(sharp_lin_light > box_lin_light + 0.5);
     assert!(sharp_ly_dark < box_ly_dark * 0.4);
     assert!(sharp_ly_light < box_ly_light * 0.5);
+    engine.context().assert_no_validation_errors();
+}
+
+#[cfg(not(miri))]
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        if frac == 0 {
+            return sign | 0x7C00; // +-Inf
+        }
+        return sign | 0x7E00 | ((frac >> 13) as u16).max(1); // NaN
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 0x1F {
+        return sign | 0x7C00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let shifted = (frac | 0x0080_0000) >> (14 - half_exp);
+        return sign | (shifted as u16);
+    }
+    let rounded = (frac + 0x0000_1000) >> 13;
+    if rounded >= 0x0400 {
+        return sign | (((half_exp + 1) as u16) << 10);
+    }
+    sign | ((half_exp as u16) << 10) | (rounded as u16)
+}
+
+#[cfg(not(miri))]
+fn encode_fp16_rgba_pixel(r: f32, g: f32, b: f32, a: f32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    for (i, ch) in [r, g, b, a].into_iter().enumerate() {
+        out[i * 2..i * 2 + 2].copy_from_slice(&f32_to_f16_bits(ch).to_le_bytes());
+    }
+    out
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_lavapipe_hdr_fp16_scrgb_and_pq_bt2020_tone_mapping_bounds_monotonicity_and_nan_safety() {
+    let Some(mut engine) = try_lavapipe_engine() else {
+        return;
+    };
+
+    // 128x128 FP16 `R16G16B16A16_SFLOAT` surface split into 16 vertical bands
+    // (8px wide each) so we can verify exact monotonic tone-mapping output and
+    // NaN/Inf/negative sanitization under live Mesa Lavapipe + Validation + SyncVal.
+    let (w, h) = (128u32, 128u32);
+    let meta_argb = BufferMetadata {
+        width: w as i32,
+        height: h as i32,
+        stride: (w * 4) as i32,
+        format: BufferFormat::Argb8888,
+    };
+
+    // --- 1. Linear scRGB FP16 (`sdr_white_nits = 80.0`) ---
+    let scrgb_bands: [(&str, [f32; 4]); 12] = [
+        ("neg", [-0.1, -0.1, -0.1, 1.0]),
+        ("nan", [f32::NAN, f32::NAN, f32::NAN, f32::NAN]),
+        (
+            "neg_inf",
+            [
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                -1.0,
+            ],
+        ),
+        ("zero", [0.0, 0.0, 0.0, 1.0]),
+        ("mid_gray_0214", [0.214, 0.214, 0.214, 1.0]),
+        ("knee_065", [0.65, 0.65, 0.65, 1.0]),
+        ("sdr_100", [1.0, 1.0, 1.0, 1.0]),
+        ("hdr_203nits", [2.5375, 2.5375, 2.5375, 1.0]),
+        ("hdr_1000nits", [12.5, 12.5, 12.5, 1.0]),
+        ("hdr_10000nits", [125.0, 125.0, 125.0, 1.0]),
+        (
+            "pos_inf",
+            [f32::INFINITY, f32::INFINITY, f32::INFINITY, 2.0],
+        ),
+        ("half_alpha", [0.214, 0.214, 0.214, 0.5]),
+    ];
+
+    let mut fp16_scrgb = vec![0u8; (w as usize) * (h as usize) * 8];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let band = (x / 8).min(scrgb_bands.len() - 1);
+            let px = scrgb_bands[band].1;
+            let off = (y * (w as usize) + x) * 8;
+            fp16_scrgb[off..off + 8]
+                .copy_from_slice(&encode_fp16_rgba_pixel(px[0], px[1], px[2], px[3]));
+        }
+    }
+
+    let sid = WlSurfaceId(711);
+    let mut scratch_buf = Vec::new();
+    let mode_scrgb = HdrToneMapMode::LinearScRgb { sdr_white_nits: 80 };
+    let VulkanFrameOutcome::Dirty(dirty_scrgb) = engine
+        .process_cpu_pixels_with_vk_format_and_hdr_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &fp16_scrgb,
+            vk::Format::R16G16B16A16_SFLOAT,
+            false,
+            mode_scrgb,
+            BufferFormat::Argb8888,
+            false,
+            true,
+            None,
+            None,
+            false,
+            false,
+            &mut scratch_buf,
+        )
+        .unwrap()
+    else {
+        panic!("first FP16 scRGB frame must be Dirty");
+    };
+    let scrgb_bgra = build_pixels_from_vulkan_patches(meta_argb, &dirty_scrgb).unwrap();
+
+    let band_avg_bgra = |buf: &[u8], band_idx: usize| -> [f64; 4] {
+        let mut sums = [0.0f64; 4];
+        let mut count = 0.0f64;
+        for y in 8..120 {
+            for x in (band_idx * 8 + 1)..(band_idx * 8 + 7) {
+                let off = (y * (w as usize) + x) * 4;
+                for c in 0..4 {
+                    sums[c] += f64::from(buf[off + c]);
+                }
+                count += 1.0;
+            }
+        }
+        [
+            sums[0] / count,
+            sums[1] / count,
+            sums[2] / count,
+            sums[3] / count,
+        ]
+    };
+
+    let mut scrgb_avgs = Vec::new();
+    for (idx, (label, _)) in scrgb_bands.iter().enumerate() {
+        let avg = band_avg_bgra(&scrgb_bgra, idx);
+        eprintln!(
+            "CM5_LAVAPIPE[scrgb:{label}] B={:.2} G={:.2} R={:.2} A={:.2}",
+            avg[0], avg[1], avg[2], avg[3]
+        );
+        scrgb_avgs.push((label, avg));
+    }
+
+    // Negative / NaN / -Inf sanitize cleanly to 0; NaN/-Inf alpha clamps to 0.
+    assert_eq!(scrgb_avgs[0].1[2], 0.0);
+    assert_eq!(scrgb_avgs[1].1[2], 0.0);
+    assert_eq!(scrgb_avgs[1].1[3], 0.0);
+    assert_eq!(scrgb_avgs[2].1[2], 0.0);
+    assert_eq!(scrgb_avgs[2].1[3], 0.0);
+    assert_eq!(scrgb_avgs[3].1[2], 0.0);
+    // Linear 0.214 is below the 0.65 knee -> exact sRGB ~128/255.
+    assert!(
+        (scrgb_avgs[4].1[2] - 128.0).abs() <= 2.0,
+        "expected scRGB 0.214 -> ~128/255, got {}",
+        scrgb_avgs[4].1[2]
+    );
+    // Strict monotonicity across [zero, 0.214, 0.65, 1.0, 203nits, 1000nits, 10000nits, +Inf].
+    let mono_indices = [3, 4, 5, 6, 7, 8, 9, 10];
+    for pair in mono_indices.windows(2) {
+        let lo = scrgb_avgs[pair[0]].1[2];
+        let hi = scrgb_avgs[pair[1]].1[2];
+        assert!(
+            hi > lo || (hi >= 254.0 && lo >= 254.0),
+            "scRGB tone-map must be strictly monotonic: {} ({lo:.2}) vs {} ({hi:.2})",
+            scrgb_avgs[pair[0]].0,
+            scrgb_avgs[pair[1]].0
+        );
+    }
+    // 1000 nits must remain distinguishable from 100 nits without flat-clipping.
+    assert!(scrgb_avgs[8].1[2] > scrgb_avgs[6].1[2] + 10.0);
+    // +Inf saturates cleanly at 255 with alpha clamped to 255.
+    assert!(scrgb_avgs[10].1[2] >= 254.0);
+    assert_eq!(scrgb_avgs[10].1[3], 255.0);
+    // Half alpha preserves straight/linear alpha channel ~127.5.
+    assert!((scrgb_avgs[11].1[3] - 127.5).abs() <= 1.5);
+
+    // Repeat identical FP16 frame + identical HdrToneMapMode -> Unchanged.
+    let unchanged = engine
+        .process_cpu_pixels_with_vk_format_and_hdr_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &fp16_scrgb,
+            vk::Format::R16G16B16A16_SFLOAT,
+            false,
+            mode_scrgb,
+            BufferFormat::Argb8888,
+            false,
+            false,
+            None,
+            None,
+            false,
+            false,
+            &mut scratch_buf,
+        )
+        .unwrap();
+    assert!(
+        matches!(unchanged, VulkanFrameOutcome::Unchanged),
+        "identical FP16 HDR frame must hash Unchanged"
+    );
+
+    // --- 2. PQ ST.2084 BT.2020 (`sdr_white_nits = 203.0`) on same surface ---
+    // Changing `HdrToneMapMode` MUST force re-scan (`Dirty`) even on same surface.
+    let pq_bands: [(&str, [f32; 4]); 8] = [
+        ("pq_0", [0.0, 0.0, 0.0, 1.0]),
+        ("pq_10nits", [0.300, 0.300, 0.300, 1.0]),
+        ("pq_100nits", [0.5081, 0.5081, 0.5081, 1.0]),
+        ("pq_203nits", [0.5807, 0.5807, 0.5807, 1.0]),
+        ("pq_1000nits", [0.7518, 0.7518, 0.7518, 1.0]),
+        ("pq_4000nits", [0.9026, 0.9026, 0.9026, 1.0]),
+        ("pq_10000nits", [1.0, 1.0, 1.0, 1.0]),
+        ("pq_bt2020_red", [0.5807, 0.0, 0.0, 1.0]),
+    ];
+    let mut fp16_pq = vec![0u8; (w as usize) * (h as usize) * 8];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let band = (x / 16).min(pq_bands.len() - 1);
+            let px = pq_bands[band].1;
+            let off = (y * (w as usize) + x) * 8;
+            fp16_pq[off..off + 8]
+                .copy_from_slice(&encode_fp16_rgba_pixel(px[0], px[1], px[2], px[3]));
+        }
+    }
+
+    let mode_pq = HdrToneMapMode::PqBt2020 {
+        sdr_white_nits: 203,
+    };
+    let VulkanFrameOutcome::Dirty(dirty_pq) = engine
+        .process_cpu_pixels_with_vk_format_and_hdr_for_test(
+            sid,
+            1,
+            w,
+            h,
+            &fp16_pq,
+            vk::Format::R16G16B16A16_SFLOAT,
+            false,
+            mode_pq,
+            BufferFormat::Xrgb8888,
+            false,
+            false,
+            None,
+            None,
+            false,
+            false,
+            &mut scratch_buf,
+        )
+        .unwrap()
+    else {
+        panic!("PQ BT.2020 frame must be Dirty");
+    };
+    let meta_xrgb = BufferMetadata {
+        format: BufferFormat::Xrgb8888,
+        ..meta_argb
+    };
+    let pq_bgra = build_pixels_from_vulkan_patches(meta_xrgb, &dirty_pq).unwrap();
+
+    let pq_band_avg = |band_idx: usize| -> [f64; 4] {
+        let mut sums = [0.0f64; 4];
+        let mut count = 0.0f64;
+        for y in 8..120 {
+            for x in (band_idx * 16 + 2)..(band_idx * 16 + 14) {
+                let off = (y * (w as usize) + x) * 4;
+                for c in 0..4 {
+                    sums[c] += f64::from(pq_bgra[off + c]);
+                }
+                count += 1.0;
+            }
+        }
+        [
+            sums[0] / count,
+            sums[1] / count,
+            sums[2] / count,
+            sums[3] / count,
+        ]
+    };
+
+    let mut pq_avgs = Vec::new();
+    for (idx, (label, _)) in pq_bands.iter().enumerate() {
+        let avg = pq_band_avg(idx);
+        eprintln!(
+            "CM5_LAVAPIPE[pq:{label}] B={:.2} G={:.2} R={:.2} A={:.2}",
+            avg[0], avg[1], avg[2], avg[3]
+        );
+        pq_avgs.push((label, avg));
+    }
+
+    assert_eq!(pq_avgs[0].1[2], 0.0);
+    // Strict monotonicity from 0 to 10000 nits.
+    for i in 0..6 {
+        let lo = pq_avgs[i].1[2];
+        let hi = pq_avgs[i + 1].1[2];
+        assert!(
+            hi > lo,
+            "PQ tone-map must be strictly monotonic: {} ({lo:.2}) vs {} ({hi:.2})",
+            pq_avgs[i].0,
+            pq_avgs[i + 1].0
+        );
+    }
+    // 203 nits (SDR reference white) should land near ~234/255 (shoulder compression).
+    assert!(
+        (225.0..=245.0).contains(&pq_avgs[3].1[2]),
+        "expected PQ 203 nits in [225, 245], got {}",
+        pq_avgs[3].1[2]
+    );
+    // 1000 nits clearly brighter than 203 nits.
+    assert!(pq_avgs[4].1[2] > pq_avgs[3].1[2] + 10.0);
+    // Saturated BT.2020 red maps to bright sRGB red with clamped non-negative G/B.
+    assert!(pq_avgs[7].1[2] > 230.0);
+    assert!(pq_avgs[7].1[1] <= 1.0);
+    assert!(pq_avgs[7].1[0] <= 1.0);
+    // Xrgb8888 forces opaque alpha = 255 on every pixel.
+    assert_eq!(pq_avgs[7].1[3], 255.0);
+
     engine.context().assert_no_validation_errors();
 }

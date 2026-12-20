@@ -487,6 +487,21 @@ async function probeWebCodecsOpus(): Promise<boolean> {
   }
 }
 
+/**
+ * Returns `true` when the browser reports a wide-gamut Display-P3 output via
+ * CSS Media Queries Level 4 `(color-gamut: p3)` (`CM4`).
+ */
+export function detectDisplayP3Support(): boolean {
+  if (typeof globalThis.matchMedia !== "function") {
+    return false;
+  }
+  try {
+    return globalThis.matchMedia("(color-gamut: p3)").matches;
+  } catch {
+    return false;
+  }
+}
+
 export async function probeBrowserCapabilities(): Promise<BrowserCapabilities> {
   const [webgpu, av1, h264, h265, webcodecsOpus, refreshRateMhz] = await Promise.all([
     probeWebGpu(),
@@ -496,6 +511,7 @@ export async function probeBrowserCapabilities(): Promise<BrowserCapabilities> {
     probeWebCodecsOpus(),
     detectRefreshRateMhz(),
   ]);
+  const displayP3 = detectDisplayP3Support();
   const sharedArrayBuffer =
     typeof SharedArrayBuffer !== "undefined" && globalThis.crossOriginIsolated === true;
   const hw = typeof navigator.hardwareConcurrency === "number" ? navigator.hardwareConcurrency : 4;
@@ -523,6 +539,7 @@ export async function probeBrowserCapabilities(): Promise<BrowserCapabilities> {
     webcodecsH265: h265.supported,
     h265MaxLevel: h265.maxLevel,
     webcodecsOpus,
+    displayP3,
     sharedArrayBuffer,
     workerCount,
     refreshRateMhz,

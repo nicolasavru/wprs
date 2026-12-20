@@ -73,6 +73,10 @@ use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_color_manager_v1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_color_manager_v1::WpColorManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_image_description_info_v1;
+use smithay_client_toolkit::reexports::protocols::wp::color_management::v1::client::wp_image_description_v1::WpImageDescriptionV1;
 use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_manager_v1::WpColorRepresentationManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_surface_v1::Coefficients as ColorRepCoefficients;
 use smithay_client_toolkit::reexports::protocols::wp::color_representation::v1::client::wp_color_representation_surface_v1::Range as ColorRepRange;
@@ -195,6 +199,7 @@ use wprs_protocol::serialization::wayland::BufferAssignment;
 use wprs_protocol::serialization::wayland::BufferFormat;
 use wprs_protocol::serialization::wayland::BufferMetadata;
 use wprs_protocol::serialization::wayland::ClientSurface;
+use wprs_protocol::serialization::wayland::ColorManagerHostCaps;
 use wprs_protocol::serialization::wayland::ContentType;
 use wprs_protocol::serialization::wayland::CursorImage;
 use wprs_protocol::serialization::wayland::CursorImageStatus;
@@ -228,6 +233,7 @@ use wprs_protocol::serialization::wayland::SelectionKind;
 use wprs_protocol::serialization::wayland::SelectionMessage;
 use wprs_protocol::serialization::wayland::SinglePixelBuffer;
 use wprs_protocol::serialization::wayland::SubsurfacePosition;
+use wprs_protocol::serialization::wayland::SurfaceColorDescription;
 use wprs_protocol::serialization::wayland::SurfaceEvent;
 use wprs_protocol::serialization::wayland::SurfaceEventPayload;
 use wprs_protocol::serialization::wayland::TextInputEvent;
@@ -248,6 +254,7 @@ use wprs_protocol::wire_trace;
 mod alpha_modifier;
 pub(crate) mod av_sync;
 mod background_effect;
+mod color_management;
 mod color_representation;
 mod data_control;
 mod debug_overlay;
@@ -299,6 +306,12 @@ use background_effect::BlurCapabilityTransition;
 use background_effect::HostBackgroundEffectManager;
 use background_effect::HostBackgroundEffectSurface;
 use background_effect::plan_background_effect_update;
+use color_management::HostColorManagementAction;
+use color_management::HostColorManagementManager;
+use color_management::HostColorManagementSurface;
+use color_management::HostImageDescriptionInfoData;
+use color_management::HostImageDescriptionTarget;
+use color_management::plan_host_color_management_update;
 use color_representation::HostColorRepresentationManager;
 use data_control::HostDataControlDevice;
 use data_control::HostDataControlManager;
@@ -778,6 +791,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) alpha_modifier_manager: Option<HostAlphaModifierManager>,
     pub(crate) background_effect_manager: Option<HostBackgroundEffectManager>,
     pub(crate) color_representation_manager: Option<HostColorRepresentationManager>,
+    pub(crate) color_management_manager: Option<HostColorManagementManager>,
     pub(crate) wp_fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
     pub(crate) wp_single_pixel_buffer_manager:
         Option<SimpleGlobal<WpSinglePixelBufferManagerV1, 1>>,
@@ -856,6 +870,7 @@ impl WaylandGlobals {
             commit_timing_manager: HostCommitTimingManager::bind(globals, qh),
             background_effect_manager: HostBackgroundEffectManager::bind(globals, qh),
             color_representation_manager: HostColorRepresentationManager::bind(globals, qh),
+            color_management_manager: HostColorManagementManager::bind(globals, qh),
             wp_fractional_scale_manager: SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(
                 globals, qh,
             )
@@ -2507,6 +2522,7 @@ pub struct WprsClientState {
     /// codecs instead of letting `wprsd` resume dead H.264/H.265 streams.
     pub(crate) hw_video_decode_runtime_disabled: bool,
     pub(crate) last_sent_host_protocol_caps: Option<HostProtocolCaps>,
+    pub(crate) last_sent_color_manager_host_caps: Option<ColorManagerHostCaps>,
     border_color: HostColor,
     border_width: BorderWidth,
     resolved_border_color: Option<Rgba8>,
@@ -2687,6 +2703,7 @@ impl WprsClientState {
             initial_output_sync_sent: false,
             hw_video_decode_runtime_disabled: false,
             last_sent_host_protocol_caps: None,
+            last_sent_color_manager_host_caps: None,
             border_color: options.border_color,
             border_width: options.border_width,
             resolved_border_color,
@@ -6589,6 +6606,273 @@ impl WprsClientState {
         self.send_host_protocol_caps_if_changed();
     }
 
+    pub(crate) fn on_color_management_supported_intent(
+        &mut self,
+        proxy: &WpColorManagerV1,
+        intent: WEnum<wp_color_manager_v1::RenderIntent>,
+    ) {
+        if let Some(manager) = self.globals.color_management_manager.as_mut()
+            && manager.manager() == proxy
+        {
+            manager.record_supported_intent(intent);
+        }
+    }
+
+    pub(crate) fn on_color_management_supported_feature(
+        &mut self,
+        proxy: &WpColorManagerV1,
+        feature: WEnum<wp_color_manager_v1::Feature>,
+    ) {
+        if let Some(manager) = self.globals.color_management_manager.as_mut()
+            && manager.manager() == proxy
+        {
+            manager.record_supported_feature(feature);
+        }
+    }
+
+    pub(crate) fn on_color_management_supported_tf(
+        &mut self,
+        proxy: &WpColorManagerV1,
+        tf: WEnum<wp_color_manager_v1::TransferFunction>,
+    ) {
+        if let Some(manager) = self.globals.color_management_manager.as_mut()
+            && manager.manager() == proxy
+        {
+            manager.record_supported_tf(tf);
+        }
+    }
+
+    pub(crate) fn on_color_management_supported_primaries(
+        &mut self,
+        proxy: &WpColorManagerV1,
+        primaries: WEnum<wp_color_manager_v1::Primaries>,
+    ) {
+        if let Some(manager) = self.globals.color_management_manager.as_mut()
+            && manager.manager() == proxy
+        {
+            manager.record_supported_primaries(primaries);
+        }
+    }
+
+    pub(crate) fn on_color_management_done(
+        &mut self,
+        proxy: &WpColorManagerV1,
+        qh: &QueueHandle<Self>,
+    ) {
+        let changed = self
+            .globals
+            .color_management_manager
+            .as_mut()
+            .is_some_and(|manager| manager.manager() == proxy && manager.on_done());
+        if !changed {
+            return;
+        }
+        // Attach `wp_color_management_output_v1` to every currently known host
+        // output so preferred output descriptions propagate to `wprsd`.
+        let outputs: Vec<(u32, WlOutput)> = self
+            .globals
+            .output_state
+            .outputs()
+            .filter_map(|out| {
+                self.globals
+                    .output_state
+                    .info(&out)
+                    .map(|info| (info.id, out))
+            })
+            .collect();
+        if let Some(manager) = self.globals.color_management_manager.as_mut() {
+            for (output_id, output) in outputs {
+                manager.ensure_output(output_id, &output, qh);
+            }
+        }
+        self.send_host_protocol_caps_if_changed();
+        self.send_color_manager_host_caps_if_changed();
+        self.reapply_all_host_color_descriptions(qh);
+    }
+
+    pub(crate) fn on_color_management_output_changed(
+        &mut self,
+        output_id: u32,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let Some(manager) = self.globals.color_management_manager.as_mut() {
+            manager.on_output_changed(output_id, qh);
+        }
+    }
+
+    pub(crate) fn on_color_management_output_added(
+        &mut self,
+        output_id: u32,
+        output: &WlOutput,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let Some(manager) = self.globals.color_management_manager.as_mut()
+            && manager.is_ready()
+        {
+            manager.ensure_output(output_id, output, qh);
+        }
+    }
+
+    pub(crate) fn on_color_management_output_removed(&mut self, output_id: u32) {
+        if let Some(manager) = self.globals.color_management_manager.as_mut()
+            && manager.remove_output(output_id)
+        {
+            self.send_color_manager_host_caps_if_changed();
+        }
+    }
+
+    pub(crate) fn on_host_image_description_ready(
+        &mut self,
+        proxy: &WpImageDescriptionV1,
+        target: HostImageDescriptionTarget,
+        qh: &QueueHandle<Self>,
+    ) {
+        match target {
+            HostImageDescriptionTarget::Surface {
+                surface,
+                generation,
+                desc,
+            } => {
+                if let Some(client) = self.remote_display.clients.get_mut(&surface.client)
+                    && let Some(remote_surface) = client.surfaces.get_mut(&surface.surface)
+                {
+                    remote_surface.on_host_color_description_ready(generation, desc, proxy);
+                }
+                proxy.destroy();
+            },
+            HostImageDescriptionTarget::OutputPreferred {
+                output_id,
+                generation,
+            } => {
+                let _ = proxy
+                    .get_information(qh, HostImageDescriptionInfoData::new(output_id, generation));
+                proxy.destroy();
+            },
+        }
+    }
+
+    pub(crate) fn on_host_image_description_failed(
+        &mut self,
+        proxy: &WpImageDescriptionV1,
+        target: HostImageDescriptionTarget,
+        cause: u32,
+        msg: String,
+    ) {
+        warn!(
+            ?target,
+            cause,
+            msg,
+            "Host wp_image_description_v1 failed; leaving surface color description unchanged."
+        );
+        if let HostImageDescriptionTarget::Surface {
+            surface,
+            generation,
+            ..
+        } = target
+            && let Some(client) = self.remote_display.clients.get_mut(&surface.client)
+            && let Some(remote_surface) = client.surfaces.get_mut(&surface.surface)
+        {
+            remote_surface.on_host_color_description_failed(generation);
+        }
+        proxy.destroy();
+    }
+
+    pub(crate) fn on_host_image_description_info_event(
+        &mut self,
+        data: &HostImageDescriptionInfoData,
+        event: wp_image_description_info_v1::Event,
+    ) {
+        if let Some(resolved) = data.record_event(event)
+            && let Some(manager) = self.globals.color_management_manager.as_mut()
+            && manager.on_output_preferred_resolved(data.output_id, data.generation, resolved)
+        {
+            self.send_color_manager_host_caps_if_changed();
+        }
+    }
+
+    pub(crate) fn on_color_management_global_added(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        name: u32,
+        version: u32,
+    ) {
+        if self.globals.color_management_manager.is_some() {
+            return;
+        }
+        let Some(manager) = HostColorManagementManager::bind_runtime(
+            &self.globals.registry_state,
+            qh,
+            name,
+            version,
+        ) else {
+            return;
+        };
+        self.globals.color_management_manager = Some(manager);
+    }
+
+    pub(crate) fn on_color_management_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .color_management_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        // Destroy all per-surface `wp_color_management_surface_v1` proxies
+        // strictly BEFORE dropping the manager global while retaining each
+        // surface's desired color description for future re-advertisement.
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                surface.clear_host_color_management();
+            }
+        }
+        self.globals.color_management_manager = None;
+        self.last_sent_color_manager_host_caps = None;
+        self.send_host_protocol_caps_if_changed();
+    }
+
+    fn reapply_all_host_color_descriptions(&mut self, qh: &QueueHandle<Self>) {
+        let Some(manager) = self.globals.color_management_manager.as_ref() else {
+            return;
+        };
+        if !manager.is_ready() {
+            return;
+        }
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                let desired = surface.desired_color_description;
+                surface.set_color_description(desired, Some(manager), qh);
+            }
+        }
+    }
+
+    pub(crate) fn current_color_manager_host_caps(&self) -> Option<ColorManagerHostCaps> {
+        self.globals
+            .color_management_manager
+            .as_ref()
+            .filter(|mgr| mgr.is_ready())
+            .map(HostColorManagementManager::caps)
+    }
+
+    pub(crate) fn send_color_manager_host_caps_if_changed(&mut self) {
+        if self.transport_closed || !self.initial_output_sync_sent {
+            return;
+        }
+        let Some(caps) = self.current_color_manager_host_caps() else {
+            return;
+        };
+        if self.last_sent_color_manager_host_caps == Some(caps) {
+            return;
+        }
+        self.last_sent_color_manager_host_caps = Some(caps);
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::ColorManagerHostCaps(Box::new(
+                caps,
+            ))));
+    }
+
     fn materialize_all_toplevel_tags(&mut self) {
         let Some(manager) = self.globals.toplevel_tag_manager.as_ref() else {
             return;
@@ -7403,6 +7687,14 @@ impl WprsClientState {
         {
             caps |= HostProtocolCaps::VIDEO_FULL_RANGE;
         }
+        if self
+            .globals
+            .color_management_manager
+            .as_ref()
+            .is_some_and(HostColorManagementManager::is_ready)
+        {
+            caps |= HostProtocolCaps::COLOR_MANAGEMENT;
+        }
         caps
     }
 
@@ -7464,6 +7756,12 @@ impl WprsClientState {
         let host_caps = self.current_host_protocol_caps();
         self.last_sent_host_protocol_caps = Some(host_caps);
         writer.send(SendType::Object(Event::HostProtocolCaps(host_caps)));
+        if let Some(cm_caps) = self.current_color_manager_host_caps() {
+            self.last_sent_color_manager_host_caps = Some(cm_caps);
+            writer.send(SendType::Object(Event::ColorManagerHostCaps(Box::new(
+                cm_caps,
+            ))));
+        }
         if self.hw_video_decode_runtime_disabled {
             writer.send(SendType::Object(Event::UpdateVideoDecodeCodecs(
                 crate::video::supported_video_codecs(),
@@ -7596,6 +7894,7 @@ impl WprsClientState {
             .log_and_ignore(loc!());
         self.initial_output_sync_sent = false;
         self.last_sent_host_protocol_caps = None;
+        self.last_sent_color_manager_host_caps = None;
         self.pipe_pump.cancel_all(false);
         self.outbound_file_drops.cancel_all();
         self.file_drop_store.clear_all();
@@ -8474,6 +8773,7 @@ pub(crate) struct SurfaceFlushContext<'a> {
     pub(crate) fifo_manager: Option<&'a HostFifoManager>,
     pub(crate) commit_timing_manager: Option<&'a HostCommitTimingManager>,
     pub(crate) background_effect_manager: Option<&'a HostBackgroundEffectManager>,
+    pub(crate) color_management_manager: Option<&'a HostColorManagementManager>,
     #[cfg(all(target_os = "linux", feature = "vulkan"))]
     pub(crate) color_representation_manager: Option<&'a HostColorRepresentationManager>,
     pub(crate) qh: &'a QueueHandle<WprsClientState>,
@@ -8494,6 +8794,7 @@ impl<'a> SurfaceFlushContext<'a> {
             fifo_manager: globals.fifo_manager.as_ref(),
             commit_timing_manager: globals.commit_timing_manager.as_ref(),
             background_effect_manager: globals.background_effect_manager.as_ref(),
+            color_management_manager: globals.color_management_manager.as_ref(),
             #[cfg(all(target_os = "linux", feature = "vulkan"))]
             color_representation_manager: globals.color_representation_manager.as_ref(),
             qh,
@@ -8517,6 +8818,7 @@ pub(crate) struct PendingSurfaceAttributes {
     pub(crate) alpha_multiplier: Option<Option<u32>>,
     pub(crate) presentation_hint: Option<PresentationHint>,
     pub(crate) blur_region: Option<Option<Region>>,
+    pub(crate) color_description: Option<Option<SurfaceColorDescription>>,
     pub(crate) input_region: Option<Option<Region>>,
     pub(crate) opaque_region: Option<Option<Region>>,
     pub(crate) fifo: FifoCommitState,
@@ -8532,6 +8834,7 @@ impl PendingSurfaceAttributes {
             && self.alpha_multiplier.is_none()
             && self.presentation_hint.is_none()
             && self.blur_region.is_none()
+            && self.color_description.is_none()
             && self.input_region.is_none()
             && self.opaque_region.is_none()
             && self.fifo.is_empty()
@@ -8572,6 +8875,11 @@ pub struct RemoteSurface {
     pub(crate) background_effect_surface: Option<HostBackgroundEffectSurface>,
     pub(crate) desired_blur_region: Option<Region>,
     pub(crate) applied_blur_region: Option<Region>,
+    pub(crate) color_management_surface: Option<HostColorManagementSurface>,
+    pub(crate) desired_color_description: Option<SurfaceColorDescription>,
+    pub(crate) applied_color_description: Option<SurfaceColorDescription>,
+    pub(crate) pending_color_description: Option<SurfaceColorDescription>,
+    pub(crate) pending_color_description_gen: u64,
     // Declared ahead of `local_surface` and `role` (and also dropped explicitly
     // first in `Drop`) so `wp_linux_drm_syncobj_surface_v1.destroy` and
     // per-surface `zwp_linux_dmabuf_feedback_v1.destroy` always precede
@@ -8668,6 +8976,11 @@ impl RemoteSurface {
             background_effect_surface: None,
             desired_blur_region: None,
             applied_blur_region: None,
+            color_management_surface: None,
+            desired_color_description: None,
+            applied_color_description: None,
+            pending_color_description: None,
+            pending_color_description_gen: 0,
             syncobj_surface: None,
             dmabuf_surface_feedback: None,
             last_dmabuf_surface_feedback: None,
@@ -8820,6 +9133,9 @@ impl RemoteSurface {
         if let Some(blur_region) = &attrs.blur_region {
             self.desired_blur_region = normalize_blur_region(blur_region.clone());
         }
+        if let Some(color_description) = attrs.color_description {
+            self.desired_color_description = color_description;
+        }
         self.pending_attrs = attrs;
         viewport_changed
     }
@@ -8849,6 +9165,9 @@ impl RemoteSurface {
                 ctx.qh,
             )
             .location(loc!())?;
+        }
+        if let Some(color_description) = self.pending_attrs.color_description.take() {
+            self.set_color_description(color_description, ctx.color_management_manager, ctx.qh);
         }
         if let Some(input_region) = self.pending_attrs.input_region.take() {
             self.set_input_region(input_region, ctx.compositor_state)
@@ -9799,6 +10118,93 @@ impl RemoteSurface {
         self.applied_alpha_multiplier = None;
     }
 
+    pub(crate) fn set_color_description(
+        &mut self,
+        color_description: Option<SurfaceColorDescription>,
+        manager: Option<&HostColorManagementManager>,
+        qh: &QueueHandle<WprsClientState>,
+    ) {
+        self.desired_color_description = color_description;
+        let Some(manager) = manager.filter(|mgr| mgr.is_ready()) else {
+            return;
+        };
+        let caps = manager.caps();
+        match plan_host_color_management_update(
+            &caps,
+            self.applied_color_description,
+            self.pending_color_description,
+            self.desired_color_description,
+        ) {
+            HostColorManagementAction::Noop => {},
+            HostColorManagementAction::Unset => {
+                self.pending_color_description_gen =
+                    self.pending_color_description_gen.wrapping_add(1).max(1);
+                self.pending_color_description = None;
+                if let Some(cm_surf) = &self.color_management_surface {
+                    cm_surf.unset_image_description();
+                }
+                self.applied_color_description = None;
+            },
+            HostColorManagementAction::CreateAndStage(target) => {
+                let wl_surface = self.wl_surface().clone();
+                if self.color_management_surface.is_none() {
+                    self.color_management_surface = Some(manager.get_surface(&wl_surface, qh));
+                }
+                self.pending_color_description_gen =
+                    self.pending_color_description_gen.wrapping_add(1).max(1);
+                let generation = self.pending_color_description_gen;
+                self.pending_color_description = Some(target);
+                let _ = manager.create_image_description(
+                    &target.image_description,
+                    HostImageDescriptionTarget::Surface {
+                        surface: ClientSurface {
+                            client: self.client,
+                            surface: self.id,
+                        },
+                        generation,
+                        desc: target,
+                    },
+                    qh,
+                );
+            },
+        }
+    }
+
+    pub(crate) fn on_host_color_description_ready(
+        &mut self,
+        generation: u64,
+        desc: SurfaceColorDescription,
+        proxy: &WpImageDescriptionV1,
+    ) {
+        if self.pending_color_description_gen != generation
+            || self.pending_color_description != Some(desc)
+        {
+            return;
+        }
+        self.pending_color_description = None;
+        if let Some(cm_surf) = &self.color_management_surface {
+            cm_surf.set_image_description(proxy, desc.render_intent);
+            self.applied_color_description = Some(desc);
+            if self.has_committed_buffer {
+                self.wl_surface().commit();
+            }
+        }
+    }
+
+    pub(crate) fn on_host_color_description_failed(&mut self, generation: u64) {
+        if self.pending_color_description_gen == generation {
+            self.pending_color_description = None;
+        }
+    }
+
+    pub(crate) fn clear_host_color_management(&mut self) {
+        self.color_management_surface = None;
+        self.applied_color_description = None;
+        self.pending_color_description = None;
+        self.pending_color_description_gen =
+            self.pending_color_description_gen.wrapping_add(1).max(1);
+    }
+
     pub(crate) fn set_blur_region(
         &mut self,
         blur_region: Option<Region>,
@@ -9965,6 +10371,7 @@ impl Drop for RemoteSurface {
         self.fifo_surface = None;
         self.commit_timer_surface = None;
         self.background_effect_surface = None;
+        self.color_management_surface = None;
         self.syncobj_surface = None;
         self.dmabuf_surface_feedback = None;
         if let Some(viewport) = &self.viewport {

@@ -1828,6 +1828,7 @@ fn test_alpha_multiplier_normalization_and_surface_state_wire_roundtrip() {
             commit_timing_delay_ns: None,
             alpha_multiplier,
             blur_region: None,
+            color_description: None,
             xdg_surface_state: None,
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
@@ -1896,6 +1897,7 @@ fn test_blur_region_normalization_and_clone_without_buffer() {
             commit_timing_delay_ns: None,
             alpha_multiplier: None,
             blur_region: blur_region.clone(),
+            color_description: None,
             xdg_surface_state: None,
         };
         assert_eq!(state.clone_without_buffer().blur_region, blur_region);
@@ -1941,6 +1943,7 @@ fn test_blur_region_surface_state_rkyv_roundtrip() {
             commit_timing_delay_ns: None,
             alpha_multiplier: None,
             blur_region: blur_region.clone(),
+            color_description: None,
             xdg_surface_state: None,
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
@@ -2246,5 +2249,97 @@ fn test_region_from_rects_caps_and_collapses_to_bounding_box() {
             kind: RectangleKind::Add,
             rect: Rectangle::new(i32::MIN, -50, i32::MAX, 175),
         }]
+    );
+}
+
+#[test]
+fn test_color_management_wire_validation_st2086_luminances_and_caps_intersection() {
+    // ST.2086 chromaticity scaling must not overflow i32 at val >= 2148.
+    assert_eq!(scale_st2086_chromaticity_to_wayland(0), 0);
+    assert_eq!(scale_st2086_chromaticity_to_wayland(2_148), 42_960);
+    assert_eq!(scale_st2086_chromaticity_to_wayland(50_000), 1_000_000);
+    assert_eq!(scale_st2086_chromaticity_to_wayland(u16::MAX), 1_310_700);
+
+    // Luminance ordering uses u64 (`min_lum` scaled by 10_000 vs integer cd/m²).
+    assert!(validate_color_luminances(1_000_000, 100, 200, false).is_err());
+    assert!(validate_color_luminances(1_000_000, 101, 100, false).is_err());
+    assert!(validate_color_luminances(50, 1000, 203, false).is_ok());
+    // With PQ, `max_lum` is ignored (treated as `min_lum + 10_000`), while
+    // `reference_lum` must still exceed `min_lum / 10_000`.
+    assert!(validate_color_luminances(1_000_000, 0, 203, true).is_ok());
+    assert!(validate_color_luminances(1_000_000, 0, 100, true).is_err());
+    // Mastering luminance: `(0, 0)` resets; equality rejected.
+    assert!(validate_mastering_luminance(0, 0).is_ok());
+    assert!(validate_mastering_luminance(1_000_000, 100).is_err());
+    assert!(validate_mastering_luminance(50, 1000).is_ok());
+
+    // Primaries invertibility: valid sRGB triangle passes; collinear fails.
+    let srgb_coords = [
+        640_000, 330_000, 300_000, 600_000, 150_000, 60_000, 312_700, 329_000,
+    ];
+    assert!(validate_color_primaries_coords(srgb_coords).is_ok());
+    assert!(
+        validate_color_primaries_coords([
+            100_000, 100_000, 200_000, 200_000, 300_000, 300_000, 312_700, 329_000
+        ])
+        .is_err()
+    );
+    assert!(
+        validate_color_primaries_coords([
+            640_000, 330_000, 300_000, 600_000, 150_000, 60_000, 0, 329_000
+        ])
+        .is_err()
+    );
+
+    // `sanitize` strips bit 0 (`icc_v2_v4`) and unknown bits.
+    let dirty = ColorManagerHostCaps {
+        supported_features: u32::MAX,
+        supported_tfs: u32::MAX,
+        supported_primaries: u32::MAX,
+        supported_intents: u32::MAX,
+        preferred_description: Some(ParametricImageDescription::display_p3_sdr()),
+    };
+    let clean = dirty.sanitize();
+    assert_eq!(clean.supported_features & 1, 0);
+    assert_eq!(clean.supported_features, COLOR_FEATURES_SUPPORTED_MASK);
+    assert_eq!(clean.supported_tfs, COLOR_TFS_SUPPORTED_MASK);
+    assert_eq!(clean.supported_primaries, COLOR_PRIMARIES_SUPPORTED_MASK);
+    assert_eq!(clean.supported_intents, COLOR_INTENTS_SUPPORTED_MASK);
+    assert!(
+        clean
+            .preferred_description
+            .as_ref()
+            .is_some_and(ParametricImageDescription::is_display_p3_sdr)
+    );
+
+    // Capability intersection checks every required feature/TF/primaries/intent.
+    let p3_only = ColorManagerHostCaps::web_display_p3_sdr();
+    assert!(p3_only.supports_description(
+        &ParametricImageDescription::display_p3_sdr(),
+        ColorRenderIntent::Perceptual
+    ));
+    assert!(!p3_only.supports_description(
+        &ParametricImageDescription::WindowsScRgb,
+        ColorRenderIntent::Perceptual
+    ));
+    assert!(!p3_only.supports_description(
+        &ParametricImageDescription::display_p3_sdr(),
+        ColorRenderIntent::Absolute
+    ));
+
+    // HDR tone-mapping mode classification.
+    assert_eq!(
+        ParametricImageDescription::WindowsScRgb.hdr_tone_map_mode(),
+        HdrToneMapMode::LinearScRgb { sdr_white_nits: 80 }
+    );
+    assert_eq!(
+        ParametricImageDescription::WindowsBt2100.hdr_tone_map_mode(),
+        HdrToneMapMode::PqBt2020 {
+            sdr_white_nits: 203
+        }
+    );
+    assert_eq!(
+        ParametricImageDescription::display_p3_sdr().hdr_tone_map_mode(),
+        HdrToneMapMode::Sdr
     );
 }

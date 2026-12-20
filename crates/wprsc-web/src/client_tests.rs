@@ -2310,3 +2310,119 @@ fn rejects_unnegotiated_h264_and_h265_video_frames() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn display_p3_sdr_advertises_color_management_and_tags_composite_layers() {
+    use wprs_protocol::serialization::wayland::ColorManagerHostCaps;
+    use wprs_protocol::serialization::wayland::ColorRenderIntent;
+    use wprs_protocol::serialization::wayland::ParametricImageDescription;
+    use wprs_protocol::serialization::wayland::SurfaceColorDescription;
+
+    let mut client = WebClient::new(WebClientConfig {
+        display_p3_supported: true,
+        ..Default::default()
+    })
+    .unwrap();
+    client.start_handshake().unwrap();
+    let _ = client.take_outbound();
+
+    let mut reply = Vec::new();
+    ServerHandshake {
+        status: HandshakeStatus::Accepted,
+        server_version: serialization_version().to_string(),
+        local_shm_probe: false,
+    }
+    .write_to(&mut reply)
+    .unwrap();
+    client.feed_bytes(&reply).unwrap();
+    let _ = drain_actions(&mut client);
+
+    let events = read_all_client_events(&client.take_outbound());
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        Event::HostProtocolCaps(caps) if caps.contains(HostProtocolCaps::COLOR_MANAGEMENT)
+    )));
+    assert!(events.contains(&Event::ColorManagerHostCaps(Box::new(
+        ColorManagerHostCaps::web_display_p3_sdr()
+    ))));
+
+    // Commit a Display-P3 toplevel surface with an 8x8 buffer and verify
+    // `CompositeLayer.color_space == "display-p3"`.
+    let cid = ClientId(1);
+    let sid = WlSurfaceId(99);
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let meta = BufferMetadata {
+        width: 8,
+        height: 8,
+        stride: 32,
+        format: BufferFormat::Xrgb8888,
+    };
+    let hdr = RawBufferHeader {
+        frame_seq: 1,
+        client: cid.0,
+        surface: sid.0,
+        metadata: meta,
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        cache_seq: 0,
+        dict_ops: Vec::new(),
+        tile_rects: vec![rect],
+    };
+    let tile = CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0xFF])),
+    };
+    let mut st = SurfaceState::new(cid, sid, None);
+    st.role = Some(Role::XdgToplevel(XdgToplevelState::default()));
+    st.color_description = Some(SurfaceColorDescription {
+        image_description: ParametricImageDescription::display_p3_sdr(),
+        render_intent: ColorRenderIntent::Perceptual,
+    });
+    let mut wire = Vec::new();
+    MessageType::RawBuffer.framed_write(&mut wire).unwrap();
+    hdr.framed_write(&mut wire).unwrap();
+    TileStreamMarker::Tile.framed_write(&mut wire).unwrap();
+    tile.write_framed(rect, false, &mut wire).unwrap();
+    write_server_request(
+        &Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: cid,
+                surface: sid,
+            },
+            payload: SurfaceRequestPayload::Commit(Box::new(st)),
+        }),
+        &mut wire,
+    );
+    client.feed_bytes(&wire).unwrap();
+
+    let layers = client.surface_store().composite_layers();
+    assert_eq!(layers.len(), 1);
+    assert_eq!(layers[0].color_space, "display-p3");
+
+    // Unsetting color_description reverts layer color_space to "srgb".
+    let mut st_srgb = SurfaceState::new(cid, sid, None);
+    st_srgb.role = Some(Role::XdgToplevel(XdgToplevelState::default()));
+    let mut wire2 = Vec::new();
+    write_server_request(
+        &Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: cid,
+                surface: sid,
+            },
+            payload: SurfaceRequestPayload::Commit(Box::new(st_srgb)),
+        }),
+        &mut wire2,
+    );
+    client.feed_bytes(&wire2).unwrap();
+    let layers2 = client.surface_store().composite_layers();
+    assert_eq!(layers2.len(), 1);
+    assert_eq!(layers2[0].color_space, "srgb");
+}

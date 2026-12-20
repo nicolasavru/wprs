@@ -2872,6 +2872,8 @@ impl WprsServerState {
                                         #[cfg(feature = "vulkan")]
                                         pending.nv12_color,
                                         #[cfg(feature = "vulkan")]
+                                        tracked.state.color_description,
+                                        #[cfg(feature = "vulkan")]
                                         video_request,
                                         #[cfg(feature = "vulkan")]
                                         false,
@@ -2992,6 +2994,7 @@ impl WprsServerState {
                                                 None,
                                                 None,
                                                 nv12_color,
+                                                tracked.state.color_description,
                                                 None,
                                                 false,
                                             )?;
@@ -3705,6 +3708,7 @@ impl WprsServerState {
                             None,
                             None,
                             nv12_color,
+                            tracked.state.color_description,
                             None,
                             true,
                         ) {
@@ -4403,6 +4407,8 @@ impl WprsServerState {
                                                     #[cfg(feature = "vulkan")]
                                                     pending.nv12_color,
                                                     #[cfg(feature = "vulkan")]
+                                                    tracked.state.color_description,
+                                                    #[cfg(feature = "vulkan")]
                                                     None,
                                                     #[cfg(feature = "vulkan")]
                                                     false,
@@ -4563,6 +4569,7 @@ impl WprsServerState {
                                                 None,
                                                 None,
                                                 nv12_color,
+                                                tracked.state.color_description,
                                                 None,
                                                 false,
                                             ) {
@@ -4613,6 +4620,8 @@ impl WprsServerState {
                                             None,
                                             #[cfg(feature = "vulkan")]
                                             None,
+                                            #[cfg(feature = "vulkan")]
+                                            tracked.state.color_description,
                                             #[cfg(feature = "vulkan")]
                                             None,
                                             #[cfg(feature = "vulkan")]
@@ -5816,6 +5825,16 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip(self), fields(?caps), level = "debug")]
+    fn handle_color_manager_host_caps(
+        &mut self,
+        caps: wprs_protocol::serialization::wayland::ColorManagerHostCaps,
+    ) -> Result<()> {
+        self.color_management_state
+            .update_host_caps(&mut self.dh, caps);
+        Ok(())
+    }
+
     #[instrument(skip(self), fields(?codecs), level = "debug")]
     fn handle_update_video_decode_codecs(&mut self, codecs: Vec<VideoCodec>) -> Result<()> {
         let hw_video_codecs = self.hw_video_encode_codecs();
@@ -6128,6 +6147,9 @@ impl WprsServerState {
                 self.handle_toplevel_icon_sizes(sizes)
             },
             RecvType::Object(Event::HostProtocolCaps(caps)) => self.handle_host_protocol_caps(caps),
+            RecvType::Object(Event::ColorManagerHostCaps(caps)) => {
+                self.handle_color_manager_host_caps(*caps)
+            },
             RecvType::Object(Event::UpdateVideoDecodeCodecs(codecs)) => {
                 self.handle_update_video_decode_codecs(codecs)
             },

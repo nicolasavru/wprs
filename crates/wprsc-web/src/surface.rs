@@ -130,6 +130,8 @@ pub struct CompositeLayer {
     pub v1: f32,
     /// Wayland `wl_output::transform` index (`0..=7`).
     pub transform: u8,
+    /// Presentation color space (`"srgb"` or `"display-p3"`, `CM4`).
+    pub color_space: String,
 }
 
 /// Dirty rectangle list serialized alongside `SurfaceFrameReady` so the GPU
@@ -204,6 +206,7 @@ pub struct SurfaceRecord {
     pub window_geometry: Option<Rectangle<i32>>,
     pub z_ordered_children: Vec<SubsurfacePosition>,
     pub alpha_multiplier: f32,
+    pub is_display_p3: bool,
     pub metadata: Option<BufferMetadata>,
     pub pixels: Vec<u8>,
     pub has_buffer: bool,
@@ -257,6 +260,7 @@ impl SurfaceRecord {
             window_geometry: None,
             z_ordered_children: Vec::new(),
             alpha_multiplier: 1.0,
+            is_display_p3: false,
             metadata: None,
             pixels: Vec::new(),
             has_buffer: false,
@@ -694,6 +698,10 @@ impl SurfaceStore {
             surf.alpha_multiplier = state
                 .alpha_multiplier
                 .map_or(1.0, |m| (f64::from(m) / f64::from(u32::MAX)) as f32);
+            surf.is_display_p3 = state
+                .color_description
+                .as_ref()
+                .is_some_and(|c| c.image_description.is_display_p3_sdr());
 
             if let Some(role) = state.role {
                 match role {
@@ -1069,6 +1077,11 @@ impl SurfaceStore {
             u1,
             v1,
             transform: transform_to_u8(surf.buffer_transform),
+            color_space: if surf.is_display_p3 {
+                "display-p3".to_string()
+            } else {
+                "srgb".to_string()
+            },
         });
     }
 

@@ -14,6 +14,7 @@
 
 //! Handlers for events from Smithay.
 
+pub(crate) mod color_management;
 pub(crate) mod color_representation;
 mod cursor_shape;
 pub(crate) mod fifo_commit_timing;
@@ -50,6 +51,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+pub use color_management::ColorManagementState;
 pub use color_representation::ColorRepresentationManagerState;
 pub use cursor_shape::WprsCursorShapeManagerState;
 pub use fifo_commit_timing::CommitTimingManagerState;
