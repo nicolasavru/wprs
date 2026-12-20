@@ -431,3 +431,44 @@ fn push_audio_handles_half_u32_sequence_jump_without_overflow() {
     assert_eq!(jb.stats().packets_dropped_late, 2);
     assert_eq!(jb.target_frames(), target_before);
 }
+
+#[test]
+fn antipodal_i32_min_sequence_delta_is_dropped_without_overflow_or_rewind() {
+    let cfg = JitterConfig {
+        min_frames: 1,
+        max_frames: 4,
+        initial_frames: 2,
+        max_plc_frames: 2,
+        frame_duration_ms: 20,
+    };
+
+    // Priming state: a packet exactly `2^31` away (`seq_diff == i32::MIN`)
+    // must be dropped as late without panicking on `-diff` / `seq_delta.abs()`,
+    // without rewinding `next_seq`, and without corrupting EWMA jitter.
+    let mut jb_priming = JitterBuffer::new(cfg);
+    jb_priming.push_audio(10, pkt(10), ms(0));
+    let antipodal = 10u32.wrapping_add(0x8000_0000);
+    assert_eq!(seq_diff(antipodal, 10), i32::MIN);
+    jb_priming.push_audio(antipodal, pkt(antipodal), ms(20));
+    assert_eq!(jb_priming.buffered_audio_frames(), 1);
+    assert_eq!(jb_priming.stats().packets_dropped_late, 1);
+    assert_eq!(jb_priming.target_frames(), 2);
+    assert_eq!(jb_priming.jitter_ms(), 0.0);
+
+    // Playing state: the same `i32::MIN` delta must be dropped as late without
+    // falsely bumping `target_frames` or overflowing `-diff` / `seq_delta.abs()`.
+    let mut jb_playing = JitterBuffer::new(cfg);
+    jb_playing.push_audio(10, pkt(10), ms(0));
+    jb_playing.push_audio(11, pkt(11), ms(20));
+    assert!(matches!(
+        jb_playing.tick_playout(),
+        PlayoutDecision::DecodePacket(_)
+    ));
+    let target_before = jb_playing.target_frames();
+    let antipodal_playing = 11u32.wrapping_add(0x8000_0000);
+    assert_eq!(seq_diff(antipodal_playing, 11), i32::MIN);
+    jb_playing.push_audio(antipodal_playing, pkt(antipodal_playing), ms(40));
+    assert_eq!(jb_playing.buffered_audio_frames(), 1);
+    assert_eq!(jb_playing.stats().packets_dropped_late, 1);
+    assert_eq!(jb_playing.target_frames(), target_before);
+}

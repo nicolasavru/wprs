@@ -17,13 +17,20 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(kani))]
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Cursor;
 
 use ciborium::Value;
 
+#[cfg(kani)]
+use self::kani_proofs::KaniMap as HashMap;
 use crate::protocol::HID_REPORT_LEN;
+
+#[cfg(kani)]
+#[path = "ctaphid_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "ctaphid_tests.rs"]
@@ -79,6 +86,13 @@ pub const MAX_CONSECUTIVE_PIN_ERRORS: u8 = 3;
 
 /// Maximum CTAPHID message payload bytes (`57 + 128 * 59 = 7609`).
 pub const MAX_CTAPHID_PAYLOAD: usize = 7609;
+
+/// Maximum CBOR container nesting depth accepted in CTAP2 requests.
+///
+/// Standard CTAP2 commands (`MakeCredential`, `GetAssertion`, `ClientPIN`) nest
+/// at most 4–6 levels; capping at 16 leaves room for WebAuthn extensions while
+/// preventing deeply nested stack-exhaustion payloads.
+pub const MAX_CTAP2_CBOR_DEPTH: usize = 16;
 
 /// Maximum number of concurrent CTAPHID channel IDs tracked in memory.
 pub const MAX_CONCURRENT_CIDS: usize = 16;
@@ -366,6 +380,37 @@ fn cbor_as_map(val: &Value) -> Option<&[(Value, Value)]> {
     }
 }
 
+fn cbor_value_exceeds_depth(root: &Value, start_depth: usize) -> bool {
+    #[cfg(not(kani))]
+    let mut stack = Vec::with_capacity(MAX_CTAP2_CBOR_DEPTH + 2);
+    #[cfg(kani)]
+    let mut stack = self::kani_proofs::KaniCborStack::new();
+    stack.push((root, start_depth));
+    while let Some((value, depth)) = stack.pop() {
+        if depth > MAX_CTAP2_CBOR_DEPTH {
+            return true;
+        }
+        match value {
+            Value::Map(entries) => {
+                for (k, v) in entries {
+                    stack.push((k, depth + 1));
+                    stack.push((v, depth + 1));
+                }
+            },
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            },
+            Value::Tag(_, inner) => {
+                stack.push((inner, depth + 1));
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
 fn cbor_has_duplicate_map_keys(value: &Value) -> bool {
     match value {
         Value::Map(entries) => {
@@ -391,12 +436,18 @@ fn cbor_has_duplicate_map_keys(value: &Value) -> bool {
 }
 
 /// Parses a single canonical CTAP2 CBOR map, rejecting malformed CBOR,
-/// trailing bytes, non-map values, and duplicate map keys at any nesting depth.
+/// excessive nesting depth (`>` [`MAX_CTAP2_CBOR_DEPTH`]), trailing bytes,
+/// non-map values, and duplicate map keys at any nesting depth.
 pub fn parse_canonical_cbor_map(bytes: &[u8]) -> Result<Vec<(Value, Value)>, &'static str> {
     let mut cursor = Cursor::new(bytes);
-    let value: Value = ciborium::from_reader(&mut cursor).map_err(|_| "malformed CBOR payload")?;
+    let value: Value =
+        ciborium::de::from_reader_with_recursion_limit(&mut cursor, MAX_CTAP2_CBOR_DEPTH)
+            .map_err(|_| "malformed or overly nested CBOR payload")?;
     if cursor.position() as usize != bytes.len() {
         return Err("trailing bytes after CBOR map");
+    }
+    if cbor_value_exceeds_depth(&value, 0) {
+        return Err("CBOR nesting depth exceeds limit");
     }
     if cbor_has_duplicate_map_keys(&value) {
         return Err("duplicate CBOR map key");

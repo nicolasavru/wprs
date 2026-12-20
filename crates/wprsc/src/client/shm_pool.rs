@@ -261,7 +261,7 @@ impl FreelistEntry {
         self.len >= MIN_RECLAIM_HOLE_BYTES && self.has_unreclaimed_interior(page_size)
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", test, kani))]
     fn next_unreclaimed_chunk(
         &self,
         page_size: usize,
@@ -554,7 +554,7 @@ impl FreeList {
         deadline
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", test, kani))]
     fn plan_reclaim_chunk(
         &self,
         now: Instant,
@@ -581,7 +581,7 @@ impl FreeList {
         None
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", test, kani))]
     fn record_reclaimed(&mut self, chunk_start: usize, chunk_end: usize) {
         let idx = self
             .entries
@@ -646,7 +646,7 @@ fn check_disjoint_ranges(
 /// Safe `split_at_mut` projection returning simultaneous read-only `src` and
 /// mutable `dst` slices into `mmap` when `[src_off..src_off+src_len)` and
 /// `[dst_off..dst_off+dst_len)` are in-bounds and non-overlapping.
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(not(target_os = "linux"), test, kani))]
 fn disjoint_subranges(
     mmap: &mut [u8],
     src_off: usize,
@@ -1605,6 +1605,10 @@ impl AsFd for ShmSlotPool {
         self.inner.as_fd()
     }
 }
+
+#[cfg(kani)]
+#[path = "shm_pool_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[cfg(loom)]

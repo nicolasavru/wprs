@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(kani))]
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
@@ -26,6 +27,13 @@ use std::io::Write;
 
 use serde::Deserialize;
 use serde::Serialize;
+
+#[cfg(kani)]
+use self::kani_proofs::KaniChunkQueue as VecDeque;
+
+#[cfg(kani)]
+#[path = "protocol_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "protocol_tests.rs"]
@@ -1175,10 +1183,17 @@ fn validate_tray_item_snapshot(item: &TrayItemSnapshot) -> Result<(), &'static s
     Ok(())
 }
 
-fn validate_tray_menu_tree(root: &TrayMenuItem) -> Result<(), &'static str> {
+fn validate_tray_menu_tree_from_depth(
+    root: &TrayMenuItem,
+    start_depth: usize,
+) -> Result<(), &'static str> {
     let mut total_nodes = 0usize;
     let mut total_icon_bytes = 0usize;
-    let mut stack = vec![(root, 0usize)];
+    #[cfg(not(kani))]
+    let mut stack = Vec::with_capacity(MAX_MENU_DEPTH + 2);
+    #[cfg(kani)]
+    let mut stack = self::kani_proofs::KaniMenuStack::new();
+    stack.push((root, start_depth));
     while let Some((node, depth)) = stack.pop() {
         if depth > MAX_MENU_DEPTH {
             return Err("TrayMenuItem tree exceeds maximum depth 8");
@@ -1221,6 +1236,10 @@ fn validate_tray_menu_tree(root: &TrayMenuItem) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+fn validate_tray_menu_tree(root: &TrayMenuItem) -> Result<(), &'static str> {
+    validate_tray_menu_tree_from_depth(root, 0)
 }
 
 /// Validates all structural, bounds, and safety invariants on `frame`.
@@ -1623,6 +1642,13 @@ impl FrameDecoder {
     }
 }
 
+fn write_zero_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WriteZero,
+        "Socket write returned zero bytes.",
+    )
+}
+
 /// Bounded outbound byte queue for non-blocking socket writes.
 #[derive(Debug)]
 pub struct WriteQueue {
@@ -1684,12 +1710,7 @@ impl WriteQueue {
         while let Some(front) = self.chunks.front() {
             let remaining = &front[self.front_offset..];
             match writer.write(remaining) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "Socket write returned zero bytes.",
-                    ));
-                },
+                Ok(0) => return Err(write_zero_error()),
                 Ok(written) => {
                     self.front_offset += written;
                     self.queued_bytes -= written;

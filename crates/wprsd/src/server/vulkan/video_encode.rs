@@ -5022,3 +5022,7 @@ impl VulkanVideoEncoderSession {
         }
     }
 }
+
+#[cfg(kani)]
+#[path = "video_encode_kani.rs"]
+mod kani_proofs;

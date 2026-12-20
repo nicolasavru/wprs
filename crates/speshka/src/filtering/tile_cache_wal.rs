@@ -430,6 +430,13 @@ impl WalRecorder {
                 .push(WalUndoOp::GhostRemoved { idx, key_idx });
         }
     }
+
+    #[cfg(kani)]
+    pub(super) fn into_frame_for_kani(mut self, post_digest: u64) -> WalFrame {
+        assert!(!self.overflowed);
+        self.frame.post_digest = post_digest;
+        self.frame
+    }
 }
 
 /// Bounded ring of per-frame undo logs plus a compact `(cache_seq, digest)`
@@ -477,7 +484,7 @@ impl ServerTileCacheWal {
         self.max_frames > 0 && self.max_ops > 0 && self.max_bytes > 0
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, kani))]
     pub(super) fn set_limits(&mut self, max_frames: usize, max_ops: usize, max_bytes: usize) {
         self.max_frames = max_frames;
         self.max_ops = max_ops;
@@ -485,9 +492,44 @@ impl ServerTileCacheWal {
         self.enforce_limits();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, kani))]
     pub(super) fn frame_count(&self) -> usize {
         self.frames.len()
+    }
+
+    #[cfg(kani)]
+    pub(super) fn with_kani_capacity(max_frames: usize) -> Self {
+        let make_frame = || WalFrame {
+            kind: WalFrameKind::Delta,
+            prev_seq: 0,
+            post_seq: 0,
+            pre_digest: 0,
+            post_digest: 0,
+            prev_slots_len: 0,
+            prev_slot_dict_ids_len: 0,
+            prev_sub_hashes_len: 0,
+            live_bytes: 0,
+            ops: Vec::with_capacity(8),
+            puts: Vec::with_capacity(2),
+            evicted_slots: Vec::with_capacity(4),
+            sub_blocks: Vec::new(),
+            ghost_keys: Vec::new(),
+            planned_put_slot_ids: Vec::with_capacity(2),
+        };
+        let mut recycled = Vec::with_capacity(4);
+        recycled.push(make_frame());
+        recycled.push(make_frame());
+        Self {
+            max_frames,
+            max_ops: DEFAULT_WAL_MAX_OPS,
+            max_bytes: DEFAULT_WAL_MAX_BYTES,
+            committed_seq: 0,
+            total_ops: 0,
+            total_bytes: 0,
+            frames: VecDeque::with_capacity(4),
+            recycled,
+            digest_history: VecDeque::with_capacity(8),
+        }
     }
 
     #[cfg(test)]
@@ -577,6 +619,48 @@ impl ServerTileCacheWal {
         frame.prev_slot_dict_ids_len = prev_slot_dict_ids_len;
         frame.prev_sub_hashes_len = prev_sub_hashes_len;
         frame.live_bytes = 0;
+        let put_id_bytes = planned_put_slot_ids.len().saturating_mul(size_of::<u32>());
+        let overflowed = !self.is_enabled() || put_id_bytes > self.max_bytes;
+        if !overflowed {
+            frame.planned_put_slot_ids.extend(planned_put_slot_ids);
+            frame.live_bytes = put_id_bytes;
+        }
+        WalRecorder {
+            frame,
+            max_ops: self.max_ops,
+            max_bytes: self.max_bytes,
+            overflowed,
+        }
+    }
+
+    #[cfg(kani)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin_kani_delta_frame(
+        &self,
+        post_seq: u64,
+        pre_digest: u64,
+        prev_slots_len: usize,
+        prev_slot_dict_ids_len: usize,
+        prev_sub_hashes_len: usize,
+        planned_put_slot_ids: impl ExactSizeIterator<Item = u32>,
+    ) -> WalRecorder {
+        let mut frame = WalFrame {
+            kind: WalFrameKind::Delta,
+            prev_seq: self.committed_seq,
+            post_seq,
+            pre_digest,
+            post_digest: 0,
+            prev_slots_len,
+            prev_slot_dict_ids_len,
+            prev_sub_hashes_len,
+            live_bytes: 0,
+            ops: Vec::with_capacity(2),
+            puts: Vec::with_capacity(1),
+            evicted_slots: Vec::with_capacity(1),
+            sub_blocks: Vec::new(),
+            ghost_keys: Vec::new(),
+            planned_put_slot_ids: Vec::with_capacity(1),
+        };
         let put_id_bytes = planned_put_slot_ids.len().saturating_mul(size_of::<u32>());
         let overflowed = !self.is_enabled() || put_id_bytes > self.max_bytes;
         if !overflowed {

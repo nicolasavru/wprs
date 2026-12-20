@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(kani))]
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
@@ -24,6 +25,13 @@ use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::str;
+
+#[cfg(kani)]
+use self::kani_proofs::KaniChunkQueue as VecDeque;
+
+#[cfg(kani)]
+#[path = "protocol_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "protocol_tests.rs"]
@@ -567,6 +575,13 @@ impl FrameDecoder {
     }
 }
 
+fn write_zero_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WriteZero,
+        "Socket write returned zero bytes.",
+    )
+}
+
 /// Bounded outbound byte queue for non-blocking socket writes.
 #[derive(Debug)]
 pub struct WriteQueue {
@@ -628,12 +643,7 @@ impl WriteQueue {
         while let Some(front) = self.chunks.front() {
             let remaining = &front[self.front_offset..];
             match writer.write(remaining) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "Socket write returned zero bytes.",
-                    ));
-                },
+                Ok(0) => return Err(write_zero_error()),
                 Ok(written) => {
                     self.front_offset += written;
                     self.queued_bytes -= written;

@@ -376,6 +376,10 @@ impl<'a, T: 'a + Copy, const N: usize> KnownSizeBufferPointer<'a, T, N> {
     }
 }
 
+#[cfg(kani)]
+#[path = "buffer_pointer_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "buffer_pointer_tests.rs"]
 mod tests;

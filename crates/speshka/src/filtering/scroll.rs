@@ -5979,3 +5979,7 @@ pub fn detect_copy_rects(
 ) -> Vec<CopyRect> {
     detect_copy_rects_with_hints(curr, prev_shadow, metadata, bands, FrameHints::default())
 }
+
+#[cfg(kani)]
+#[path = "scroll_kani.rs"]
+mod kani_proofs;

@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(not(kani))]
 use std::collections::BTreeMap;
+#[cfg(not(kani))]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -84,6 +86,10 @@ use smithay::wayland::xdg_system_bell::XdgSystemBellState;
 use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 
 use crate::compositor_utils;
+#[cfg(kani)]
+use crate::kani_collections::KaniBTreeMap as BTreeMap;
+#[cfg(kani)]
+use crate::kani_collections::KaniBTreeSet as BTreeSet;
 use crate::local_shm::LocalShmServerPool;
 use crate::proto_conv::ClientIdExt;
 use crate::proto_conv::SurfaceStateExt;
@@ -193,6 +199,9 @@ pub mod dmabuf;
 pub(crate) mod dmabuf_sync;
 pub mod dnd_lifecycle;
 mod encode_worker;
+#[cfg(kani)]
+#[path = "frame_backpressure_kani.rs"]
+mod frame_backpressure_kani;
 pub mod link_estimator;
 pub mod presentation;
 pub mod seat_focus;

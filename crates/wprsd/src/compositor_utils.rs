@@ -1079,6 +1079,27 @@ pub fn sync_keyboard_modifiers<D>(
     });
 }
 
+/// Returns whether `(w, h)` satisfies the Wayland `wl_surface.set_buffer_scale`
+/// divisibility requirement (`wl_surface::Error::InvalidSize` when `false`):
+/// without a `wp_viewport` source rectangle or destination size overriding the
+/// surface size, both buffer dimensions must be exact multiples of
+/// `buffer_scale` when `buffer_scale > 1` (invariant across all 8 transforms).
+#[inline]
+pub fn is_buffer_size_valid_for_scale(
+    buffer_size: (i32, i32),
+    buffer_scale: i32,
+    has_viewport_override: bool,
+) -> bool {
+    if has_viewport_override || buffer_scale <= 1 {
+        return true;
+    }
+    buffer_size.0 % buffer_scale == 0 && buffer_size.1 % buffer_scale == 0
+}
+
+#[cfg(kani)]
+#[path = "compositor_utils_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "compositor_utils_tests.rs"]
 mod tests;

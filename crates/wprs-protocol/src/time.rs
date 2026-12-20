@@ -147,6 +147,10 @@ pub fn monotonic_now_us() -> u64 {
     (BootTime::now().as_duration().as_micros() as u64).max(1)
 }
 
+#[cfg(kani)]
+#[path = "time_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "time_tests.rs"]
 mod tests;

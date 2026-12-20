@@ -66,6 +66,7 @@ use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::merge_cropped_quad_slots;
 use crate::filtering::phase_a::quad_grid_slot;
+use crate::filtering::tile_cache_wal::CommitPutUndo;
 use crate::filtering::tile_cache_wal::ServerTileCacheWal;
 use crate::filtering::tile_cache_wal::WAL_NONE_INDEX;
 use crate::filtering::tile_cache_wal::WalFrame;
@@ -3311,6 +3312,98 @@ impl ServerTileCache {
         self.commit_cold_fill_with_wal(dedup, tile_rects, outcomes, has_alpha, mode, 0, false);
     }
 
+    fn undo_evict_slot_index(&mut self, slot_id: u32, slot: ServerSlot, removed_index_mask: u8) {
+        let seed = self.hash_seed;
+        let mut mask = removed_index_mask;
+        if (mask & 1) != 0 {
+            let primary_key = slot.primary_key();
+            let ph = hash_cache_key(seed, &primary_key);
+            let packed = pack_hit_ref(CacheHitRef {
+                slot_id,
+                region: CacheHitRegion::Full,
+            });
+            let slots = &self.slots;
+            let sub_hashes = &self.sub_hashes;
+            self.index.insert_unique(ph, packed, |&p| {
+                hash_packed_entry(seed, slots, sub_hashes, p)
+            });
+        }
+        mask >>= 1;
+        if mask != 0 {
+            let sub_base = slot.sub_base as usize;
+            let slot_w = slot.width();
+            let slot_h = slot.height();
+            let has_alpha = slot.has_alpha();
+            while mask != 0 {
+                let r_idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let region = region_from_sub_index(r_idx);
+                let (qw, qh) = region_dims(slot_w, slot_h, region);
+                let qkey = CacheKey {
+                    hash: self.sub_hashes[sub_base][r_idx],
+                    w: qw,
+                    h: qh,
+                    has_alpha,
+                    quality: slot.region_quality(region),
+                };
+                let qh_val = hash_cache_key(seed, &qkey);
+                let qpacked = pack_hit_ref(CacheHitRef { slot_id, region });
+                let slots = &self.slots;
+                let sub_hashes = &self.sub_hashes;
+                self.index.insert_unique(qh_val, qpacked, |&p| {
+                    hash_packed_entry(seed, slots, sub_hashes, p)
+                });
+            }
+        }
+    }
+
+    fn undo_commit_put_index(&mut self, slot_id: u32, slot: ServerSlot, put: &CommitPutUndo) {
+        let seed = self.hash_seed;
+        let primary_key = slot.primary_key();
+        let ph = hash_cache_key(seed, &primary_key);
+        let primary_packed = pack_hit_ref(CacheHitRef {
+            slot_id,
+            region: CacheHitRegion::Full,
+        });
+        let occ = self
+            .index
+            .find_entry(ph, |&p| p == primary_packed)
+            .expect("Committed primary index entry must exist during WAL rollback.");
+        if put.primary_replaced != WAL_NONE_INDEX {
+            *occ.into_mut() = put.primary_replaced;
+        } else {
+            occ.remove();
+        }
+
+        let mut sub_idx_mask = put.inserted_sub_index_mask;
+        if sub_idx_mask != 0 {
+            let sub_base = slot.sub_base as usize;
+            let slot_w = slot.width();
+            let slot_h = slot.height();
+            let has_alpha = slot.has_alpha();
+            while sub_idx_mask != 0 {
+                let r_idx = sub_idx_mask.trailing_zeros() as usize;
+                sub_idx_mask &= sub_idx_mask - 1;
+                let region = region_from_sub_index(r_idx);
+                let (qw, qh) = region_dims(slot_w, slot_h, region);
+                let qkey = CacheKey {
+                    hash: self.sub_hashes[sub_base][r_idx],
+                    w: qw,
+                    h: qh,
+                    has_alpha,
+                    quality: slot.region_quality(region),
+                };
+                let qh_val = hash_cache_key(seed, &qkey);
+                let qpacked = pack_hit_ref(CacheHitRef { slot_id, region });
+                let qocc = self
+                    .index
+                    .find_entry(qh_val, |&p| p == qpacked)
+                    .expect("Committed sub-quad index entry must exist during WAL rollback.");
+                qocc.remove();
+            }
+        }
+    }
+
     fn rollback_one_frame(&mut self, frame: &WalFrame) {
         assert_eq!(self.wal.committed_seq(), frame.post_seq);
         assert_eq!(self.state_digest, frame.post_digest);
@@ -3424,48 +3517,7 @@ impl ServerTileCache {
                     }
                     self.state_digest ^=
                         slot_digest_term(slot_id, bytes, slot.freq, slot.is_in_main(), ev.dict_id);
-
-                    let mut mask = ev.removed_index_mask;
-                    if (mask & 1) != 0 {
-                        let primary_key = slot.primary_key();
-                        let ph = hash_cache_key(seed, &primary_key);
-                        let packed = pack_hit_ref(CacheHitRef {
-                            slot_id,
-                            region: CacheHitRegion::Full,
-                        });
-                        let slots = &self.slots;
-                        let sub_hashes = &self.sub_hashes;
-                        self.index.insert_unique(ph, packed, |&p| {
-                            hash_packed_entry(seed, slots, sub_hashes, p)
-                        });
-                    }
-                    mask >>= 1;
-                    if mask != 0 {
-                        let sub_base = slot.sub_base as usize;
-                        let slot_w = slot.width();
-                        let slot_h = slot.height();
-                        let has_alpha = slot.has_alpha();
-                        while mask != 0 {
-                            let r_idx = mask.trailing_zeros() as usize;
-                            mask &= mask - 1;
-                            let region = region_from_sub_index(r_idx);
-                            let (qw, qh) = region_dims(slot_w, slot_h, region);
-                            let qkey = CacheKey {
-                                hash: self.sub_hashes[sub_base][r_idx],
-                                w: qw,
-                                h: qh,
-                                has_alpha,
-                                quality: slot.region_quality(region),
-                            };
-                            let qh_val = hash_cache_key(seed, &qkey);
-                            let qpacked = pack_hit_ref(CacheHitRef { slot_id, region });
-                            let slots = &self.slots;
-                            let sub_hashes = &self.sub_hashes;
-                            self.index.insert_unique(qh_val, qpacked, |&p| {
-                                hash_packed_entry(seed, slots, sub_hashes, p)
-                            });
-                        }
-                    }
+                    self.undo_evict_slot_index(slot_id, slot, ev.removed_index_mask);
                 },
                 WalUndoOp::GhostMovedToTail {
                     idx,
@@ -3502,48 +3554,7 @@ impl ServerTileCache {
 
                     // Undo index entries while `self.slots[idx]` and
                     // `self.sub_hashes` are still populated.
-                    let primary_key = slot.primary_key();
-                    let ph = hash_cache_key(seed, &primary_key);
-                    let primary_packed = pack_hit_ref(CacheHitRef {
-                        slot_id,
-                        region: CacheHitRegion::Full,
-                    });
-                    let occ = self
-                        .index
-                        .find_entry(ph, |&p| p == primary_packed)
-                        .expect("Committed primary index entry must exist during WAL rollback.");
-                    if put.primary_replaced != WAL_NONE_INDEX {
-                        *occ.into_mut() = put.primary_replaced;
-                    } else {
-                        occ.remove();
-                    }
-
-                    let mut sub_idx_mask = put.inserted_sub_index_mask;
-                    if sub_idx_mask != 0 {
-                        let sub_base = slot.sub_base as usize;
-                        let slot_w = slot.width();
-                        let slot_h = slot.height();
-                        let has_alpha = slot.has_alpha();
-                        while sub_idx_mask != 0 {
-                            let r_idx = sub_idx_mask.trailing_zeros() as usize;
-                            sub_idx_mask &= sub_idx_mask - 1;
-                            let region = region_from_sub_index(r_idx);
-                            let (qw, qh) = region_dims(slot_w, slot_h, region);
-                            let qkey = CacheKey {
-                                hash: self.sub_hashes[sub_base][r_idx],
-                                w: qw,
-                                h: qh,
-                                has_alpha,
-                                quality: slot.region_quality(region),
-                            };
-                            let qh_val = hash_cache_key(seed, &qkey);
-                            let qpacked = pack_hit_ref(CacheHitRef { slot_id, region });
-                            let qocc = self.index.find_entry(qh_val, |&p| p == qpacked).expect(
-                                "Committed sub-quad index entry must exist during WAL rollback.",
-                            );
-                            qocc.remove();
-                        }
-                    }
+                    self.undo_commit_put_index(slot_id, slot, &put);
 
                     let bytes = slot.bytes as usize;
                     if put.admit_main {
@@ -4151,7 +4162,7 @@ fn resolve_hit_region(
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+#[cfg(all(target_os = "linux", target_env = "gnu", not(any(miri, kani))))]
 fn release_freed_heap_to_os() {
     // SAFETY: `malloc_trim(0)` is thread-safe in glibc and returns unused
     // non-mmap heap pages to the OS after large cache clears.
@@ -4160,7 +4171,7 @@ fn release_freed_heap_to_os() {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu", not(any(miri, kani)))))]
 fn release_freed_heap_to_os() {}
 
 /// Returns `true` when `payload` is cheaper to decode directly from L2 into
@@ -5293,6 +5304,10 @@ impl ClientTileCache {
         Ok(())
     }
 }
+
+#[cfg(kani)]
+#[path = "tile_cache_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "tile_cache_tests.rs"]

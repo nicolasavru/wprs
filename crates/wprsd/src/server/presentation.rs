@@ -23,6 +23,7 @@
 //! reports host feedback, propagating host VRR (`refresh == 0`), and deriving
 //! MSC (`seq`) from elapsed refresh cycles rather than per-commit counts.
 
+#[cfg(not(kani))]
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::mem;
@@ -38,6 +39,9 @@ use smithay::wayland::presentation::Refresh;
 use wprs_protocol::serialization::wayland::MAX_VALID_TV_NSEC;
 use wprs_protocol::serialization::wayland::OutputPresentationFeedback;
 use wprs_protocol::serialization::wayland::WlSurfaceId;
+
+#[cfg(kani)]
+use crate::kani_collections::KaniBTreeMap as BTreeMap;
 
 /// POSIX clock ID advertised via `wp_presentation.clock_id`.
 pub(crate) const PRESENTATION_CLOCK_ID: u32 = libc::CLOCK_MONOTONIC as u32;
@@ -190,6 +194,13 @@ fn pick_best_output(
         }
     }
     Some(best)
+}
+
+#[inline]
+fn advance_vblank_ticks(now_ns: u64, epoch_ns: u64, period_ns: u64) -> (u64, u64) {
+    let period = period_ns.max(1);
+    let ticks = now_ns.saturating_sub(epoch_ns) / period;
+    (ticks, ticks.saturating_mul(period))
 }
 
 #[inline]
@@ -558,16 +569,15 @@ impl PresentationPacer {
                 snap_vblank_at_or_before(entry.epoch_ns, timestamp_ns, tick_period_ns);
         } else {
             if entry.tick_period_ns != tick_period_ns {
-                let old_period = entry.tick_period_ns.max(1);
-                let old_ticks = timestamp_ns.saturating_sub(entry.seq_epoch_ns) / old_period;
+                let (old_ticks, old_advance_ns) =
+                    advance_vblank_ticks(timestamp_ns, entry.seq_epoch_ns, entry.tick_period_ns);
                 entry.seq = entry.base_seq.saturating_add(old_ticks).max(entry.seq);
                 entry.base_seq = entry.seq;
-                entry.seq_epoch_ns = entry
-                    .seq_epoch_ns
-                    .saturating_add(old_ticks.saturating_mul(old_period));
+                entry.seq_epoch_ns = entry.seq_epoch_ns.saturating_add(old_advance_ns);
                 entry.tick_period_ns = tick_period_ns;
             }
-            let ticks = timestamp_ns.saturating_sub(entry.seq_epoch_ns) / entry.tick_period_ns;
+            let (ticks, _) =
+                advance_vblank_ticks(timestamp_ns, entry.seq_epoch_ns, entry.tick_period_ns);
             entry.seq = entry.base_seq.saturating_add(ticks).max(entry.seq);
         }
 
@@ -782,6 +792,10 @@ impl Drop for PresentationFeedbackBatch {
         }
     }
 }
+
+#[cfg(kani)]
+#[path = "presentation_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "presentation_tests.rs"]

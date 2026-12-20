@@ -145,6 +145,8 @@ fn test_select_free_output_slot_and_slot_lease_drop_semantics() {
     ];
     // Skips busy slot 0 and pinned DPB slot 1, selects slot 2.
     assert_eq!(select_free_output_slot(&flags, &[1], 0), Some(2));
+    // Wraps cleanly around `usize::MAX` cursor without overflow.
+    assert_eq!(select_free_output_slot(&flags, &[1], usize::MAX), Some(2));
     // All busy or pinned -> None.
     assert_eq!(select_free_output_slot(&flags, &[1, 2], 0), None);
     assert_eq!(select_free_output_slot(&[], &[], 0), None);
@@ -288,6 +290,17 @@ fn test_h26x_dpb_eviction_explicit_rps_and_long_stream_cycling() {
         RefPicSetLtCurr: [0xFF; 8],
     };
     populate_h265_ref_pic_sets(5, &active_refs, Some(&[4]), Some(&[6]), &mut explicit_pic);
+    assert_eq!(&explicit_pic.RefPicSetStCurrBefore[..2], &[1, 0xFF]);
+    assert_eq!(&explicit_pic.RefPicSetStCurrAfter[..2], &[3, 0xFF]);
+
+    // Duplicate and cross-set overlapping explicit POCs are deduplicated cleanly.
+    populate_h265_ref_pic_sets(
+        5,
+        &active_refs,
+        Some(&[4, 4]),
+        Some(&[4, 6, 6]),
+        &mut explicit_pic,
+    );
     assert_eq!(&explicit_pic.RefPicSetStCurrBefore[..2], &[1, 0xFF]);
     assert_eq!(&explicit_pic.RefPicSetStCurrAfter[..2], &[3, 0xFF]);
 

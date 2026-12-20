@@ -70,8 +70,13 @@ pub(crate) fn select_free_output_slot(
     if n == 0 {
         return None;
     }
+    let start = cursor % n;
     for offset in 0..n {
-        let idx = (cursor + offset) % n;
+        let idx = if offset < n - start {
+            start + offset
+        } else {
+            offset - (n - start)
+        };
         if pinned_dpb_slots.contains(&idx) {
             continue;
         }

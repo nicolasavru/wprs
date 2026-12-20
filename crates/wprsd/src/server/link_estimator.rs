@@ -231,7 +231,7 @@ fn next_lower_fps_divisor(base_hz: u32, current_hz: u32, floor_hz: u32) -> u32 {
     if has_proper_fps_divisor(base_hz, floor_hz) {
         return current_hz;
     }
-    ((current_hz * 3) / 4)
+    ((u64::from(current_hz) * 3 / 4) as u32)
         .min(current_hz.saturating_sub(5))
         .max(floor_hz)
 }
@@ -250,6 +250,33 @@ fn next_higher_fps_divisor(base_hz: u32, current_hz: u32, floor_hz: u32) -> u32 
     ((current_hz + 1)..=base_hz)
         .find(|hz| base_hz.is_multiple_of(*hz))
         .unwrap_or(base_hz)
+}
+
+/// Advances the Lyapunov virtual queue `Z(t)` by one delivery sample, keeping
+/// `Z(t+1)` finite and bounded in `[0.0, 2000.0]`.
+#[inline]
+fn step_virtual_queue_ms(
+    prev_z_ms: f64,
+    idle_gap_ms: Option<f64>,
+    q_ms: f64,
+    q_target_ms: f64,
+    step_down_q_ms: f64,
+    usage: BandwidthUsage,
+) -> f64 {
+    let mut z = prev_z_ms;
+    if let Some(gap_ms) = idle_gap_ms
+        && gap_ms > 1_000.0
+    {
+        z = (z - gap_ms).max(0.0);
+    }
+    z = (z + q_ms - q_target_ms).clamp(0.0, 2_000.0);
+    if usage == BandwidthUsage::Overusing {
+        let impulse = (step_down_q_ms * 0.5).max(10.0);
+        z = (z + impulse).min(2_000.0);
+    } else if usage == BandwidthUsage::Underusing {
+        z *= 0.75;
+    }
+    z
 }
 
 /// Delay-gradient bandwidth usage hypothesis emitted by `TrendlineEstimator`.
@@ -1885,19 +1912,15 @@ impl LinkEstimator {
         let ramp_up_q = Duration::from_millis(u64::from(self.config.ramp_up_queue_delay_ms));
         let q_ms = queue_delay.as_secs_f64() * 1_000.0;
         let q_target_ms = f64::from(self.config.ramp_up_queue_delay_ms);
-        if let Some(prev_ack) = prev_ack_at {
-            let gap_ms = Self::signed_diff_ms(now, prev_ack);
-            if gap_ms > 1_000.0 {
-                self.virtual_queue_ms = (self.virtual_queue_ms - gap_ms).max(0.0);
-            }
-        }
-        self.virtual_queue_ms = (self.virtual_queue_ms + q_ms - q_target_ms).clamp(0.0, 2_000.0);
-        if overusing {
-            let impulse = (f64::from(self.config.step_down_queue_delay_ms) * 0.5).max(10.0);
-            self.virtual_queue_ms = (self.virtual_queue_ms + impulse).min(2_000.0);
-        } else if usage == BandwidthUsage::Underusing {
-            self.virtual_queue_ms *= 0.75;
-        }
+        let idle_gap_ms = prev_ack_at.map(|prev_ack| Self::signed_diff_ms(now, prev_ack));
+        self.virtual_queue_ms = step_virtual_queue_ms(
+            self.virtual_queue_ms,
+            idle_gap_ms,
+            q_ms,
+            q_target_ms,
+            f64::from(self.config.step_down_queue_delay_ms),
+            usage,
+        );
 
         let best_tier = self.select_lyapunov_tier(queue_delay);
         let queue_pressure = queue_delay >= step_down_q || overusing;
@@ -2588,6 +2611,10 @@ impl DegradedQuads {
         rects
     }
 }
+
+#[cfg(kani)]
+#[path = "link_estimator_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "link_estimator_tests.rs"]

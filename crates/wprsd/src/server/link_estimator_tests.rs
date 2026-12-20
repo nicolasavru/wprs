@@ -1702,3 +1702,15 @@ fn test_transport_bandwidth_ceiling_is_hint_only_and_congestion_backs_off() {
     );
     assert!(est.status(0, 0).estimated_bps.unwrap() < after_first);
 }
+
+#[test]
+fn test_next_lower_fps_divisor_no_u32_mul_overflow() {
+    // Prime `base_hz` above `u32::MAX / 3` exercises the 3/4 fallback without
+    // overflowing `u32` multiplication.
+    let base_hz = 2_147_483_647; // Mersenne prime 2^31 - 1
+    let floor_hz = base_hz - 10;
+    assert_eq!(
+        super::next_lower_fps_divisor(base_hz, base_hz, floor_hz),
+        floor_hz
+    );
+}

@@ -2780,6 +2780,10 @@ pub fn prepare_band_reprow_gpu_stream(
     }))
 }
 
+#[cfg(kani)]
+#[path = "band_reprow_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[cfg(all(feature = "encode", feature = "decode"))]
 #[path = "band_reprow_tests.rs"]

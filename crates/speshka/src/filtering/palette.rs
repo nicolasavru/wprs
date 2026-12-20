@@ -3488,6 +3488,10 @@ pub(crate) fn decode_palette_row(
     *idx_pos = pos + dst_row.len();
 }
 
+#[cfg(kani)]
+#[path = "palette_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "palette_tests.rs"]
 mod tests;
