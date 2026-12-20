@@ -576,7 +576,7 @@ If you access a trusted VPN host over plain HTTP without TLS termination, or if 
   WPRS_BENCH_IMAGE_DIR=/path/to/pngs cargo bench -p wprs-e2e --bench image_compression -- --save-baseline before
   WPRS_BENCH_IMAGE_DIR=/path/to/pngs cargo bench -p wprs-e2e --bench image_compression -- --baseline before
   ```
-  Supports `WPRS_BENCH_1T=1`, `WPRS_BENCH_THREADS=N`, `WPRS_BENCH_ENC_THREADS=N`, `WPRS_BENCH_DEC_THREADS=N`, and `WPRS_BENCH_SUMMARY_TSV` / `WPRS_BENCH_SUMMARY_CSV`.
+  Supports `WPRS_BENCH_1T=1`, `WPRS_BENCH_THREADS=N`, `WPRS_BENCH_ENC_THREADS=N`, `WPRS_BENCH_DEC_THREADS=N`, and `WPRS_BENCH_SUMMARY_TSV` / `WPRS_BENCH_SUMMARY_CSV`. See [docs/rejected-optimizations.md](docs/rejected-optimizations.md) for previously benchmarked dead ends and micro-architectural notes.
 - Micro-architecture and codegen checks:
   - `cargo test --workspace --locked --release --test asm_invariants` verifies SIMD assembly invariants (`crates/wprsc/tests/asm_invariants.rs` and `crates/wprsd/tests/asm_invariants.rs`).
   - `crates/speshka/tests/wasm_invariants.rs` verifies `wasm32` SIMD and binary-size invariants; `speshka` also includes guard-page out-of-bounds and `proptest` SIMD equivalence tests.
