@@ -18,7 +18,6 @@
 /// and transparent 1:1 proxied Wayland drag-and-drop through `wprsc` and the
 /// host compositor.
 use std::collections::HashMap;
-use std::mem;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -125,9 +124,14 @@ use wprs_protocol::serialization::wayland::SelectionId;
 use wprs_protocol::serialization::wayland::SelectionKind;
 use wprs_protocol::serialization::wayland::SourceMetadata;
 use wprs_protocol::serialization::wayland::StartDrag;
+use wprs_protocol::serialization::wayland::WlSurfaceId;
 use wprs_protocol::selection;
 use wprs_protocol::serialization::ClientId as WireClientId;
 use crate::server::WprsServerState;
+use crate::server::dnd_lifecycle::DndEnterDecision;
+use crate::server::dnd_lifecycle::ServerDndGrabState;
+use crate::server::dnd_lifecycle::StartDragDecision;
+use crate::server::dnd_lifecycle::StartInternalDragDecision;
 use crate::proto_conv::ClientSurfaceExt;
 use crate::proto_conv::IntoSmithay;
 use crate::proto_conv::ClientIdExt;
@@ -1051,10 +1055,9 @@ impl PointerGrab<WprsServerState> for ProxyDndGrab {
     }
 
     fn unset(&mut self, _data: &mut WprsServerState) {
-        // Grab lifetime is tracked strictly via `install_proxy_dnd_grab` and
-        // `release_pressed_buttons_and_unset_dnd_grab` so replacing an existing
-        // `ProxyDndGrab` during a new `start_drag` cannot prematurely clear
-        // `proxy_dnd_grab_active`.
+        // Grab lifetime is tracked strictly by `WprsDataDeviceState::dnd_grab`
+        // so replacing an existing `ProxyDndGrab` during a new `start_drag`
+        // cannot prematurely clear the active grab bit.
     }
 }
 
@@ -1075,7 +1078,7 @@ pub struct WprsDataDeviceState {
     active_internal_dnd_client: Option<Client>,
     active_internal_dnd_surface: Option<WlSurface>,
     dropped_dnd_offers: HashMap<u64, DroppedDndOffer>,
-    proxy_dnd_grab_active: bool,
+    dnd_grab: ServerDndGrabState<WlSurfaceId>,
 }
 
 impl WprsDataDeviceState {
@@ -1104,12 +1107,12 @@ impl WprsDataDeviceState {
             active_internal_dnd_client: None,
             active_internal_dnd_surface: None,
             dropped_dnd_offers: HashMap::new(),
-            proxy_dnd_grab_active: false,
+            dnd_grab: ServerDndGrabState::new(),
         }
     }
 
     pub fn is_proxy_dnd_grab_active(&self) -> bool {
-        self.proxy_dnd_grab_active
+        self.dnd_grab.is_proxy_grab_active()
     }
 
     pub(crate) fn has_untargeted_internal_dnd(&self) -> bool {
@@ -1474,27 +1477,14 @@ impl WprsServerState {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        self.data_device_state.proxy_dnd_grab_active = true;
         pointer.set_grab(self, ProxyDndGrab::new(start_data), serial, Focus::Clear);
     }
 
-    fn release_pressed_buttons_and_unset_dnd_grab(&mut self) {
-        if !self.data_device_state.proxy_dnd_grab_active {
-            return;
-        }
+    fn release_dnd_grab_with_buttons(&mut self, pressed_buttons: Vec<u32>) {
         let Some(pointer) = self.seat.get_pointer() else {
-            self.data_device_state.proxy_dnd_grab_active = false;
-            if let Some(session) = self.session.as_mut() {
-                session.pressed_buttons.clear();
-            }
             return;
         };
         let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
-        let pressed_buttons = self
-            .session
-            .as_mut()
-            .map(|session| mem::take(&mut session.pressed_buttons))
-            .unwrap_or_default();
         for button in pressed_buttons {
             pointer.button(
                 self,
@@ -1516,7 +1506,15 @@ impl WprsServerState {
             },
         );
         pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
-        self.data_device_state.proxy_dnd_grab_active = false;
+    }
+
+    fn release_pressed_buttons_and_unset_dnd_grab(&mut self) {
+        let pressed_buttons = self
+            .session
+            .as_mut()
+            .map(|session| session.seat_focus.take_pressed_buttons())
+            .unwrap_or_default();
+        self.release_dnd_grab_with_buttons(pressed_buttons);
     }
 
     fn leave_active_incoming_dnd(&mut self) {
@@ -1536,14 +1534,13 @@ impl WprsServerState {
     }
 
     pub(crate) fn finish_internal_dnd(&mut self) {
+        let decision = self.data_device_state.dnd_grab.on_finish_internal_drag();
         self.data_device_state.active_internal_dnd_client = None;
         if let Some(surface) = self.data_device_state.active_internal_dnd_surface.take() {
             self.data_device_state
                 .for_client_devices(&surface.id(), WlDataDevice::leave);
         }
-        if self.data_device_state.active_dnd_source.is_none()
-            && self.data_device_state.active_incoming_dnd.is_none()
-        {
+        if decision.release_grab {
             self.release_pressed_buttons_and_unset_dnd_grab();
         }
     }
@@ -1606,7 +1603,15 @@ impl WprsServerState {
             .is_some_and(|entry| entry.client != client_id || !entry.kind.is_activation_input())
     }
 
-    pub(crate) fn on_dnd_surface_destroyed(&mut self, surface: &WlSurface) {
+    pub(crate) fn on_dnd_surface_destroyed(
+        &mut self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+    ) {
+        let decision = self
+            .data_device_state
+            .dnd_grab
+            .on_incoming_surface_destroyed(surface_id);
         if self
             .data_device_state
             .active_incoming_dnd
@@ -1615,15 +1620,9 @@ impl WprsServerState {
             && let Some(active) = self.data_device_state.active_incoming_dnd.take()
         {
             active.offer_state.lock().unwrap().active = false;
-            let remote_drag_grab_ongoing = self
-                .data_device_state
-                .active_dnd_source
-                .as_ref()
-                .is_some_and(|src| !src.dropped)
-                || self.data_device_state.active_internal_dnd_client.is_some();
-            if !remote_drag_grab_ongoing {
-                self.release_pressed_buttons_and_unset_dnd_grab();
-            }
+        }
+        if decision.release_grab {
+            self.release_pressed_buttons_and_unset_dnd_grab();
         }
         if self
             .data_device_state
@@ -1670,12 +1669,16 @@ impl WprsServerState {
             .is_some_and(|active| active.source == *source)
             && let Some(active) = self.data_device_state.active_dnd_source.take()
         {
+            let decision = self
+                .data_device_state
+                .dnd_grab
+                .on_source_destroyed(active.id);
             self.serializer
                 .writer()
                 .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
                     DataSourceRequest::CancelDrag(active.id),
                 ))));
-            if self.data_device_state.active_incoming_dnd.is_none() {
+            if decision.release_grab {
                 self.release_pressed_buttons_and_unset_dnd_grab();
             }
         }
@@ -1919,16 +1922,32 @@ impl WprsServerState {
 
         let Some(source) = source else {
             if pointer.is_some() || touch_grab_loc.is_some() {
-                self.leave_active_incoming_dnd();
+                let StartInternalDragDecision::Started {
+                    left_previous,
+                    install_grab,
+                } = self
+                    .data_device_state
+                    .dnd_grab
+                    .on_start_internal_drag(false)
+                else {
+                    unreachable!("session_locked was already checked above");
+                };
+                if left_previous.is_some()
+                    || self.data_device_state.active_internal_dnd_surface.is_some()
+                {
+                    self.leave_active_incoming_dnd();
+                }
                 self.data_device_state.active_internal_dnd_client = Some(origin_client);
-                let start_data = pointer_grab_start.unwrap_or_else(|| GrabStartData {
-                    focus: Some((origin.clone(), (0.0, 0.0).into())),
-                    button: 0,
-                    location: touch_grab_loc
-                        .expect("either pointer or touch grab must exist")
-                        .into(),
-                });
-                self.install_proxy_dnd_grab(start_data, serial);
+                if install_grab {
+                    let start_data = pointer_grab_start.unwrap_or_else(|| GrabStartData {
+                        focus: Some((origin.clone(), (0.0, 0.0).into())),
+                        button: 0,
+                        location: touch_grab_loc
+                            .expect("either pointer or touch grab must exist")
+                            .into(),
+                    });
+                    self.install_proxy_dnd_grab(start_data, serial);
+                }
                 self.serializer
                     .writer()
                     .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
@@ -1952,6 +1971,14 @@ impl WprsServerState {
         {
             metadata.dnd_actions = file_dnd::clamp_file_dnd_actions(metadata.dnd_actions);
         }
+        let source_id = self.data_device_state.allocate_source_id();
+        let StartDragDecision::Started { .. } = self
+            .data_device_state
+            .dnd_grab
+            .on_start_drag(source_id, false)
+        else {
+            unreachable!("session_locked was already checked above");
+        };
         if let Some(old) = self.data_device_state.active_dnd_source.take() {
             self.on_xdg_toplevel_drag_ended_by_source_id(old.id);
             if old.source != source && source_is_alive(&old.source) {
@@ -1964,7 +1991,6 @@ impl WprsServerState {
                 ))));
         }
 
-        let source_id = self.data_device_state.allocate_source_id();
         let toplevel_drag = self.on_xdg_toplevel_drag_started(&source, source_id);
         self.data_device_state.active_dnd_source = Some(ActiveDndSource {
             id: source_id,
@@ -2017,13 +2043,24 @@ impl WprsServerState {
         let Ok(client) = self.dh.get_client(surface.id()) else {
             return Ok(());
         };
-        if self.is_session_locked() {
-            return Ok(());
-        }
+        let session_locked = self.is_session_locked();
+        let (left_previous, install_grab) = match self.data_device_state.dnd_grab.on_dnd_enter(
+            drag_enter.offer_id,
+            drag_enter.surface,
+            session_locked,
+        ) {
+            DndEnterDecision::IgnoredLocked => return Ok(()),
+            DndEnterDecision::Entered {
+                left_previous,
+                install_grab,
+            } => (left_previous, install_grab),
+        };
 
         // Never send two overlapping `wl_data_device.enter` events without an
         // intervening `leave`.
-        self.leave_active_incoming_dnd();
+        if left_previous.is_some() || self.data_device_state.active_internal_dnd_surface.is_some() {
+            self.leave_active_incoming_dnd();
+        }
 
         let serial = self.session_mut().serial_map.insert(
             WireClientId::from_client(&client),
@@ -2031,7 +2068,7 @@ impl WprsServerState {
             drag_enter.serial,
         );
         let mime_types = selection::sanitize_mime_types(drag_enter.mime_types);
-        if !self.data_device_state.proxy_dnd_grab_active {
+        if install_grab {
             let start_data = GrabStartData {
                 focus: Some((surface.clone(), (0.0, 0.0).into())),
                 button: 0,
@@ -2108,12 +2145,17 @@ impl WprsServerState {
     }
 
     pub(crate) fn handle_dnd_motion(&mut self, offer_id: u64, x: f64, y: f64) {
+        if self
+            .data_device_state
+            .dnd_grab
+            .on_dnd_motion(offer_id)
+            .is_none()
+        {
+            return;
+        }
         let Some(active) = &self.data_device_state.active_incoming_dnd else {
             return;
         };
-        if active.offer_id != offer_id {
-            return;
-        }
         let surface_id = active.surface.id();
         let time = self.start_time.elapsed().as_millis() as u32;
         self.data_device_state
@@ -2121,38 +2163,27 @@ impl WprsServerState {
     }
 
     pub(crate) fn handle_dnd_leave(&mut self, offer_id: u64) {
-        let matches_active = self
-            .data_device_state
-            .active_incoming_dnd
-            .as_ref()
-            .is_some_and(|active| active.offer_id == offer_id);
-        if !matches_active {
+        let decision = self.data_device_state.dnd_grab.on_dnd_leave(offer_id);
+        if decision.left.is_none() {
             return;
         }
         self.leave_active_incoming_dnd();
-        // Only release the pointer grab if no remote-initiated source or
-        // internal drag is still in flight (e.g., dragging off a remote window).
-        let remote_drag_grab_ongoing = self
-            .data_device_state
-            .active_dnd_source
-            .as_ref()
-            .is_some_and(|src| !src.dropped)
-            || self.data_device_state.active_internal_dnd_client.is_some();
-        if !remote_drag_grab_ongoing {
+        if decision.release_grab {
             self.release_pressed_buttons_and_unset_dnd_grab();
         }
     }
 
     pub(crate) fn handle_dnd_drop(&mut self, offer_id: u64) {
-        let matches_active = self
-            .data_device_state
-            .active_incoming_dnd
-            .as_ref()
-            .is_some_and(|active| active.offer_id == offer_id);
-        if !matches_active {
+        let decision = self.data_device_state.dnd_grab.on_dnd_drop(offer_id);
+        if decision.dropped.is_none() {
             return;
         }
-        let active = self.data_device_state.active_incoming_dnd.take().unwrap();
+        let Some(active) = self.data_device_state.active_incoming_dnd.take() else {
+            if decision.release_grab {
+                self.release_pressed_buttons_and_unset_dnd_grab();
+            }
+            return;
+        };
         let pending_receives = {
             let mut offer_state = active.offer_state.lock().unwrap();
             offer_state.dropped = true;
@@ -2177,7 +2208,9 @@ impl WprsServerState {
         if let Some(active_source) = &mut self.data_device_state.active_dnd_source {
             active_source.dropped = true;
         }
-        self.release_pressed_buttons_and_unset_dnd_grab();
+        if decision.release_grab {
+            self.release_pressed_buttons_and_unset_dnd_grab();
+        }
 
         for (mime_type, fd) in pending_receives {
             debug!(
@@ -2272,6 +2305,13 @@ impl WprsServerState {
     }
 
     pub(crate) fn handle_dnd_source_drop_performed(&mut self, source_id: u64) {
+        let decision = self
+            .data_device_state
+            .dnd_grab
+            .on_source_drop_performed(source_id);
+        if !decision.matched {
+            return;
+        }
         if let Some(active) = &mut self.data_device_state.active_dnd_source
             && active.id == source_id
         {
@@ -2282,9 +2322,9 @@ impl WprsServerState {
                 active.source.dnd_drop_performed();
             }
             self.on_xdg_toplevel_drag_ended_by_source_id(source_id);
-            if self.data_device_state.active_incoming_dnd.is_none() {
-                self.release_pressed_buttons_and_unset_dnd_grab();
-            }
+        }
+        if decision.release_grab {
+            self.release_pressed_buttons_and_unset_dnd_grab();
         }
     }
 
@@ -2293,13 +2333,14 @@ impl WprsServerState {
         source_id: u64,
         finished: bool,
     ) {
-        if self
+        let decision = self
             .data_device_state
-            .active_dnd_source
-            .as_ref()
-            .is_some_and(|active| active.id == source_id)
-            && let Some(active) = self.data_device_state.active_dnd_source.take()
-        {
+            .dnd_grab
+            .on_source_finished_or_cancelled(source_id);
+        if !decision.matched {
+            return;
+        }
+        if let Some(active) = self.data_device_state.active_dnd_source.take() {
             if source_is_alive(&active.source) {
                 if finished {
                     if active.source.version() >= wl_data_source::EVT_DND_FINISHED_SINCE {
@@ -2310,17 +2351,19 @@ impl WprsServerState {
                 }
             }
             self.on_xdg_toplevel_drag_ended_by_source_id(source_id);
-            if self.data_device_state.active_incoming_dnd.is_none() {
-                self.release_pressed_buttons_and_unset_dnd_grab();
-            }
+        }
+        if decision.release_grab {
+            self.release_pressed_buttons_and_unset_dnd_grab();
         }
     }
 
     pub(crate) fn cancel_dnd_for_lock(&mut self) {
-        if let Some(active) = self
-            .data_device_state
-            .active_dnd_source
-            .take_if(|active| !active.dropped)
+        let decision = self.data_device_state.dnd_grab.on_session_locked();
+        if decision.cancelled_undropped_source_id.is_some()
+            && let Some(active) = self
+                .data_device_state
+                .active_dnd_source
+                .take_if(|active| !active.dropped)
         {
             if source_is_alive(&active.source) {
                 active.source.cancelled();
@@ -2328,11 +2371,21 @@ impl WprsServerState {
             self.on_xdg_toplevel_drag_ended_by_source_id(active.id);
         }
         self.data_device_state.active_internal_dnd_client = None;
-        self.leave_active_incoming_dnd();
-        self.release_pressed_buttons_and_unset_dnd_grab();
+        if decision.left_incoming.is_some()
+            || self.data_device_state.active_internal_dnd_surface.is_some()
+        {
+            self.leave_active_incoming_dnd();
+        }
+        if decision.release_grab {
+            self.release_pressed_buttons_and_unset_dnd_grab();
+        }
     }
 
-    pub(crate) fn reset_dnd_state(&mut self) {
+    /// Resets all DnD state on client disconnect, returning `true` if
+    /// `pressed_buttons` were already released while tearing down an active
+    /// `ProxyDndGrab`.
+    pub(crate) fn reset_dnd_state(&mut self, pressed_buttons: Vec<u32>) -> bool {
+        let decision = self.data_device_state.dnd_grab.on_disconnect();
         if let Some(active) = self.data_device_state.active_dnd_source.take() {
             if source_is_alive(&active.source) {
                 active.source.cancelled();
@@ -2346,7 +2399,12 @@ impl WprsServerState {
             offer_state.active = false;
             offer_state.pending_pre_drop_file_receives.clear();
         }
-        self.release_pressed_buttons_and_unset_dnd_grab();
+        if decision.release_grab {
+            self.release_dnd_grab_with_buttons(pressed_buttons);
+            true
+        } else {
+            false
+        }
     }
 }
 

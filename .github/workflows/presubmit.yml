@@ -91,6 +91,19 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm binutils
       - run: cargo test --workspace --locked --release --test asm_invariants
 
+  stateright:
+    name: Stateright protocol model checking & Wayland host oracle
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
+      - run: cargo test -p wprs-e2e --locked --no-default-features --lib -- wayland_oracle
+      - run: cargo test -p wprs-e2e --locked --no-default-features --release --test protocol_models -- --nocapture
+
   asan-ubsan:
     name: ASan + UBSan (--lib & e2e)
     runs-on: ubuntu-26.04

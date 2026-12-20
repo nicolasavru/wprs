@@ -53,29 +53,29 @@ use crate::proto_conv::ClientSurfaceExt;
 /// Internal monotonic identifier for a live
 /// `zwp_keyboard_shortcuts_inhibitor_v1` resource.
 #[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct KeyboardShortcutsInhibitorHandle(u64);
+pub struct KeyboardShortcutsInhibitorHandle(u64);
 
 /// Internal monotonic identifier for a live `zwp_xwayland_keyboard_grab_v1`
 /// resource bridged onto keyboard shortcut inhibition.
 #[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct XWaylandKeyboardGrabHandle(u64);
+pub struct XWaylandKeyboardGrabHandle(u64);
 
 /// Returned when a `wl_surface` already has a live
 /// `zwp_keyboard_shortcuts_inhibitor_v1` on the seat.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct AlreadyInhibitedError;
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct AlreadyInhibitedError;
 
 /// Outcome of inserting a `zwp_keyboard_shortcuts_inhibitor_v1` into
 /// [`KeyboardShortcutsInhibitRegistry`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct InsertInhibitorOutcome {
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct InsertInhibitorOutcome {
     /// Whether the surface transitioned from uninhibited (`0`) to inhibited
     /// (`1`) and must emit `KeyboardShortcutsInhibitRequest { inhibit: true }`.
-    pub(crate) send_inhibit: bool,
+    pub send_inhibit: bool,
     /// Whether the host compositor already activated shortcut inhibition on
     /// this surface (via a coexisting XWayland grab) while unlocked, so the
     /// newly created inhibitor must receive `active` immediately.
-    pub(crate) activate_immediately: bool,
+    pub activate_immediately: bool,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -101,8 +101,8 @@ struct SurfaceInhibitEntry<I, G> {
 /// both protocols (`0 -> 1` and `1 -> 0`), deduplicates `active`/`inactive`
 /// events (never emitting `inactive` before `active`), suppresses activation
 /// while session-locked, and prunes dead surfaces/resources on reconnect resync.
-#[derive(Debug)]
-pub(crate) struct KeyboardShortcutsInhibitRegistry<I, G> {
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct KeyboardShortcutsInhibitRegistry<I, G> {
     next_inhibitor_id: u64,
     next_grab_id: u64,
     by_inhibitor: HashMap<KeyboardShortcutsInhibitorHandle, WlSurfaceId>,
@@ -117,7 +117,7 @@ impl<I, G> Default for KeyboardShortcutsInhibitRegistry<I, G> {
 }
 
 impl<I, G> KeyboardShortcutsInhibitRegistry<I, G> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             next_inhibitor_id: 1,
             next_grab_id: 1,
@@ -127,35 +127,49 @@ impl<I, G> KeyboardShortcutsInhibitRegistry<I, G> {
         }
     }
 
-    pub(crate) fn inhibited_surface_count(&self) -> usize {
+    pub fn inhibited_surface_count(&self) -> usize {
         self.by_surface.len()
     }
 
-    pub(crate) fn inhibitor_count(&self) -> usize {
+    pub fn inhibitor_count(&self) -> usize {
         self.by_inhibitor.len()
     }
 
-    pub(crate) fn grab_count(&self) -> usize {
+    pub fn grab_count(&self) -> usize {
         self.by_grab.len()
     }
 
-    pub(crate) fn has_shortcut_inhibitor(&self, surface_id: WlSurfaceId) -> bool {
+    pub fn has_shortcut_inhibitor(&self, surface_id: WlSurfaceId) -> bool {
         self.by_surface
             .get(&surface_id)
             .is_some_and(|entry| entry.inhibitor.is_some())
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_surface_inhibited(&self, surface_id: WlSurfaceId) -> bool {
+    pub fn is_surface_inhibited(&self, surface_id: WlSurfaceId) -> bool {
         self.by_surface.contains_key(&surface_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_inhibitor_active(&self, surface_id: WlSurfaceId) -> bool {
+    pub fn is_inhibitor_active(&self, surface_id: WlSurfaceId) -> bool {
         self.by_surface
             .get(&surface_id)
             .and_then(|entry| entry.inhibitor.as_ref())
             .is_some_and(|inh| inh.active)
+    }
+
+    pub fn active_inhibitor_surfaces_sorted(&self) -> Vec<WlSurfaceId> {
+        let mut out: Vec<WlSurfaceId> = self
+            .by_surface
+            .iter()
+            .filter_map(|(&id, entry)| {
+                entry
+                    .inhibitor
+                    .as_ref()
+                    .is_some_and(|inh| inh.active)
+                    .then_some(id)
+            })
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     fn allocate_inhibitor_handle(&mut self) -> KeyboardShortcutsInhibitorHandle {
@@ -229,8 +243,7 @@ impl<I, G> KeyboardShortcutsInhibitRegistry<I, G> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn create_inhibitor(
+    pub fn create_inhibitor(
         &mut self,
         surface: ClientSurface,
         resource: I,
@@ -281,8 +294,7 @@ impl<I, G> KeyboardShortcutsInhibitRegistry<I, G> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn create_grab(
+    pub fn create_grab(
         &mut self,
         surface: ClientSurface,
         resource: G,
@@ -295,7 +307,7 @@ impl<I, G> KeyboardShortcutsInhibitRegistry<I, G> {
     /// Removes a single `zwp_keyboard_shortcuts_inhibitor_v1` by handle
     /// (idempotent), returning `Some(surface)` iff this transitioned `surface`
     /// from inhibited (`1`) to uninhibited (`0`).
-    pub(crate) fn destroy_inhibitor(
+    pub fn destroy_inhibitor(
         &mut self,
         handle: KeyboardShortcutsInhibitorHandle,
     ) -> Option<ClientSurface> {
@@ -322,10 +334,7 @@ impl<I, G> KeyboardShortcutsInhibitRegistry<I, G> {
     /// Removes a single `zwp_xwayland_keyboard_grab_v1` by handle (idempotent),
     /// returning `Some(surface)` iff this transitioned `surface` from inhibited
     /// (`1`) to uninhibited (`0`).
-    pub(crate) fn destroy_grab(
-        &mut self,
-        handle: XWaylandKeyboardGrabHandle,
-    ) -> Option<ClientSurface> {
+    pub fn destroy_grab(&mut self, handle: XWaylandKeyboardGrabHandle) -> Option<ClientSurface> {
         let surface_id = self.by_grab.remove(&handle)?;
         let Entry::Occupied(mut occupied) = self.by_surface.entry(surface_id) else {
             return None;
@@ -347,10 +356,7 @@ impl<I, G> KeyboardShortcutsInhibitRegistry<I, G> {
     ///
     /// Per `keyboard-shortcuts-inhibit-unstable-v1`, no `inactive` event is
     /// emitted when the surface is destroyed.
-    pub(crate) fn on_surface_destroyed(
-        &mut self,
-        surface_id: WlSurfaceId,
-    ) -> Option<ClientSurface> {
+    pub fn on_surface_destroyed(&mut self, surface_id: WlSurfaceId) -> Option<ClientSurface> {
         let removed = self.by_surface.remove(&surface_id)?;
         if let Some(inh) = removed.inhibitor {
             let _ = self.by_inhibitor.remove(&inh.handle);
@@ -364,7 +370,7 @@ impl<I, G> KeyboardShortcutsInhibitRegistry<I, G> {
     /// Processes a host `active` / `inactive` event from `wprsc`, returning
     /// `Some((resource, active))` iff a live `zwp_keyboard_shortcuts_inhibitor_v1`
     /// actually transitioned state.
-    pub(crate) fn on_host_event(
+    pub fn on_host_event(
         &mut self,
         event: KeyboardShortcutsInhibitEvent,
         session_locked: bool,
@@ -401,7 +407,7 @@ impl<I, G> KeyboardShortcutsInhibitRegistry<I, G> {
     /// Transitions all currently active inhibitors back to inactive (and clears
     /// cached `host_active` across all surfaces, including grab-only ones) in
     /// deterministic `(client, surface)` order.
-    pub(crate) fn deactivate_all(&mut self) -> Vec<I>
+    pub fn deactivate_all(&mut self) -> Vec<I>
     where
         I: Clone,
     {
@@ -431,7 +437,7 @@ impl<I, G> KeyboardShortcutsInhibitRegistry<I, G> {
     /// returns `KeyboardShortcutsInhibitRequest { surface, inhibit: true }`
     /// for every remaining live inhibited surface in deterministic
     /// `(client, surface)` order.
-    pub(crate) fn resync_requests(
+    pub fn resync_requests(
         &mut self,
         mut is_inhibitor_live: impl FnMut(&I) -> bool,
         mut is_grab_live: impl FnMut(&G) -> bool,

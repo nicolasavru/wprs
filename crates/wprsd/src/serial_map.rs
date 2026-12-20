@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
@@ -91,16 +91,16 @@ impl SerialKind {
 }
 
 /// Server-to-host serial mapping tagged with its owning client and event kind.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct SerialEntry {
     pub host_serial: u32,
     pub client: ClientId,
     pub kind: SerialKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct SerialMap {
-    map: HashMap<u32, SerialEntry>,
+    map: BTreeMap<u32, SerialEntry>,
     last_serial: u32,
 }
 
@@ -110,7 +110,7 @@ impl SerialMap {
 
     pub fn new() -> Self {
         Self {
-            map: HashMap::with_capacity(Self::PRUNE_THRESHOLD),
+            map: BTreeMap::new(),
             last_serial: 0,
         }
     }

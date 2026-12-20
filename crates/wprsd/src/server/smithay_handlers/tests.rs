@@ -12413,7 +12413,12 @@ fn test_detach_suspends_mapped_toplevel_subsurface_destroy_and_popup_focus_trans
     );
     sync(&mut display, &mut state, &conn, &mut eq, &mut cd);
     assert!(
-        !state.active_session().unwrap().pressed_keys.is_empty(),
+        !state
+            .active_session()
+            .unwrap()
+            .seat_focus
+            .pressed_keys()
+            .is_empty(),
         "pressed_keys must contain the held key before popup teardown.",
     );
     while rx.try_recv().is_ok() {}
@@ -12439,7 +12444,12 @@ fn test_detach_suspends_mapped_toplevel_subsurface_destroy_and_popup_focus_trans
         "Destroyed popup must transfer keyboard focus to live same-client parent toplevel.",
     );
     assert!(
-        state.active_session().unwrap().pressed_keys.contains(&29),
+        state
+            .active_session()
+            .unwrap()
+            .seat_focus
+            .pressed_keys()
+            .contains(&29),
         "Transferring popup focus to parent must not release pressed_keys.",
     );
     assert!(

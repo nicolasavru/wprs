@@ -101,7 +101,7 @@ struct TouchProxySlots {
 /// passing single-seat IDs through 1:1, and synthesizes `TouchEvent::Cancel`
 /// on lock, stale-input suppression, or host touch/seat removal.
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct TouchTracker<T: Eq + Hash> {
+pub struct TouchTracker<T: Eq + Hash> {
     proxies: HashMap<T, TouchProxySlots>,
     used_remote_ids: HashSet<i32>,
 }
@@ -116,13 +116,18 @@ impl<T: Eq + Hash> Default for TouchTracker<T> {
 }
 
 impl<T: Eq + Hash + Clone> TouchTracker<T> {
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.proxies.is_empty() && self.used_remote_ids.is_empty()
     }
 
-    pub(crate) fn has_active_slots(&self) -> bool {
+    pub fn has_active_slots(&self) -> bool {
         !self.used_remote_ids.is_empty()
+    }
+
+    pub fn active_remote_ids_sorted(&self) -> Vec<i32> {
+        let mut ids: Vec<i32> = self.used_remote_ids.iter().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     fn allocate_remote_id(&mut self, host_id: i32) -> i32 {
@@ -141,7 +146,7 @@ impl<T: Eq + Hash + Clone> TouchTracker<T> {
     /// Cancels all tracked remote touch points and pending frames across every
     /// host `wl_touch` proxy, returning `Some(TouchEvent::Cancel)` iff at least
     /// one active remote slot or unframed event existed.
-    pub(crate) fn cancel_all(&mut self) -> Option<TouchEvent> {
+    pub fn cancel_all(&mut self) -> Option<TouchEvent> {
         let had_any = self
             .proxies
             .values()
@@ -151,7 +156,7 @@ impl<T: Eq + Hash + Clone> TouchTracker<T> {
         had_any.then_some(TouchEvent::Cancel)
     }
 
-    pub(crate) fn on_down(
+    pub fn on_down(
         &mut self,
         touch: T,
         target: Option<(ClientId, WlSurfaceId)>,
@@ -214,7 +219,7 @@ impl<T: Eq + Hash + Clone> TouchTracker<T> {
         events
     }
 
-    pub(crate) fn on_motion(
+    pub fn on_motion(
         &mut self,
         touch: &T,
         time: u32,
@@ -298,7 +303,7 @@ impl<T: Eq + Hash + Clone> TouchTracker<T> {
         })
     }
 
-    pub(crate) fn on_up(
+    pub fn on_up(
         &mut self,
         touch: &T,
         serial: u32,
@@ -320,7 +325,7 @@ impl<T: Eq + Hash + Clone> TouchTracker<T> {
         })
     }
 
-    pub(crate) fn on_frame(&mut self, touch: &T, suppressed: bool) -> Option<TouchEvent> {
+    pub fn on_frame(&mut self, touch: &T, suppressed: bool) -> Option<TouchEvent> {
         if suppressed {
             return self.cancel_all();
         }
@@ -335,7 +340,7 @@ impl<T: Eq + Hash + Clone> TouchTracker<T> {
         Some(TouchEvent::Frame)
     }
 
-    pub(crate) fn on_cancel(&mut self, touch: &T) -> Option<TouchEvent> {
+    pub fn on_cancel(&mut self, touch: &T) -> Option<TouchEvent> {
         let had_proxy_state = self
             .proxies
             .get(touch)
@@ -349,7 +354,7 @@ impl<T: Eq + Hash + Clone> TouchTracker<T> {
         self.cancel_all()
     }
 
-    pub(crate) fn on_touch_removed(&mut self, touch: &T) -> Option<TouchEvent> {
+    pub fn on_touch_removed(&mut self, touch: &T) -> Option<TouchEvent> {
         self.on_cancel(touch)
     }
 
@@ -368,11 +373,11 @@ impl<T: Eq + Hash + Clone> TouchTracker<T> {
         });
     }
 
-    pub(crate) fn on_surface_destroyed(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
+    pub fn on_surface_destroyed(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
         self.prune_matching(|slot| slot.client_id == client_id && slot.surface_id == surface_id);
     }
 
-    pub(crate) fn on_client_disconnected(&mut self, client_id: ClientId) {
+    pub fn on_client_disconnected(&mut self, client_id: ClientId) {
         self.prune_matching(|slot| slot.client_id == client_id);
     }
 }

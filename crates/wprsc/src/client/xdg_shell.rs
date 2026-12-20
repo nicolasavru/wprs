@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::mem;
 use std::time::Duration;
 use std::time::Instant;
@@ -89,11 +91,11 @@ use wprs_protocol::serialization::xdg_shell::normalize_toplevel_tag_string;
 /// Maximum duration a drag-resize configure remains in flight before a newer
 /// resizing configure is dispatched anyway (safeguards against clamped or
 /// fixed-size apps whose identical-pixel commit is elided by `wprsd`).
-pub(crate) const RESIZE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(250);
+pub const RESIZE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Commit signal passed to [`DragResizePacer::on_commit`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum ResizeCommitOutcome {
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub enum ResizeCommitOutcome {
     /// The surface presented a visual or geometry update (new buffer on the
     /// toplevel or a synchronized child subsurface, or changed viewport /
     /// window geometry), completing any in-flight resize step.
@@ -106,7 +108,7 @@ pub(crate) enum ResizeCommitOutcome {
 }
 
 impl ResizeCommitOutcome {
-    pub(crate) fn from_commit(
+    pub fn from_commit(
         buffer: Option<&BufferAssignment>,
         presented_without_own_buffer: bool,
     ) -> Self {
@@ -160,16 +162,52 @@ impl NonSizeConfigureKey {
 /// [`RESIZE_IN_FLIGHT_TIMEOUT`] elapses). Initial configures, non-resizing
 /// configures, and configures changing any non-size state bypass pacing and
 /// drop any queued resize immediately.
-#[derive(Debug, Default)]
-pub(crate) struct DragResizePacer {
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+pub struct DragResizePacer {
     in_flight_since: Option<Instant>,
     pending: Option<ToplevelConfigure>,
     last_sent_non_size: Option<NonSizeConfigureKey>,
     generation: u64,
 }
 
+impl Hash for DragResizePacer {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.in_flight_since.hash(state);
+        self.pending.is_some().hash(state);
+        if let Some(cfg) = self.pending {
+            cfg.surface_id.hash(state);
+            cfg.new_size.w.hash(state);
+            cfg.new_size.h.hash(state);
+            cfg.suggested_bounds.map(|s| (s.w, s.h)).hash(state);
+            mem::discriminant(&cfg.decoration_mode).hash(state);
+            cfg.state.bits().hash(state);
+            cfg.capabilities.bits().hash(state);
+            cfg.session_restored.hash(state);
+        }
+        self.last_sent_non_size.is_some().hash(state);
+        if let Some(key) = self.last_sent_non_size {
+            key.states_without_resizing.bits().hash(state);
+            mem::discriminant(&key.decoration_mode).hash(state);
+            key.suggested_bounds.map(|s| (s.w, s.h)).hash(state);
+            key.capabilities.bits().hash(state);
+            key.session_restored.hash(state);
+        }
+        self.generation.hash(state);
+    }
+}
+
 impl DragResizePacer {
-    pub(crate) fn on_configure(
+    #[inline]
+    pub fn has_in_flight(&self) -> bool {
+        self.in_flight_since.is_some()
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn on_configure(
         &mut self,
         configure: ToplevelConfigure,
         is_resizing: bool,
@@ -202,7 +240,7 @@ impl DragResizePacer {
         }
     }
 
-    pub(crate) fn on_commit(
+    pub fn on_commit(
         &mut self,
         outcome: ResizeCommitOutcome,
         now: Instant,
@@ -231,7 +269,7 @@ impl DragResizePacer {
         }
     }
 
-    pub(crate) fn pending_deadline(&self) -> Option<(u64, Instant)> {
+    pub fn pending_deadline(&self) -> Option<(u64, Instant)> {
         if self.pending.is_some() {
             self.in_flight_since
                 .map(|sent_at| (self.generation, sent_at + RESIZE_IN_FLIGHT_TIMEOUT))
@@ -240,7 +278,7 @@ impl DragResizePacer {
         }
     }
 
-    pub(crate) fn flush_if_timed_out(
+    pub fn flush_if_timed_out(
         &mut self,
         generation: u64,
         now: Instant,
@@ -310,13 +348,24 @@ pub fn select_client_fullscreen_output_id(
 /// reconnect sync and unmap/remap) while skipping unchanged steady-state
 /// commits.
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
-struct WindowGeometryTracker {
+pub struct WindowGeometryTracker {
     applied: Option<Rectangle<i32>>,
     pending: Option<Rectangle<i32>>,
 }
 
+impl Hash for WindowGeometryTracker {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.applied
+            .map(|r| (r.loc.x, r.loc.y, r.size.w, r.size.h))
+            .hash(state);
+        self.pending
+            .map(|r| (r.loc.x, r.loc.y, r.size.w, r.size.h))
+            .hash(state);
+    }
+}
+
 impl WindowGeometryTracker {
-    fn stage(&mut self, geometry: Rectangle<i32>) -> bool {
+    pub fn stage(&mut self, geometry: Rectangle<i32>) -> bool {
         let effective = self.pending.or(self.applied);
         let changed = effective != Some(geometry);
         if self.applied == Some(geometry) {
@@ -327,8 +376,16 @@ impl WindowGeometryTracker {
         changed
     }
 
+    /// Consumes and records any staged window geometry as applied, returning
+    /// the geometry to emit via `xdg_surface.set_window_geometry`.
+    pub fn take_pending(&mut self) -> Option<Rectangle<i32>> {
+        let geometry = self.pending.take()?;
+        self.applied = Some(geometry);
+        Some(geometry)
+    }
+
     fn flush(&mut self, xdg_surface: &xdg_surface::XdgSurface) {
-        let Some(geometry) = self.pending.take() else {
+        let Some(geometry) = self.take_pending() else {
             return;
         };
         xdg_surface.set_window_geometry(
@@ -337,16 +394,29 @@ impl WindowGeometryTracker {
             geometry.size.w,
             geometry.size.h,
         );
-        self.applied = Some(geometry);
     }
 
-    fn reset(&mut self) {
+    pub fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn reset(&mut self) {
         self.applied = None;
         self.pending = None;
     }
 
-    fn current(&self) -> Option<Rectangle<i32>> {
+    pub fn current(&self) -> Option<Rectangle<i32>> {
         self.pending.or(self.applied)
+    }
+
+    #[inline]
+    pub fn applied(&self) -> Option<Rectangle<i32>> {
+        self.applied
+    }
+
+    #[inline]
+    pub fn pending(&self) -> Option<Rectangle<i32>> {
+        self.pending
     }
 }
 
@@ -500,7 +570,7 @@ pub(crate) fn format_toplevel_title(
 /// delivered an initial configure without `Fullscreen` state (for example, on
 /// compositors whose session restore overrides pre-commit fullscreen state).
 #[inline]
-pub(crate) fn should_retry_post_restore_fullscreen(
+pub fn should_retry_post_restore_fullscreen(
     client_fullscreen: bool,
     pending_session_restored: bool,
     was_configured: bool,
@@ -1621,71 +1691,6 @@ impl RemoteXdgPopup {
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
         Self::update(surface_state, surface)
     }
-}
-
-/// Returns the nesting depth of `id` in its `xdg_popup` parent chain (`0` if
-/// `id` is not an `xdg_popup`), bounded by `surfaces.len()` to guard against
-/// malformed cyclic graphs.
-pub(crate) fn popup_depth(
-    surfaces: &HashMap<WlSurfaceId, RemoteSurface>,
-    id: WlSurfaceId,
-) -> usize {
-    let max_depth = surfaces.len();
-    let mut depth = 0usize;
-    let mut cur = id;
-    while depth < max_depth {
-        let Some(Role::XdgPopup(popup)) = surfaces.get(&cur).and_then(|s| s.role.as_ref()) else {
-            break;
-        };
-        depth += 1;
-        cur = popup.parent;
-    }
-    depth
-}
-
-fn popup_reaches_ancestor(
-    surfaces: &HashMap<WlSurfaceId, RemoteSurface>,
-    popup_id: WlSurfaceId,
-    ancestor: WlSurfaceId,
-) -> bool {
-    let max_depth = surfaces.len();
-    let mut cur = popup_id;
-    for _ in 0..max_depth {
-        let Some(Role::XdgPopup(popup)) = surfaces.get(&cur).and_then(|s| s.role.as_ref()) else {
-            return false;
-        };
-        if popup.parent == ancestor {
-            return true;
-        }
-        cur = popup.parent;
-    }
-    false
-}
-
-/// Collects all live `xdg_popup` descendants of `root` in strict deepest-first
-/// LIFO teardown order so destroying `root` never violates
-/// `xdg_wm_base::Error::NotTheTopmostPopup` or leaves orphaned child popups.
-///
-/// Tie-breaks equal-depth sibling popups by descending `WlSurfaceId` (LIFO for
-/// monotonic IDs). Never includes `root` itself.
-pub(crate) fn collect_descendant_popups_lifo(
-    surfaces: &HashMap<WlSurfaceId, RemoteSurface>,
-    root: WlSurfaceId,
-) -> Vec<WlSurfaceId> {
-    let mut descendants: Vec<(usize, WlSurfaceId)> = surfaces
-        .iter()
-        .filter_map(|(&id, surface)| {
-            if id == root {
-                return None;
-            }
-            if !matches!(surface.role, Some(Role::XdgPopup(_))) {
-                return None;
-            }
-            popup_reaches_ancestor(surfaces, id, root).then(|| (popup_depth(surfaces, id), id))
-        })
-        .collect();
-    descendants.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.0.cmp(&a.1.0)));
-    descendants.into_iter().map(|(_, id)| id).collect()
 }
 
 #[cfg(test)]
