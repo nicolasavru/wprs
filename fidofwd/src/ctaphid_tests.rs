@@ -716,3 +716,25 @@ fn command_policy_enforces_allowlist_and_client_pin_lockout_floor() {
         ));
     }
 }
+
+#[test]
+fn parse_canonical_cbor_map_enforces_nesting_depth_limit() {
+    // Build `{1: [[[...]]]}`, where the top-level map + `n` nested arrays
+    // consume `n + 1` container levels.
+    let build_nested = |extra_arrays: usize| -> Vec<u8> {
+        let mut inner = Value::Integer(0.into());
+        for _ in 0..extra_arrays {
+            inner = Value::Array(vec![inner]);
+        }
+        let root = Value::Map(vec![(Value::Integer(1.into()), inner)]);
+        let mut out = Vec::new();
+        ciborium::into_writer(&root, &mut out).expect("encode nested CBOR");
+        out
+    };
+
+    // Depth within `MAX_CTAP2_CBOR_DEPTH` is accepted.
+    assert!(parse_canonical_cbor_map(&build_nested(4)).is_ok());
+
+    // Nesting beyond `MAX_CTAP2_CBOR_DEPTH` is rejected cleanly without stack overflow.
+    assert!(parse_canonical_cbor_map(&build_nested(MAX_CTAP2_CBOR_DEPTH + 1)).is_err());
+}

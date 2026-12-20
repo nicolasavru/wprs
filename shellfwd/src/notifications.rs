@@ -17,13 +17,22 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(kani))]
 use std::collections::HashMap;
+#[cfg(not(kani))]
 use std::collections::HashSet;
+#[cfg(not(kani))]
 use std::collections::VecDeque;
 
 use tracing::debug;
 use tracing::warn;
 
+#[cfg(kani)]
+use self::kani_proofs::KaniMap as HashMap;
+#[cfg(kani)]
+use self::kani_proofs::KaniQueue as VecDeque;
+#[cfg(kani)]
+use self::kani_proofs::KaniSet as HashSet;
 use crate::protocol::MAX_ACTION_STR_LEN;
 use crate::protocol::MAX_ACTIONS_ENTRIES;
 use crate::protocol::MAX_APP_NAME_LEN;
@@ -37,6 +46,10 @@ use crate::protocol::NotificationImage;
 use crate::protocol::NotifyRequest;
 use crate::protocol::is_safe_hint_identifier;
 use crate::protocol::is_safe_icon_name;
+
+#[cfg(kani)]
+#[path = "notifications_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "notifications_tests.rs"]
@@ -135,17 +148,18 @@ impl RemoteNotificationAllocator {
             self.track_id(replaces_id);
             return replaces_id;
         }
-        loop {
+        let chosen = loop {
             let candidate = self.next_id;
             self.next_id = self.next_id.wrapping_add(1);
             if self.next_id == 0 {
                 self.next_id = 1;
             }
             if candidate != 0 && !self.live.contains(&candidate) {
-                self.track_id(candidate);
-                return candidate;
+                break candidate;
             }
-        }
+        };
+        self.track_id(chosen);
+        chosen
     }
 
     /// Removes `remote_id` from live tracking, returning `true` if present.

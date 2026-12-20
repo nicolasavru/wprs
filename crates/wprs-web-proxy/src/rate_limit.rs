@@ -14,10 +14,17 @@
 
 //! Bounded per-IP and per-account sliding-window login rate limiter.
 
+#[cfg(not(kani))]
 use std::collections::HashMap;
+#[cfg(not(kani))]
 use std::collections::VecDeque;
 use std::hash::Hash;
 use std::net::IpAddr;
+
+#[cfg(kani)]
+use self::kani_proofs::KaniMap as HashMap;
+#[cfg(kani)]
+use self::kani_proofs::KaniQueue as VecDeque;
 
 /// Default maximum login attempts per source IP within [`DEFAULT_WINDOW_MS`].
 pub const DEFAULT_MAX_IP_ATTEMPTS: usize = 10;
@@ -43,11 +50,11 @@ pub struct RateLimitExceeded {
 }
 
 fn normalize_account_key(account: &str) -> String {
-    account
-        .chars()
-        .take(MAX_ACCOUNT_KEY_CHARS)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+    let mut out = String::with_capacity(account.len().min(MAX_ACCOUNT_KEY_CHARS * 4));
+    for ch in account.chars().take(MAX_ACCOUNT_KEY_CHARS) {
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
 }
 
 #[derive(Debug)]
@@ -239,6 +246,10 @@ impl LoginRateLimiter {
         (self.by_ip.entries.len(), self.by_account.entries.len())
     }
 }
+
+#[cfg(kani)]
+#[path = "rate_limit_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "rate_limit_tests.rs"]

@@ -24,6 +24,10 @@
 //! Invariant maintained across every transition:
 //! `is_proxy_grab_active() == (has_undropped_source() || active_incoming().is_some() || is_internal_drag_active())`.
 
+#[cfg(kani)]
+#[path = "dnd_lifecycle_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "dnd_lifecycle_tests.rs"]
 mod tests;

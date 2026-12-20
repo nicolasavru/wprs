@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(kani))]
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
@@ -28,6 +29,13 @@ use std::time::Duration;
 
 use anyhow::Result;
 use anyhow::bail;
+
+#[cfg(kani)]
+use self::kani_proofs::KaniChunkQueue as VecDeque;
+
+#[cfg(kani)]
+#[path = "protocol_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "protocol_tests.rs"]
@@ -954,6 +962,13 @@ struct QueuedChunk {
     droppable_audio: bool,
 }
 
+fn write_zero_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WriteZero,
+        "Socket write returned zero bytes.",
+    )
+}
+
 /// Bounded outbound byte queue for non-blocking socket writes with optional
 /// latency-bounded stale audio frame dropping on WAN congestion.
 #[derive(Debug)]
@@ -1111,12 +1126,7 @@ impl WriteQueue {
         while let Some(front) = self.chunks.front() {
             let remaining = &front.bytes[self.front_offset..];
             match writer.write(remaining) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "Socket write returned zero bytes.",
-                    ));
-                },
+                Ok(0) => return Err(write_zero_error()),
                 Ok(written) => {
                     self.front_offset += written;
                     self.queued_bytes -= written;

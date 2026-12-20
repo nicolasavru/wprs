@@ -920,6 +920,10 @@ impl<'a> EncodeImage<'a> {
     }
 }
 
+#[cfg(kani)]
+#[path = "view_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "view_tests.rs"]
 mod tests;

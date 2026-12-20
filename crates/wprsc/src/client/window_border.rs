@@ -823,6 +823,10 @@ pub(crate) fn ensure_parent_border_above_children(
     }
 }
 
+#[cfg(kani)]
+#[path = "window_border_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "window_border_tests.rs"]
 mod tests;

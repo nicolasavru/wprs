@@ -1126,6 +1126,42 @@ pub fn validate_dmabuf_linear_plane_layout(
     Ok(())
 }
 
+/// Validates a DMA-BUF plane's byte-range arithmetic (`offset`, `stride`,
+/// `height`) against its backing FD byte size without `u64` overflow.
+pub fn validate_dmabuf_plane_backing_bounds(
+    plane_idx: usize,
+    offset: u32,
+    stride: u32,
+    height: u32,
+    is_linear: bool,
+    size: u64,
+) -> Result<()> {
+    if size == 0 {
+        bail!("dmabuf plane {plane_idx} backing fd has 0 bytes.");
+    }
+    let off_u64 = u64::from(offset);
+    let stride_u64 = u64::from(stride);
+    if off_u64 >= size {
+        bail!("dmabuf plane {plane_idx} offset {offset} >= backing size {size}.");
+    }
+    let min_row_end = off_u64
+        .checked_add(stride_u64)
+        .context(loc!(), "dmabuf plane offset + stride overflow.")?;
+    if min_row_end > size {
+        bail!("dmabuf plane {plane_idx} offset + stride ({min_row_end}) > backing size {size}.");
+    }
+    if plane_idx == 0 && is_linear {
+        let linear_end = stride_u64
+            .checked_mul(u64::from(height))
+            .and_then(|bytes| bytes.checked_add(off_u64))
+            .context(loc!(), "dmabuf plane 0 linear byte size overflow.")?;
+        if linear_end > size {
+            bail!("Linear dmabuf plane 0 end ({linear_end}) > backing size {size}.");
+        }
+    }
+    Ok(())
+}
+
 /// Validates a Linux DMA-BUF plane file descriptor's type and backing byte
 /// size (`fstat`, with `lseek(SEEK_END)` fallback for anonymous inodes whose
 /// `st_size` is reported as 0) against `offset`, `stride`, and `height`.
@@ -1161,30 +1197,7 @@ pub fn validate_dmabuf_plane_fd(
             },
         }
     };
-    if size == 0 {
-        bail!("dmabuf plane {plane_idx} backing fd has 0 bytes.");
-    }
-    let off_u64 = u64::from(offset);
-    let stride_u64 = u64::from(stride);
-    if off_u64 >= size {
-        bail!("dmabuf plane {plane_idx} offset {offset} >= backing size {size}.");
-    }
-    let min_row_end = off_u64
-        .checked_add(stride_u64)
-        .context(loc!(), "dmabuf plane offset + stride overflow.")?;
-    if min_row_end > size {
-        bail!("dmabuf plane {plane_idx} offset + stride ({min_row_end}) > backing size {size}.");
-    }
-    if plane_idx == 0 && is_linear {
-        let linear_end = stride_u64
-            .checked_mul(u64::from(height))
-            .and_then(|bytes| bytes.checked_add(off_u64))
-            .context(loc!(), "dmabuf plane 0 linear byte size overflow.")?;
-        if linear_end > size {
-            bail!("Linear dmabuf plane 0 end ({linear_end}) > backing size {size}.");
-        }
-    }
-    Ok(())
+    validate_dmabuf_plane_backing_bounds(plane_idx, offset, stride, height, is_linear, size)
 }
 
 /// Fixed binary metadata header sent alongside `1..=4` `SCM_RIGHTS` plane fds

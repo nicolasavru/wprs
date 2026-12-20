@@ -7491,3 +7491,7 @@ pub fn prepare_shadow_full_frame(
 #[cfg(loom)]
 #[path = "phase_a_loom.rs"]
 mod loom_tests;
+
+#[cfg(kani)]
+#[path = "phase_a_kani.rs"]
+mod kani_proofs;

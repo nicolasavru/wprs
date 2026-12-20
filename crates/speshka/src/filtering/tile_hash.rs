@@ -479,6 +479,17 @@ impl TileHashKey {
         self.raw_key
     }
 
+    #[cfg(kani)]
+    pub(crate) const fn from_kani_raw(raw_key: [u8; 16]) -> Self {
+        Self {
+            raw_key,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+            init_128l: [[0u8; 16]; 8],
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+            init_128x2: [[0u8; 32]; 8],
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_seed(mut state: u64) -> Self {
         let mut next_u64 = || {
@@ -6709,6 +6720,10 @@ pub fn combine_quad_hashes(
     }
     portable::combine_quad_hashes(key, w, h, quad_hashes)
 }
+
+#[cfg(kani)]
+#[path = "tile_hash_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "tile_hash_tests.rs"]

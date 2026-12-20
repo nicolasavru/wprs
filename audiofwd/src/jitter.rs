@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
+#[cfg(not(kani))]
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -27,6 +28,8 @@ use anyhow::bail;
 use tracing::debug;
 use tracing::warn;
 
+#[cfg(kani)]
+use self::kani_proofs::KaniMap as HashMap;
 use crate::codec::AudioDecoder;
 use crate::codec::ChannelLayout;
 use crate::codec::DEFAULT_RESUME_FADE_SAMPLES_PER_CH;
@@ -37,6 +40,10 @@ use crate::protocol::FRAME_DURATION_MS;
 use crate::protocol::FrameDuration;
 use crate::pulse::AudioPlayback;
 use crate::time::BootTime;
+
+#[cfg(kani)]
+#[path = "jitter_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "jitter_tests.rs"]
@@ -379,6 +386,18 @@ impl JitterBuffer {
             .clamp(self.config.min_frames, self.config.max_frames)
     }
 
+    fn apply_ewma_jitter_sample(&mut self, seq_delta: i32, actual_ms: f64) {
+        let expected_ms = f64::from(seq_delta) * f64::from(self.config.frame_duration_ms);
+        let transit_diff = (actual_ms - expected_ms).abs();
+        // RFC 3550 Section 6.4.1 EWMA estimator with 1/16 smoothing factor.
+        self.jitter_ms += (transit_diff - self.jitter_ms) / 16.0;
+        let desired = self.desired_target_from_jitter();
+        if desired > self.target_frames {
+            self.target_frames = desired;
+            self.steady_frames = 0;
+        }
+    }
+
     fn update_jitter_estimate(&mut self, seq: u32, arrival: Duration) {
         let now_ms = arrival.as_secs_f64() * 1000.0;
         let Some((prev_seq, prev_ms)) = self.last_transit else {
@@ -391,16 +410,7 @@ impl JitterBuffer {
             return;
         }
         if seq_delta.unsigned_abs() <= MAX_JITTER_ESTIMATE_SEQ_STEP {
-            let expected_ms = f64::from(seq_delta) * f64::from(self.config.frame_duration_ms);
-            let actual_ms = now_ms - prev_ms;
-            let transit_diff = (actual_ms - expected_ms).abs();
-            // RFC 3550 Section 6.4.1 EWMA estimator with 1/16 smoothing factor.
-            self.jitter_ms += (transit_diff - self.jitter_ms) / 16.0;
-            let desired = self.desired_target_from_jitter();
-            if desired > self.target_frames {
-                self.target_frames = desired;
-                self.steady_frames = 0;
-            }
+            self.apply_ewma_jitter_sample(seq_delta, now_ms - prev_ms);
         }
         if seq_delta > 0 || seq_delta.unsigned_abs() > MAX_JITTER_ESTIMATE_SEQ_STEP {
             self.last_transit = Some((seq, now_ms));

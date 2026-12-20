@@ -357,6 +357,79 @@ jobs:
               ;;
           esac
 
+  kani:
+    name: Kani bounded model checking (${{ matrix.shard }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - speshka-tile-cache
+          - core
+          - wayland-video-companions
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: kani-0.68.0-${{ matrix.shard }}
+      - name: Cache Kani verifier and bundled toolchain
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+            ~/.rustup/toolchains/nightly-2026-08-21-*
+          key: kani-verifier-0.68.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install and set up Kani verifier
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier --version 0.68.0
+          fi
+          if [ ! -d "$(readlink -f ~/.kani/kani-0.68.0/toolchain 2>/dev/null || true)" ]; then
+            cargo kani setup
+          fi
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
+      - name: "Run Kani proofs (${{ matrix.shard }})"
+        run: |
+          case "${{ matrix.shard }}" in
+            speshka-tile-cache)
+              # Tile-cache CBMC proofs can peak at ~6 GiB RSS each; run
+              # sequentially (`-j 1`) so standard 16 GiB CI runners never OOM.
+              cargo kani -Z stubbing -p speshka --no-default-features --lib --harness filtering::tile_cache:: -j 1 --output-format terse
+              ;;
+            core)
+              # Cap solver concurrency to `-j 2` on 16 GiB CI runners.
+              cargo kani -Z stubbing -p speshka --no-default-features --lib \
+                --harness buffer_pointer:: \
+                --harness filtering::band_dict:: \
+                --harness filtering::band_reprow:: \
+                --harness filtering::palette:: \
+                --harness filtering::phase_a:: \
+                --harness filtering::scroll:: \
+                --harness filtering::strip_rans:: \
+                --harness filtering::tile_hash:: \
+                --harness filtering::view:: \
+                --harness format:: \
+                --harness sharding_compression:: \
+                -j 2 --output-format terse
+              cargo kani -Z stubbing -p wprs-protocol --no-default-features --lib -j 2 --output-format terse
+              cargo kani -Z stubbing -p wprs-web-proxy --no-default-features --lib -j 2 --output-format terse
+              ;;
+            wayland-video-companions)
+              cargo kani -Z stubbing -p wprsc --no-default-features --lib -j 2 --output-format terse
+              cargo kani -Z stubbing -p wprsc --no-default-features --features vulkan --lib --harness vulkan_decode --harness bitstream -j 2 --output-format terse
+              cargo kani -Z stubbing -p wprsd --no-default-features --lib -j 2 --output-format terse
+              cargo kani -Z stubbing -p wprsd --no-default-features --features vulkan --lib --harness video_encode -j 2 --output-format terse
+              cargo kani -Z stubbing --manifest-path fidofwd/Cargo.toml --lib -j 2 --output-format terse
+              cargo kani -Z stubbing --manifest-path audiofwd/Cargo.toml --lib -j 2 --output-format terse
+              cargo kani -Z stubbing --manifest-path shellfwd/Cargo.toml --lib -j 2 --output-format terse
+              ;;
+          esac
+
   rustfmt:
     name: cargo +nightly fmt --all -- --check
     runs-on: ubuntu-26.04

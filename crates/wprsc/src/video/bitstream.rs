@@ -2470,6 +2470,79 @@ pub struct ParsedH264Pps {
     pub pps: native::StdVideoH264PictureParameterSet,
 }
 
+/// Unwraps H.264 §8.2.1.1 (POC type 0) and H.265 §8.3.1 `PicOrderCntMsb` +
+/// `PicOrderCntVal` from `(prev_msb, prev_lsb, cur_lsb)` across `2^k`
+/// wraparound boundaries (`k = log2_max_poc_lsb_minus4 + 4`, `4..=16`).
+///
+/// Returns `None` when `log2_max_poc_lsb_minus4 > 12`.
+pub(crate) fn unwrap_poc_lsb_msb(
+    log2_max_poc_lsb_minus4: u8,
+    prev_msb: i32,
+    prev_lsb: u32,
+    cur_lsb: u32,
+    is_idr: bool,
+) -> Option<(i32, i32)> {
+    if log2_max_poc_lsb_minus4 > 12 {
+        return None;
+    }
+    if is_idr {
+        return Some((0, cur_lsb as i32));
+    }
+    let poc_bits = log2_max_poc_lsb_minus4 + 4;
+    let max_poc_lsb = 1i64 << poc_bits;
+    let prev_msb_i64 = i64::from(prev_msb);
+    let prev_lsb_i64 = i64::from(prev_lsb);
+    let cur_lsb_i64 = i64::from(cur_lsb);
+    let msb = if cur_lsb_i64 < prev_lsb_i64 && (prev_lsb_i64 - cur_lsb_i64) >= (max_poc_lsb / 2) {
+        prev_msb_i64.wrapping_add(max_poc_lsb)
+    } else if cur_lsb_i64 > prev_lsb_i64 && (cur_lsb_i64 - prev_lsb_i64) > (max_poc_lsb / 2) {
+        prev_msb_i64.wrapping_sub(max_poc_lsb)
+    } else {
+        prev_msb_i64
+    };
+    Some((msb as i32, msb.wrapping_add(cur_lsb_i64) as i32))
+}
+
+/// Unwraps H.264 §8.2.1.3 (POC type 2) `(FrameNumOffset, PicOrderCnt)` across
+/// `1 << (log2_max_frame_num_minus4 + 4)` `frame_num` wraparound boundaries.
+///
+/// Returns `None` when `log2_max_frame_num_minus4 > 12`.
+pub(crate) fn unwrap_h264_poc_type2(
+    log2_max_frame_num_minus4: u8,
+    has_prev_frame: bool,
+    prev_frame_num: u16,
+    prev_frame_num_offset: i32,
+    frame_num: u16,
+    is_idr: bool,
+    is_reference: bool,
+) -> Option<(i32, i32)> {
+    if log2_max_frame_num_minus4 > 12 {
+        return None;
+    }
+    let frame_num_bits = log2_max_frame_num_minus4 + 4;
+    let max_frame_num = 1i32 << frame_num_bits;
+    let frame_num_offset = if is_idr {
+        0
+    } else if has_prev_frame && frame_num < prev_frame_num {
+        prev_frame_num_offset.wrapping_add(max_frame_num)
+    } else {
+        prev_frame_num_offset
+    };
+    let poc = if is_idr {
+        0
+    } else {
+        let base = frame_num_offset
+            .wrapping_add(i32::from(frame_num))
+            .wrapping_mul(2);
+        if is_reference {
+            base
+        } else {
+            base.wrapping_sub(1)
+        }
+    };
+    Some((frame_num_offset, poc))
+}
+
 #[derive(Clone, Default)]
 pub struct H264ParseContext {
     pub sps: Option<ParsedH264Sps>,
@@ -2775,49 +2848,30 @@ pub fn parse_h264_access_unit(payload: &[u8], ctx: &H264ParseContext) -> Result<
                             bail!("Invalid H.264 log2_max_pic_order_cnt_lsb_minus4.");
                         }
                         let poc_bits = sps.log2_max_pic_order_cnt_lsb_minus4 + 4;
-                        let max_poc_lsb = 1i64 << poc_bits;
                         poc_lsb = br.read_bits(poc_bits)?;
-                        if is_idr {
-                            poc_msb = 0;
-                            poc_lsb as i32
-                        } else {
-                            let prev_msb = i64::from(ctx.prev_pic_order_cnt_msb);
-                            let prev_lsb = i64::from(ctx.prev_pic_order_cnt_lsb);
-                            let cur_lsb = i64::from(poc_lsb);
-                            let msb = if cur_lsb < prev_lsb
-                                && (prev_lsb - cur_lsb) >= (max_poc_lsb / 2)
-                            {
-                                prev_msb.wrapping_add(max_poc_lsb)
-                            } else if cur_lsb > prev_lsb && (cur_lsb - prev_lsb) > (max_poc_lsb / 2)
-                            {
-                                prev_msb.wrapping_sub(max_poc_lsb)
-                            } else {
-                                prev_msb
-                            };
-                            poc_msb = msb as i32;
-                            msb.wrapping_add(cur_lsb) as i32
-                        }
+                        let (msb, unwrapped_poc) = unwrap_poc_lsb_msb(
+                            sps.log2_max_pic_order_cnt_lsb_minus4,
+                            ctx.prev_pic_order_cnt_msb,
+                            ctx.prev_pic_order_cnt_lsb,
+                            poc_lsb,
+                            is_idr,
+                        )
+                        .expect("validated log2_max_pic_order_cnt_lsb_minus4 <= 12");
+                        poc_msb = msb;
+                        unwrapped_poc
                     } else if sps.pic_order_cnt_type == 2 {
-                        let max_frame_num = 1i32 << frame_num_bits;
-                        frame_num_offset = if is_idr {
-                            0
-                        } else if ctx.has_prev_frame && frame_num < ctx.prev_frame_num {
-                            ctx.prev_frame_num_offset.wrapping_add(max_frame_num)
-                        } else {
-                            ctx.prev_frame_num_offset
-                        };
-                        if is_idr {
-                            0
-                        } else {
-                            let base = frame_num_offset
-                                .wrapping_add(i32::from(frame_num))
-                                .wrapping_mul(2);
-                            if is_reference {
-                                base
-                            } else {
-                                base.wrapping_sub(1)
-                            }
-                        }
+                        let (offset, unwrapped_poc) = unwrap_h264_poc_type2(
+                            sps.log2_max_frame_num_minus4,
+                            ctx.has_prev_frame,
+                            ctx.prev_frame_num,
+                            ctx.prev_frame_num_offset,
+                            frame_num,
+                            is_idr,
+                            is_reference,
+                        )
+                        .expect("validated log2_max_frame_num_minus4 <= 12");
+                        frame_num_offset = offset;
+                        unwrapped_poc
                     } else {
                         0
                     };
@@ -3561,29 +3615,23 @@ pub fn parse_h265_access_unit(payload: &[u8], ctx: &H265ParseContext) -> Result<
                             bail!("Invalid H.265 log2_max_pic_order_cnt_lsb_minus4.");
                         }
                         let poc_bits = sps.log2_max_pic_order_cnt_lsb_minus4 + 4;
-                        let max_poc_lsb = 1i64 << poc_bits;
                         poc_lsb = br.read_bits(poc_bits)?;
-                        let prev_msb = if ctx.has_prev_tid0 {
-                            i64::from(ctx.prev_tid0_pic_order_cnt_msb)
+                        let (prev_msb, prev_lsb) = if ctx.has_prev_tid0 {
+                            (
+                                ctx.prev_tid0_pic_order_cnt_msb,
+                                ctx.prev_tid0_pic_order_cnt_lsb,
+                            )
                         } else {
-                            0
+                            (0, 0)
                         };
-                        let prev_lsb = if ctx.has_prev_tid0 {
-                            i64::from(ctx.prev_tid0_pic_order_cnt_lsb)
-                        } else {
-                            0
-                        };
-                        let cur_lsb = i64::from(poc_lsb);
-                        let msb = if cur_lsb < prev_lsb && (prev_lsb - cur_lsb) >= (max_poc_lsb / 2)
-                        {
-                            prev_msb.wrapping_add(max_poc_lsb)
-                        } else if cur_lsb > prev_lsb && (cur_lsb - prev_lsb) > (max_poc_lsb / 2) {
-                            prev_msb.wrapping_sub(max_poc_lsb)
-                        } else {
-                            prev_msb
-                        };
-                        poc_msb = msb as i32;
-                        poc = msb.wrapping_add(cur_lsb) as i32;
+                        (poc_msb, poc) = unwrap_poc_lsb_msb(
+                            sps.log2_max_pic_order_cnt_lsb_minus4,
+                            prev_msb,
+                            prev_lsb,
+                            poc_lsb,
+                            false,
+                        )
+                        .expect("validated log2_max_pic_order_cnt_lsb_minus4 <= 12");
 
                         let bit_start = br.bit_pos();
                         st_rps_sps_flag = br.read_bool()?;
@@ -3783,6 +3831,10 @@ pub fn peek_bitstream_coded_extent(codec: VideoCodec, payload: &[u8]) -> Option<
         },
     }
 }
+
+#[cfg(kani)]
+#[path = "bitstream_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "bitstream_tests.rs"]

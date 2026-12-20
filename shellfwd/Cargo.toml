@@ -39,7 +39,7 @@ name = "shellfwd"
 path = "src/bin/shellfwd/main.rs"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [lints.clippy]
 enum_glob_use = "deny"

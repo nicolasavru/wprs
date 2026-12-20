@@ -26,6 +26,7 @@
     not(all(feature = "encode", feature = "decode", feature = "jpeg")),
     allow(dead_code)
 )]
+#![cfg_attr(kani, recursion_limit = "256")]
 
 pub mod buffer_pointer;
 #[cfg(target_arch = "wasm32")]

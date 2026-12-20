@@ -1216,6 +1216,7 @@ fn is_production_serialization_file(file_name: &str) -> bool {
     file_name.ends_with(".rs")
         && file_name != "tests.rs"
         && !file_name.ends_with("_tests.rs")
+        && !file_name.ends_with("_kani.rs")
         && !file_name.ends_with("_loom.rs")
 }
 

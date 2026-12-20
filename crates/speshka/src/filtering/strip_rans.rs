@@ -1533,6 +1533,10 @@ pub(in crate::filtering) fn unfilter_strip_rans_leaf<const HAS_ALPHA: bool>(
     Ok(stream_rows)
 }
 
+#[cfg(kani)]
+#[path = "strip_rans_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[cfg(all(feature = "encode", feature = "decode"))]
 #[path = "strip_rans_tests.rs"]

@@ -12,12 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(not(kani))]
 use std::collections::BTreeMap;
 
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
+#[cfg(not(kani))]
 use tracing::instrument;
 use wprs_protocol::serialization::ClientId;
+
+#[cfg(kani)]
+use crate::kani_collections::KaniBTreeMap as BTreeMap;
 
 /// Wayland event category associated with a tracked server-to-host serial.
 #[derive(Debug, Copy, Clone, Hash, Eq, PartialEq)]
@@ -115,7 +120,7 @@ impl SerialMap {
         }
     }
 
-    #[instrument(skip(self), level = "debug")]
+    #[cfg_attr(not(kani), instrument(skip(self), level = "debug"))]
     fn prune(&mut self) {
         if self.map.len() > Self::PRUNE_THRESHOLD {
             self.map
@@ -187,6 +192,10 @@ impl Default for SerialMap {
         Self::new()
     }
 }
+
+#[cfg(kani)]
+#[path = "serial_map_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "serial_map_tests.rs"]

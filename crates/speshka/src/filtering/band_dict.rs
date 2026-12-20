@@ -26,6 +26,7 @@
 //! optionally finalizes shared Huffman/FSE entropy tables via
 //! `ZDICT_finalizeDictionary`.
 
+#[cfg(not(kani))]
 use std::collections::HashMap;
 #[cfg(all(any(feature = "encode", feature = "decode"), not(miri)))]
 use std::ffi::CStr;
@@ -41,11 +42,14 @@ use std::sync::atomic::AtomicBool;
 #[cfg(feature = "encode")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+#[cfg(not(kani))]
 use std::thread;
 
 #[cfg(all(any(feature = "encode", feature = "decode"), not(miri)))]
 use zstd::zstd_safe::zstd_sys;
 
+#[cfg(kani)]
+use self::kani_proofs::KaniDictMap as HashMap;
 #[cfg(feature = "encode")]
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::RowKernel;
@@ -1761,6 +1765,15 @@ impl ZstdDDict {
     pub(crate) fn raw_len(&self) -> usize {
         self.raw_len
     }
+
+    #[cfg(kani)]
+    pub(super) fn new_for_kani(raw_len: usize) -> Self {
+        Self {
+            #[cfg(all(any(feature = "encode", feature = "decode"), not(miri)))]
+            ptr: ptr::null_mut(),
+            raw_len,
+        }
+    }
 }
 
 /// Finalizes `raw_dict` with pre-trained Huffman/FSE entropy tables via
@@ -2534,12 +2547,17 @@ struct CompletedDictBuild {
     ready: Option<ReadyBandDict>,
 }
 
+#[cfg(not(kani))]
+type DictBuildHandle = thread::JoinHandle<CompletedDictBuild>;
+#[cfg(kani)]
+type DictBuildHandle = self::kani_proofs::KaniJoinHandle<CompletedDictBuild>;
+
 #[derive(Debug)]
 struct PendingDictBuild {
     key: SurfaceKey,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
-    handle: thread::JoinHandle<CompletedDictBuild>,
+    handle: DictBuildHandle,
 }
 
 /// Minimum ink columns required before trusting a surface or tile overlap score.
@@ -3401,22 +3419,51 @@ impl ServerBandDictTable {
         self.max_active_dicts = cap.clamp(1, MAX_SERVER_ACTIVE_BAND_DICTS);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, kani))]
     #[inline]
     pub(crate) fn active_count(&self) -> usize {
         self.active_count
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, kani))]
     #[inline]
     pub(crate) fn live_count(&self) -> usize {
         self.entries.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, kani))]
     #[inline]
     pub(crate) fn l2_refcount(&self, dict_id: u32) -> u32 {
         self.entries.get(&dict_id).map_or(0, |e| e.l2_refs)
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn insert_for_kani(&mut self, dict_id: u32, active: bool) {
+        assert_ne!(dict_id, 0);
+        assert!(!self.entries.contains_key(&dict_id));
+        self.entries.insert(
+            dict_id,
+            ServerDictEntry {
+                dict: None,
+                active,
+                l2_refs: 0,
+                last_used_seq: 0,
+                owners: Vec::new(),
+            },
+        );
+        if active {
+            self.active_count += 1;
+        }
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn insert_active_for_kani(&mut self, dict_id: u32) {
+        self.insert_for_kani(dict_id, true);
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn retire_for_kani(&mut self, dict_id: u32) -> bool {
+        self.retire_entry_now(dict_id)
     }
 
     #[cfg(test)]
@@ -4257,31 +4304,36 @@ impl ServerBandDictTable {
             return;
         };
 
-        let cancel = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let cancel_bg = Arc::clone(&cancel);
-        let done_bg = Arc::clone(&done);
-        let spawned = thread::Builder::new()
-            .name("wprs-band-dict".to_string())
-            .spawn(move || {
-                let ready =
-                    seeds.build_ready(tier, BAND_DICT_TARGET_BYTES, true, cancel_bg.as_ref());
-                let cancelled = cancel_bg.load(Ordering::Relaxed);
-                done_bg.store(true, Ordering::Release);
-                CompletedDictBuild {
+        #[cfg(not(kani))]
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
+            let done_bg = Arc::clone(&done);
+            let spawned = thread::Builder::new()
+                .name("wprs-band-dict".to_string())
+                .spawn(move || {
+                    let ready =
+                        seeds.build_ready(tier, BAND_DICT_TARGET_BYTES, true, cancel_bg.as_ref());
+                    let cancelled = cancel_bg.load(Ordering::Relaxed);
+                    done_bg.store(true, Ordering::Release);
+                    CompletedDictBuild {
+                        key,
+                        cancelled,
+                        ready,
+                    }
+                });
+            if let Ok(handle) = spawned {
+                self.pending_build = Some(PendingDictBuild {
                     key,
-                    cancelled,
-                    ready,
-                }
-            });
-        if let Ok(handle) = spawned {
-            self.pending_build = Some(PendingDictBuild {
-                key,
-                cancel,
-                done,
-                handle,
-            });
+                    cancel,
+                    done,
+                    handle,
+                });
+            }
         }
+        #[cfg(kani)]
+        let _ = seeds;
     }
 
     /// Registers a synthetic active dictionary directly for lockstep and
@@ -4502,7 +4554,7 @@ impl ClientBandDictTable {
         self.entries.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, kani))]
     #[inline]
     pub(crate) fn l2_refcount(&self, dict_id: u32) -> u32 {
         self.entries.get(&dict_id).map_or(0, |s| s.l2_refs)
@@ -4609,6 +4661,10 @@ impl ClientBandDictTable {
         }
     }
 }
+
+#[cfg(kani)]
+#[path = "band_dict_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[cfg(all(feature = "encode", feature = "decode"))]

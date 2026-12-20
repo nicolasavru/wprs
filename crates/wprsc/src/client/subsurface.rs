@@ -14,6 +14,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+#[cfg(not(kani))]
 use std::collections::HashSet;
 
 use smithay_client_toolkit::compositor::CompositorState;
@@ -25,6 +26,8 @@ use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::shell::WaylandSurface;
 
+#[cfg(kani)]
+use self::kani_proofs::KaniSet as HashSet;
 use crate::client::ObjectBimap;
 use crate::client::RemoteSurface;
 use crate::client::Role;
@@ -556,23 +559,42 @@ where
         }
     }
 
-    let mut ordered: Vec<(usize, WlSurfaceId)> = to_commit
-        .into_iter()
-        .map(|id| {
-            let mut depth = 0usize;
-            let mut cur = id;
-            while depth < max_depth {
-                let Some(parent) = sync_parent_of(cur) else {
-                    break;
-                };
-                depth += 1;
-                cur = parent;
+    let mut ordered: Vec<(usize, WlSurfaceId)> = Vec::with_capacity(to_commit.len());
+    for id in to_commit {
+        let mut depth = 0usize;
+        let mut cur = id;
+        while depth < max_depth {
+            let Some(parent) = sync_parent_of(cur) else {
+                break;
+            };
+            depth += 1;
+            cur = parent;
+        }
+        ordered.push((depth, id));
+    }
+    if ordered.len() <= 16 {
+        for i in 1..ordered.len() {
+            let key = ordered[i];
+            let mut j = i;
+            while j > 0
+                && (Reverse(ordered[j - 1].0), ordered[j - 1].1.0) > (Reverse(key.0), key.1.0)
+            {
+                ordered[j] = ordered[j - 1];
+                j -= 1;
             }
-            (depth, id)
-        })
-        .collect();
-    ordered.sort_by_key(|&(depth, id)| (Reverse(depth), id.0));
-    ordered.into_iter().map(|(_, id)| id).collect()
+            ordered[j] = key;
+        }
+    } else {
+        #[cfg(not(kani))]
+        ordered.sort_unstable_by_key(|&(depth, id)| (Reverse(depth), id.0));
+        #[cfg(kani)]
+        unreachable!("KaniSet capacity <= 16");
+    }
+    let mut result = Vec::with_capacity(ordered.len());
+    for (_, id) in ordered {
+        result.push(id);
+    }
+    result
 }
 
 fn walk_sync_children(
@@ -870,6 +892,10 @@ impl RemoteSubSurface {
         Ok(transitions)
     }
 }
+
+#[cfg(kani)]
+#[path = "subsurface_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "subsurface_tests.rs"]

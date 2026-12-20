@@ -6074,13 +6074,12 @@ pub(crate) fn commit_impl(
     // surface size, the attached buffer dimensions must be exact multiples of
     // `buffer_scale`. Validate here so a single client cannot kill `wprsc`'s
     // shared host connection.
-    if let Some((w, h)) = buffer_dims
-        && viewport_state
+    if let Some((w, h)) = buffer_dims {
+        let has_viewport_override = viewport_state
             .as_ref()
-            .is_none_or(|vp| vp.dst.is_none() && vp.src.is_none())
-    {
+            .is_some_and(|vp| vp.dst.is_some() || vp.src.is_some());
         let scale = surface_attributes.buffer_scale;
-        if scale > 1 && (w % scale != 0 || h % scale != 0) {
+        if !compositor_utils::is_buffer_size_valid_for_scale((w, h), scale, has_viewport_override) {
             drop(presentation_feedback);
             surface.post_error(
                 wl_surface::Error::InvalidSize,

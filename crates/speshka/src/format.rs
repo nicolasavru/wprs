@@ -4959,6 +4959,10 @@ pub(crate) fn tile_quadrants(rect: TileRect) -> ([TileRect; 4], usize) {
     (out, n)
 }
 
+#[cfg(kani)]
+#[path = "format_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "format_tests.rs"]
 mod tests;

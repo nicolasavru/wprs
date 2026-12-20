@@ -56,13 +56,13 @@ use crate::format::EncodedBytes;
     feature = "pure-rust-decode",
 ))]
 use crate::format::JpegQuality;
-#[cfg(all(feature = "encode", feature = "jpeg"))]
+#[cfg(any(all(feature = "encode", feature = "jpeg"), kani))]
 use crate::format::JpegSubsamp;
 #[cfg(any(feature = "encode", feature = "decode"))]
 use crate::format::TILE_PIXELS;
 #[cfg(any(feature = "encode", feature = "decode"))]
 use crate::format::TILE_W;
-#[cfg(any(feature = "encode", feature = "decode"))]
+#[cfg(any(feature = "encode", feature = "decode", kani))]
 use crate::prelude::*;
 #[cfg(feature = "pure-rust-decode")]
 use crate::pure_rust_decode::PureRustJpegDecompressor;
@@ -2189,7 +2189,7 @@ impl WorkerZstdCompressor {
     }
 }
 
-#[cfg(all(feature = "encode", feature = "jpeg"))]
+#[cfg(any(all(feature = "encode", feature = "jpeg"), kani))]
 /// Worst-case compressed JPEG buffer size matching `libjpeg-turbo`'s
 /// `tj3JPEGBufSize(width, height, subsamp)`.
 fn jpeg_compressed_buf_len(width: usize, height: usize, subsamp: JpegSubsamp) -> Result<usize> {
@@ -2934,6 +2934,10 @@ impl ShardingDecompressor {
         self.pool.parallelism()
     }
 }
+
+#[cfg(kani)]
+#[path = "sharding_compression_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[cfg(not(loom))]

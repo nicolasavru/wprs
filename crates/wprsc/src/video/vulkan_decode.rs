@@ -443,7 +443,7 @@ pub struct Av1DpbSlotTracker {
     /// Maps each of AV1's 8 virtual reference slots -> physical DPB slot index.
     virtual_to_physical: [Option<usize>; 8],
     /// Per physical DPB slot metadata for `StdVideoDecodeAV1ReferenceInfo`.
-    physical_meta: Vec<Option<Av1PhysicalSlotInfo>>,
+    physical_meta: [Option<Av1PhysicalSlotInfo>; MAX_VIDEO_DPB_SLOTS],
     next_alloc_cursor: usize,
     needs_session_reset: bool,
 }
@@ -464,7 +464,7 @@ impl Av1DpbSlotTracker {
         Self {
             num_dpb_slots: count,
             virtual_to_physical: [None; 8],
-            physical_meta: vec![None; count],
+            physical_meta: [None; MAX_VIDEO_DPB_SLOTS],
             next_alloc_cursor: 0,
             needs_session_reset: true,
         }
@@ -522,7 +522,7 @@ impl Av1DpbSlotTracker {
         if is_keyframe {
             return Some(0);
         }
-        let mut in_use = vec![false; self.num_dpb_slots];
+        let mut in_use = [false; MAX_VIDEO_DPB_SLOTS];
         for (vidx, phys_opt) in self.virtual_to_physical.iter().enumerate() {
             if (refresh_frame_flags & (1u8 << vidx)) == 0
                 && let Some(phys) = *phys_opt
@@ -546,7 +546,10 @@ impl Av1DpbSlotTracker {
     }
 
     pub fn physical_meta(&self, slot: usize) -> Option<Av1PhysicalSlotInfo> {
-        self.physical_meta.get(slot).copied().flatten()
+        if slot >= self.num_dpb_slots {
+            return None;
+        }
+        self.physical_meta[slot]
     }
 
     pub fn commit(
@@ -573,7 +576,7 @@ impl Av1DpbSlotTracker {
 #[derive(Clone, Debug)]
 pub struct H26xDpbSlotTracker {
     num_dpb_slots: usize,
-    slots: Vec<Option<(H26xPhysicalSlotInfo, u64)>>,
+    slots: [Option<(H26xPhysicalSlotInfo, u64)>; MAX_VIDEO_DPB_SLOTS],
     next_age: u64,
     cursor: usize,
     needs_session_reset: bool,
@@ -590,7 +593,7 @@ impl H26xDpbSlotTracker {
         let count = num_dpb_slots.clamp(2, MAX_VIDEO_DPB_SLOTS);
         Self {
             num_dpb_slots: count,
-            slots: vec![None; count],
+            slots: [None; MAX_VIDEO_DPB_SLOTS],
             next_age: 1,
             cursor: 0,
             needs_session_reset: true,
@@ -598,7 +601,7 @@ impl H26xDpbSlotTracker {
     }
 
     pub fn reset(&mut self) {
-        self.slots.fill(None);
+        self.slots = [None; MAX_VIDEO_DPB_SLOTS];
         self.next_age = 1;
         self.cursor = 0;
         self.needs_session_reset = true;
@@ -610,14 +613,37 @@ impl H26xDpbSlotTracker {
 
     /// Active DPB reference slots ordered from newest to oldest insertion age.
     pub fn active_slots(&self) -> Vec<(usize, H26xPhysicalSlotInfo)> {
-        let mut active: Vec<(usize, H26xPhysicalSlotInfo, u64)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.map(|(info, age)| (i, info, age)))
-            .collect();
-        active.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
-        active.into_iter().map(|(i, info, _)| (i, info)).collect()
+        let mut buf = [(
+            0usize,
+            H26xPhysicalSlotInfo {
+                frame_num: 0,
+                poc: 0,
+            },
+            0u64,
+        ); MAX_VIDEO_DPB_SLOTS];
+        let mut len = 0usize;
+        for (i, s) in self.slots[..self.num_dpb_slots].iter().enumerate() {
+            if let Some((info, age)) = *s {
+                buf[len] = (i, info, age);
+                len += 1;
+            }
+        }
+        // DPB size is bounded by `MAX_VIDEO_DPB_SLOTS` (9), so insertion sort
+        // is faster than driftsort and keeps bounded model checking tractable.
+        for i in 1..len {
+            let key = buf[i];
+            let mut j = i;
+            while j > 0 && buf[j - 1].2 < key.2 {
+                buf[j] = buf[j - 1];
+                j -= 1;
+            }
+            buf[j] = key;
+        }
+        let mut out = Vec::with_capacity(len);
+        for &(i, info, _) in &buf[..len] {
+            out.push((i, info));
+        }
+        out
     }
 
     /// Picks a free (or oldest evictable) DPB slot for the current frame without
@@ -634,8 +660,7 @@ impl H26xDpbSlotTracker {
             }
         }
         // Otherwise evict the oldest non-protected slot.
-        if let Some((oldest_idx, _)) = self
-            .slots
+        if let Some((oldest_idx, _)) = self.slots[..self.num_dpb_slots]
             .iter()
             .enumerate()
             .filter(|(idx, _)| !protected_slots.contains(idx))
@@ -651,12 +676,14 @@ impl H26xDpbSlotTracker {
     pub fn evict_to_max_refs(&mut self, max_refs: usize, keep_slot: usize) {
         let limit = max_refs.clamp(1, self.num_dpb_slots);
         loop {
-            let occupied = self.slots.iter().filter(|s| s.is_some()).count();
+            let occupied = self.slots[..self.num_dpb_slots]
+                .iter()
+                .filter(|s| s.is_some())
+                .count();
             if occupied <= limit {
                 break;
             }
-            let Some(victim) = self
-                .slots
+            let Some(victim) = self.slots[..self.num_dpb_slots]
                 .iter()
                 .enumerate()
                 .filter_map(|(i, s)| s.map(|(_, age)| (i, age)))
@@ -673,7 +700,7 @@ impl H26xDpbSlotTracker {
     /// H.265 §8.3.2 active-RPS eviction: removes any DPB slot whose POC is not
     /// present in the current picture's reference picture set (`V3`).
     pub fn retain_only_pocs(&mut self, allowed_pocs: &[i32]) {
-        for slot in &mut self.slots {
+        for slot in &mut self.slots[..self.num_dpb_slots] {
             if let Some((info, _)) = *slot
                 && !allowed_pocs.contains(&info.poc)
             {
@@ -691,7 +718,7 @@ impl H26xDpbSlotTracker {
     ) {
         self.needs_session_reset = false;
         if is_idr {
-            self.slots.fill(None);
+            self.slots = [None; MAX_VIDEO_DPB_SLOTS];
         }
         if is_reference && setup_slot < self.num_dpb_slots {
             let age = self.next_age;
@@ -705,6 +732,21 @@ impl H26xDpbSlotTracker {
     }
 }
 
+#[inline]
+fn try_mark_rps_slot(used: &mut [u64; 4], slot: usize) -> Option<u8> {
+    let slot_u8 = u8::try_from(slot).ok()?;
+    if slot_u8 == 0xFF {
+        return None;
+    }
+    let word = usize::from(slot_u8 >> 6);
+    let bit = 1u64 << (slot_u8 & 63);
+    if (used[word] & bit) != 0 {
+        return None;
+    }
+    used[word] |= bit;
+    Some(slot_u8)
+}
+
 /// Populates H.265 `RefPicSetStCurrBefore` and `RefPicSetStCurrAfter` from
 /// either the slice's parsed explicit short-term RPS POC lists (`V3`) or, when
 /// `explicit_before_pocs`/`explicit_after_pocs` are absent (e.g. inter-RPS
@@ -716,48 +758,92 @@ pub fn populate_h265_ref_pic_sets(
     explicit_after_pocs: Option<&[i32]>,
     std_pic: &mut native::StdVideoDecodeH265PictureInfo,
 ) {
+    std_pic.RefPicSetStCurrBefore = [0xFF; 8];
+    std_pic.RefPicSetStCurrAfter = [0xFF; 8];
+    let mut used_slots = [0u64; 4];
+
     if let (Some(before_pocs), Some(after_pocs)) = (explicit_before_pocs, explicit_after_pocs) {
-        let mut idx = 0usize;
+        let mut before_idx = 0usize;
         for &poc in before_pocs {
-            if idx >= 8 {
+            if before_idx >= 8 {
                 break;
             }
-            if let Some(&(slot, _)) = active_refs.iter().find(|&&(_, info)| info.poc == poc) {
-                std_pic.RefPicSetStCurrBefore[idx] = slot as u8;
-                idx += 1;
+            if let Some(&(slot, _)) = active_refs.iter().find(|&&(_, info)| info.poc == poc)
+                && let Some(slot_u8) = try_mark_rps_slot(&mut used_slots, slot)
+            {
+                std_pic.RefPicSetStCurrBefore[before_idx] = slot_u8;
+                before_idx += 1;
             }
         }
-        let mut idx = 0usize;
+        let mut after_idx = 0usize;
         for &poc in after_pocs {
-            if idx >= 8 {
+            if after_idx >= 8 {
                 break;
             }
-            if let Some(&(slot, _)) = active_refs.iter().find(|&&(_, info)| info.poc == poc) {
-                std_pic.RefPicSetStCurrAfter[idx] = slot as u8;
-                idx += 1;
+            if let Some(&(slot, _)) = active_refs.iter().find(|&&(_, info)| info.poc == poc)
+                && let Some(slot_u8) = try_mark_rps_slot(&mut used_slots, slot)
+            {
+                std_pic.RefPicSetStCurrAfter[after_idx] = slot_u8;
+                after_idx += 1;
             }
         }
         return;
     }
 
-    let mut before: Vec<(usize, i32)> = active_refs
-        .iter()
-        .filter(|&&(_, info)| info.poc < current_poc)
-        .map(|&(slot, info)| (slot, info.poc))
-        .collect();
-    before.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-    for (idx, &(slot, _)) in before.iter().take(8).enumerate() {
-        std_pic.RefPicSetStCurrBefore[idx] = slot as u8;
+    let mut before = [(0usize, 0i32); MAX_VIDEO_DPB_SLOTS];
+    let mut before_len = 0usize;
+    for &(slot, info) in active_refs {
+        if info.poc < current_poc && before_len < MAX_VIDEO_DPB_SLOTS {
+            before[before_len] = (slot, info.poc);
+            before_len += 1;
+        }
+    }
+    for i in 1..before_len {
+        let key = before[i];
+        let mut j = i;
+        while j > 0 && before[j - 1].1 < key.1 {
+            before[j] = before[j - 1];
+            j -= 1;
+        }
+        before[j] = key;
+    }
+    let mut before_idx = 0usize;
+    for &(slot, _) in &before[..before_len] {
+        if before_idx >= 8 {
+            break;
+        }
+        if let Some(slot_u8) = try_mark_rps_slot(&mut used_slots, slot) {
+            std_pic.RefPicSetStCurrBefore[before_idx] = slot_u8;
+            before_idx += 1;
+        }
     }
 
-    let mut after: Vec<(usize, i32)> = active_refs
-        .iter()
-        .filter(|&&(_, info)| info.poc > current_poc)
-        .map(|&(slot, info)| (slot, info.poc))
-        .collect();
-    after.sort_unstable_by_key(|a| a.1);
-    for (idx, &(slot, _)) in after.iter().take(8).enumerate() {
-        std_pic.RefPicSetStCurrAfter[idx] = slot as u8;
+    let mut after = [(0usize, 0i32); MAX_VIDEO_DPB_SLOTS];
+    let mut after_len = 0usize;
+    for &(slot, info) in active_refs {
+        if info.poc > current_poc && after_len < MAX_VIDEO_DPB_SLOTS {
+            after[after_len] = (slot, info.poc);
+            after_len += 1;
+        }
+    }
+    for i in 1..after_len {
+        let key = after[i];
+        let mut j = i;
+        while j > 0 && after[j - 1].1 > key.1 {
+            after[j] = after[j - 1];
+            j -= 1;
+        }
+        after[j] = key;
+    }
+    let mut after_idx = 0usize;
+    for &(slot, _) in &after[..after_len] {
+        if after_idx >= 8 {
+            break;
+        }
+        if let Some(slot_u8) = try_mark_rps_slot(&mut used_slots, slot) {
+            std_pic.RefPicSetStCurrAfter[after_idx] = slot_u8;
+            after_idx += 1;
+        }
     }
 }
 
@@ -3696,10 +3782,8 @@ impl VulkanVideoDecoderSession {
                 poc: parsed.poc,
             },
         );
-        if allowed_pocs.is_none() {
-            self.h265_dpb
-                .evict_to_max_refs(self.max_active_reference_pictures, setup_slot);
-        }
+        self.h265_dpb
+            .evict_to_max_refs(self.max_active_reference_pictures, setup_slot);
         Ok(out_slot_idx)
     }
 
@@ -3764,6 +3848,10 @@ impl VulkanVideoDecoderSession {
         self.h265_dpb.reset();
     }
 }
+
+#[cfg(kani)]
+#[path = "vulkan_decode_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "vulkan_decode_tests.rs"]

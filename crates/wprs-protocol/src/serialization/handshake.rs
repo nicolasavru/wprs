@@ -760,6 +760,10 @@ pub fn decide_tile_cache_resume(
         && expected_digest == Some(resume.state_digest)
 }
 
+#[cfg(kani)]
+#[path = "handshake_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "handshake_tests.rs"]
 mod tests;
