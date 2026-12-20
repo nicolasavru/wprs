@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { av1CodecStringFromObu } from "./capabilities.js";
+import { videoCodecStringForFrame } from "./capabilities.js";
 import type { VideoContentType } from "./types.js";
 
 export interface VideoFrameMetadata {
@@ -234,6 +234,7 @@ interface PendingMetaEntry {
 
 interface SurfaceDecoderState {
   decoder: VideoDecoder;
+  codec: string;
   codecString: string;
   codedWidth: number;
   codedHeight: number;
@@ -244,18 +245,43 @@ interface SurfaceDecoderState {
   pending: PendingMetaEntry[];
 }
 
-function buildVideoColorSpace(cs: string): VideoColorSpaceInit {
+export function buildVideoColorSpace(cs: string): VideoColorSpaceInit {
+  // Desktop frames are encoded with sRGB transfer (`TC_SRGB=13`, `iec61966-2-1`)
+  // and BT.709 primaries/matrix (`35.10.A`, `CM3`).
   return {
     primaries: "bt709",
-    transfer: "bt709",
+    transfer: "iec61966-2-1",
     matrix: "bt709",
     fullRange: cs === "bt709_full",
   };
 }
 
+export function buildVideoDecoderConfig(
+  codec: string,
+  codecString: string,
+  codedWidth: number,
+  codedHeight: number,
+  colorSpace: string,
+): VideoDecoderConfig {
+  const cfg: VideoDecoderConfig = {
+    codec: codecString,
+    codedWidth,
+    codedHeight,
+    colorSpace: buildVideoColorSpace(colorSpace),
+    hardwareAcceleration: "no-preference",
+    optimizeForLatency: true,
+  };
+  if (codec === "h264") {
+    cfg.avc = { format: "annexb" };
+  } else if (codec === "h265") {
+    cfg.hevc = { format: "annexb" };
+  }
+  return cfg;
+}
+
 /**
- * Manages per-surface WebCodecs `VideoDecoder` instances for AV1 sub-rect and
- * full-surface video frames (`9b`, `B2`, `B3`, `B4`, `W4`, `E6`).
+ * Manages per-surface WebCodecs `VideoDecoder` instances for AV1, H.264, and
+ * H.265 sub-rect and full-surface video frames (`9b`, `9c`, `B2`, `B3`, `B4`, `W4`, `E6`).
  */
 export class VideoDecoderPool {
   private readonly cb: VideoDecoderCallbacks;
@@ -267,11 +293,16 @@ export class VideoDecoderPool {
   private readonly lastKeyframeRequestMs = new Map<string, number>();
   /** Surfaces waiting for a keyframe prior to decoder creation (`B3`). */
   private readonly awaitingKeyframeSet = new Set<string>();
+  private hevcPrefix: "hvc1" | "hev1" = "hvc1";
   readonly pacer = new VideoPlayoutPacer();
   private rafId: number | null = null;
 
   constructor(cb: VideoDecoderCallbacks) {
     this.cb = cb;
+  }
+
+  setHevcPrefix(prefix: "hvc1" | "hev1"): void {
+    this.hevcPrefix = prefix;
   }
 
   /**
@@ -307,15 +338,35 @@ export class VideoDecoderPool {
     }
 
     const codecString =
-      meta.isKeyframe || !state
-        ? av1CodecStringFromObu(payload, meta.encodedWidth, meta.encodedHeight)
+      meta.isKeyframe || !state || state.codec !== meta.codec
+        ? videoCodecStringForFrame(
+            meta.codec,
+            payload,
+            meta.encodedWidth,
+            meta.encodedHeight,
+            this.hevcPrefix,
+          )
         : state.codecString;
+
+    // Recreate `VideoDecoder` cleanly when switching codec family (e.g. AV1 <-> H.264/H.265, `9c`).
+    if (state && state.codec !== meta.codec) {
+      if (!meta.isKeyframe) {
+        state.awaitingKeyframe = true;
+        this.awaitingKeyframeSet.add(surfaceKey);
+        this.maybeRequestKeyframe(surfaceKey, meta.clientId, meta.surfaceId);
+        this.cb.onDroppedFrame(meta.frameSeq);
+        return;
+      }
+      this.closeState(surfaceKey, state);
+      state = undefined;
+    }
 
     if (!state || state.decoder.state === "closed") {
       const created = this.createSurfaceDecoder(
         surfaceKey,
         meta.clientId,
         meta.surfaceId,
+        meta.codec,
         codecString,
         meta.encodedWidth,
         meta.encodedHeight,
@@ -335,7 +386,7 @@ export class VideoDecoderPool {
       state.colorSpace !== meta.colorSpace ||
       (meta.isKeyframe && state.codecString !== codecString)
     ) {
-      // In-place reconfigure on resize / color-space / AV1 level change (`B4`, `35.9.A`).
+      // In-place reconfigure on resize / color-space / codec level change (`B4`, `35.9.A`).
       if (!meta.isKeyframe) {
         state.awaitingKeyframe = true;
         this.awaitingKeyframeSet.add(surfaceKey);
@@ -344,14 +395,15 @@ export class VideoDecoderPool {
         return;
       }
       try {
-        state.decoder.configure({
-          codec: codecString,
-          codedWidth: meta.encodedWidth,
-          codedHeight: meta.encodedHeight,
-          colorSpace: buildVideoColorSpace(meta.colorSpace),
-          hardwareAcceleration: "no-preference",
-          optimizeForLatency: true,
-        });
+        state.decoder.configure(
+          buildVideoDecoderConfig(
+            meta.codec,
+            codecString,
+            meta.encodedWidth,
+            meta.encodedHeight,
+            meta.colorSpace,
+          ),
+        );
         state.codecString = codecString;
         state.codedWidth = meta.encodedWidth;
         state.codedHeight = meta.encodedHeight;
@@ -377,14 +429,15 @@ export class VideoDecoderPool {
       }
       try {
         state.decoder.reset();
-        state.decoder.configure({
-          codec: codecString,
-          codedWidth: meta.encodedWidth,
-          codedHeight: meta.encodedHeight,
-          colorSpace: buildVideoColorSpace(meta.colorSpace),
-          hardwareAcceleration: "no-preference",
-          optimizeForLatency: true,
-        });
+        state.decoder.configure(
+          buildVideoDecoderConfig(
+            meta.codec,
+            codecString,
+            meta.encodedWidth,
+            meta.encodedHeight,
+            meta.colorSpace,
+          ),
+        );
         for (const dropped of state.pending) {
           this.cb.onDroppedFrame(dropped.meta.frameSeq);
         }
@@ -437,6 +490,7 @@ export class VideoDecoderPool {
     surfaceKey: string,
     clientId: string,
     surfaceId: string,
+    codec: string,
     codecString: string,
     codedWidth: number,
     codedHeight: number,
@@ -446,6 +500,7 @@ export class VideoDecoderPool {
     this.surfaceEpochs.set(surfaceKey, epoch);
     const state: SurfaceDecoderState = {
       decoder: null as unknown as VideoDecoder,
+      codec,
       codecString,
       codedWidth,
       codedHeight,
@@ -466,14 +521,9 @@ export class VideoDecoderPool {
           this.maybeRequestKeyframe(surfaceKey, clientId, surfaceId);
         },
       });
-      decoder.configure({
-        codec: codecString,
-        codedWidth,
-        codedHeight,
-        colorSpace: buildVideoColorSpace(colorSpace),
-        hardwareAcceleration: "no-preference",
-        optimizeForLatency: true,
-      });
+      decoder.configure(
+        buildVideoDecoderConfig(codec, codecString, codedWidth, codedHeight, colorSpace),
+      );
       state.decoder = decoder;
       return state;
     } catch {

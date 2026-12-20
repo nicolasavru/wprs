@@ -35,6 +35,11 @@ import { AvSyncController } from "../src/av_sync.js";
 import {
   av1CodecStringForSize,
   av1CodecStringFromObu,
+  h264CodecStringForSize,
+  h264CodecStringFromAnnexB,
+  h265CodecStringForSize,
+  h265CodecStringFromAnnexB,
+  videoCodecStringForFrame,
 } from "../src/capabilities.js";
 import { computeCursorLayout, unpremultiplyBgraToRgba } from "../src/cursor.js";
 import {
@@ -64,7 +69,10 @@ import {
   connectDisplayTransport,
 } from "../src/transport.js";
 import {
+  VideoDecoderPool,
   VideoPlayoutPacer,
+  buildVideoColorSpace,
+  buildVideoDecoderConfig,
   type DecodedVideoOutput,
   type VideoFrameMetadata,
 } from "../src/video_decoder.js";
@@ -879,6 +887,163 @@ test("WGSL compute shader sources and WgslTileDecoder arena dispatch contract", 
       delete (globalThis as { GPUBufferUsage?: unknown }).GPUBufferUsage;
     } else {
       (globalThis as { GPUBufferUsage?: unknown }).GPUBufferUsage = prevGpuBufferUsage;
+    }
+  }
+});
+
+test("H.264/H.265 WebCodecs Annex-B codec strings, sRGB colorSpace, and decoder codec switching", () => {
+  // H.264 SPS parsing (Main 4d 40 1e and High 64 00 28) + fallback.
+  const h264MainSps = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x4d, 0x40, 0x1e, 0xda]);
+  assert.equal(h264CodecStringFromAnnexB(h264MainSps, 128, 128), "avc1.4d401e");
+  const h264HighSps = new Uint8Array([0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xac]);
+  assert.equal(h264CodecStringFromAnnexB(h264HighSps, 1920, 1080), "avc1.640028");
+  assert.equal(
+    h264CodecStringFromAnnexB(new Uint8Array([0x00, 0x00, 0x01, 0x41]), 1920, 1080),
+    h264CodecStringForSize(1920, 1080),
+  );
+
+  // H.265 SPS parsing (Main profile 1, level 1.0/30 = 0x1e, progressive/frame-only constraint 0x90).
+  const h265Sps = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01,
+    0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0,
+  ]);
+  assert.equal(h265CodecStringFromAnnexB(h265Sps, 128, 128, "hvc1"), "hvc1.1.6.L30.90");
+  assert.equal(h265CodecStringFromAnnexB(h265Sps, 128, 128, "hev1"), "hev1.1.6.L30.90");
+  assert.equal(
+    videoCodecStringForFrame(
+      "h265",
+      new Uint8Array([0x00, 0x00, 0x01, 0x02, 0x01]),
+      1920,
+      1080,
+      "hev1",
+    ),
+    h265CodecStringForSize(1920, 1080, "hev1"),
+  );
+
+  // sRGB transfer (`iec61966-2-1`, `35.10.A`) + Annex-B config fields (`9c`).
+  assert.deepEqual(buildVideoColorSpace("bt709_full"), {
+    primaries: "bt709",
+    transfer: "iec61966-2-1",
+    matrix: "bt709",
+    fullRange: true,
+  });
+  assert.deepEqual(buildVideoColorSpace("bt709_limited"), {
+    primaries: "bt709",
+    transfer: "iec61966-2-1",
+    matrix: "bt709",
+    fullRange: false,
+  });
+  const h264Cfg = buildVideoDecoderConfig("h264", "avc1.4d4028", 1920, 1080, "bt709_full");
+  assert.deepEqual(h264Cfg.avc, { format: "annexb" });
+  assert.equal(h264Cfg.hevc, undefined);
+  const h265Cfg = buildVideoDecoderConfig("h265", "hvc1.1.6.L120.B0", 1920, 1080, "bt709_limited");
+  assert.deepEqual(h265Cfg.hevc, { format: "annexb" });
+  assert.equal(h265Cfg.avc, undefined);
+
+  // `SM1` visible-rect crop trims coded macroblock padding (1920x1088 -> 1920x1080).
+  const cropped = computeVideoSubRectUvs(
+    {
+      bufWidth: 1920,
+      bufHeight: 1080,
+      dstX: 0,
+      dstY: 0,
+      dstWidth: 1920,
+      dstHeight: 1080,
+      encodedWidth: 1920,
+      encodedHeight: 1080,
+    },
+    1920,
+    1088,
+  );
+  assert.ok(cropped !== null);
+  assert.equal(cropped.u1, 1.0);
+  assert.ok(Math.abs(cropped.v1 - 1080 / 1088) < 1e-6);
+
+  // `VideoDecoderPool` recreates `VideoDecoder` when switching codec family (`9c`).
+  const prevVD = (globalThis as { VideoDecoder?: unknown }).VideoDecoder;
+  const prevChunk = (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk;
+  const configured: VideoDecoderConfig[] = [];
+  let closedCount = 0;
+  class MockVideoDecoder {
+    state = "unconfigured";
+    decodeQueueSize = 0;
+    configure(cfg: VideoDecoderConfig): void {
+      configured.push(cfg);
+      this.state = "configured";
+    }
+    decode(_chunk: unknown): void {}
+    reset(): void {
+      this.state = "unconfigured";
+    }
+    close(): void {
+      this.state = "closed";
+      closedCount += 1;
+    }
+  }
+  class MockEncodedVideoChunk {
+    readonly init: unknown;
+    constructor(init: unknown) {
+      this.init = init;
+    }
+  }
+  (globalThis as { VideoDecoder?: unknown }).VideoDecoder = MockVideoDecoder;
+  (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = MockEncodedVideoChunk;
+  try {
+    const dropped: string[] = [];
+    const keyframeReqs: string[] = [];
+    const pool = new VideoDecoderPool({
+      onFrame: () => {},
+      onFrameDecodedAck: () => {},
+      onDroppedFrame: (seq) => dropped.push(seq),
+      onRequestKeyframe: (cid, sid) => keyframeReqs.push(`${cid}:${sid}`),
+    });
+    const baseMeta = {
+      clientId: "1",
+      surfaceId: "2",
+      frameSeq: "1",
+      codec: "h264",
+      colorSpace: "bt709_full",
+      contentType: "none" as const,
+      captureTsUs: 1000,
+      bufWidth: 128,
+      bufHeight: 128,
+      dstX: 0,
+      dstY: 0,
+      dstWidth: 128,
+      dstHeight: 128,
+      encodedWidth: 128,
+      encodedHeight: 128,
+      isKeyframe: true,
+    };
+    pool.decode("1:2", baseMeta, h264MainSps);
+    assert.equal(configured.length, 1);
+    assert.equal(configured[0]!.codec, "avc1.4d401e");
+    assert.deepEqual(configured[0]!.avc, { format: "annexb" });
+
+    // Switching to H.265 on a delta frame must drop + request keyframe without recreating yet.
+    pool.decode("1:2", { ...baseMeta, frameSeq: "2", codec: "h265", isKeyframe: false }, h265Sps);
+    assert.deepEqual(dropped, ["2"]);
+    assert.deepEqual(keyframeReqs, ["1:2"]);
+    assert.equal(closedCount, 0);
+
+    // Switching to H.265 on a keyframe closes the H.264 decoder and creates a fresh HEVC decoder.
+    pool.decode("1:2", { ...baseMeta, frameSeq: "3", codec: "h265", isKeyframe: true }, h265Sps);
+    assert.equal(closedCount, 1);
+    assert.equal(configured.length, 2);
+    assert.equal(configured[1]!.codec, "hvc1.1.6.L30.90");
+    assert.deepEqual(configured[1]!.hevc, { format: "annexb" });
+    pool.closeAll();
+  } finally {
+    if (prevVD === undefined) {
+      delete (globalThis as { VideoDecoder?: unknown }).VideoDecoder;
+    } else {
+      (globalThis as { VideoDecoder?: unknown }).VideoDecoder = prevVD;
+    }
+    if (prevChunk === undefined) {
+      delete (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk;
+    } else {
+      (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = prevChunk;
     }
   }
 });

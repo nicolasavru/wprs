@@ -12,14 +12,46 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Client-side AV1 video decode (`rav1d`) and BGRA bilinear upscaling.
+//! Client-side video decode (CPU `rav1d` AV1 and optional Linux Vulkan Video
+//! hardware decode) and BGRA bilinear upscaling.
 
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+pub mod bitstream;
 #[cfg(feature = "av1")]
 pub mod rav1d_dec;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+pub mod vulkan_decode;
 
 use wprs_protocol::serialization::VideoCodec;
+use wprs_protocol::serialization::wayland::LocalDmabufHostCaps;
 
-/// Returns the list of video codecs compiled into this build.
+/// FourCC for two-plane 4:2:0 semi-planar YUV (`NV12`, little-endian `'N','V','1','2'`).
+pub const DRM_FORMAT_NV12: u32 = 0x3231_564E;
+
+/// Client video codec preference order (highest preference first).
+pub const VIDEO_CODEC_PRIORITY: [VideoCodec; 3] =
+    [VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264];
+
+/// Exportable GPU `NV12` DRM format modifier paired with its plane count and
+/// maximum supported `VkImage` extent (`W3`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct ExportableNv12Modifier {
+    pub modifier: u64,
+    pub plane_count: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+impl ExportableNv12Modifier {
+    /// Returns `true` when this modifier can back an image of size
+    /// `(coded_w, coded_h)`.
+    #[inline]
+    pub const fn supports_extent(self, coded_w: u32, coded_h: u32) -> bool {
+        coded_w > 0 && coded_h > 0 && coded_w <= self.max_width && coded_h <= self.max_height
+    }
+}
+
+/// Returns the list of CPU-compiled video codecs supported by this build.
 pub fn supported_video_codecs() -> Vec<VideoCodec> {
     #[cfg(feature = "av1")]
     {
@@ -29,6 +61,52 @@ pub fn supported_video_codecs() -> Vec<VideoCodec> {
     {
         Vec::new()
     }
+}
+
+/// Returns the deduplicated client-advertised video codecs in priority order
+/// (`Av1` > `H265` > `H264`), combining CPU `rav1d` (`av1` feature) with
+/// verified Vulkan Video hardware decode codecs exportable to host `NV12`
+/// `dmabuf`.
+pub fn client_video_codecs(hw_codecs: &[VideoCodec]) -> Vec<VideoCodec> {
+    let mut out = Vec::with_capacity(VIDEO_CODEC_PRIORITY.len());
+    for codec in VIDEO_CODEC_PRIORITY {
+        let supported = match codec {
+            VideoCodec::Av1 => cfg!(feature = "av1") || hw_codecs.contains(&VideoCodec::Av1),
+            VideoCodec::H265 | VideoCodec::H264 => hw_codecs.contains(&codec),
+        };
+        if supported {
+            out.push(codec);
+        }
+    }
+    out
+}
+
+/// Intersects the host compositor's advertised `DRM_FORMAT_NV12` modifiers
+/// (preserving host tranche preference order) with the GPU's exportable
+/// `NV12` modifiers for `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM`.
+pub fn intersect_nv12_modifiers(
+    host_caps: &LocalDmabufHostCaps,
+    gpu_modifiers: &[ExportableNv12Modifier],
+) -> Vec<ExportableNv12Modifier> {
+    let mut out = Vec::new();
+    for entry in &host_caps.formats {
+        if entry.fourcc != DRM_FORMAT_NV12 {
+            continue;
+        }
+        if let Some(&gpu_mod) = gpu_modifiers.iter().find(|gm| {
+            gm.modifier == entry.modifier
+                && gm.plane_count > 0
+                && gm.plane_count <= 4
+                && gm.max_width > 0
+                && gm.max_height > 0
+        }) && !out
+            .iter()
+            .any(|existing: &ExportableNv12Modifier| existing.modifier == entry.modifier)
+        {
+            out.push(gpu_mod);
+        }
+    }
+    out
 }
 
 /// Bit-exact 4-lane `u8` weighted blend `(3 * a + b + 2) >> 2` with alpha

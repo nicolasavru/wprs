@@ -9,6 +9,7 @@ default = ["av1", "rav1d-asm", "dbus"]
 av1 = ["dep:rav1d", "dep:yuv"]
 rav1d-asm = ["av1", "rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm"]
 dbus = ["dep:futures-core", "dep:zbus"]
+vulkan = ["dep:ash"]
 quic = ["wprs-protocol/quic"]
 tracy = ["wprs-protocol/tracy"]
 tracy-allocator = ["tracy", "wprs-protocol/tracy-allocator"]
@@ -37,6 +38,9 @@ wayland-scanner.workspace = true
 wprs-protocol = { path = "../wprs-protocol", features = ["wayland-client"] }
 yuv = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { workspace = true, optional = true }
 
 [dev-dependencies]
 speshka = { path = "../speshka", default-features = false, features = ["encode", "decode", "jpeg"] }

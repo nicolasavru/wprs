@@ -140,6 +140,188 @@ export function av1CodecStringFromObu(
   return av1CodecStringForSize(fallbackWidth, fallbackHeight);
 }
 
+function hexByte(val: number): string {
+  return (val & 0xff).toString(16).padStart(2, "0");
+}
+
+function reverseBits32(val: number): number {
+  let x = val >>> 0;
+  let out = 0;
+  for (let i = 0; i < 32; i++) {
+    out = (out << 1) | (x & 1);
+    x >>>= 1;
+  }
+  return out >>> 0;
+}
+
+/**
+ * Returns an H.264 Main-profile RFC 6381 codec string (`avc1.4d40<level>`)
+ * covering `width x height` (`9c`).
+ */
+export function h264CodecStringForSize(width: number, height: number): string {
+  const pixels = Math.max(1, width) * Math.max(1, height);
+  const maxDim = Math.max(width, height);
+  if (pixels <= 921_600 && maxDim <= 1280) {
+    return "avc1.4d401f"; // Main Level 3.1 (~720p)
+  }
+  if (pixels <= 2_097_152 && maxDim <= 2048) {
+    return "avc1.4d4028"; // Main Level 4.0 (~1080p)
+  }
+  if (pixels <= 8_912_896 && maxDim <= 4096) {
+    return "avc1.4d4033"; // Main Level 5.1 (~4K)
+  }
+  return "avc1.4d4034"; // Main Level 5.2
+}
+
+/**
+ * Parses `profile_idc`, constraint flags, and `level_idc` directly from an
+ * H.264 Annex-B SPS NAL unit (type 7) when present, falling back to
+ * [`h264CodecStringForSize`] for P-frames or non-SPS payloads (`9c`).
+ */
+export function h264CodecStringFromAnnexB(
+  payload: Uint8Array,
+  fallbackWidth: number,
+  fallbackHeight: number,
+): string {
+  const len = payload.byteLength;
+  for (let i = 0; i + 4 < len; i++) {
+    let scLen = 0;
+    if (payload[i] === 0 && payload[i + 1] === 0) {
+      if (payload[i + 2] === 1) {
+        scLen = 3;
+      } else if (i + 5 < len && payload[i + 2] === 0 && payload[i + 3] === 1) {
+        scLen = 4;
+      }
+    }
+    if (scLen === 0) {
+      continue;
+    }
+    const nalStart = i + scLen;
+    if (nalStart + 4 <= len && (payload[nalStart]! & 0x1f) === 7) {
+      const profileIdc = payload[nalStart + 1]!;
+      const constraints = payload[nalStart + 2]!;
+      const levelIdc = payload[nalStart + 3]!;
+      if (profileIdc > 0 && levelIdc > 0) {
+        return `avc1.${hexByte(profileIdc)}${hexByte(constraints)}${hexByte(levelIdc)}`;
+      }
+    }
+    i = nalStart;
+  }
+  return h264CodecStringForSize(fallbackWidth, fallbackHeight);
+}
+
+/**
+ * Returns an H.265/HEVC Main-profile RFC 6381 codec string (`hvc1` or `hev1`)
+ * covering `width x height` (`9c`).
+ */
+export function h265CodecStringForSize(
+  width: number,
+  height: number,
+  prefix: "hvc1" | "hev1" = "hvc1",
+): string {
+  const pixels = Math.max(1, width) * Math.max(1, height);
+  const maxDim = Math.max(width, height);
+  if (pixels <= 983_040 && maxDim <= 1280) {
+    return `${prefix}.1.6.L93.B0`; // Main Level 3.1
+  }
+  if (pixels <= 2_228_224 && maxDim <= 2048) {
+    return `${prefix}.1.6.L120.B0`; // Main Level 4.0
+  }
+  if (pixels <= 8_912_896 && maxDim <= 4096) {
+    return `${prefix}.1.6.L153.B0`; // Main Level 5.1
+  }
+  return `${prefix}.1.6.L180.B0`; // Main Level 6.0
+}
+
+/**
+ * Parses `profile_tier_level` directly from an H.265 Annex-B SPS NAL unit
+ * (NAL type 33) into an ISO/IEC 14496-15 §E.3 codec string when present,
+ * falling back to [`h265CodecStringForSize`] for P-frames (`9c`).
+ */
+export function h265CodecStringFromAnnexB(
+  payload: Uint8Array,
+  fallbackWidth: number,
+  fallbackHeight: number,
+  prefix: "hvc1" | "hev1" = "hvc1",
+): string {
+  const len = payload.byteLength;
+  for (let i = 0; i + 5 < len; i++) {
+    let scLen = 0;
+    if (payload[i] === 0 && payload[i + 1] === 0) {
+      if (payload[i + 2] === 1) {
+        scLen = 3;
+      } else if (i + 6 < len && payload[i + 2] === 0 && payload[i + 3] === 1) {
+        scLen = 4;
+      }
+    }
+    if (scLen === 0) {
+      continue;
+    }
+    const nalStart = i + scLen;
+    if (nalStart + 2 < len && ((payload[nalStart]! >> 1) & 0x3f) === 33) {
+      // Unescape the first 14 RBSP bytes of SPS (`sps_vps_id/max_sub_layers/nesting`
+      // = 1 byte, followed by 12-byte `profile_tier_level`).
+      const rbsp: number[] = [];
+      let zeros = 0;
+      for (let j = nalStart + 2; j < len && rbsp.length < 14; j++) {
+        const b = payload[j]!;
+        if (zeros >= 2 && b === 0x03) {
+          zeros = 0;
+          continue;
+        }
+        rbsp.push(b);
+        zeros = b === 0 ? zeros + 1 : 0;
+      }
+      if (rbsp.length >= 13) {
+        const ptl0 = rbsp[1]!;
+        const profileSpace = (ptl0 >> 6) & 0x03;
+        const tierFlag = (ptl0 >> 5) & 0x01;
+        const profileIdc = ptl0 & 0x1f;
+        const compatRaw =
+          ((rbsp[2]! << 24) | (rbsp[3]! << 16) | (rbsp[4]! << 8) | rbsp[5]!) >>> 0;
+        const compatRev = reverseBits32(compatRaw);
+        const levelIdc = rbsp[12]!;
+        const spaceTag = ["", "A", "B", "C"][profileSpace] ?? "";
+        const tierTag = tierFlag === 1 ? "H" : "L";
+        // Trim trailing zero constraint indicator bytes (keep at least 1 byte).
+        let lastNonZero = 11;
+        while (lastNonZero > 6 && rbsp[lastNonZero] === 0) {
+          lastNonZero -= 1;
+        }
+        const constraints: string[] = [];
+        for (let k = 6; k <= lastNonZero; k++) {
+          constraints.push(rbsp[k]!.toString(16).toUpperCase());
+        }
+        if (profileIdc > 0 && levelIdc > 0) {
+          return `${prefix}.${spaceTag}${profileIdc}.${compatRev.toString(16).toUpperCase()}.${tierTag}${levelIdc}.${constraints.join(".")}`;
+        }
+      }
+    }
+    i = nalStart;
+  }
+  return h265CodecStringForSize(fallbackWidth, fallbackHeight, prefix);
+}
+
+/**
+ * Selects the RFC 6381 WebCodecs `codec` string for an incoming `VideoFrame`
+ * (`"av1"`, `"h264"`, or `"h265"`, `9c`).
+ */
+export function videoCodecStringForFrame(
+  codec: string,
+  payload: Uint8Array,
+  fallbackWidth: number,
+  fallbackHeight: number,
+  hevcPrefix: "hvc1" | "hev1" = "hvc1",
+): string {
+  if (codec === "h264") {
+    return h264CodecStringFromAnnexB(payload, fallbackWidth, fallbackHeight);
+  }
+  if (codec === "h265") {
+    return h265CodecStringFromAnnexB(payload, fallbackWidth, fallbackHeight, hevcPrefix);
+  }
+  return av1CodecStringFromObu(payload, fallbackWidth, fallbackHeight);
+}
+
 /**
  * Probes the browser's display refresh rate in millihertz using a brief rAF
  * interval measurement, snapping to common panel rates and falling back to
@@ -227,6 +409,68 @@ async function probeWebCodecsAv1(): Promise<{ supported: boolean; maxLevel: stri
   return { supported: false, maxLevel: null };
 }
 
+async function probeWebCodecsH264(): Promise<{ supported: boolean; maxLevel: string | null }> {
+  if (typeof VideoDecoder === "undefined" || typeof VideoDecoder.isConfigSupported !== "function") {
+    return { supported: false, maxLevel: null };
+  }
+  const candidates: ReadonlyArray<{ codec: string; width: number; height: number }> = [
+    { codec: "avc1.640033", width: 3840, height: 2160 },
+    { codec: "avc1.4d4033", width: 3840, height: 2160 },
+    { codec: "avc1.4d4028", width: 1920, height: 1080 },
+    { codec: "avc1.4d401f", width: 1280, height: 720 },
+  ];
+  for (const cand of candidates) {
+    try {
+      const res = await VideoDecoder.isConfigSupported({
+        codec: cand.codec,
+        codedWidth: cand.width,
+        codedHeight: cand.height,
+        avc: { format: "annexb" },
+        hardwareAcceleration: "no-preference",
+        optimizeForLatency: true,
+      });
+      if (res.supported) {
+        return { supported: true, maxLevel: cand.codec };
+      }
+    } catch {
+      // Try next lower level.
+    }
+  }
+  return { supported: false, maxLevel: null };
+}
+
+async function probeWebCodecsH265(): Promise<{ supported: boolean; maxLevel: string | null }> {
+  if (typeof VideoDecoder === "undefined" || typeof VideoDecoder.isConfigSupported !== "function") {
+    return { supported: false, maxLevel: null };
+  }
+  const candidates: ReadonlyArray<{ codec: string; width: number; height: number }> = [
+    { codec: "hvc1.1.6.L153.B0", width: 3840, height: 2160 },
+    { codec: "hev1.1.6.L153.B0", width: 3840, height: 2160 },
+    { codec: "hvc1.1.6.L120.B0", width: 1920, height: 1080 },
+    { codec: "hev1.1.6.L120.B0", width: 1920, height: 1080 },
+    { codec: "hvc1.1.6.L93.B0", width: 1280, height: 720 },
+    { codec: "hev1.1.6.L93.B0", width: 1280, height: 720 },
+  ];
+  for (const cand of candidates) {
+    try {
+      const res = await VideoDecoder.isConfigSupported({
+        codec: cand.codec,
+        codedWidth: cand.width,
+        codedHeight: cand.height,
+        hevc: { format: "annexb" },
+        hardwareAcceleration: "no-preference",
+        optimizeForLatency: true,
+      });
+      if (res.supported) {
+        return { supported: true, maxLevel: cand.codec };
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return { supported: false, maxLevel: null };
+}
+
 async function probeWebCodecsOpus(): Promise<boolean> {
   if (typeof AudioDecoder === "undefined" || typeof AudioDecoder.isConfigSupported !== "function") {
     return false;
@@ -244,9 +488,11 @@ async function probeWebCodecsOpus(): Promise<boolean> {
 }
 
 export async function probeBrowserCapabilities(): Promise<BrowserCapabilities> {
-  const [webgpu, av1, webcodecsOpus, refreshRateMhz] = await Promise.all([
+  const [webgpu, av1, h264, h265, webcodecsOpus, refreshRateMhz] = await Promise.all([
     probeWebGpu(),
     probeWebCodecsAv1(),
+    probeWebCodecsH264(),
+    probeWebCodecsH265(),
     probeWebCodecsOpus(),
     detectRefreshRateMhz(),
   ]);
@@ -259,8 +505,8 @@ export async function probeBrowserCapabilities(): Promise<BrowserCapabilities> {
   if (!webgpu) {
     warnings.push("WebGPU unavailable; using WebGL2 fallback renderer.");
   }
-  if (!av1.supported) {
-    warnings.push("WebCodecs AV1 unavailable; using pure speshka tile streaming.");
+  if (!av1.supported && !h264.supported && !h265.supported) {
+    warnings.push("WebCodecs video unavailable; using pure speshka tile streaming.");
   }
   if (!sharedArrayBuffer) {
     warnings.push(
@@ -272,6 +518,10 @@ export async function probeBrowserCapabilities(): Promise<BrowserCapabilities> {
     webgpu,
     webcodecsAv1: av1.supported,
     av1MaxLevel: av1.maxLevel,
+    webcodecsH264: h264.supported,
+    h264MaxLevel: h264.maxLevel,
+    webcodecsH265: h265.supported,
+    h265MaxLevel: h265.maxLevel,
     webcodecsOpus,
     sharedArrayBuffer,
     workerCount,

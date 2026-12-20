@@ -600,6 +600,47 @@ impl WprsClientState {
                 commit_timing_delay_ns: surface_state.commit_timing_delay_ns,
             });
 
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            if remote_surface.hw_video.is_active() {
+                let wl_surface = remote_surface.wl_surface().clone();
+                let buffer_scale = remote_surface.effective_buffer_scale();
+                let buffer_transform = remote_surface.effective_buffer_transform();
+                let parent_vp = remote_surface.effective_viewport_state();
+                let wp_vp = self
+                    .globals
+                    .wp_viewporter
+                    .as_ref()
+                    .and_then(|vp| vp.get().ok());
+                if let Err(err) = remote_surface.hw_video.prepare_presentation_for_commit(
+                    &wl_surface,
+                    buffer_scale,
+                    buffer_transform,
+                    parent_vp,
+                    &self.globals.compositor_state,
+                    &self.globals.subcompositor,
+                    wp_vp,
+                    &self.qh,
+                ) {
+                    // Clean software fallback without wiping connection-wide
+                    // `ClientTileCache` (`F10`/`FF9`): tear down the NV12 overlay,
+                    // drop this surface's video decoder, and request a fresh keyframe.
+                    warn!(
+                        ?err,
+                        client = client_id.0,
+                        surface = surface_id.0,
+                        "Hardware NV12 presentation geometry unsupported; falling back without wiping tile cache."
+                    );
+                    if remote_surface.hw_video.clear_for_switch_or_unmap() {
+                        remote_surface.restore_parent_viewport();
+                    }
+                    self.decode_pipeline
+                        .drop_video_decoder(client_id, surface_id)
+                        .log_and_ignore(loc!());
+                    self.request_video_keyframe(surface_id);
+                    return Ok(());
+                }
+            }
+
             let app_damage = surface_state.damage.take();
             if had_new_buffer
                 && let Some(decoded_damage) = remote_surface.pending_decoded_damage.take()
@@ -633,6 +674,12 @@ impl WprsClientState {
             .location(loc!())?,
         );
         subsurface::reorder_subsurfaces(surface_id, &surface_state, surfaces).location(loc!())?;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if let Some(remote_surface) = surfaces.get(&surface_id) {
+            remote_surface
+                .hw_video
+                .ensure_subsurface_above_parent(remote_surface.wl_surface());
+        }
 
         let mut registered_session_key = None;
         let mut window_geometry_changed = false;

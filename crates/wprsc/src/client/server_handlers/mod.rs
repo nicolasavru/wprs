@@ -34,6 +34,8 @@ use std::collections::HashSet;
 use std::mem;
 use std::time::Instant;
 
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use wprs_protocol::constants::WAN_CONSTRAINED_MIN_RTT;
 use wprs_protocol::fallible_entry::FallibleEntryExt;
 use wprs_protocol::loopback_forward::EnsureForwardOutcome;
@@ -47,6 +49,8 @@ use wprs_protocol::serialization::OpenUrlResult;
 use wprs_protocol::serialization::RecvType;
 use wprs_protocol::serialization::Request;
 use wprs_protocol::serialization::SendType;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use wprs_protocol::serialization::VideoCodec;
 use wprs_protocol::serialization::VideoFrame;
 use wprs_protocol::serialization::framing::CompressedTileStream;
 use wprs_protocol::serialization::load_recv_timestamp_us;
@@ -74,6 +78,7 @@ use crate::client::DecodeResult;
 use crate::client::RemoteSurface;
 use crate::client::Role;
 use crate::client::WprsClientState;
+use crate::client::decode_worker::DecodedFramePayload;
 use crate::client::decode_worker::TileCacheDecodeOutcome;
 use crate::client::playout_pacer::MAX_STAGED_PLAYOUT_FRAMES;
 use crate::client::subsurface;
@@ -157,8 +162,8 @@ impl WprsClientState {
             })));
     }
 
-    #[cfg(feature = "av1")]
-    fn request_video_keyframe(&self, surface_id: WlSurfaceId) {
+    #[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
+    pub(super) fn request_video_keyframe(&self, surface_id: WlSurfaceId) {
         self.serializer
             .writer()
             .send(SendType::Object(Event::Surface(SurfaceEvent {
@@ -510,7 +515,7 @@ impl WprsClientState {
 
         let flush_ctx = crate::client::SurfaceFlushContext::from_globals(&self.globals, &self.qh);
         let mut flushed_playout = false;
-        let (prev_buffer, rearm_playout, overlay_eligible) = if let Some(client) =
+        let (prev_buffer, rearm_playout, overlay_eligible, hw_decode_eligible) = if let Some(client) =
             self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
         {
@@ -553,9 +558,25 @@ impl WprsClientState {
             };
             remote_surface.decoding = true;
             let eligible = !matches!(remote_surface.role, Some(Role::Cursor));
-            (prev, rearm, eligible)
+            // `F10`/`FF9`: `plan_hw_video_presentation` composes
+            // `parent_viewport_state.src`, so allow hardware video decode on
+            // surfaces with `wp_viewport.set_source` (only falling back on
+            // non-normal `buffer_transform` when CPU AV1 is available).
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            let hw_eligible = self.globals.dmabuf_params_factory.is_some()
+                && eligible
+                && (video_frame.codec != VideoCodec::Av1
+                    || !cfg!(feature = "av1")
+                    || remote_surface.effective_buffer_transform() == Transform::Normal);
+            #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+            let hw_eligible = false;
+            (prev, rearm, eligible, hw_eligible)
         } else {
-            (None, None, true)
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            let hw_eligible = self.globals.dmabuf_params_factory.is_some();
+            #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+            let hw_eligible = false;
+            (None, None, true, hw_eligible)
         };
         if flushed_playout {
             self.flush_committed_pointer_constraints_for_surface(ClientSurface {
@@ -576,6 +597,7 @@ impl WprsClientState {
             prev_buffer,
             recv_done_us.clone(),
             overlay_eligible,
+            hw_decode_eligible,
         ) {
             if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                 && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
@@ -1019,6 +1041,8 @@ impl WprsClientState {
             client_recv_us,
             outcome,
             cache_outcome,
+            evicted_video,
+            hw_decode_disabled,
         } = result;
         if !self.decode_pipeline.finish_in_flight(session_gen) {
             debug!("Discarding stale decode result from a disconnected session.");
@@ -1072,7 +1096,32 @@ impl WprsClientState {
                         .frame_damage
                         .merge_decoded_commit(uncommitted, None);
                 }
-                remote_surface.buffer = Some(decoded.buffer);
+                match decoded.payload {
+                    DecodedFramePayload::Shm(buffer) => {
+                        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                        if evicted_video || remote_surface.hw_video.is_direct_on_parent() {
+                            remote_surface.hw_video.mark_teardown_pending();
+                        }
+                        #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+                        let _ = evicted_video;
+                        remote_surface.buffer = Some(buffer);
+                    },
+                    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                    DecodedFramePayload::HwVideo {
+                        preserved_shm,
+                        frame,
+                    } => {
+                        remote_surface.buffer = preserved_shm;
+                        remote_surface
+                            .hw_video
+                            .import_and_stage(
+                                frame,
+                                self.globals.dmabuf_params_factory.as_ref(),
+                                &self.qh,
+                            )
+                            .location(loc!())?;
+                    },
+                }
                 remote_surface.pending_video_timing = decoded.video_timing;
                 Ok(())
             })()
@@ -1121,6 +1170,20 @@ impl WprsClientState {
             },
         };
 
+        if hw_decode_disabled {
+            // Runtime hardware video decode poison/failure disabled Vulkan
+            // Video decode (`SM2`): immediately clear advertised HW codecs,
+            // notify `wprsd`, and refresh `HostProtocolCaps::VIDEO_FULL_RANGE`.
+            self.hw_video_decode_runtime_disabled = true;
+            self.decode_pipeline.clear_hw_video_decode_codecs();
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::UpdateVideoDecodeCodecs(
+                    crate::video::supported_video_codecs(),
+                )));
+            self.send_host_protocol_caps_if_changed();
+        }
+
         match apply_res {
             Ok(()) => {},
             Err(DecodeError::Resync(err)) => {
@@ -1130,7 +1193,7 @@ impl WprsClientState {
                 // incremental delta against corrupt state.
                 self.request_buffer_resync(client_id, surface_id);
             },
-            #[cfg(feature = "av1")]
+            #[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
             Err(DecodeError::VideoKeyframe {
                 err,
                 restored_buffer,

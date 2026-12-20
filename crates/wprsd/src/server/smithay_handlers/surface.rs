@@ -75,6 +75,8 @@ use wprs_protocol::serialization::CompressionMode;
 use wprs_protocol::serialization::PendingVideoFrame;
 use wprs_protocol::serialization::Request;
 use wprs_protocol::serialization::SendType;
+#[cfg(feature = "vulkan")]
+use wprs_protocol::serialization::VideoCodec;
 #[cfg(any(feature = "av1", feature = "vulkan"))]
 use wprs_protocol::serialization::VideoColorSpace;
 #[cfg(feature = "vulkan")]
@@ -2072,6 +2074,14 @@ impl WprsServerState {
             pending_cache_acks: Vec::new(),
             presentation_feedback: None,
         });
+        let cpu_video_color_space = if self
+            .host_protocol_caps()
+            .contains(wprs_protocol::serialization::HostProtocolCaps::VIDEO_FULL_RANGE)
+        {
+            VideoColorSpace::Bt709Full
+        } else {
+            VideoColorSpace::Bt709Limited
+        };
         self.encode_pipeline
             .enqueue(EncodeJob {
                 surface_id,
@@ -2085,7 +2095,7 @@ impl WprsServerState {
                 synced,
                 kind: EncodeJobKind::Video {
                     client,
-                    color_space: VideoColorSpace::Bt709Full,
+                    color_space: cpu_video_color_space,
                     dst_rect,
                     encoded_width,
                     encoded_height,
@@ -3153,6 +3163,17 @@ impl WprsServerState {
         if matches!(surface_state.role, Some(Role::Cursor(_))) {
             return None;
         }
+        // Disallow non-AV1 hardware video encoding on surfaces with non-normal
+        // `wl_surface.set_buffer_transform` (`FF9` / `F10`): `wprsc` has no
+        // CPU fallback for H.264/H.265 and cannot crop/place rotated NV12
+        // viewports without triggering an unrecoverable resync loop.
+        if codec != VideoCodec::Av1
+            && surface_state
+                .buffer_transform
+                .is_some_and(|t| t != Transform::Normal)
+        {
+            return None;
+        }
         let session = self.active_session()?;
         if session.local_shm.is_some() {
             return None;
@@ -3210,9 +3231,17 @@ impl WprsServerState {
         } else {
             tracker.pending_video_refresh()
         };
-        let color_space = nv12_color
-            .and_then(Nv12ColorRepresentation::direct_wire_color_space)
-            .unwrap_or(VideoColorSpace::Bt709Full);
+        let allow_full_range = self
+            .host_protocol_caps()
+            .contains(wprs_protocol::serialization::HostProtocolCaps::VIDEO_FULL_RANGE);
+        let color_space =
+            match nv12_color.and_then(Nv12ColorRepresentation::direct_wire_color_space) {
+                Some(VideoColorSpace::Bt709Limited) => VideoColorSpace::Bt709Limited,
+                Some(VideoColorSpace::Bt709Full) if allow_full_range => VideoColorSpace::Bt709Full,
+                Some(VideoColorSpace::Bt709Full) => VideoColorSpace::Bt709Limited,
+                None if allow_full_range => VideoColorSpace::Bt709Full,
+                None => VideoColorSpace::Bt709Limited,
+            };
         let framerate_hz = session.link_estimator.target_framerate_hz().max(1);
         Some(VulkanVideoEncodeRequest {
             codec,

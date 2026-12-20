@@ -184,6 +184,10 @@ pub struct WebClientConfig {
     #[serde(default)]
     pub av1_supported: bool,
     #[serde(default)]
+    pub h264_supported: bool,
+    #[serde(default)]
+    pub h265_supported: bool,
+    #[serde(default)]
     pub video_only: bool,
     #[serde(default = "default_l2_mib")]
     pub tile_cache_l2_mib: u32,
@@ -233,6 +237,8 @@ impl Default for WebClientConfig {
             scale_factor: default_scale_factor(),
             refresh_rate_mhz: default_refresh_rate_mhz(),
             av1_supported: false,
+            h264_supported: false,
+            h265_supported: false,
             video_only: false,
             tile_cache_l2_mib: default_l2_mib(),
             tile_cache_l1_mib: default_l1_mib(),
@@ -241,6 +247,38 @@ impl Default for WebClientConfig {
             vram_l1_enabled: false,
             vram_wgsl_enabled: false,
         }
+    }
+}
+
+impl WebClientConfig {
+    /// Returns supported video codecs in preference order (`AV1`, `H.265`, `H.264`)
+    /// matching `wprsd`/`wprsc` (`Item 9c`).
+    pub fn supported_video_codecs(&self) -> Vec<VideoCodec> {
+        let mut codecs = Vec::with_capacity(3);
+        if self.av1_supported {
+            codecs.push(VideoCodec::Av1);
+        }
+        if self.h265_supported {
+            codecs.push(VideoCodec::H265);
+        }
+        if self.h264_supported {
+            codecs.push(VideoCodec::H264);
+        }
+        codecs
+    }
+
+    #[inline]
+    pub fn supports_codec(&self, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::Av1 => self.av1_supported,
+            VideoCodec::H264 => self.h264_supported,
+            VideoCodec::H265 => self.h265_supported,
+        }
+    }
+
+    #[inline]
+    pub fn has_any_video_codec(&self) -> bool {
+        self.av1_supported || self.h264_supported || self.h265_supported
     }
 }
 
@@ -681,8 +719,10 @@ pub struct WebClient {
 
 impl WebClient {
     pub fn new(mut config: WebClientConfig) -> Result<Self> {
-        if config.video_only && !config.av1_supported {
-            bail!("Invalid WebClientConfig: video_only requires av1_supported to be true.");
+        if config.video_only && !config.has_any_video_codec() {
+            bail!(
+                "Invalid WebClientConfig: video_only requires at least one supported video codec."
+            );
         }
         config.viewport_width = config.viewport_width.max(320);
         config.viewport_height = config.viewport_height.max(240);
@@ -751,8 +791,10 @@ impl WebClient {
     /// [`Self::start_handshake`] can advertise a valid
     /// [`TileCacheResumeToken`] (`9d` / `R7`).
     pub fn reset_for_reconnect(&mut self, mut config: WebClientConfig) -> Result<()> {
-        if config.video_only && !config.av1_supported {
-            bail!("Invalid WebClientConfig: video_only requires av1_supported to be true.");
+        if config.video_only && !config.has_any_video_codec() {
+            bail!(
+                "Invalid WebClientConfig: video_only requires at least one supported video codec."
+            );
         }
         config.viewport_width = config.viewport_width.max(320);
         config.viewport_height = config.viewport_height.max(240);
@@ -825,11 +867,7 @@ impl WebClient {
     /// is clean and has a valid session ID and sequence number.
     pub fn start_handshake(&mut self) -> Result<()> {
         let l2_cfg = build_tile_cache_config(self.config.tile_cache_l2_mib);
-        let video_codecs = if self.config.av1_supported {
-            vec![VideoCodec::Av1]
-        } else {
-            Vec::new()
-        };
+        let video_codecs = self.config.supported_video_codecs();
         let resume_token = if !self.tile_cache_dirty
             && self.last_cache_seq > 0
             && self.tile_cache_session_id != [0u8; 16]
@@ -963,10 +1001,12 @@ impl WebClient {
             .write_event(&Event::Output(Box::new(OutputEvent::New(output_info))))?;
         self.wire_writer
             .write_event(&Event::Output(Box::new(OutputEvent::SyncComplete)))?;
-        // Advertise browser-supported Wayland protocol globals (cursor shape +
-        // text-input-v3 IME bridge).
+        // Advertise browser-supported Wayland protocol globals (cursor shape,
+        // text-input-v3 IME bridge, and full-range WebCodecs video color space).
         let caps = HostProtocolCaps::from_bits_truncate(
-            HostProtocolCaps::CURSOR_SHAPE.bits() | HostProtocolCaps::TEXT_INPUT_V3.bits(),
+            HostProtocolCaps::CURSOR_SHAPE.bits()
+                | HostProtocolCaps::TEXT_INPUT_V3.bits()
+                | HostProtocolCaps::VIDEO_FULL_RANGE.bits(),
         );
         self.wire_writer
             .write_event(&Event::HostProtocolCaps(caps))?;
@@ -2693,9 +2733,10 @@ impl WebClient {
     }
 
     fn handle_video_frame(&mut self, frame: VideoFrame) -> Result<()> {
-        if frame.codec != VideoCodec::Av1 {
+        if !self.config.supports_codec(frame.codec) {
             bail!(
-                "Received unnegotiated {:?} VideoFrame; wprsc-web only supports AV1 decoding.",
+                "Received unnegotiated {:?} VideoFrame; browser did not advertise {:?}.",
+                frame.codec,
                 frame.codec
             );
         }

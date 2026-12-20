@@ -2169,3 +2169,47 @@ fn test_client_sinks_reject_invalid_viewport_and_nul_strings() {
     )));
     h.sync();
 }
+
+#[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_sm2_hw_decode_disabled_emits_update_video_decode_codecs_and_persists_flag() {
+    use crate::client::decode_worker::DecodeError;
+    use crate::client::decode_worker::DecodeResult;
+    use crate::client::decode_worker::TileCacheDecodeOutcome;
+
+    let mut h = ClientDndHarness::new();
+    let _ = h.drain_events();
+    let cid = ClientId(3);
+    let sid = WlSurfaceId(9);
+    let session_gen = h.client.decode_pipeline.session_gen();
+    h.client.decode_pipeline.mark_in_flight_for_test();
+
+    h.client.handle_decode_result(DecodeResult {
+        session_gen,
+        client_id: cid,
+        surface_id: sid,
+        frame_seq: 1,
+        decode_us: 100,
+        client_recv_us: 1000,
+        outcome: Err(DecodeError::VideoKeyframe {
+            err: anyhow::anyhow!("simulated Vulkan Video runtime poison"),
+            restored_buffer: None,
+        }),
+        cache_outcome: TileCacheDecodeOutcome::Unchanged,
+        evicted_video: false,
+        hw_decode_disabled: true,
+    });
+
+    assert!(h.client.hw_video_decode_runtime_disabled);
+    assert!(!h.client.decode_pipeline.has_hw_video_decode());
+    let events = h.drain_events();
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            Event::UpdateVideoDecodeCodecs(codecs)
+                if *codecs == crate::video::supported_video_codecs()
+        )),
+        "expected Event::UpdateVideoDecodeCodecs with software fallback codecs, got {events:?}"
+    );
+}

@@ -6432,3 +6432,86 @@ fn test_vsock_connect_enables_force_fast_link_and_non_vsock_or_disconnect_clears
             .should_use_fast_link()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_update_video_decode_codecs_and_host_video_full_range_cap() {
+    use wprs_protocol::serialization::Event;
+    use wprs_protocol::serialization::HostProtocolCaps;
+    use wprs_protocol::serialization::VideoCodec;
+
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let serializer = Serializer::new_test_server();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        Some(100),
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let (client_id, _rx) = state.serializer.connect_test_client();
+    state.handle_event(
+        client_id,
+        RecvType::Connected(ClientAttachInfo {
+            supported_video_codecs: vec![VideoCodec::H265, VideoCodec::H264, VideoCodec::Av1],
+            video_only: true,
+            ..ClientAttachInfo::default()
+        }),
+    );
+
+    // `HostProtocolCaps` without `VIDEO_FULL_RANGE` clears `VIDEO_FULL_RANGE`;
+    // setting it restores full-range capability (`35.10.A`/`CM3`).
+    state.handle_event(
+        client_id,
+        RecvType::Object(Event::HostProtocolCaps(HostProtocolCaps::EMPTY)),
+    );
+    assert!(
+        !state
+            .host_protocol_caps()
+            .contains(HostProtocolCaps::VIDEO_FULL_RANGE)
+    );
+    state.handle_event(
+        client_id,
+        RecvType::Object(Event::HostProtocolCaps(HostProtocolCaps::VIDEO_FULL_RANGE)),
+    );
+    assert!(
+        state
+            .host_protocol_caps()
+            .contains(HostProtocolCaps::VIDEO_FULL_RANGE)
+    );
+
+    // Runtime HW video disable (`SM2`): downgrading to software-only codecs
+    // narrows `negotiated_video_codecs` and dropping all codecs disables
+    // `client_video_only` so the session cleanly falls back to tile streaming.
+    state.handle_event(
+        client_id,
+        RecvType::Object(Event::UpdateVideoDecodeCodecs(vec![VideoCodec::Av1])),
+    );
+    let expected_after_av1 = if cfg!(feature = "av1") {
+        vec![VideoCodec::Av1]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(
+        state.session.as_ref().unwrap().negotiated_video_codecs,
+        expected_after_av1
+    );
+    assert_eq!(
+        state.session.as_ref().unwrap().peer_supports_av1,
+        cfg!(feature = "av1")
+    );
+
+    state.handle_event(
+        client_id,
+        RecvType::Object(Event::UpdateVideoDecodeCodecs(Vec::new())),
+    );
+    let session = state.session.as_ref().unwrap();
+    assert!(session.negotiated_video_codecs.is_empty());
+    assert!(!session.peer_supports_av1);
+    assert!(!session.client_video_only);
+}
