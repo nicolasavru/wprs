@@ -43,7 +43,7 @@ name = "audiofwd"
 path = "src/bin/audiofwd/main.rs"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(miri_tree_borrows)'] }
 
 [lints.clippy]
 enum_glob_use = "deny"
@@ -64,6 +64,7 @@ rest_pat_in_fully_bound_structs = "warn"
 tests_outside_test_module = "warn"
 trait_duplication_in_bounds = "warn"
 type_repetition_in_bounds = "warn"
+undocumented_unsafe_blocks = "warn"
 unnested_or_patterns = "warn"
 unused_async = "warn"
 unused_peekable = "warn"

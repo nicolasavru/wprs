@@ -656,10 +656,8 @@ proptest! {
                     }
                     kernel.fence_stream();
                     // SAFETY: `subgreen_bgr3_to_bgra` initialized all `self.tw` pixels above.
-                    assert_eq!(
-                        unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) },
-                        self.unpack_var_ref
-                    );
+                    let got = unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) };
+                    assert_eq!(got, self.unpack_var_ref);
 
                     let dst = g_px.prepare_pixels(self.tw, misalign);
                     // SAFETY: Lengths match; `misalign == 0` guarantees 64-byte alignment for `do_stream`.
@@ -682,10 +680,8 @@ proptest! {
                     }
                     kernel.fence_stream();
                     // SAFETY: `subgreen_bgr3_to_bgra` initialized all `self.tw` pixels above.
-                    assert_eq!(
-                        unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) },
-                        self.unpack_const_ref
-                    );
+                    let got = unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) };
+                    assert_eq!(got, self.unpack_const_ref);
 
                     for write_dec in [false, true] {
                         let dec = g_dec.prepare_filled(row_b, self.dst_misalign, 0x77);
@@ -733,10 +729,8 @@ proptest! {
                         }
                         kernel.fence_stream();
                         // SAFETY: `row_up_subgreen_bgr3_to_bgra` initialized all `self.tw` pixels.
-                        assert_eq!(
-                            unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) },
-                            self.unpack_var_ref
-                        );
+                        let got = unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) };
+                        assert_eq!(got, self.unpack_var_ref);
                         let dec_checked = g_dec.check_guards(self.tier);
                         if write_dec {
                             assert_eq!(dec_checked, self.bgr1_sl);
@@ -789,10 +783,8 @@ proptest! {
                         }
                         kernel.fence_stream();
                         // SAFETY: `row_up_subgreen_bgr3_to_bgra` initialized all `self.tw` pixels.
-                        assert_eq!(
-                            unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) },
-                            self.unpack_const_ref
-                        );
+                        let got = unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) };
+                        assert_eq!(got, self.unpack_const_ref);
                         let dec_checked = g_dec.check_guards(self.tier);
                         if write_dec {
                             assert_eq!(dec_checked, self.bgr1_sl);
@@ -820,10 +812,8 @@ proptest! {
                     }
                     kernel.fence_stream();
                     // SAFETY: `merge_bgrx_alpha_row` initialized all `self.tw` pixels above.
-                    assert_eq!(
-                        unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) },
-                        self.merge_var_ref
-                    );
+                    let got = unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) };
+                    assert_eq!(got, self.merge_var_ref);
 
                     let dst = g_px.prepare_pixels(self.tw, misalign);
                     // SAFETY: Lengths match; `misalign == 0` guarantees 64-byte alignment for `do_stream`.
@@ -846,10 +836,8 @@ proptest! {
                     }
                     kernel.fence_stream();
                     // SAFETY: `merge_bgrx_alpha_row` initialized all `self.tw` pixels above.
-                    assert_eq!(
-                        unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) },
-                        self.merge_const_ref
-                    );
+                    let got = unsafe { g_px.assume_init_pixels_and_check_guards(self.tier) };
+                    assert_eq!(got, self.merge_const_ref);
                 }
 
                 let ip = g_ip.prepare_pixels_from(self.raw0_sl, self.dst_misalign);
@@ -1027,10 +1015,8 @@ proptest! {
                 };
                 assert_eq!(got_sx, self.exp_scan_x);
                 // SAFETY: `copy_and_scan_row` initialized all `self.tw * 4` bytes above.
-                assert_eq!(
-                    unsafe { g_u.assume_init_bytes_and_check_guards(self.tier) },
-                    bytemuck::cast_slice::<Vec4u8, u8>(self.src_sl)
-                );
+                let got_bytes = unsafe { g_u.assume_init_bytes_and_check_guards(self.tier) };
+                assert_eq!(got_bytes, bytemuck::cast_slice::<Vec4u8, u8>(self.src_sl));
 
                 let dst_a = g_u.prepare_bytes(self.tw * 4, self.dst_misalign);
                 // SAFETY: `self.src_sl` readable, `dst_a` writable for `self.tw * 4` bytes.
@@ -1044,10 +1030,8 @@ proptest! {
                 };
                 assert_eq!(got_sa, self.exp_scan_a);
                 // SAFETY: `copy_and_scan_row` initialized all `self.tw * 4` bytes above.
-                assert_eq!(
-                    unsafe { g_u.assume_init_bytes_and_check_guards(self.tier) },
-                    bytemuck::cast_slice::<Vec4u8, u8>(self.src_sl)
-                );
+                let got_bytes = unsafe { g_u.assume_init_bytes_and_check_guards(self.tier) };
+                assert_eq!(got_bytes, bytemuck::cast_slice::<Vec4u8, u8>(self.src_sl));
 
                 // `splat_row` (aligned STREAM=true & unaligned STREAM=false)
                 for (stream, misalign) in [(true, 0usize), (false, self.dst_misalign)] {
@@ -1075,10 +1059,8 @@ proptest! {
                 }
                 kernel.fence_stream();
                 // SAFETY: `copy_row_stream` initialized all `tw16` pixels above.
-                assert_eq!(
-                    unsafe { g_u.assume_init_pixels_and_check_guards(self.tier) },
-                    &self.src_sl[..tw16]
-                );
+                let got_px = unsafe { g_u.assume_init_pixels_and_check_guards(self.tier) };
+                assert_eq!(got_px, &self.src_sl[..tw16]);
 
                 // `copy_bytes_stream`
                 let dst = g_u.prepare_bytes(self.sb_sl.len(), self.dst_misalign);
@@ -1092,10 +1074,8 @@ proptest! {
                 }
                 kernel.fence_stream();
                 // SAFETY: `copy_bytes_stream` initialized all `self.sb_sl.len()` bytes above.
-                assert_eq!(
-                    unsafe { g_u.assume_init_bytes_and_check_guards(self.tier) },
-                    self.sb_sl
-                );
+                let got_bytes = unsafe { g_u.assume_init_bytes_and_check_guards(self.tier) };
+                assert_eq!(got_bytes, self.sb_sl);
             }
         }
 
@@ -1435,10 +1415,8 @@ proptest! {
                         kernel.fence_stream();
                     }
                     // SAFETY: `decode_palette_*bpp_row` initialized all `self.tw` pixels above.
-                    assert_eq!(
-                        unsafe { g_dec.assume_init_pixels_and_check_guards(self.tier) },
-                        self.dec_ref
-                    );
+                    let got_dec = unsafe { g_dec.assume_init_pixels_and_check_guards(self.tier) };
+                    assert_eq!(got_dec, self.dec_ref);
                 }
             }
         }
@@ -1589,16 +1567,14 @@ proptest! {
                 assert_eq!(kernel.scan_bimodal_row(bp), self.bimodal_ref);
 
                 // SAFETY: `self.row_sl` and `self.row1_sl` each hold `self.tw` initialized pixels.
-                assert_eq!(
-                    unsafe {
-                        kernel.has_chroma_bleed_2x2_row_pair(
-                            self.row_sl.as_ptr(),
-                            self.row1_sl.as_ptr(),
-                            self.tw,
-                        )
-                    },
-                    self.bleed_ref
-                );
+                let got_bleed = unsafe {
+                    kernel.has_chroma_bleed_2x2_row_pair(
+                        self.row_sl.as_ptr(),
+                        self.row1_sl.as_ptr(),
+                        self.tw,
+                    )
+                };
+                assert_eq!(got_bleed, self.bleed_ref);
 
                 let (mut sm, mut mid, mut sh) = ([0u16; 16], [0u16; 16], [0u16; 16]);
                 // SAFETY: `self.row_sl` has `>= self.g_tw` initialized pixels, `shift` is 3 or 4.

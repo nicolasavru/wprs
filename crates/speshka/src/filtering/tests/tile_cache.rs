@@ -3246,6 +3246,7 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
                         decomp: &mut ShardingDecompressor|
          -> (Vec<CompressedTile>, Vec<u8>) {
             let p = frame.as_ptr();
+            // SAFETY: `frame` is a live initialized slice for this encode call.
             let bp = unsafe { BufferPointer::new(&p, frame.len()) };
             let mut st = None;
             filter_and_compress_full_streaming(bp, 1, 7, meta, mode, shadow, srv, comp, |s| {
@@ -3289,6 +3290,7 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
                        decomp: &mut ShardingDecompressor|
          -> Vec<CompressedTile> {
             let p = frame.as_ptr();
+            // SAFETY: `frame` is a live initialized slice for this encode call.
             let bp = unsafe { BufferPointer::new(&p, frame.len()) };
             let mut st = None;
             let res = filter_and_compress_incremental_streaming(

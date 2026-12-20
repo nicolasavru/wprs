@@ -565,6 +565,7 @@ fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
             assert_eq!(pixels[0], fill);
         }
         // Deferred same-slot hit reads the newly-promoted L1 buffer.
+        // SAFETY: All `plan1.l1_promote_jobs` were committed above so the L1 slot is initialized and immutable.
         let (src_px, stride) = unsafe { sync_l1.hit_src(plan1.deferred_same_slot_hits[0]) };
         assert_eq!(stride, tile_w as usize);
         assert_eq!(src_px[0], Vec4u8(0, 0x22, 0x33, 0xFF));
@@ -604,6 +605,7 @@ fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
     assert_eq!(plan3.l1_promote_jobs.len(), 1);
     {
         let (sync_l1, _, _) = cli.step2_views();
+        // SAFETY: Single-threaded test claims `plan3.l1_promote_jobs[0]` uniquely for worker 0.
         let claimed = unsafe { sync_l1.claim_l1_slot(0, plan3.l1_promote_jobs[0]) };
         drop(claimed);
     }
@@ -639,6 +641,7 @@ fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
         .unwrap();
     {
         let (sync_l1, _, _) = cli_256k.step2_views();
+        // SAFETY: Single-threaded test claims `p_256k.l1_promote_jobs[0]` uniquely for worker 0.
         let mut claimed = unsafe { sync_l1.claim_l1_slot(0, p_256k.l1_promote_jobs[0]) };
         {
             let mut view = claimed.pixels_spare_view_mut();
@@ -647,6 +650,7 @@ fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
                     .fill(MaybeUninit::new(Vec4u8(7, 8, 9, 0xFF)));
             }
         }
+        // SAFETY: Every pixel in `claimed.pixels_spare_view_mut()` was initialized above.
         unsafe { claimed.commit() };
     }
     cli_256k.finalize_step2_promotions(&p_256k.l1_promote_jobs);
@@ -675,6 +679,7 @@ fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
         .unwrap();
     {
         let (sync_l1, _, _) = cli_256k.step2_views();
+        // SAFETY: Single-threaded test claims `p_256k_2.l1_promote_jobs[0]` uniquely for worker 0.
         let mut claimed = unsafe { sync_l1.claim_l1_slot(0, p_256k_2.l1_promote_jobs[0]) };
         {
             let mut view = claimed.pixels_spare_view_mut();
@@ -683,6 +688,7 @@ fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
                     .fill(MaybeUninit::new(Vec4u8(1, 2, 3, 0xFF)));
             }
         }
+        // SAFETY: Every pixel in `claimed.pixels_spare_view_mut()` was initialized above.
         unsafe { claimed.commit() };
     }
     cli_256k.finalize_step2_promotions(&p_256k_2.l1_promote_jobs);

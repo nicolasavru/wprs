@@ -153,6 +153,8 @@ use crate::format::packed_palette_indices_len;
 use crate::prelude::*;
 use crate::vec4u8::Vec4u8;
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn hsum2_epi64_128(a0: __m128i, a1: __m128i) -> (u64, u64) {
@@ -163,6 +165,8 @@ fn hsum2_epi64_128(a0: __m128i, a1: __m128i) -> (u64, u64) {
     )
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn hsum4_epi64_128(a0: __m128i, a1: __m128i, a2: __m128i, a3: __m128i) -> [u64; 4] {
@@ -171,6 +175,8 @@ fn hsum4_epi64_128(a0: __m128i, a1: __m128i, a2: __m128i, a3: __m128i) -> [u64; 
     [s0, s1, s2, s3]
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
@@ -279,6 +285,8 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
 /// `u64` (`31 * ROW_COST_CAP = 248 <= 255`).
 const COST_CHUNK_VECS: usize = (u8::MAX / ROW_COST_CAP) as usize;
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
@@ -327,6 +335,8 @@ fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
     (s_none, s_sub)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
@@ -405,6 +415,8 @@ fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]
     sums
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
@@ -430,6 +442,8 @@ fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
@@ -461,6 +475,8 @@ fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn load_12(src: &[u8; 12]) -> __m128i {
@@ -469,6 +485,8 @@ fn load_12(src: &[u8; 12]) -> __m128i {
     _mm_unpacklo_epi64(lo8, hi4)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn store_12(dst: &mut [u8; 12], v: __m128i) {
@@ -476,6 +494,8 @@ fn store_12(dst: &mut [u8; 12], v: __m128i) {
     *dst.last_chunk_mut::<4>().unwrap() = _mm_cvtsi128_si32(_mm_srli_si128::<8>(v)).to_ne_bytes();
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
@@ -524,6 +544,8 @@ fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn row_up_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
@@ -531,6 +553,8 @@ fn row_up_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
     unsafe { simd_bytes::row_up_inverse::<Ssse3Bytes>(src, prev, dst) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
@@ -627,6 +651,8 @@ unsafe fn store_4px_bgra_ptr<const STREAM: bool>(dst_p: *mut MaybeUninit<Vec4u8>
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn subgreen_bgr3_to_bgra_impl<
@@ -738,6 +764,8 @@ unsafe fn subgreen_bgr3_to_bgra_impl<
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
@@ -867,6 +895,8 @@ unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
@@ -875,6 +905,8 @@ unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>], pi
     unsafe { simd_bytes::splat_row::<Ssse3Bytes, STREAM>(dst, pixel) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `dst` is aligned to this tier's stream alignment, `dst.len()` is a multiple of 16 pixels, and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
@@ -882,6 +914,8 @@ unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) 
     unsafe { simd_bytes::copy_row_stream::<Ssse3Bytes>(src, dst) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn merge_4px_alpha<const CONST_ALPHA: bool>(
@@ -900,6 +934,8 @@ fn merge_4px_alpha<const CONST_ALPHA: bool>(
     _mm_or_si128(_mm_and_si128(v, rgb_mask), alpha_vec)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn merge_bgrx_alpha_row_impl<const STREAM: bool, const CONST_ALPHA: bool>(
@@ -958,6 +994,8 @@ unsafe fn merge_bgrx_alpha_row_impl<const STREAM: bool, const CONST_ALPHA: bool>
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn merge_bgrx_alpha_row_in_place_impl<const CONST_ALPHA: bool>(
@@ -1003,6 +1041,8 @@ fn merge_bgrx_alpha_row_in_place_impl<const CONST_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
@@ -1010,6 +1050,8 @@ fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
     unsafe { simd_bytes::is_constant_plane::<Ssse3Bytes>(data) }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn row_sub1_forward_impl(src: &[u8], dst: &mut [u8]) {
@@ -1017,6 +1059,8 @@ fn row_sub1_forward_impl(src: &[u8], dst: &mut [u8]) {
     unsafe { simd_bytes::row_sub1_forward::<Ssse3Bytes>(src, dst) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn row_up_forward_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
@@ -1024,6 +1068,8 @@ fn row_up_forward_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
     unsafe { simd_bytes::row_up_forward::<Ssse3Bytes>(cur, prev, dst) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
@@ -1049,6 +1095,8 @@ fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn diff_and_update_row_impl<const HAS_ALPHA: bool>(
@@ -1083,6 +1131,8 @@ fn diff_and_update_copied_row_impl<const HAS_ALPHA: bool>(
 pub(super) struct Kernel(());
 
 impl Kernel {
+    /// # Safety
+    /// Caller must ensure the CPU supports `ssse3`.
     #[inline]
     #[target_feature(enable = "ssse3")]
     pub(super) fn new() -> Self {
@@ -1090,6 +1140,8 @@ impl Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn ssse3_any_nonzero<const HAS_ALPHA: bool>(v: __m128i, rgb_mask: __m128i, zero: __m128i) -> bool {
@@ -1101,6 +1153,8 @@ fn ssse3_any_nonzero<const HAS_ALPHA: bool>(v: __m128i, rgb_mask: __m128i, zero:
     _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(masked, zero))) != 0xF
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn hash_strip_ssse3<const HAS_ALPHA: bool>(
@@ -1151,6 +1205,8 @@ fn hash_strip_ssse3<const HAS_ALPHA: bool>(
     crate::filtering::scroll::finalize_strip_hash(x0, x1)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `curr` and `prev` are each valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn probe_strip_activity_impl<const HAS_ALPHA: bool>(
@@ -1182,6 +1238,8 @@ unsafe fn probe_strip_activity_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `curr` and `prev` are each valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn probe_curr_strip_hash_impl<const HAS_ALPHA: bool>(
@@ -1219,6 +1277,8 @@ unsafe fn probe_curr_strip_hash_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `prev` is valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn hash_prev_strip_non_uniform_impl<const HAS_ALPHA: bool>(
@@ -1244,6 +1304,8 @@ unsafe fn hash_prev_strip_non_uniform_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `curr`, `prev_src`, and `prev_dst` are each valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn score_strip_row_impl<const HAS_ALPHA: bool>(
@@ -1648,6 +1710,8 @@ impl AosKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn validate_palette_indices_impl(n_colors: usize, packed: &[u8]) -> bool {
@@ -1655,6 +1719,8 @@ fn validate_palette_indices_impl(n_colors: usize, packed: &[u8]) -> bool {
     unsafe { simd_bytes::validate_palette_indices::<Ssse3Bytes>(n_colors, packed) }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
@@ -1714,6 +1780,8 @@ fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8])
     out_len
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and when `STREAM` is `true`, `dst` is 16-byte aligned with `dst.len()` a multiple of 16, `(idx_pos & 7) == 0`, and the caller issues `_mm_sfence` before reading `dst`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn decode_palette_1bpp_row_impl<const STREAM: bool>(
@@ -1779,6 +1847,8 @@ unsafe fn decode_palette_1bpp_row_impl<const STREAM: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn expand_16_indexed_bgra(
@@ -1804,6 +1874,8 @@ fn expand_16_indexed_bgra(
     ]
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and when `STREAM` is `true`, `dst` is 16-byte aligned with `dst.len()` a multiple of 16, `(idx_pos & 3) == 0`, and the caller issues `_mm_sfence` before reading `dst`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn decode_palette_2bpp_row_impl<const STREAM: bool>(
@@ -1934,6 +2006,8 @@ unsafe fn decode_palette_2bpp_row_impl<const STREAM: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and when `STREAM` is `true`, `dst` is 16-byte aligned with `dst.len()` a multiple of 16, `(idx_pos & 1) == 0`, and the caller issues `_mm_sfence` before reading `dst`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
@@ -1993,6 +2067,8 @@ unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn scan_bimodal_row_impl(row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
@@ -2060,6 +2136,8 @@ fn scan_bimodal_row_impl(row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `r0` and `r1` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn has_chroma_bleed_2x2_row_pair_impl(
@@ -2137,6 +2215,8 @@ unsafe fn has_chroma_bleed_2x2_row_pair_impl(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `row_ptr` is valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn scan_guillotine_strip_row_impl(
@@ -2250,6 +2330,8 @@ unsafe fn scan_guillotine_strip_row_impl(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and when `STREAM` is `true`, `dst` is 16-byte aligned with `dst.len()` a multiple of 16 and the caller issues `_mm_sfence` before reading `dst`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
@@ -2383,6 +2465,8 @@ impl PaletteKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn hsum_epi32_128(v: __m128i) -> usize {
@@ -2391,6 +2475,8 @@ fn hsum_epi32_128(v: __m128i) -> usize {
     _mm_cvtsi128_si32(sum1).cast_unsigned() as usize
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `r0` and `r1` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn scan_sel_s8_row_pair_impl(
@@ -2507,6 +2593,8 @@ unsafe fn scan_sel_s8_row_pair_impl(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `a` and `b` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn rows_eq_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> bool {
@@ -2531,6 +2619,8 @@ unsafe fn rows_eq_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> boo
     true
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn transpose4x4_u32_ssse3(r: &mut [__m128i; 4]) {
@@ -2544,6 +2634,8 @@ fn transpose4x4_u32_ssse3(r: &mut [__m128i; 4]) {
     r[3] = _mm_unpackhi_epi64(t1, t3);
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `rem_b <= 16` and `off + rem_b <= src.len()`.
 #[target_feature(enable = "ssse3")]
 #[cold]
 #[inline(never)]
@@ -2554,6 +2646,8 @@ unsafe fn load_16_tail_ssse3(src: &[u8], off: usize, rem_b: usize) -> __m128i {
     unsafe { _mm_loadu_si128(tmp.as_ptr().cast::<__m128i>()) }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `len <= 144`, `src` is valid for `len` readable bytes, and `dst` is valid for `len` writable bytes.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn copy_col_bytes_ssse3(src: *const u8, dst: *mut u8, len: usize) {
@@ -2645,6 +2739,8 @@ unsafe fn copy_col_bytes_ssse3(src: *const u8, dst: *mut u8, len: usize) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `col_ptr` is valid for 160 writable bytes and `start < col_b <= 144`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn zero_pad_col_ssse3(col_ptr: *mut u8, start: usize, col_b: usize, zero: __m128i) {
@@ -2694,6 +2790,8 @@ struct ColBgra4 {
     _data: [[u32; 48]; 4],
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `a` and `b` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn row_first_diff_x_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
@@ -2720,6 +2818,8 @@ unsafe fn row_first_diff_x_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usiz
     tw as u16
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `a` and `b` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn row_last_diff_end_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
@@ -2746,6 +2846,8 @@ unsafe fn row_last_diff_end_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usi
     0
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn build_side_rep_words_impl<const IS_LEFT: bool>(
@@ -2784,6 +2886,8 @@ fn build_side_rep_words_impl<const IS_LEFT: bool>(
     words
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `col_ptr` is valid for 160 writable bytes and `bh < pad_h <= 48`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn pad_col_3b_ssse3(col_ptr: *mut u8, bh: usize, pad_h: usize, pad_u32: u32) {
@@ -2799,6 +2903,8 @@ unsafe fn pad_col_3b_ssse3(col_ptr: *mut u8, bh: usize, pad_h: usize, pad_u32: u
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `1 <= bh <= pad_h <= 48`, `src_base` is valid for `bh` rows of `tw` pixels at `stride_px`, `tmpl_row` (when `Some`) is valid for `tw` reads, `mask_out.len() == tw.div_ceil(8)`, and `dst.len() >= tw * pad_h * 3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -2937,6 +3043,8 @@ unsafe fn encode_sc_band_subtmpl_impl<const SUB_BG: bool>(
     out_pos
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `1 <= bh <= pad_h <= 48`, `mask_in` has trailing bits zeroed with `src.len() >= active_cols * pad_h * 3`, `dst_base` is valid for exclusive writes to `bh` rows of `tw` pixels at `stride_px`, and `tmpl_row` (when `Some`) is valid for `tw` initialized reads disjoint from `dst_base`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -3173,12 +3281,16 @@ impl BandRepRowKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn blend_sse2(a: __m128i, b: __m128i, mask: __m128i) -> __m128i {
     _mm_or_si128(_mm_andnot_si128(mask, a), _mm_and_si128(mask, b))
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn mullo_epi32_sse2(a: __m128i, b: __m128i) -> __m128i {
@@ -3189,6 +3301,8 @@ fn mullo_epi32_sse2(a: __m128i, b: __m128i) -> __m128i {
     _mm_unpacklo_epi32(lo, hi)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn transpose_4x4_u32_ssse3(r: &mut [__m128i; 4]) {
@@ -3202,6 +3316,8 @@ fn transpose_4x4_u32_ssse3(r: &mut [__m128i; 4]) {
     r[3] = _mm_unpackhi_epi64(t1, t3);
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn ctx8_8x16_ssse3(gs: __m128i) -> __m128i {
@@ -3216,6 +3332,8 @@ fn ctx8_8x16_ssse3(gs: __m128i) -> __m128i {
     c
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn strip_rans_bgra_to_planes_ssse3(
@@ -3281,6 +3399,8 @@ fn strip_rans_bgra_to_planes_ssse3(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn compute_row_north_ctx8_ssse3(
@@ -3362,6 +3482,8 @@ fn compute_row_north_ctx8_ssse3(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn strip_rans_forward_med_and_ctx_ssse3(
@@ -3469,6 +3591,8 @@ fn strip_rans_forward_med_and_ctx_ssse3(
     esc_lens
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `cp` and `sp` are valid for 4 readable bytes (`ctx < 8`, `sym < 32`), `enc_rcp` and `enc_fs` each point to 256 initialized `u32`s, and `*rp_ptr` has at least 4 writable `u16` elements preceding it.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn rans4_enc_step_ssse3(
@@ -3528,6 +3652,8 @@ unsafe fn rans4_enc_step_ssse3(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn strip_rans_encode_32way_ssse3(
@@ -3587,6 +3713,8 @@ fn strip_rans_encode_32way_ssse3(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[cold]
 #[target_feature(enable = "ssse3")]
 #[inline(never)]
@@ -3618,6 +3746,8 @@ fn rans4_dec_refill_tail_ssse3(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and `ctx4` is valid for 4 readable bytes each in `0..8`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn rans4_dec_step_ssse3(
@@ -3668,6 +3798,8 @@ unsafe fn rans4_dec_step_ssse3(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn strip_rans_decode_channels_ssse3(
@@ -3888,6 +4020,8 @@ fn strip_rans_decode_channels_ssse3(
     verify_decode_eos(gpos, group_streams, esc_pos, esc_stream, flat_st)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `ssse3` and when `STREAM` is `true`, every row of `dst` is 16-byte aligned and the caller issues `_mm_sfence` before any subsequent read of `dst`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn strip_rans_planes_to_bgra_ssse3<const STREAM: bool>(

@@ -918,12 +918,14 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
             }
             let mut shadow: Vec<u8> = Vec::with_capacity(byte_len);
             let p = src.as_ptr();
+            // SAFETY: `src` is a live initialized slice of `byte_len` bytes.
             let bp = unsafe { BufferPointer::new(&p, byte_len) };
             let meta = {
                 let sr = DisjointImageMut::from_uninit_slice(
                     &mut shadow.spare_capacity_mut()[..byte_len],
                     stride,
                 );
+                // SAFETY: `rect` covers the full `width x height` frame within `bp` and `sr`.
                 unsafe {
                     let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, false>(
                         ScalarKernel,
@@ -935,6 +937,7 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
                     m
                 }
             };
+            // SAFETY: `copy_and_scan_rect_to_shadow_with` and `zero_shadow_row_padding` initialized all `byte_len` bytes.
             unsafe { shadow.set_len(byte_len) };
             assert_eq!(
                 meta,
@@ -963,12 +966,14 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
             }
             let mut shadow2: Vec<u8> = Vec::with_capacity(byte_len);
             let p2 = src.as_ptr();
+            // SAFETY: `src` is a live initialized slice of `byte_len` bytes.
             let bp2 = unsafe { BufferPointer::new(&p2, byte_len) };
             let meta2 = {
                 let sr2 = DisjointImageMut::from_uninit_slice(
                     &mut shadow2.spare_capacity_mut()[..byte_len],
                     stride,
                 );
+                // SAFETY: `rect` covers the full `width x height` frame within `bp2` and `sr2`.
                 unsafe {
                     let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
                         ScalarKernel,
@@ -980,6 +985,7 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
                     m
                 }
             };
+            // SAFETY: `copy_and_scan_rect_to_shadow_with` and `zero_shadow_row_padding` initialized all `byte_len` bytes.
             unsafe { shadow2.set_len(byte_len) };
             assert!(meta2.all_opaque);
             assert_eq!(meta2.solid_px.is_some(), width == 1 && height == 1);
@@ -987,12 +993,14 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
             src[(height - 1) * stride + (width - 1) * 4 + 3] = 0xFE;
             let mut shadow3: Vec<u8> = Vec::with_capacity(byte_len);
             let p3 = src.as_ptr();
+            // SAFETY: `src` is a live initialized slice of `byte_len` bytes.
             let bp3 = unsafe { BufferPointer::new(&p3, byte_len) };
             let meta3 = {
                 let sr3 = DisjointImageMut::from_uninit_slice(
                     &mut shadow3.spare_capacity_mut()[..byte_len],
                     stride,
                 );
+                // SAFETY: `rect` covers the full `width x height` frame within `bp3` and `sr3`.
                 unsafe {
                     let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
                         ScalarKernel,
@@ -1004,6 +1012,7 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
                     m
                 }
             };
+            // SAFETY: `copy_and_scan_rect_to_shadow_with` and `zero_shadow_row_padding` initialized all `byte_len` bytes.
             unsafe { shadow3.set_len(byte_len) };
             assert!(!meta3.all_opaque);
             assert_eq!(meta3.solid_px.is_some(), width == 1 && height == 1);
@@ -1022,12 +1031,14 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
                 src[fourth_off] ^= 0x01;
                 let mut shadow4: Vec<u8> = Vec::with_capacity(byte_len);
                 let p4 = src.as_ptr();
+                // SAFETY: `src` is a live initialized slice of `byte_len` bytes.
                 let bp4 = unsafe { BufferPointer::new(&p4, byte_len) };
                 let meta4_xrgb = {
                     let sr4 = DisjointImageMut::from_uninit_slice(
                         &mut shadow4.spare_capacity_mut()[..byte_len],
                         stride,
                     );
+                    // SAFETY: `rect` covers the full `width x height` frame within `bp4` and `sr4`.
                     unsafe {
                         copy_and_scan_rect_to_shadow_with::<ScalarKernel, false>(
                             ScalarKernel,
@@ -1047,12 +1058,14 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
                 src[fourth_off] ^= 0x01;
                 src[fourth_off + 3] = 0xFE;
                 let p5 = src.as_ptr();
+                // SAFETY: `src` is a live initialized slice of `byte_len` bytes.
                 let bp5 = unsafe { BufferPointer::new(&p5, byte_len) };
                 let meta4_argb = {
                     let sr4 = DisjointImageMut::from_uninit_slice(
                         &mut shadow4.spare_capacity_mut()[..byte_len],
                         stride,
                     );
+                    // SAFETY: `rect` covers the full `width x height` frame within `bp5` and `sr4`.
                     unsafe {
                         copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
                             ScalarKernel,
@@ -2872,6 +2885,7 @@ fn test_dormant_shadow_zstd_roundtrip_hashes_prescreen_incompressible_and_resize
         let mut shadow = ShadowBuffer::new();
 
         let p0 = f0.as_ptr();
+        // SAFETY: `f0` is a live initialized slice of `byte_len` bytes.
         let bp0 = unsafe { BufferPointer::new(&p0, byte_len) };
         let mut st0 = None;
         filter_and_compress_full_streaming(
@@ -2921,6 +2935,7 @@ fn test_dormant_shadow_zstd_roundtrip_hashes_prescreen_incompressible_and_resize
             }
         }
         let ps = f_same.as_ptr();
+        // SAFETY: `f_same` is a live initialized slice of `byte_len` bytes.
         let bps = unsafe { BufferPointer::new(&ps, byte_len) };
         let mut st_same = None;
         let res_same = filter_and_compress_incremental_streaming(
@@ -2965,6 +2980,7 @@ fn test_dormant_shadow_zstd_roundtrip_hashes_prescreen_incompressible_and_resize
         let mut f1 = f0.clone();
         f1[150 * stride + 200 * 4] ^= 0x77;
         let p1 = f1.as_ptr();
+        // SAFETY: `f1` is a live initialized slice of `byte_len` bytes.
         let bp1 = unsafe { BufferPointer::new(&p1, byte_len) };
         let mut st1 = None;
         let res1 = filter_and_compress_incremental_streaming(
@@ -3008,6 +3024,7 @@ fn test_dormant_shadow_zstd_roundtrip_hashes_prescreen_incompressible_and_resize
         let small_len = 128 * 128 * 4;
         let f_small = vec![0x33u8; small_len];
         let p_sm = f_small.as_ptr();
+        // SAFETY: `f_small` is a live initialized slice of `small_len` bytes.
         let bp_sm = unsafe { BufferPointer::new(&p_sm, small_len) };
         let mut st_sm = None;
         filter_and_compress_full_streaming(

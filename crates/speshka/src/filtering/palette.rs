@@ -1262,6 +1262,8 @@ pub(in crate::filtering) mod mg_avx2 {
     }
 
     impl Lanes8 {
+        /// # Safety
+        /// Caller must ensure AVX2 is supported on the current CPU.
         #[inline]
         #[target_feature(enable = "avx2")]
         fn zero(zero: __m256i) -> Self {
@@ -1281,6 +1283,8 @@ pub(in crate::filtering) mod mg_avx2 {
         /// those disjointness identities removes `hit = m0 | m1`, keeps peak
         /// scratch pressure to 6 YMMs (zero spills across 2x8-lane streams),
         /// and uses zero `vpblendvb` instructions.
+        /// # Safety
+        /// Caller must ensure AVX2 is supported on the current CPU.
         #[inline]
         #[target_feature(enable = "avx2")]
         fn step(&mut self, v: __m256i, zero: __m256i) {
@@ -1312,6 +1316,8 @@ pub(in crate::filtering) mod mg_avx2 {
     /// Masking by `n0`/`n1` automatically zeroes any lane with a stale `c`
     /// where `n == 0`, and `n0 > 0 && n1 > 0 => c0 != c1` guarantees each lane
     /// contributes at most one slot.
+    /// # Safety
+    /// Caller must ensure AVX2 is supported on the current CPU.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn count_cand_16(cand: u32, a: Lanes8, b: Lanes8) -> usize {
@@ -1448,6 +1454,8 @@ pub(in crate::filtering) mod mg_avx2 {
         false
     }
 
+    /// # Safety
+    /// Caller must ensure AVX2 is supported on the current CPU.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn hsum_epi32(v: __m256i) -> u32 {
@@ -1459,6 +1467,9 @@ pub(in crate::filtering) mod mg_avx2 {
         _mm_cvtsi128_si32(s3).cast_unsigned()
     }
 
+    /// # Safety
+    /// Caller must ensure AVX2 is supported on the current CPU and satisfy all
+    /// `# Safety` preconditions of [`super::mg_pass1_scalar`] on `suffix`.
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn count_suffix_impl<const CHECK1: bool>(
@@ -1595,7 +1606,7 @@ pub(in crate::filtering) mod mg_neon {
         /// Branchless 4-lane 2-slot Misra-Gries step over non-zero RGB pixels
         /// `v` (`v | 0xFF00_0000`), mirroring `mg_avx2::Lanes8::step`.
         #[inline(always)]
-        unsafe fn step(&mut self, v: uint32x4_t, zero: uint32x4_t) {
+        fn step(&mut self, v: uint32x4_t, zero: uint32x4_t) {
             // SAFETY: NEON is mandatory on AArch64.
             unsafe {
                 let z0 = vceqq_u32(self.n0, zero);
@@ -1622,7 +1633,7 @@ pub(in crate::filtering) mod mg_neon {
     }
 
     #[inline(always)]
-    unsafe fn count_cand_16(cand: u32, a: Lanes4, b: Lanes4, c: Lanes4, d: Lanes4) -> usize {
+    fn count_cand_16(cand: u32, a: Lanes4, b: Lanes4, c: Lanes4, d: Lanes4) -> usize {
         // SAFETY: NEON is mandatory on AArch64.
         unsafe {
             let vc = vdupq_n_u32(cand);
@@ -1757,6 +1768,8 @@ pub(in crate::filtering) mod mg_neon {
         false
     }
 
+    /// # Safety
+    /// Caller must satisfy all `# Safety` preconditions of [`pass1`] on `suffix`.
     #[inline]
     unsafe fn count_suffix_impl<const CHECK1: bool>(
         suffix: MgSuffix<'_>,

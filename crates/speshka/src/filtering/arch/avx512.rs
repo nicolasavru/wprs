@@ -400,6 +400,8 @@ const SUB1_STEP5_IDX: [u8; 64] = {
     t
 };
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn load_table(table: &[u8; 64]) -> __m512i {
@@ -408,6 +410,9 @@ fn load_table(table: &[u8; 64]) -> __m512i {
 
 /// Loads 48 contiguous bytes without a masked byte load (`vmovdqu ymm` +
 /// `vmovdqu xmm` + `vinserti32x4`), leaving lanes `48..64` zeroed.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn load_48(src: &[u8; 48]) -> __m512i {
@@ -418,6 +423,9 @@ fn load_48(src: &[u8; 48]) -> __m512i {
 
 /// Stores the lower 48 bytes of `v` without a masked byte store (`vmovdqu ymm`
 /// + `vextracti32x4` memory store), matching [`load_48`] for exact STLF.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn store_48(dst: &mut [u8; 48], v: __m512i) {
@@ -426,6 +434,9 @@ fn store_48(dst: &mut [u8; 48], v: __m512i) {
 }
 
 /// Zero-extended masked load of `< 16` `Vec4u8` tail pixels via 32-bit lanes.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512f`.
 #[target_feature(enable = "avx512f")]
 #[inline]
 fn maskz_loadu_512_px(src: &[Vec4u8]) -> __m512i {
@@ -437,6 +448,9 @@ fn maskz_loadu_512_px(src: &[Vec4u8]) -> __m512i {
 
 /// Masked store of `< 16` `Vec4u8` tail pixels into initialized storage via
 /// 32-bit lanes.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512f`.
 #[target_feature(enable = "avx512f")]
 #[inline]
 fn mask_storeu_512_px(dst: &mut [Vec4u8], v: __m512i) {
@@ -448,6 +462,9 @@ fn mask_storeu_512_px(dst: &mut [Vec4u8], v: __m512i) {
 
 /// Masked store of `< 16` `Vec4u8` tail pixels into `MaybeUninit<Vec4u8>`
 /// storage via 32-bit lanes.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512f`.
 #[target_feature(enable = "avx512f")]
 #[inline]
 fn mask_storeu_512_uninit(dst: &mut [MaybeUninit<Vec4u8>], v: __m512i) {
@@ -495,6 +512,9 @@ unsafe fn store_16px_bgra_ptr<const STREAM: bool>(dst: *mut Vec4u8, v: __m512i) 
 }
 
 /// Zero-extended masked load of `< 64` tail bytes.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn maskz_loadu_512(src: &[u8]) -> __m512i {
@@ -506,6 +526,9 @@ fn maskz_loadu_512(src: &[u8]) -> __m512i {
 }
 
 /// Masked store of `< 64` tail bytes.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn mask_storeu_512(dst: &mut [u8], v: __m512i) {
@@ -519,6 +542,9 @@ fn mask_storeu_512(dst: &mut [u8], v: __m512i) {
 /// Splits `3 x 64 B` (`192 B`) contiguous vectors into `4 x 48 B` chunks in
 /// lanes `0..48` via three 1-cycle `valignd` register shifts (lanes `48..64`
 /// hold arbitrary non-zero bytes).
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn split_192_to_4x48(v0: __m512i, v1: __m512i, v2: __m512i) -> [__m512i; 4] {
@@ -532,6 +558,9 @@ fn split_192_to_4x48(v0: __m512i, v1: __m512i, v2: __m512i) -> [__m512i; 4] {
 
 /// Packs `4 x 48 B` chunks (valid in lanes `0..48`, arbitrary in `48..64`) into
 /// `3 x 64 B` (`192 B`) contiguous vectors via five 1-cycle `valignd` shifts.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn pack_4x48_to_192(o0: __m512i, o1: __m512i, o2: __m512i, o3: __m512i) -> [__m512i; 3] {
@@ -544,6 +573,8 @@ fn pack_4x48_to_192(o0: __m512i, o1: __m512i, o2: __m512i, o3: __m512i) -> [__m5
     [w0, w1, w2]
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn prefix_sum_sub3_48(
@@ -566,6 +597,9 @@ fn prefix_sum_sub3_48(
 /// Computes four parallel 48 B (`192 B`) `Sub3` inverse chunks with a single
 /// 1-cycle carry recurrence per 192 B, updating `carry` and returning packed
 /// `3 x 64 B` contiguous vectors `[w0, w1, w2]`.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -605,6 +639,9 @@ fn sub3_inverse_192(
 /// Applies `SubGreen` (`B-G, G, R-G, A`) to 16 BGRA pixels (optionally
 /// subtracting `sub_sg_vec` when `SUB_BG` is `true`) and packs the 48 BGR bytes
 /// into lanes `0..48` and 16 alpha bytes into lanes `48..64`.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn subgreen_pack_16px<const SUB_BG: bool>(
@@ -621,6 +658,8 @@ fn subgreen_pack_16px<const SUB_BG: bool>(
     _mm512_permutexvar_epi8(pack_idx, sg)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
@@ -726,6 +765,8 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
 /// `u64` (`31 * ROW_COST_CAP = 248 <= 255`).
 const COST_CHUNK_VECS: usize = (u8::MAX / ROW_COST_CAP) as usize;
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
@@ -779,6 +820,8 @@ fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
     )
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
@@ -862,6 +905,8 @@ fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]
     ]
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
@@ -884,6 +929,8 @@ fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
@@ -903,6 +950,8 @@ fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
@@ -944,6 +993,8 @@ fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn row_up_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
@@ -951,6 +1002,8 @@ fn row_up_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
     unsafe { simd_bytes::row_up_inverse::<Avx512Bytes>(src, prev, dst) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
@@ -1003,6 +1056,8 @@ fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1035,6 +1090,8 @@ fn unpack_16px_bgr_to_bgra<const CONST_ALPHA: bool, const ADD_BG: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn subgreen_bgr3_to_bgra_impl<
@@ -1164,6 +1221,8 @@ unsafe fn subgreen_bgr3_to_bgra_impl<
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
@@ -1337,6 +1396,8 @@ unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
@@ -1346,6 +1407,8 @@ unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>], pi
     unsafe { simd_bytes::splat_row::<Avx512Bytes, STREAM>(dst, pixel) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `dst` is aligned to this tier's stream alignment, `dst.len()` is a multiple of 16 pixels, and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
@@ -1354,6 +1417,8 @@ unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) 
     unsafe { simd_bytes::copy_row_stream::<Avx512Bytes>(src, dst) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn merge_16px_alpha<const CONST_ALPHA: bool>(
@@ -1372,6 +1437,8 @@ fn merge_16px_alpha<const CONST_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and when `STREAM` is `true`, `dst` is aligned to this tier's stream alignment and the caller issues a store fence before any subsequent read of `dst`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn merge_bgrx_alpha_row_impl<const STREAM: bool, const CONST_ALPHA: bool>(
@@ -1442,6 +1509,8 @@ unsafe fn merge_bgrx_alpha_row_impl<const STREAM: bool, const CONST_ALPHA: bool>
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn merge_bgrx_alpha_row_in_place_impl<const CONST_ALPHA: bool>(
@@ -1499,6 +1568,8 @@ fn merge_bgrx_alpha_row_in_place_impl<const CONST_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
@@ -1506,6 +1577,8 @@ fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
     unsafe { simd_bytes::is_constant_plane::<Avx512Bytes>(data) }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn row_up_forward_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
@@ -1513,6 +1586,8 @@ fn row_up_forward_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
     unsafe { simd_bytes::row_up_forward::<Avx512Bytes>(cur, prev, dst) };
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
@@ -1553,6 +1628,8 @@ fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn diff_and_update_row_impl<const HAS_ALPHA: bool>(
@@ -1588,6 +1665,8 @@ fn diff_and_update_copied_row_impl<const HAS_ALPHA: bool>(
 pub(super) struct Kernel(());
 
 impl Kernel {
+    /// # Safety
+    /// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
     #[inline]
     #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
     pub(super) fn new() -> Self {
@@ -1598,6 +1677,8 @@ impl Kernel {
 /// Opmask selecting B, G, R bytes (`0, 1, 2`) of every 4-byte pixel while ignoring byte `3`.
 const MASK_RGB: u64 = 0x7777_7777_7777_7777;
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn avx512_diff_mask<const HAS_ALPHA: bool>(diff: __m512i) -> u64 {
@@ -1608,6 +1689,8 @@ fn avx512_diff_mask<const HAS_ALPHA: bool>(diff: __m512i) -> u64 {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn hash_strip_avx512<const HAS_ALPHA: bool>(c: __m512i) -> u64 {
@@ -1650,6 +1733,8 @@ fn hash_strip_avx512<const HAS_ALPHA: bool>(c: __m512i) -> u64 {
     crate::filtering::scroll::finalize_strip_hash(x0, x1)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `curr` and `prev` are each valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn probe_strip_activity_impl<const HAS_ALPHA: bool>(
@@ -1670,6 +1755,8 @@ unsafe fn probe_strip_activity_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `curr` and `prev` are each valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn probe_curr_strip_hash_impl<const HAS_ALPHA: bool>(
@@ -1693,6 +1780,8 @@ unsafe fn probe_curr_strip_hash_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `prev` is valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn hash_prev_strip_non_uniform_impl<const HAS_ALPHA: bool>(
@@ -1710,6 +1799,8 @@ unsafe fn hash_prev_strip_non_uniform_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `curr`, `prev_src`, and `prev_dst` are each valid for 16 consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn score_strip_row_impl<const HAS_ALPHA: bool>(
@@ -2139,6 +2230,8 @@ impl AosKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
@@ -2397,6 +2490,8 @@ unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn scan_bimodal_row_impl(row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
@@ -2465,6 +2560,8 @@ fn scan_bimodal_row_impl(row: BufferPointer<Vec4u8>) -> (usize, usize, usize) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `r0` and `r1` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn has_chroma_bleed_2x2_row_pair_impl(
@@ -2532,6 +2629,8 @@ unsafe fn has_chroma_bleed_2x2_row_pair_impl(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `row_ptr` is valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn scan_guillotine_strip_row_impl(
@@ -2801,6 +2900,8 @@ impl PaletteKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `r0` and `r1` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn scan_sel_s8_row_pair_impl(
@@ -2899,6 +3000,8 @@ unsafe fn scan_sel_s8_row_pair_impl(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `a` and `b` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn rows_eq_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> bool {
@@ -2926,6 +3029,8 @@ unsafe fn rows_eq_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> boo
     true
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn transpose8x8_u32_avx512(r: &mut [__m256i; 8]) {
@@ -2957,6 +3062,8 @@ fn transpose8x8_u32_avx512(r: &mut [__m256i; 8]) {
     r[7] = _mm256_permute2x128_si256::<0x31>(s3, s7);
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `dst` is valid for 28 consecutive writable bytes.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn store_sg_bgr3_sub_8px_avx512(
@@ -2979,6 +3086,8 @@ unsafe fn store_sg_bgr3_sub_8px_avx512(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `src` is valid for 28 consecutive initialized readable bytes.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn load_sg_bgr3_add_8px_avx512(
@@ -3003,6 +3112,8 @@ unsafe fn load_sg_bgr3_add_8px_avx512(
     _mm256_or_si256(_mm256_add_epi8(u, g), amask)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `rem_b <= 28` and `off + rem_b <= src.len()`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[cold]
 #[inline(never)]
@@ -3021,6 +3132,8 @@ unsafe fn load_sg_bgr3_add_tail_avx512(
     unsafe { load_sg_bgr3_add_8px_avx512(tail.as_ptr(), shuf_unpk, shuf_g, amask, add_sg) }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `len <= 144`, `src` is valid for `len` readable bytes, and `dst` is valid for `len` writable bytes.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn copy_col_bytes_avx512(src: *const u8, dst: *mut u8, len: usize) {
@@ -3100,6 +3213,8 @@ unsafe fn copy_col_bytes_avx512(src: *const u8, dst: *mut u8, len: usize) {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `col_ptr` is valid for 176 writable bytes and `start < col_b <= 144`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn zero_pad_col_avx512(col_ptr: *mut u8, start: usize, col_b: usize, zero: __m256i) {
@@ -3131,6 +3246,8 @@ struct ColBgra8 {
     _data: [[u32; 48]; 8],
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `a` and `b` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn row_first_diff_x_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
@@ -3160,6 +3277,8 @@ unsafe fn row_first_diff_x_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usiz
     tw as u16
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `a` and `b` are each valid for `tw` consecutive initialized `Vec4u8` reads.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn row_last_diff_end_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
@@ -3189,6 +3308,8 @@ unsafe fn row_last_diff_end_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usi
     0
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn build_side_rep_words_impl<const IS_LEFT: bool>(
@@ -3226,6 +3347,8 @@ fn build_side_rep_words_impl<const IS_LEFT: bool>(
     words
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `col_ptr` is valid for 176 writable bytes and `bh < pad_h <= 48`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn pad_col_3b_avx512(col_ptr: *mut u8, bh: usize, pad_h: usize, pad_u32: u32) {
@@ -3241,6 +3364,8 @@ unsafe fn pad_col_3b_avx512(col_ptr: *mut u8, bh: usize, pad_h: usize, pad_u32: 
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `1 <= bh <= pad_h <= 48`, `src_base` is valid for `bh` rows of `tw` pixels at `stride_px`, `tmpl_row` (when `Some`) is valid for `tw` reads, `mask_out.len() == tw.div_ceil(8)`, and `dst.len() >= tw * pad_h * 3`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -3384,6 +3509,8 @@ unsafe fn encode_sc_band_subtmpl_impl<const SUB_BG: bool>(
     out_pos
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `1 <= bh <= pad_h <= 48`, `mask_in` has trailing bits zeroed with `src.len() >= active_cols * pad_h * 3`, `dst_base` is valid for exclusive writes to `bh` rows of `tw` pixels at `stride_px`, and `tmpl_row` (when `Some`) is valid for `tw` initialized reads disjoint from `dst_base`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -3644,6 +3771,8 @@ impl BandRepRowKernel for Kernel {
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn transpose_8x8_u32_avx512(r: &mut [__m256i; 8]) {
@@ -3673,6 +3802,8 @@ fn transpose_8x8_u32_avx512(r: &mut [__m256i; 8]) {
     r[7] = _mm256_permute2x128_si256::<0x31>(s3, s7);
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn ctx8_32x16_avx512(gs: __m512i) -> __m256i {
@@ -3713,6 +3844,8 @@ fn ctx8_32x16_avx512(gs: __m512i) -> __m256i {
     _mm512_cvtepi16_epi8(c)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn ctx8_8x16_avx512(gs: __m128i) -> __m128i {
@@ -3727,6 +3860,8 @@ fn ctx8_8x16_avx512(gs: __m128i) -> __m128i {
     c
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn strip_rans_bgra_to_planes_avx512(
@@ -3796,6 +3931,8 @@ fn strip_rans_bgra_to_planes_avx512(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn compute_row_north_ctx8_avx512(
@@ -3942,6 +4079,8 @@ fn compute_row_north_ctx8_avx512(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn strip_rans_forward_med_and_ctx_avx512(
@@ -4122,6 +4261,8 @@ fn strip_rans_forward_med_and_ctx_avx512(
     [epos_g, epos_b, epos_r]
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `cp` and `sp` are valid for 8 readable bytes (`ctx < 8`, `sym < 32`), `enc_rcp` and `enc_fs` each point to 256 initialized `u32`s, and `*rp_ptr` has at least 8 writable `u16` elements preceding it.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn rans8_enc_step_avx512(
@@ -4178,6 +4319,8 @@ unsafe fn rans8_enc_step_avx512(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn strip_rans_encode_32way_avx512(
@@ -4246,6 +4389,8 @@ fn strip_rans_encode_32way_avx512(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[cold]
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline(never)]
@@ -4279,6 +4424,8 @@ fn rans8_dec_refill_tail_avx512(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and every lane of `v_ctx` is in `0..8` so lookup indices stay within `clut`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -4342,6 +4489,8 @@ unsafe fn rans8_dec_step_avx512(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `(dy + 1) * row_len <= MAX_PLANE_BYTES`, `pw * BANDS == row_len`, `rup` is valid for `row_len` readable bytes, and `ch_mut` and `ae_mut` are disjoint buffers valid for `(dy + 1) * row_len` bytes.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn inv_med_row_avx512<const IS_GREEN: bool>(
@@ -4455,6 +4604,8 @@ unsafe fn inv_med_row_avx512<const IS_GREEN: bool>(
     }
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn strip_rans_decode_channels_avx512(
@@ -4649,6 +4800,8 @@ fn strip_rans_decode_channels_avx512(
     verify_decode_eos(gpos, group_streams, esc_pos, esc_stream, flat_st)
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and `p0`, `p1`, and `p2` are each valid for `row_base + (bx + 8) * BANDS` readable bytes.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn unpack_8x8_block_avx512(
@@ -4683,6 +4836,8 @@ unsafe fn unpack_8x8_block_avx512(
     r
 }
 
+/// # Safety
+/// Caller must ensure the CPU supports `avx512bw`, `avx512vl`, and `avx512vbmi` and when `STREAM` is `true`, every row of `dst` is 32-byte aligned and the caller issues `_mm_sfence` before any subsequent read of `dst`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 unsafe fn strip_rans_planes_to_bgra_avx512<const STREAM: bool>(

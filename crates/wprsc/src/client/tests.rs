@@ -1257,6 +1257,7 @@ fn test_padded_shm_stride_swapchain_scroll_and_tile_decode() {
                        comp: &mut ShardingCompressor|
      -> Vec<u8> {
         let p = frame.as_ptr();
+        // SAFETY: `frame` is a live, immutable slice of `frame.len()` initialized bytes for this call.
         let bp = unsafe { BufferPointer::new(&p, frame.len()) };
         let mut st = None;
         filtering::filter_and_compress_full_streaming(
@@ -1281,6 +1282,7 @@ fn test_padded_shm_stride_swapchain_scroll_and_tile_decode() {
                       comp: &mut ShardingCompressor|
      -> Vec<u8> {
         let p = frame.as_ptr();
+        // SAFETY: `frame` is a live, immutable slice of `frame.len()` initialized bytes for this call.
         let bp = unsafe { BufferPointer::new(&p, frame.len()) };
         let mut st = None;
         filtering::filter_and_compress_incremental_streaming(

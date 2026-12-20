@@ -714,17 +714,11 @@ fn test_shared_memfd_map_mremap_growth_hugepage_and_punch_hole_compat() {
     map.grow(16 * 1024 * 1024).unwrap();
     assert_eq!(map.len(), 16 * 1024 * 1024);
     // SAFETY: Test owns this memfd exclusively.
-    assert!(
-        unsafe { map.slot_slice_mut(0, 4096) }
-            .iter()
-            .all(|&b| b == 0x3C)
-    );
+    let head = unsafe { map.slot_slice_mut(0, 4096) };
+    assert!(head.iter().all(|&b| b == 0x3C));
     // SAFETY: Test owns this memfd exclusively.
-    assert!(
-        unsafe { map.slot_slice_mut(4 * 1024 * 1024 - 4096, 4096) }
-            .iter()
-            .all(|&b| b == 0xC3)
-    );
+    let tail = unsafe { map.slot_slice_mut(4 * 1024 * 1024 - 4096, 4096) };
+    assert!(tail.iter().all(|&b| b == 0xC3));
 
     // Dirty an interior 4 MiB span and verify punch_hole reclaims blocks
     // without disturbing adjacent boundary pages.
@@ -740,17 +734,11 @@ fn test_shared_memfd_map_mremap_growth_hugepage_and_punch_hole_compat() {
         "expected st_blocks to drop after punch_hole: before={blocks_before}, after={blocks_after}"
     );
     // SAFETY: Test owns this memfd exclusively.
-    assert!(
-        unsafe { map.slot_slice_mut(0, 4096) }
-            .iter()
-            .all(|&b| b == 0x3C)
-    );
+    let head_after = unsafe { map.slot_slice_mut(0, 4096) };
+    assert!(head_after.iter().all(|&b| b == 0x3C));
     // SAFETY: Test owns this memfd exclusively.
-    assert!(
-        unsafe { map.slot_slice_mut(4 * 1024 * 1024 - 4096, 4096) }
-            .iter()
-            .all(|&b| b == 0xC3)
-    );
+    let tail_after = unsafe { map.slot_slice_mut(4 * 1024 * 1024 - 4096, 4096) };
+    assert!(tail_after.iter().all(|&b| b == 0xC3));
 }
 
 #[cfg(target_os = "linux")]
@@ -879,11 +867,8 @@ fn test_d6_memfd_fallback_on_eperm_enosys_and_fallocate_prealloc() {
         unsafe { map.slot_slice_mut(0, 32) }.fill(0x5E);
         map.grow(128 * 1024).unwrap();
         // SAFETY: Test owns fallback file exclusively.
-        assert!(
-            unsafe { map.slot_slice_mut(0, 32) }
-                .iter()
-                .all(|&b| b == 0x5E)
-        );
+        let prefix = unsafe { map.slot_slice_mut(0, 32) };
+        assert!(prefix.iter().all(|&b| b == 0x5E));
     }
 
     // No stray named files left behind in fallback directory.
@@ -915,9 +900,6 @@ fn test_d6_memfd_fallback_on_eperm_enosys_and_fallocate_prealloc() {
     assert_eq!(grow_err.raw_os_error(), Some(libc::EPERM));
     assert_eq!(sealed_map.len(), 8192);
     // SAFETY: Test owns this memfd exclusively and failed grow left mapping intact.
-    assert!(
-        unsafe { sealed_map.slot_slice_mut(0, 16) }
-            .iter()
-            .all(|&b| b == 0x99)
-    );
+    let sealed_prefix = unsafe { sealed_map.slot_slice_mut(0, 16) };
+    assert!(sealed_prefix.iter().all(|&b| b == 0x99));
 }

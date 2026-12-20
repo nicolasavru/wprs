@@ -689,6 +689,8 @@ pub(crate) mod x86_aes {
     use crate::format::SUBTILE_W;
     use crate::format::TileRect;
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline]
     #[target_feature(enable = "aes")]
     pub(crate) fn aegis128l_step(s: &mut [__m128i; 8], m0: __m128i, m1: __m128i) {
@@ -737,6 +739,8 @@ pub(crate) mod x86_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline]
     #[target_feature(enable = "aes")]
     fn load_init_state(key: &TileHashKey) -> [__m128i; 8] {
@@ -752,6 +756,8 @@ pub(crate) mod x86_aes {
         ]
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline]
     #[target_feature(enable = "aes")]
     pub(crate) fn init_state(key: &TileHashKey, meta_lo: u64, meta_hi: u64) -> [__m128i; 8] {
@@ -761,6 +767,8 @@ pub(crate) mod x86_aes {
         s
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline]
     #[target_feature(enable = "aes")]
     pub(super) fn init_band_state(key: &TileHashKey, cw: usize, ch: usize) -> [[u8; 32]; 8] {
@@ -774,6 +782,8 @@ pub(crate) mod x86_aes {
         out
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline]
     #[target_feature(enable = "aes")]
     pub(crate) fn finalize(mut s: [__m128i; 8], data_len_bits: u64) -> TileHash {
@@ -789,12 +799,16 @@ pub(crate) mod x86_aes {
         bytemuck::cast(tag)
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline]
     #[target_feature(enable = "aes")]
     pub(crate) fn xmm_all_opaque(aand: __m128i) -> bool {
         (_mm_movemask_epi8(_mm_cmpeq_epi8(aand, _mm_set1_epi8(-1))) & 0x8888) == 0x8888
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline]
     #[target_feature(enable = "aes")]
     pub(crate) fn xmm_is_zero(v: __m128i) -> bool {
@@ -1088,6 +1102,8 @@ pub(crate) mod x86_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     fn empty_rect_result(key: &TileHashKey, rect: TileRect) -> TileHashResult {
@@ -1254,6 +1270,8 @@ pub(crate) mod x86_aes {
         }};
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `row_ptr` is valid for `h` rows of `w * 4` readable bytes at `stride` where `w = (w_h >> 32) as usize > 0` and `h = w_h as u32 as usize > 0`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     unsafe fn hash_rect_solid_candidate<const HAS_ALPHA: bool>(
@@ -1297,6 +1315,8 @@ pub(crate) mod x86_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `src_ptr` is readable and `sh_ptr` is exclusively writable (disjoint from `src_ptr`) for `h` rows of `w * 4` bytes at `stride` with `w > 0 && h > 0`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     unsafe fn copy_and_hash_solid_candidate<const HAS_ALPHA: bool>(
@@ -1347,6 +1367,8 @@ pub(crate) mod x86_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `rect.w > 0`, `rect.h > 0`, `0 < copy_from_ry <= rect.h`, `shadow_base` is initialized and readable for rows `0..copy_from_ry` of `rect`, and `src_base` is readable while `shadow_base` is exclusively writable (disjoint from `src_base`) for rows `copy_from_ry..rect.h` at `stride`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     unsafe fn copy_and_hash_with_overlap_solid_candidate<const HAS_ALPHA: bool>(
@@ -1438,6 +1460,8 @@ pub(crate) mod x86_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `rect.w > 0`, `rect.h > 0`, `0 < copy_from_ry <= rect.h`, `shadow_base` is initialized and readable for rows `0..copy_from_ry` of `rect`, and `src_base` is readable while `shadow_base` is exclusively writable (disjoint from `src_base`) for rows `copy_from_ry..rect.h` at `stride`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     unsafe fn copy_and_hash_with_overlap<const HAS_ALPHA: bool>(
@@ -1771,6 +1795,8 @@ pub(crate) mod x86_aes {
         finalize(s, data_bytes * 8)
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     pub(super) fn combine_quad_hashes(
@@ -1802,6 +1828,9 @@ pub(crate) mod x86_aes {
     /// Computes raw RFC 10032 Section 8.1 `AEGISMAC-128L` over an arbitrary
     /// byte slice (used to verify published RFC 10032 Appendix A.8.1 test
     /// vectors directly against the hardware AES-NI code).
+    ///
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[cfg(test)]
     #[target_feature(enable = "aes")]
     pub(super) fn mac_bytes(key: &TileHashKey, data: &[u8]) -> TileHash {
@@ -1822,6 +1851,8 @@ pub(crate) mod x86_aes {
         finalize(s, (data.len() as u64) * 8)
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline]
     #[target_feature(enable = "aes")]
     pub(crate) fn load_hasher_state(h: &RowTileHasher) -> [__m128i; 8] {
@@ -1832,6 +1863,8 @@ pub(crate) mod x86_aes {
         [s0, s1, s2, s3, s4, s5, s6, s7]
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes`.
     #[inline]
     #[target_feature(enable = "aes")]
     pub(crate) fn store_hasher_state(h: &mut RowTileHasher, s: [__m128i; 8]) {
@@ -1841,6 +1874,8 @@ pub(crate) mod x86_aes {
         h.state[3] = bytemuck::cast([s[6], s[7]]);
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `absorbed_rows > 0`, `cw > 0`, and `shadow_base` is initialized and readable for rows `y0..y0 + absorbed_rows` at byte offset `x_bytes..x_bytes + cw * 4` with `stride`.
     #[cold]
     #[inline(never)]
     #[target_feature(enable = "aes")]
@@ -2018,6 +2053,8 @@ pub(crate) mod x86_aes {
     }
     pub(crate) use x86_absorb_one_hasher_row;
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `src_base` is readable and `shadow_base` is exclusively writable (disjoint from `src_base`) for row `y` across `width * 4` bytes (and rows `y0..=y` in `shadow_base` for `Start*` actions), and every `hashers[i]` slot whose `actions[i]` is `AbsorbShadow*` or `CopyAndAbsorb` is already initialized.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     #[allow(clippy::too_many_arguments)]
@@ -2108,6 +2145,8 @@ pub(crate) mod x86_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `src_base` is readable and `shadow_base` is exclusively writable (disjoint from `src_base`) for rows `y_start..y_end` across `width * 4` bytes at `stride`, and every slot in `hashers` is initialized.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     #[allow(clippy::too_many_arguments)]
@@ -2152,6 +2191,8 @@ pub(crate) mod x86_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and every slot in `hashers` whose corresponding `actions` entry is not `Skip` is initialized and the caller has exclusive write ownership of `scans` slots `slot_base..slot_base + actions.len()`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     pub(crate) unsafe fn finish_band_hashers(
@@ -2223,6 +2264,8 @@ pub(crate) mod x86_vaes256 {
     use crate::format::SUBTILE_W;
     use crate::format::TileRect;
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     pub(crate) fn aegis128x2_step(s: &mut [__m256i; 8], m0: __m256i, m1: __m256i) {
@@ -2263,6 +2306,8 @@ pub(crate) mod x86_vaes256 {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     fn load_init_state(key: &TileHashKey) -> [__m256i; 8] {
@@ -2278,6 +2323,8 @@ pub(crate) mod x86_vaes256 {
         ]
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     pub(crate) fn init_state(key: &TileHashKey, meta_lo: u64, meta_hi: u64) -> [__m256i; 8] {
@@ -2288,6 +2335,8 @@ pub(crate) mod x86_vaes256 {
         s
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     pub(super) fn init_band_state(key: &TileHashKey, cw: usize, ch: usize) -> [[u8; 32]; 8] {
@@ -2305,6 +2354,8 @@ pub(crate) mod x86_vaes256 {
         ]
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     pub(crate) fn finalize(mut s: [__m256i; 8], data_len_bits: u64) -> TileHash {
@@ -2347,6 +2398,8 @@ pub(crate) mod x86_vaes256 {
         bytemuck::cast(final_tag)
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     pub(crate) fn ymm_all_opaque(aand: __m256i) -> bool {
@@ -2355,6 +2408,8 @@ pub(crate) mod x86_vaes256 {
             == 0x8888_8888
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     pub(crate) fn ymm_is_zero(v: __m256i) -> bool {
@@ -2479,6 +2534,8 @@ pub(crate) mod x86_vaes256 {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[inline(never)]
     #[target_feature(enable = "vaes,avx2,aes")]
     fn empty_rect_result(key: &TileHashKey, rect: TileRect) -> TileHashResult {
@@ -2649,6 +2706,8 @@ pub(crate) mod x86_vaes256 {
         }};
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes` and `row_ptr` is valid for `h` rows of `w * 4` readable bytes at `stride` where `w = (w_h >> 32) as usize > 0` and `h = w_h as u32 as usize > 0`.
     #[inline(never)]
     #[target_feature(enable = "vaes,avx2,aes")]
     unsafe fn hash_rect_solid_candidate<const HAS_ALPHA: bool>(
@@ -2695,6 +2754,8 @@ pub(crate) mod x86_vaes256 {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes` and `src_ptr` is readable and `sh_ptr` is exclusively writable (disjoint from `src_ptr`) for `h` rows of `w * 4` bytes at `stride` with `w > 0 && h > 0`.
     #[inline(never)]
     #[target_feature(enable = "vaes,avx2,aes")]
     unsafe fn copy_and_hash_solid_candidate<const HAS_ALPHA: bool>(
@@ -2748,6 +2809,8 @@ pub(crate) mod x86_vaes256 {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes` and `rect.w > 0`, `rect.h > 0`, `0 < copy_from_ry <= rect.h`, `shadow_base` is initialized and readable for rows `0..copy_from_ry` of `rect`, and `src_base` is readable while `shadow_base` is exclusively writable (disjoint from `src_base`) for rows `copy_from_ry..rect.h` at `stride`.
     #[inline(never)]
     #[target_feature(enable = "vaes,avx2,aes")]
     unsafe fn copy_and_hash_with_overlap_solid_candidate<const HAS_ALPHA: bool>(
@@ -2842,6 +2905,8 @@ pub(crate) mod x86_vaes256 {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes` and `rect.w > 0`, `rect.h > 0`, `0 < copy_from_ry <= rect.h`, `shadow_base` is initialized and readable for rows `0..copy_from_ry` of `rect`, and `src_base` is readable while `shadow_base` is exclusively writable (disjoint from `src_base`) for rows `copy_from_ry..rect.h` at `stride`.
     #[inline(never)]
     #[target_feature(enable = "vaes,avx2,aes")]
     unsafe fn copy_and_hash_with_overlap<const HAS_ALPHA: bool>(
@@ -3191,6 +3256,9 @@ pub(crate) mod x86_vaes256 {
     /// Computes raw RFC 10032 Section 8.3 `AEGISMAC-128X2` over an arbitrary
     /// byte slice (used to verify published RFC 10032 Appendix A.8.2 test
     /// vectors directly against the hardware `VAES-256` code).
+    ///
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[cfg(test)]
     #[target_feature(enable = "vaes,avx2,aes")]
     pub(super) fn mac_bytes(key: &TileHashKey, data: &[u8]) -> TileHash {
@@ -3211,6 +3279,8 @@ pub(crate) mod x86_vaes256 {
         finalize(s, (data.len() as u64) * 8)
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     pub(crate) fn load_hasher_state(h: &RowTileHasher) -> [__m256i; 8] {
@@ -3226,6 +3296,8 @@ pub(crate) mod x86_vaes256 {
         ]
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     pub(crate) fn store_hasher_state(h: &mut RowTileHasher, s: [__m256i; 8]) {
@@ -3239,6 +3311,8 @@ pub(crate) mod x86_vaes256 {
         h.state[7] = bytemuck::cast(s[7]);
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes` and `absorbed_rows > 0`, `cw > 0`, and `shadow_base` is initialized and readable for rows `y0..y0 + absorbed_rows` at byte offset `x_bytes..x_bytes + cw * 4` with `stride`.
     #[cold]
     #[inline(never)]
     #[target_feature(enable = "vaes,avx2,aes")]
@@ -3425,6 +3499,8 @@ pub(crate) mod x86_vaes256 {
     }
     pub(crate) use x86_vaes256_absorb_one_hasher_row;
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes` and `src_base` is readable and `shadow_base` is exclusively writable (disjoint from `src_base`) for row `y` across `width * 4` bytes (and rows `y0..=y` in `shadow_base` for `Start*` actions), and every `hashers[i]` slot whose `actions[i]` is `AbsorbShadow*` or `CopyAndAbsorb` is already initialized.
     #[inline(never)]
     #[target_feature(enable = "vaes,avx2,aes")]
     #[allow(clippy::too_many_arguments)]
@@ -3515,6 +3591,8 @@ pub(crate) mod x86_vaes256 {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes` and `src_base` is readable and `shadow_base` is exclusively writable (disjoint from `src_base`) for rows `y_start..y_end` across `width * 4` bytes at `stride`, and every slot in `hashers` is initialized.
     #[inline(never)]
     #[target_feature(enable = "vaes,avx2,aes")]
     #[allow(clippy::too_many_arguments)]
@@ -3559,6 +3637,8 @@ pub(crate) mod x86_vaes256 {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `vaes`, `avx2`, and `aes` and every slot in `hashers` whose corresponding `actions` entry is not `Skip` is initialized and the caller has exclusive write ownership of `scans` slots `slot_base..slot_base + actions.len()`.
     #[inline(never)]
     #[target_feature(enable = "vaes,avx2,aes")]
     pub(crate) unsafe fn finish_band_hashers(
@@ -3622,6 +3702,8 @@ pub(crate) mod aarch64_aes {
     use crate::format::SUBTILE_W;
     use crate::format::TileRect;
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn u64_pair_to_u8x16(lo: u64, hi: u64) -> uint8x16_t {
@@ -3631,6 +3713,8 @@ pub(crate) mod aarch64_aes {
         bytemuck::cast(bytes)
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn aes_round(state: uint8x16_t, rk: uint8x16_t) -> uint8x16_t {
@@ -3639,6 +3723,8 @@ pub(crate) mod aarch64_aes {
         veorq_u8(vaesmcq_u8(vaeseq_u8(state, vdupq_n_u8(0))), rk)
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn aegis128l_step(s: &mut [uint8x16_t; 8], m0: uint8x16_t, m1: uint8x16_t) {
@@ -3653,6 +3739,8 @@ pub(crate) mod aarch64_aes {
         s[0] = aes_round(t, veorq_u8(s[0], m0));
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn load_init_128x2(key: &TileHashKey) -> ([uint8x16_t; 8], [uint8x16_t; 8]) {
@@ -3679,6 +3767,8 @@ pub(crate) mod aarch64_aes {
         (s0, s1)
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn init_state_128x2(
@@ -3694,6 +3784,8 @@ pub(crate) mod aarch64_aes {
         (s0, s1)
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     pub(super) fn init_band_state(key: &TileHashKey, cw: usize, ch: usize) -> [[u8; 32]; 8] {
@@ -3706,6 +3798,8 @@ pub(crate) mod aarch64_aes {
         out
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn xor_tag_128l(s: &[uint8x16_t; 8]) -> uint8x16_t {
@@ -3715,6 +3809,8 @@ pub(crate) mod aarch64_aes {
         )
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn finalize_128x2(
@@ -3740,6 +3836,8 @@ pub(crate) mod aarch64_aes {
         bytemuck::cast(xor_tag_128l(&s0))
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn finalize_128l(mut s: [uint8x16_t; 8], data_len_bits: u64) -> TileHash {
@@ -3751,12 +3849,16 @@ pub(crate) mod aarch64_aes {
         bytemuck::cast(xor_tag_128l(&s))
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn neon_all_opaque(aand: uint8x16_t, alpha_mask: uint8x16_t) -> bool {
         vmaxvq_u8(veorq_u8(vandq_u8(aand, alpha_mask), alpha_mask)) == 0
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn neon_is_zero(v: uint8x16_t) -> bool {
@@ -3985,6 +4087,8 @@ pub(crate) mod aarch64_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     fn empty_rect_result(key: &TileHashKey, rect: TileRect) -> TileHashResult {
@@ -4140,6 +4244,8 @@ pub(crate) mod aarch64_aes {
         }};
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `row_ptr` is valid for `h` rows of `w * 4` readable bytes at `stride` where `w = (w_h >> 32) as usize > 0` and `h = w_h as u32 as usize > 0`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     unsafe fn hash_rect_solid_candidate<const HAS_ALPHA: bool>(
@@ -4187,6 +4293,8 @@ pub(crate) mod aarch64_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `src_ptr` is readable and `sh_ptr` is exclusively writable (disjoint from `src_ptr`) for `h` rows of `w * 4` bytes at `stride` with `w > 0 && h > 0`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     unsafe fn copy_and_hash_solid_candidate<const HAS_ALPHA: bool>(
@@ -4241,6 +4349,8 @@ pub(crate) mod aarch64_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `rect.w > 0`, `rect.h > 0`, `0 < copy_from_ry <= rect.h`, `shadow_base` is initialized and readable for rows `0..copy_from_ry` of `rect`, and `src_base` is readable while `shadow_base` is exclusively writable (disjoint from `src_base`) for rows `copy_from_ry..rect.h` at `stride`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     unsafe fn copy_and_hash_with_overlap_solid_candidate<const HAS_ALPHA: bool>(
@@ -4336,6 +4446,8 @@ pub(crate) mod aarch64_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `rect.w > 0`, `rect.h > 0`, `0 < copy_from_ry <= rect.h`, `shadow_base` is initialized and readable for rows `0..copy_from_ry` of `rect`, and `src_base` is readable while `shadow_base` is exclusively writable (disjoint from `src_base`) for rows `copy_from_ry..rect.h` at `stride`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     unsafe fn copy_and_hash_with_overlap<const HAS_ALPHA: bool>(
@@ -4675,6 +4787,8 @@ pub(crate) mod aarch64_aes {
         let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
         finalize_128x2(s0, s1, data_bytes * 8)
     }
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[target_feature(enable = "aes")]
     pub(super) fn combine_quad_hashes(
         key: &TileHashKey,
@@ -4713,6 +4827,8 @@ pub(crate) mod aarch64_aes {
         finalize_128l(s, data_bytes * 8)
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[cfg(test)]
     #[target_feature(enable = "aes")]
     pub(super) fn mac_bytes_128x2(key: &TileHashKey, data: &[u8]) -> TileHash {
@@ -4739,6 +4855,8 @@ pub(crate) mod aarch64_aes {
         finalize_128x2(s0, s1, (data.len() as u64) * 8)
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn load_hasher_state(h: &RowTileHasher) -> ([uint8x16_t; 8], [uint8x16_t; 8]) {
@@ -4752,6 +4870,8 @@ pub(crate) mod aarch64_aes {
         (s0, s1)
     }
 
+    /// # Safety
+    /// Caller must ensure AArch64 AES and NEON are supported on the current CPU.
     #[inline]
     #[target_feature(enable = "aes")]
     fn store_hasher_state(h: &mut RowTileHasher, s0: [uint8x16_t; 8], s1: [uint8x16_t; 8]) {
@@ -4760,6 +4880,8 @@ pub(crate) mod aarch64_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `absorbed_rows > 0`, `cw > 0`, and `shadow_base` is initialized and readable for rows `y0..y0 + absorbed_rows` at byte offset `x_bytes..x_bytes + cw * 4` with `stride`.
     #[cold]
     #[inline(never)]
     #[target_feature(enable = "aes")]
@@ -4927,6 +5049,8 @@ pub(crate) mod aarch64_aes {
         }};
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `src_base` is readable and `shadow_base` is exclusively writable (disjoint from `src_base`) for row `y` across `width * 4` bytes (and rows `y0..=y` in `shadow_base` for `Start*` actions), and every `hashers[i]` slot whose `actions[i]` is `AbsorbShadow*` or `CopyAndAbsorb` is already initialized.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     #[allow(clippy::too_many_arguments)]
@@ -5015,6 +5139,8 @@ pub(crate) mod aarch64_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and `src_base` is readable and `shadow_base` is exclusively writable (disjoint from `src_base`) for rows `y_start..y_end` across `width * 4` bytes at `stride`, and every slot in `hashers` is initialized.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     #[allow(clippy::too_many_arguments)]
@@ -5055,6 +5181,8 @@ pub(crate) mod aarch64_aes {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure the CPU supports `aes` and every slot in `hashers` whose corresponding `actions` entry is not `Skip` is initialized and the caller has exclusive write ownership of `scans` slots `slot_base..slot_base + actions.len()`.
     #[inline(never)]
     #[target_feature(enable = "aes")]
     pub(super) unsafe fn finish_band_hashers(
@@ -5300,6 +5428,8 @@ mod portable {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure `src_ptr` is readable for `n_rows` rows of `row_bytes` bytes at `stride`, and when `COPY` is `true`, `dst_ptr` is exclusively writable and disjoint from `src_ptr` over the same extent.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn absorb_rows_phased<const HAS_ALPHA: bool, const COPY: bool>(
@@ -5653,6 +5783,8 @@ mod portable {
         h.has_carry = s.has_carry;
     }
 
+    /// # Safety
+    /// Caller must ensure `absorbed_rows > 0`, `cw > 0`, and `shadow_base` is initialized and readable for rows `y0..y0 + absorbed_rows` at byte offset `x_bytes..x_bytes + cw * 4` with `stride`.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -5733,6 +5865,8 @@ mod portable {
         out
     }
 
+    /// # Safety
+    /// Caller must ensure `src_row` is readable for `usize::from(h.width()) * 4` bytes, and when `COPY` is `true`, `dst_row` is exclusively writable and disjoint from `src_row` over the same length.
     #[inline(always)]
     unsafe fn absorb_one_hasher_row<const HAS_ALPHA: bool, const COPY: bool>(
         h: &mut RowTileHasher,
@@ -5803,6 +5937,8 @@ mod portable {
         store_hasher_state(h, state);
     }
 
+    /// # Safety
+    /// Caller must ensure `src_base` is readable and `shadow_base` is exclusively writable (disjoint from `src_base`) for row `y` across `width * 4` bytes (and rows `y0..=y` in `shadow_base` for `Start*` actions), and every `hashers[i]` slot whose `actions[i]` is `AbsorbShadow*` or `CopyAndAbsorb` is already initialized.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn process_band_row<const HAS_ALPHA: bool>(
@@ -5883,6 +6019,8 @@ mod portable {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure `src_base` is readable and `shadow_base` is exclusively writable (disjoint from `src_base`) for rows `y_start..y_end` across `width * 4` bytes at `stride`, and every slot in `hashers` is initialized.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn copy_and_absorb_band_rows<const HAS_ALPHA: bool>(
@@ -5918,6 +6056,8 @@ mod portable {
         }
     }
 
+    /// # Safety
+    /// Caller must ensure every slot in `hashers` whose corresponding `actions` entry is not `Skip` is initialized and the caller has exclusive write ownership of `scans` slots `slot_base..slot_base + actions.len()`.
     #[inline(never)]
     pub(super) unsafe fn finish_band_hashers(
         actions: &[BandRowAction],

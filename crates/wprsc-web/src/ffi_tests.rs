@@ -132,10 +132,9 @@ fn ffi_handle_table_null_empty_ptrs_and_lifecycle() {
     .write_to(&mut server_reply)
     .unwrap();
     // SAFETY: `server_reply` is valid initialized bytes.
-    assert_eq!(
-        unsafe { wprsc_web_feed_bytes(handle, server_reply.as_ptr(), server_reply.len()) },
-        0
-    );
+    let feed_rc =
+        unsafe { wprsc_web_feed_bytes(handle, server_reply.as_ptr(), server_reply.len()) };
+    assert_eq!(feed_rc, 0);
 
     let act_len = wprsc_web_poll_action(handle);
     assert!(act_len > 0);
@@ -166,27 +165,17 @@ fn ffi_handle_table_null_empty_ptrs_and_lifecycle() {
     // Externally-tagged low-frequency JSON control input (`G6`).
     let vis_json = br#"{"visibility_changed":{"visible":false}}"#;
     // SAFETY: `vis_json` is valid initialized bytes.
-    assert_eq!(
-        unsafe { wprsc_web_push_input_json(handle, vis_json.as_ptr(), vis_json.len()) },
-        0
-    );
+    let vis_rc = unsafe { wprsc_web_push_input_json(handle, vis_json.as_ptr(), vis_json.len()) };
+    assert_eq!(vis_rc, 0);
 
     // Multi-MIME clipboard publish + single-MIME publish.
     let mime = b"text/plain";
     let text = b"hello";
     // SAFETY: `mime` and `text` are valid initialized slices.
-    assert_eq!(
-        unsafe {
-            wprsc_web_publish_clipboard(
-                handle,
-                mime.as_ptr(),
-                mime.len(),
-                text.as_ptr(),
-                text.len(),
-            )
-        },
-        1
-    );
+    let pub_rc = unsafe {
+        wprsc_web_publish_clipboard(handle, mime.as_ptr(), mime.len(), text.as_ptr(), text.len())
+    };
+    assert_eq!(pub_rc, 1);
 
     let mut multi = Vec::new();
     multi.extend_from_slice(&2u32.to_le_bytes());
@@ -199,17 +188,14 @@ fn ffi_handle_table_null_empty_ptrs_and_lifecycle() {
     multi.extend_from_slice(&(2u32).to_le_bytes());
     multi.extend_from_slice(b"ok");
     // SAFETY: `multi` is valid initialized bytes.
-    assert_eq!(
-        unsafe { wprsc_web_publish_clipboard_multi(handle, multi.as_ptr(), multi.len()) },
-        1
-    );
+    let multi_rc =
+        unsafe { wprsc_web_publish_clipboard_multi(handle, multi.as_ptr(), multi.len()) };
+    assert_eq!(multi_rc, 1);
 
     // Reset for reconnect (`9d`).
     // SAFETY: `cfg` is valid initialized bytes.
-    assert_eq!(
-        unsafe { wprsc_web_reset_for_reconnect(handle, cfg.as_ptr(), cfg.len()) },
-        0
-    );
+    let reset_rc = unsafe { wprsc_web_reset_for_reconnect(handle, cfg.as_ptr(), cfg.len()) };
+    assert_eq!(reset_rc, 0);
 
     // Free handle; subsequent calls with stale handle MUST safely return error (`U54`).
     wprsc_web_client_free(handle);
@@ -266,10 +252,8 @@ fn ffi_vram_cmds_exports_stage_valid_binary_stream() {
     tile.write_framed(rect, false, &mut wire).unwrap();
 
     // SAFETY: `wire` is valid initialized bytes.
-    assert_eq!(
-        unsafe { wprsc_web_feed_bytes(handle, wire.as_ptr(), wire.len()) },
-        0
-    );
+    let feed_rc = unsafe { wprsc_web_feed_bytes(handle, wire.as_ptr(), wire.len()) };
+    assert_eq!(feed_rc, 0);
     let len = wprsc_web_vram_cmds_len(handle);
     assert_eq!(len, 8 + 16);
     let ptr = wprsc_web_vram_cmds_ptr(handle);
@@ -329,9 +313,7 @@ fn ffi_worker_handle_table_decode_and_stale_handle_safety() {
     wprsc_web_worker_free(wh);
     // Stale worker handle safely fails (`U54`).
     // SAFETY: `job` is a valid slice.
-    assert_eq!(
-        unsafe { wprsc_web_worker_decode_tile(wh, job.as_ptr(), job.len()) },
-        -1
-    );
+    let stale_rc = unsafe { wprsc_web_worker_decode_tile(wh, job.as_ptr(), job.len()) };
+    assert_eq!(stale_rc, -1);
     assert!(wprsc_web_worker_result_ptr(wh).is_null());
 }

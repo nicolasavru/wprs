@@ -25,6 +25,7 @@ fn test_cast_vec4u8_to_u8() {
         Vec4u8(3, 3, 3, 3),
     ];
     let v_ptr = v.as_ptr();
+    // SAFETY: `v` is a live initialized slice for the duration of this test.
     let v_bufptr = unsafe { BufferPointer::new(&v_ptr, v.len()) };
     let v_u8 = v_bufptr.cast::<u8>();
     assert_eq!(
@@ -37,6 +38,7 @@ fn test_cast_vec4u8_to_u8() {
 fn test_cast_u8_to_vec4u8() {
     let v: Vec<u8> = vec![0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
     let v_ptr = v.as_ptr();
+    // SAFETY: `v` is a live initialized slice for the duration of this test.
     let v_bufptr = unsafe { BufferPointer::new(&v_ptr, v.len()) };
     let v_vec4u8 = v_bufptr.cast::<Vec4u8>();
 
