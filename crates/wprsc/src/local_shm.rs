@@ -21,9 +21,12 @@ use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
+#[cfg(not(loom))]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
+#[cfg(loom)]
+use loom::sync::atomic::AtomicU8;
 #[cfg(target_os = "linux")]
 use nix::errno::Errno;
 #[cfg(target_os = "linux")]
@@ -143,7 +146,7 @@ impl LocalShmBufferData {
         Self::new(pool_id, slot_id, writer)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn state(&self) -> u8 {
         self.state.load(Ordering::Acquire)
     }
@@ -290,8 +293,26 @@ impl ObjectData for LocalShmBufferData {
 
 impl Drop for LocalShmBufferData {
     fn drop(&mut self) {
-        if *self.state.get_mut() != Self::DEAD {
-            *self.state.get_mut() = Self::DEAD;
+        #[cfg(not(loom))]
+        let should_release = {
+            let state = self.state.get_mut();
+            if *state != Self::DEAD {
+                *state = Self::DEAD;
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(loom)]
+        let should_release = self.state.with_mut(|state| {
+            if *state != Self::DEAD {
+                *state = Self::DEAD;
+                true
+            } else {
+                false
+            }
+        });
+        if should_release {
             self.send_slot_released();
         }
     }
@@ -559,5 +580,11 @@ impl LocalShmClientState {
 }
 
 #[cfg(test)]
+#[cfg(not(loom))]
 #[path = "local_shm_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "local_shm_loom.rs"]
+mod loom_tests;

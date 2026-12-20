@@ -33,7 +33,9 @@ use std::ptr;
 use std::ptr::NonNull;
 use std::slice;
 use std::sync::Arc;
+#[cfg(not(loom))]
 use std::sync::Mutex;
+#[cfg(not(loom))]
 use std::sync::MutexGuard;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
@@ -42,6 +44,10 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+#[cfg(loom)]
+use loom::sync::Mutex;
+#[cfg(loom)]
+use loom::sync::MutexGuard;
 use tracing::warn;
 
 use crate::zeroize::ZeroizingBytes;
@@ -242,7 +248,13 @@ const MAX_PAM_CONV_MESSAGES: usize = 64;
 /// Process-wide mutex serializing all `libpam.so.0` FFI calls (including
 /// [`LibPamHandle::drop`]) because standard PAM modules (`pam_unix`, `pam_sss`,
 /// `pam_krb5`, NSS helpers) use non-reentrant global state.
+#[cfg(not(loom))]
 static PAM_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(loom)]
+loom::lazy_static! {
+    static ref PAM_LOCK: Mutex<()> = Mutex::new(());
+}
 
 #[repr(C)]
 struct PamHandle {
@@ -566,7 +578,7 @@ fn pam_error_string(
     lib: &PamLibrary,
     handle: Option<&LibPamHandle>,
     code: c_int,
-    _guard: &MutexGuard<'static, ()>,
+    _guard: &MutexGuard<'_, ()>,
 ) -> String {
     let raw_pamh = handle
         .and_then(|h| h.pamh)
@@ -630,7 +642,7 @@ impl LibPamHandle {
             .as_ptr()
     }
 
-    fn finish_locked(&mut self, last_status: c_int, _guard: &MutexGuard<'static, ()>) {
+    fn finish_locked(&mut self, last_status: c_int, _guard: &MutexGuard<'_, ()>) {
         if let Some(pamh) = self.pamh.take() {
             // SAFETY: By `LibPamHandle`'s `pamh` invariant, `pamh` came from a
             // successful `pam_start` and is ended exactly once here while
@@ -694,7 +706,7 @@ impl LibPamSessionBackend {
     fn check_rc(
         handle: &LibPamHandle,
         rc: c_int,
-        guard: &MutexGuard<'static, ()>,
+        guard: &MutexGuard<'_, ()>,
     ) -> Result<(), PamCallError> {
         if rc == PAM_SUCCESS {
             Ok(())
@@ -973,5 +985,11 @@ pub fn verify_credentials(
 }
 
 #[cfg(test)]
+#[cfg(not(loom))]
 #[path = "pam_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "pam_loom.rs"]
+mod loom_tests;

@@ -94,6 +94,7 @@ iroh = { version = "1.6.0", default-features = false, features = ["tls-aws-lc-rs
 iroh-mdns-address-lookup = "0.6.1"
 libc = "0.2.191"
 libloading = "0.9.1"
+loom = "0.7.3"
 nix = { version = "0.32.0", features = ["fs", "ioctl", "mman", "net", "poll", "resource", "signal", "socket", "time", "uio", "user"] }
 num_enum = "0.7.6"
 optional_struct = "0.5.2"
@@ -155,7 +156,7 @@ zstd = { version = "0.14.5", features = ["experimental"] }
 zune-jpeg = "0.5.15"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(miri_tree_borrows)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(miri_tree_borrows)'] }
 
 [workspace.lints.clippy]
 # TODO(https://github.com/rust-lang/rust-clippy/issues/11440): replace with

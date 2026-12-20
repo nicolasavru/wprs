@@ -261,6 +261,8 @@ mod debug_overlay;
 mod decode_worker;
 #[cfg(all(target_os = "linux", feature = "vulkan"))]
 pub mod hw_video;
+#[cfg(any(all(target_os = "linux", feature = "vulkan"), all(test, loom)))]
+pub(crate) mod hw_video_slot;
 mod icon_badge;
 mod idle_inhibit;
 mod idle_notify;

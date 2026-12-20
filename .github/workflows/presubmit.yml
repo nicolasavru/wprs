@@ -104,6 +104,55 @@ jobs:
       - run: cargo test -p wprs-e2e --locked --no-default-features --lib -- wayland_oracle
       - run: cargo test -p wprs-e2e --locked --no-default-features --release --test protocol_models -- --nocapture
 
+  loom:
+    name: Loom C11 concurrency verification
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "--cfg loom"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: loom
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
+      # `wprs-web-proxy` (`tokio::net`) and `shellfwd` (`zbus`/`event-listener`)
+      # gate network/D-Bus-only targets under `cfg(not(loom))`, so lint and test
+      # their `--lib` targets directly.
+      - name: Clippy --cfg loom (all 9 crates)
+        run: |
+          cargo clippy --locked -p speshka --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p wprs-protocol --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p wprsc --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p wprsd --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p wprs-web-session --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p wprs-web-proxy --no-default-features --lib --profile test -- -D warnings
+          cargo clippy --locked --manifest-path fidofwd/Cargo.toml --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path audiofwd/Cargo.toml --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path shellfwd/Cargo.toml --no-default-features --lib --profile test -- -D warnings
+      - name: Run Loom tests (speshka)
+        run: cargo test --release --locked -p speshka --no-default-features --lib loom_tests
+      - name: Run Loom tests (wprs-protocol)
+        run: cargo test --release --locked -p wprs-protocol --no-default-features --lib loom_tests
+      - name: Run Loom tests (wprsc)
+        run: cargo test --release --locked -p wprsc --no-default-features --lib loom_tests
+      - name: Run Loom tests (wprsd)
+        run: cargo test --release --locked -p wprsd --no-default-features --lib loom_tests
+      - name: Run Loom tests (wprs-web-session)
+        run: cargo test --release --locked -p wprs-web-session --no-default-features --lib loom_tests
+      - name: Run Loom tests (wprs-web-proxy)
+        run: cargo test --release --locked -p wprs-web-proxy --no-default-features --lib loom_tests
+      - name: Run Loom tests (fidofwd)
+        run: cargo test --release --locked --manifest-path fidofwd/Cargo.toml --no-default-features --lib loom_tests
+      - name: Run Loom tests (audiofwd)
+        run: cargo test --release --locked --manifest-path audiofwd/Cargo.toml --no-default-features --lib loom_tests
+      - name: Run Loom tests (shellfwd)
+        run: cargo test --release --locked --manifest-path shellfwd/Cargo.toml --no-default-features --lib loom_tests
+
   wlcs:
     name: WLCS Wayland conformance suite
     runs-on: ubuntu-26.04

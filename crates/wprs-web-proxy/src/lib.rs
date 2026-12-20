@@ -15,15 +15,24 @@
 //! Unprivileged HTTP/WebSocket bridge for `wprsd`.
 
 pub mod auth;
+#[cfg(not(loom))]
 pub mod config;
+#[cfg(not(loom))]
 pub mod desktop_entry;
+#[cfg(not(loom))]
 pub mod multi_user;
 pub mod origin;
 pub mod rate_limit;
+#[cfg(not(loom))]
 pub mod server;
 pub mod session;
+#[cfg(not(loom))]
 pub mod session_control;
+#[cfg(not(loom))]
 pub mod static_assets;
+#[cfg(not(loom))]
 pub mod tls;
+#[cfg(not(loom))]
 pub mod webtransport;
+#[cfg(not(loom))]
 pub mod ws_bridge;

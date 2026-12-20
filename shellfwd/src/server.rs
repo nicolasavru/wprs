@@ -18,53 +18,97 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(loom))]
 use std::collections::VecDeque;
+#[cfg(not(loom))]
 use std::io;
+#[cfg(not(loom))]
 use std::io::Read;
+#[cfg(not(loom))]
 use std::io::Write;
+#[cfg(not(loom))]
 use std::os::fd::AsFd;
+#[cfg(not(loom))]
 use std::os::fd::BorrowedFd;
+#[cfg(not(loom))]
 use std::os::unix::net::UnixListener;
+#[cfg(not(loom))]
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+#[cfg(not(loom))]
 use anyhow::Context;
+#[cfg(not(loom))]
 use anyhow::Result;
+#[cfg(not(loom))]
 use nix::errno::Errno;
+#[cfg(not(loom))]
 use nix::poll::PollFd;
+#[cfg(not(loom))]
 use nix::poll::PollFlags;
+#[cfg(not(loom))]
 use nix::poll::PollTimeout;
+#[cfg(not(loom))]
 use tracing::debug;
+#[cfg(not(loom))]
 use tracing::info;
+#[cfg(not(loom))]
 use tracing::warn;
 
+#[cfg(not(loom))]
 use crate::dbus::RemoteBusEvent;
+#[cfg(not(loom))]
 use crate::dbus::RemoteNotificationBus;
+#[cfg(not(loom))]
 use crate::notifications::CLOSE_REASON_UNDEFINED;
 use crate::protocol::CAP_NOTIFICATIONS;
+#[cfg(not(loom))]
 use crate::protocol::CAP_THEME;
+#[cfg(not(loom))]
 use crate::protocol::CAP_TRAY;
+#[cfg(not(loom))]
 use crate::protocol::Frame;
+#[cfg(not(loom))]
 use crate::protocol::FrameDecoder;
+#[cfg(not(loom))]
 use crate::protocol::MAGIC_HEADER;
+#[cfg(not(loom))]
 use crate::protocol::MAX_DECODER_BUFFER_BYTES;
+#[cfg(not(loom))]
 use crate::protocol::ProtocolError;
+#[cfg(not(loom))]
 use crate::protocol::WriteQueue;
+#[cfg(not(loom))]
 use crate::protocol::encode_frame_vec;
+#[cfg(not(loom))]
 use crate::theme_dbus::RemoteThemeBus;
+#[cfg(not(loom))]
 use crate::time::BootTime;
+#[cfg(not(loom))]
 use crate::tray_dbus::RemoteTrayBus;
+#[cfg(not(loom))]
 use crate::tray_dbus::RemoteTrayEvent;
 
 #[cfg(test)]
+#[cfg(not(loom))]
 #[path = "server_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "server_loom.rs"]
+mod loom_tests;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(loom))]
 const READ_CHUNK_SIZE: usize = 16 * 1024;
+#[cfg(any(not(loom), test))]
 const MAX_PENDING_HANDSHAKES: usize = 8;
+#[cfg(any(not(loom), test))]
 const HANDSHAKE_MAX_BUFFER_BYTES: usize = 64 * 1024;
+#[cfg(not(loom))]
 const MAX_READ_BYTES_PER_TICK: usize = 256 * 1024;
+#[cfg(not(loom))]
 const MAX_FRAMES_PER_TICK: usize = 64;
 
 /// Configuration for [`run_server`].
@@ -86,6 +130,7 @@ impl Default for ServerConfig {
     }
 }
 
+#[cfg(not(loom))]
 fn poll_interruptible(fds: &mut [PollFd<'_>], timeout: PollTimeout) -> io::Result<i32> {
     loop {
         match nix::poll::poll(fds, timeout) {
@@ -96,6 +141,7 @@ fn poll_interruptible(fds: &mut [PollFd<'_>], timeout: PollTimeout) -> io::Resul
     }
 }
 
+#[cfg(not(loom))]
 fn timeout_until(deadline: BootTime) -> Option<PollTimeout> {
     let remaining = deadline.checked_duration_since(BootTime::now())?;
     if remaining.is_zero() {
@@ -105,6 +151,7 @@ fn timeout_until(deadline: BootTime) -> Option<PollTimeout> {
     Some(PollTimeout::from(ms.max(1)))
 }
 
+#[cfg(not(loom))]
 fn send_handshake_error(stream: &mut UnixStream, detail: &str) {
     let Ok(encoded) = encode_frame_vec(&Frame::Error(detail.to_string())) else {
         return;
@@ -117,6 +164,7 @@ fn send_handshake_error(stream: &mut UnixStream, detail: &str) {
     }
 }
 
+#[cfg(not(loom))]
 struct PendingHandshake {
     stream: UnixStream,
     magic: [u8; MAGIC_HEADER.len()],
@@ -125,12 +173,14 @@ struct PendingHandshake {
     deadline: BootTime,
 }
 
+#[cfg(not(loom))]
 enum HandshakeStep {
     InProgress,
     Ready { capabilities: u32 },
     Rejected(String),
 }
 
+#[cfg(not(loom))]
 impl PendingHandshake {
     fn new(stream: UnixStream, timeout: Duration) -> Self {
         Self {
@@ -227,6 +277,7 @@ impl PendingHandshake {
     }
 }
 
+#[cfg(not(loom))]
 fn dispatch_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     frame: Frame,
     negotiated_capabilities: u32,
@@ -371,6 +422,7 @@ fn dispatch_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteTh
     }
 }
 
+#[cfg(not(loom))]
 fn enqueue_remote_tray_event(
     event: RemoteTrayEvent,
     negotiated_capabilities: u32,
@@ -397,6 +449,7 @@ fn enqueue_remote_tray_event(
     }
 }
 
+#[cfg(not(loom))]
 struct ActiveClient {
     stream: UnixStream,
     decoder: FrameDecoder,
@@ -404,6 +457,7 @@ struct ActiveClient {
     negotiated_capabilities: u32,
 }
 
+#[cfg(not(loom))]
 impl ActiveClient {
     fn handle_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
         &mut self,
@@ -588,6 +642,7 @@ impl ActiveClient {
     }
 }
 
+#[cfg(not(loom))]
 fn promote_pending_client<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     mut pending: PendingHandshake,
     client_caps: u32,
@@ -674,6 +729,7 @@ fn promote_pending_client<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteT
     *active = Some(client);
 }
 
+#[cfg(not(loom))]
 fn accept_pending_clients(
     listener: &UnixListener,
     pending: &mut VecDeque<PendingHandshake>,
@@ -705,6 +761,7 @@ fn accept_pending_clients(
     }
 }
 
+#[cfg(not(loom))]
 fn advance_pending_handshakes<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     pending: &mut VecDeque<PendingHandshake>,
     ready_flags: &[bool],
@@ -738,6 +795,7 @@ fn advance_pending_handshakes<B: RemoteNotificationBus, T: RemoteTrayBus, H: Rem
     }
 }
 
+#[cfg(not(loom))]
 fn handle_detached_bus_events<B: RemoteNotificationBus>(bus: &mut B) {
     for event in bus.drain_events() {
         match event {
@@ -764,6 +822,7 @@ fn handle_detached_bus_events<B: RemoteNotificationBus>(bus: &mut B) {
     }
 }
 
+#[cfg(not(loom))]
 fn compute_poll_timeout(
     active: Option<&ActiveClient>,
     pending: &VecDeque<PendingHandshake>,
@@ -785,6 +844,7 @@ fn compute_poll_timeout(
 /// handshakes), `poll(2)` sleeps indefinitely with 0% idle CPU. Incoming
 /// connections complete `MAGIC_HEADER` + `ClientHello` asynchronously without
 /// blocking the event loop or displacing the active client until authenticated.
+#[cfg(not(loom))]
 pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     listener: UnixListener,
     config: ServerConfig,

@@ -247,6 +247,20 @@ use crate::proto_conv::ClientIdExt;
 use crate::proto_conv::WlSurfaceIdExt;
 use crate::server::PendingDamage;
 use crate::server::WprsServerState;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf_sync::HardwareSyncobjState;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf_sync::SyncobjHandleOps;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf_sync::SyncobjSignalHandle;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf_sync::SyncobjWaitBlocker;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf_sync::SyncobjWaitSource;
+#[cfg(feature = "vulkan")]
+use crate::server::dmabuf_sync::VulkanBackendActiveFlag;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf_sync::WaitFdHandle;
 #[cfg(feature = "vulkan")]
 use crate::server::smithay_handlers::color_representation::Nv12ColorRepresentation;
 #[cfg(feature = "vulkan")]
@@ -271,6 +285,8 @@ use crate::server::vulkan::abi::apply_vulkan_frame_in_place;
 use crate::server::vulkan::abi::build_pixels_from_vulkan_patches;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::pipeline::VulkanProcessError;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::pipeline::vk_format_for_fourcc;
 #[cfg(feature = "vulkan")]
 use crate::video::tracker::HwVideoEncodeLimits;
 #[cfg(feature = "vulkan")]
@@ -1204,11 +1220,47 @@ pub(crate) fn wake_eventfd(eventfd: BorrowedFd<'_>) -> io::Result<usize> {
 }
 
 #[cfg(feature = "dmabuf")]
+struct DrmSyncobjHandleOps;
+
+#[cfg(feature = "dmabuf")]
+impl SyncobjHandleOps for DrmSyncobjHandleOps {
+    type WeakDevice = WeakDrmDeviceFd;
+    type Syncobj = DrmSyncobjHandle;
+    type WaitFd = OwnedFd;
+
+    fn empty_weak_device() -> Self::WeakDevice {
+        WeakDrmDeviceFd::new()
+    }
+
+    fn destroy_syncobj(device: &Self::WeakDevice, syncobj: Self::Syncobj) {
+        if let Some(device) = device.upgrade() {
+            let _ = device.destroy_syncobj(syncobj);
+        }
+    }
+
+    fn register_eventfd(
+        device: &Self::WeakDevice,
+        syncobj: Self::Syncobj,
+        point: u64,
+        wait_fd: &Self::WaitFd,
+        wait_available: bool,
+    ) -> io::Result<()> {
+        let device = device
+            .upgrade()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        device.syncobj_eventfd(syncobj, point, wait_fd.as_fd(), wait_available)
+    }
+
+    fn wake_wait_fd(wait_fd: &Self::WaitFd) {
+        // Best-effort wakeup during timeline invalidation.
+        let _ = wake_eventfd(wait_fd.as_fd());
+    }
+}
+
+#[cfg(feature = "dmabuf")]
 #[derive(Debug)]
 struct HardwareSyncobjHandle {
-    device: WeakDrmDeviceFd,
-    syncobj: DrmSyncobjHandle,
-    event_fds: Vec<(u64, Weak<OwnedFd>)>,
+    state: HardwareSyncobjState<DrmSyncobjHandleOps>,
 }
 
 #[cfg(feature = "dmabuf")]
@@ -1216,32 +1268,29 @@ impl HardwareSyncobjHandle {
     fn import(fd: BorrowedFd<'_>, device: &DrmDeviceFd) -> io::Result<Self> {
         let syncobj = device.fd_to_syncobj(fd, false)?;
         Ok(Self {
-            device: device.downgrade(),
-            syncobj,
-            event_fds: Vec::new(),
+            state: HardwareSyncobjState::new(device.downgrade(), syncobj),
         })
     }
 
-    fn invalidate(&mut self) {
-        if let Some(device) = self.device.upgrade() {
-            let _ = device.destroy_syncobj(self.syncobj);
-        }
-        self.device = WeakDrmDeviceFd::new();
-        for eventfd in self
-            .event_fds
-            .drain(..)
-            .filter_map(|(_, x)| Weak::upgrade(&x))
-        {
-            // Best-effort wakeup during timeline invalidation.
-            let _ = wake_eventfd(eventfd.as_fd());
-        }
+    fn device(&self) -> &WeakDrmDeviceFd {
+        self.state.device()
     }
-}
 
-#[cfg(feature = "dmabuf")]
-impl Drop for HardwareSyncobjHandle {
-    fn drop(&mut self) {
-        self.invalidate();
+    fn syncobj(&self) -> DrmSyncobjHandle {
+        self.state.syncobj()
+    }
+
+    fn register_waiter(
+        &mut self,
+        point: u64,
+        wait_fd: &WaitFdHandle<OwnedFd>,
+        wait_available: bool,
+    ) -> io::Result<()> {
+        self.state.register_waiter(point, wait_fd, wait_available)
+    }
+
+    fn invalidate(&mut self) {
+        self.state.invalidate();
     }
 }
 
@@ -1319,11 +1368,11 @@ impl WprsSyncobjTimeline {
         };
         let ctx = hardware.lock().unwrap();
         let device = ctx
-            .device
+            .device()
             .upgrade()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let mut points = [0u64];
-        device.syncobj_timeline_query(&[ctx.syncobj], &mut points, last_submitted)?;
+        device.syncobj_timeline_query(&[ctx.syncobj()], &mut points, last_submitted)?;
         Ok(Some(points[0]))
     }
 }
@@ -1333,13 +1382,13 @@ impl WprsSyncobjTimeline {
 #[cfg(feature = "dmabuf")]
 #[derive(Debug)]
 pub(crate) struct WprsSyncobjBlocker {
-    signal: Arc<AtomicBool>,
+    inner: SyncobjWaitBlocker,
 }
 
 #[cfg(feature = "dmabuf")]
 impl Blocker for WprsSyncobjBlocker {
     fn state(&self) -> BlockerState {
-        if self.signal.load(Ordering::SeqCst) {
+        if self.inner.is_released() {
             BlockerState::Released
         } else {
             BlockerState::Pending
@@ -1352,8 +1401,8 @@ impl Blocker for WprsSyncobjBlocker {
 #[cfg(feature = "dmabuf")]
 #[derive(Debug)]
 pub(crate) struct WprsSyncobjSource {
-    source: Generic<Arc<OwnedFd>>,
-    signal: Arc<AtomicBool>,
+    source: Generic<WaitFdHandle<OwnedFd>>,
+    signal: SyncobjSignalHandle,
 }
 
 #[cfg(feature = "dmabuf")]
@@ -1372,7 +1421,7 @@ impl EventSource for WprsSyncobjSource {
     where
         C: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
-        self.signal.store(true, Ordering::SeqCst);
+        self.signal.mark_signaled();
         self.source
             .process_events(readiness, token, |_, _| Ok(PostAction::Remove))?;
         callback((), &mut ())?;
@@ -1423,10 +1472,10 @@ impl WprsSyncobjPoint {
         if let Some(hardware) = self.timeline.inner.hardware.as_ref() {
             let ctx = hardware.lock().unwrap();
             let device = ctx
-                .device
+                .device()
                 .upgrade()
                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-            return device.syncobj_timeline_signal(&[ctx.syncobj], &[self.point]);
+            return device.syncobj_timeline_signal(&[ctx.syncobj()], &[self.point]);
         }
         Ok(())
     }
@@ -1463,12 +1512,12 @@ impl WprsSyncobjPoint {
         };
         let ctx = hardware.lock().unwrap();
         let device = ctx
-            .device
+            .device()
             .upgrade()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let tmp = device.create_syncobj(false)?;
         let res = device
-            .syncobj_timeline_transfer(ctx.syncobj, tmp, self.point, 0)
+            .syncobj_timeline_transfer(ctx.syncobj(), tmp, self.point, 0)
             .and_then(|()| device.syncobj_to_fd(tmp, true));
         let _ = device.destroy_syncobj(tmp);
         res.map(Some)
@@ -1488,14 +1537,14 @@ impl WprsSyncobjPoint {
         let (device, syncobj) = {
             let ctx = hardware.lock().unwrap();
             let device = ctx
-                .device
+                .device()
                 .upgrade()
                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
                 .context(
                     loc!(),
                     "DRM device closed while waiting for syncobj acquire point.",
                 )?;
-            (device, ctx.syncobj)
+            (device, ctx.syncobj())
         };
         if let Ok(eventfd) = rustix::event::eventfd(
             0,
@@ -1539,29 +1588,19 @@ impl WprsSyncobjPoint {
         let Some(hardware) = self.timeline.inner.hardware.as_ref() else {
             return Ok(None);
         };
-        let fd = rustix::event::eventfd(
+        let fd = WaitFdHandle::new(rustix::event::eventfd(
             0,
             rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
-        )?;
+        )?);
         let mut ctx = hardware.lock().unwrap();
-        let device = ctx
-            .device
-            .upgrade()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        device.syncobj_eventfd(ctx.syncobj, self.point, fd.as_fd(), wait_available)?;
-
-        let fd = Arc::new(fd);
-        ctx.event_fds
-            .retain(|(_, existing)| existing.upgrade().is_some());
-        ctx.event_fds.push((self.point, Arc::downgrade(&fd)));
+        ctx.register_waiter(self.point, &fd, wait_available)?;
         drop(ctx);
 
-        let signal = Arc::new(AtomicBool::new(false));
-        let blocker = WprsSyncobjBlocker {
-            signal: Arc::clone(&signal),
-        };
+        let (inner, wait_source) = SyncobjWaitSource::new_pair(fd);
+        let (wait_fd, signal) = wait_source.into_parts();
+        let blocker = WprsSyncobjBlocker { inner };
         let source = WprsSyncobjSource {
-            source: Generic::new(fd, Interest::READ, Mode::Level),
+            source: Generic::new(wait_fd, Interest::READ, Mode::Level),
             signal,
         };
         Ok(Some((blocker, source)))
@@ -3381,11 +3420,13 @@ pub(crate) fn attach_dmabuf_fence_blocker(
                 return;
             }
             #[cfg(feature = "vulkan")]
-            let wait_available_for_gpu = !local_passthrough_eligible
-                && state
-                    .dmabuf_backend
-                    .as_ref()
-                    .is_some_and(DmabufBackend::vulkan_active);
+            let wait_available_for_gpu = state.dmabuf_backend.as_ref().is_some_and(|backend| {
+                let fmt = dmabuf.format();
+                backend.should_wait_available_for_gpu(
+                    local_passthrough_eligible,
+                    vk_format_for_fourcc(fmt.code).is_some() && fmt.modifier != Modifier::Invalid,
+                )
+            });
             #[cfg(not(feature = "vulkan"))]
             let wait_available_for_gpu = false;
 
@@ -4003,6 +4044,8 @@ enum DmabufWorkerCommand {
 struct WorkerInitInfo {
     formats: FormatSet,
     #[cfg(feature = "vulkan")]
+    vulkan_active: VulkanBackendActiveFlag,
+    #[cfg(feature = "vulkan")]
     vulkan_device_name: Option<String>,
     #[cfg(feature = "vulkan")]
     vulkan_staging_cached: bool,
@@ -4149,8 +4192,13 @@ impl DmabufReadbackWorker {
                 #[cfg(not(feature = "vulkan"))]
                 let formats = gles_formats;
 
+                #[cfg(feature = "vulkan")]
+                let vulkan_active = VulkanBackendActiveFlag::new(vulkan_engine.is_some());
+
                 let init_info = WorkerInitInfo {
                     formats,
+                    #[cfg(feature = "vulkan")]
+                    vulkan_active: vulkan_active.clone(),
                     #[cfg(feature = "vulkan")]
                     vulkan_device_name: vulkan_engine
                         .as_ref()
@@ -4280,6 +4328,7 @@ impl DmabufReadbackWorker {
                                                 "Vulkan compute engine poisoned; disabling Vulkan backend and falling back to EGL/GLES readback."
                                             );
                                             vulkan_engine = None;
+                                            vulkan_active.poison();
                                         } else {
                                             debug!(
                                                 ?error,
@@ -4394,6 +4443,15 @@ impl DmabufReadbackWorker {
                                     ),
                                     Err(err) => {
                                         recycler.put(buf, Instant::now());
+                                        if vk.is_poisoned() {
+                                            warn!(
+                                                ?err,
+                                                surface = surface_id.0,
+                                                "Vulkan compute engine poisoned during VRAM shadow readback; disabling Vulkan backend."
+                                            );
+                                            vulkan_engine = None;
+                                            vulkan_active.poison();
+                                        }
                                         (metadata, Err(err))
                                     },
                                 }
@@ -4433,7 +4491,18 @@ impl DmabufReadbackWorker {
                                             rects: rects.into_iter().zip(buffers).collect(),
                                         }),
                                     ),
-                                    Err(err) => (metadata, Err(err)),
+                                    Err(err) => {
+                                        if vk.is_poisoned() {
+                                            warn!(
+                                                ?err,
+                                                surface = surface_id.0,
+                                                "Vulkan compute engine poisoned during VRAM shadow rect readback; disabling Vulkan backend."
+                                            );
+                                            vulkan_engine = None;
+                                            vulkan_active.poison();
+                                        }
+                                        (metadata, Err(err))
+                                    },
                                 }
                             } else {
                                 (
@@ -4502,6 +4571,7 @@ impl DmabufReadbackWorker {
                                                 "Vulkan compute engine poisoned during VRAM shadow region readback; disabling Vulkan backend."
                                             );
                                             vulkan_engine = None;
+                                            vulkan_active.poison();
                                         }
                                         Err(err)
                                     },
@@ -4990,7 +5060,7 @@ pub(crate) struct DmabufBackend {
     pub(crate) supported_formats: FormatSet,
     pub(crate) drm_syncobj_state: Option<WprsSyncobjState>,
     #[cfg(feature = "vulkan")]
-    vulkan_active: bool,
+    vulkan_active: VulkanBackendActiveFlag,
     #[cfg(feature = "vulkan")]
     hw_video_encode_codecs: Vec<(VideoCodec, HwVideoEncodeLimits)>,
     #[cfg(feature = "vulkan")]
@@ -5062,11 +5132,12 @@ impl DmabufBackend {
         .map_err(|err| anyhow!("Failed to register dmabuf readback channel: {err}"))?;
 
         #[cfg(feature = "vulkan")]
-        let vulkan_active = init_info.vulkan_device_name.is_some();
+        let vulkan_active = init_info.vulkan_active;
         #[cfg(feature = "vulkan")]
         let hw_video_encode_codecs = init_info.vulkan_video_encode_codecs;
         #[cfg(feature = "vulkan")]
-        let nv12_video_feedback = if vulkan_active && !hw_video_encode_codecs.is_empty() {
+        let nv12_video_feedback = if vulkan_active.is_active() && !hw_video_encode_codecs.is_empty()
+        {
             build_nv12_preference_feedback(
                 main_device,
                 &supported_formats,
@@ -5129,12 +5200,23 @@ impl DmabufBackend {
     pub(crate) fn vulkan_active(&self) -> bool {
         #[cfg(feature = "vulkan")]
         {
-            self.vulkan_active
+            self.vulkan_active.is_active()
         }
         #[cfg(not(feature = "vulkan"))]
         {
             false
         }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[inline]
+    pub(crate) fn should_wait_available_for_gpu(
+        &self,
+        local_passthrough_eligible: bool,
+        format_supported: bool,
+    ) -> bool {
+        self.vulkan_active
+            .should_wait_available_for_gpu(local_passthrough_eligible, format_supported)
     }
 
     #[cfg(feature = "vulkan")]
@@ -5151,7 +5233,7 @@ impl DmabufBackend {
 
     #[cfg(feature = "vulkan")]
     pub(crate) fn notify_video_session_dropped(&self, surface_id: WlSurfaceId) {
-        if self.vulkan_active && !self.hw_video_encode_codecs.is_empty() {
+        if self.vulkan_active.is_active() && !self.hw_video_encode_codecs.is_empty() {
             self.worker
                 .send_control(DmabufWorkerCommand::DropVideoSession(surface_id));
         }
@@ -5166,7 +5248,7 @@ impl DmabufBackend {
         metadata: BufferMetadata,
         region: PendingVideoRefresh,
     ) -> Result<()> {
-        if !self.vulkan_active {
+        if !self.vulkan_active.is_active() {
             bail!("Vulkan compute backend is not active for VRAM shadow region readback.");
         }
         self.worker
@@ -5185,7 +5267,7 @@ impl DmabufBackend {
 
     #[cfg(feature = "vulkan")]
     pub(crate) fn notify_surface_destroyed(&self, surface_id: WlSurfaceId) {
-        if self.vulkan_active {
+        if self.vulkan_active.is_active() {
             self.worker
                 .send_control(DmabufWorkerCommand::DestroySurface(surface_id));
         }
@@ -5193,7 +5275,7 @@ impl DmabufBackend {
 
     #[cfg(feature = "vulkan")]
     pub(crate) fn notify_buffer_destroyed(&self, weak: WeakDmabuf) {
-        if self.vulkan_active {
+        if self.vulkan_active.is_active() {
             self.worker
                 .send_control(DmabufWorkerCommand::DestroyBuffer(weak));
         }
@@ -5294,7 +5376,7 @@ impl DmabufBackend {
         generation: u64,
         metadata: BufferMetadata,
     ) -> Result<()> {
-        if !self.vulkan_active {
+        if !self.vulkan_active.is_active() {
             bail!("Vulkan compute backend is not active for VRAM shadow readback.");
         }
         self.worker
@@ -5319,7 +5401,7 @@ impl DmabufBackend {
         metadata: BufferMetadata,
         rects: Vec<DmabufReadRect>,
     ) -> Result<()> {
-        if !self.vulkan_active {
+        if !self.vulkan_active.is_active() {
             bail!("Vulkan compute backend is not active for VRAM shadow rect readback.");
         }
         self.worker
@@ -5338,7 +5420,7 @@ impl DmabufBackend {
 
     #[cfg(feature = "vulkan")]
     pub(crate) fn update_vulkan_tile_cache_mirror(&self, deltas: Vec<VramCacheDelta>) {
-        if !self.vulkan_active || deltas.is_empty() {
+        if !self.vulkan_active.is_active() || deltas.is_empty() {
             return;
         }
         self.worker
@@ -5347,7 +5429,7 @@ impl DmabufBackend {
 
     #[cfg(feature = "vulkan")]
     pub(crate) fn reset_vulkan_tile_cache_mirror(&self, new_key: GpuTileHashKey, enabled: bool) {
-        if !self.vulkan_active {
+        if !self.vulkan_active.is_active() {
             return;
         }
         self.worker
@@ -5358,3 +5440,8 @@ impl DmabufBackend {
 #[cfg(test)]
 #[path = "dmabuf_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "dmabuf_loom.rs"]
+mod loom_tests;
